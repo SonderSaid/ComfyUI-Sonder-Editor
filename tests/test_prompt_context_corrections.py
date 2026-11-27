@@ -558,8 +558,10 @@ def test_delete_reference_requires_intents_once_they_leave_the_defaults():
         reference_class="subject", description="",
         visual_intent="transfer_attributes")
     project = TimelineProject(project_id="project", references=[reference])
+    # `members` and `usages`: what the delete's cascade removes (write pipeline 1b).
     stale = {"name": "Granny", "kind": "character", "reference_class": "subject",
-             "description": "", "member_ids": []}
+             "description": "", "member_ids": [], "members": [],
+             "usages": {"reference_items": {}, "semantic_unit_ids": []}}
     with pytest.raises(routes.ProjectMutationRequestError) as refused:
         routes._apply_delete_reference(project, {
             "reference_id": "entity", "expected": stale})
@@ -579,7 +581,8 @@ def test_delete_reference_stays_compatible_while_intents_are_default():
         "reference_id": "entity",
         "expected": {"name": "Granny", "kind": "character",
                      "reference_class": "subject", "description": "",
-                     "member_ids": []}})
+                     "member_ids": [], "members": [],
+                     "usages": {"reference_items": {}, "semantic_unit_ids": []}}})
     assert project.references == []
 
 

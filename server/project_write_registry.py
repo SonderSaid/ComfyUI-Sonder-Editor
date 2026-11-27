@@ -40,6 +40,10 @@ from dataclasses import dataclass
 # * unguarded: a bare save, compare-and-swap only when the client sent
 #   `If-Match`. Transitional: every entry expires in write pipeline 1c, which
 #   converts them and deletes this kind.
+#
+# A versionless project is not an exception to any of these: an empty expected
+# version is the precondition "the file has no version yet", and the first guarded
+# save gives the project its version (`project_manager._require_stored_version`).
 # * none: writes no `project.json` (it may write other files or process state).
 COMMITS = frozenset({
     "versioned", "queue_rebase", "self_reload", "create_or_configure",
@@ -62,7 +66,7 @@ DERIVED_PREFIX = "derived:"
 EVIDENCE = frozenset({"scene_certificate", "uncertified"})
 HISTORY = frozenset({"scene_delta", "client_snapshot", "none"})
 # The write pipeline subphase by which an entry must change.
-SUBPHASES = frozenset({"1b", "1c"})
+SUBPHASES = frozenset({"1c"})
 
 
 @dataclass(frozen=True)
@@ -88,11 +92,10 @@ class WriteRoute:
 
 
 # What a writer's saves are.
-# * machinery: a guarded commit path (compare-and-swap, create-if-absent, digest).
-# * empty_version: guarded, except that it saves bare when the project has no
-#   version (`str(... or "")`); 1b makes an empty version refuse.
+# * machinery: a guarded commit path (compare-and-swap, create-if-absent, digest),
+#   an empty version included.
 # * bare: at least one save carries no precondition at all.
-WRITER_KINDS = frozenset({"machinery", "empty_version", "bare"})
+WRITER_KINDS = frozenset({"machinery", "bare"})
 
 
 @dataclass(frozen=True)
@@ -160,10 +163,11 @@ ROUTES: dict[str, WriteRoute] = {
     f"POST {SCENE}/prompt-context/compile": _none(
         "Read-shaped POST: compiles a candidate without writing."),
     # -- project ------------------------------------------------------------------
-    f"POST {P}/references/mutations": _unguarded(
-        "`_apply_reference_mutations_sync` saves bare; 1c converts it with a "
-        "per-operation addressing and the payload rebuilt from the committed project.",
-        run_reads=True, history="client_snapshot"),
+    # Every operation names its target by id and checks its `expected` prior values on
+    # each attempt; the destructive ones confirm member content and cascade usages too.
+    f"POST {P}/references/mutations": WriteRoute(
+        commit="versioned", addressing="identity", run_reads=True,
+        history="client_snapshot", repair_load=True),
     "POST /sonder-editor/project": WriteRoute(
         commit="create_or_configure", run_reads=True,
         reason="Creates a project (`create_project`, expected absent) or opens an existing "
@@ -189,18 +193,21 @@ ROUTES: dict[str, WriteRoute] = {
     f"DELETE {P}/cache/renders/{{filename}}": _none("Render-cache files only."),
     # -- assets -------------------------------------------------------------------
     f"POST {P}/assets/sync": WriteRoute(
-        commit="self_reload", run_reads=True, repair_load=True, expires="1b",
-        reason="Discovery, metadata back-fill and the Trash purge, saved through "
-               "`_save_versioned_sync_phase` against the version each phase loaded. 1b "
-               "splits it by kind of work, including its loads' repair save."),
+        commit="self_reload", run_reads=True,
+        reason="Split by kind of work, each phase against the version it loaded: "
+               "discovery and back-fill in a silent save and media replacement in a "
+               "notifying one (`_save_versioned_sync_phase`), then the Trash purge as its "
+               "own staged commit (`_commit_sync_purge`). Its loads skip the loader's repair "
+               "save, which the next ordinary load makes."),
     f"POST {P}/assets/import": WriteRoute(
         commit="self_reload",
         reason="Multipart upload: `_streamed_import_commit` reloads and commits against "
                "fresh state; the bytes are not derived from a client version."),
     f"POST {P}/assets/folders": _unguarded("Bare save of a new folder."),
     f"PUT {P}/assets/folders": _unguarded("Bare save of a folder rename."),
-    f"DELETE {P}/assets/folders": _unguarded(
-        "Bare save of a folder delete; 1b makes it act on the set the dialog showed."),
+    # Acts on the asset ids the dialog showed, checked on every attempt.
+    f"DELETE {P}/assets/folders": WriteRoute(
+        commit="versioned", addressing="identity", repair_load=True),
     f"POST {P}/assets/viewport_snapshot": _unguarded(
         "Bare save of a new asset; 1c converts it with streamed-import ownership."),
     f"POST {P}/assets/extract_frame": _unguarded(
@@ -250,8 +257,9 @@ ROUTES: dict[str, WriteRoute] = {
         reason="Scene restore runs its own compare-and-swap loop over the merged scene "
                "and records a durable receipt."),
     f"POST {SCENE}/saved_selections": _unguarded("Bare save of a new saved selection."),
-    f"PUT {SCENE}/saved_selections/{{index}}": _unguarded(
-        "Bare save of a saved-selection edit; 1b requires a unique match."),
+    f"PUT {SCENE}/saved_selections/{{index}}": WriteRoute(
+        commit="versioned", addressing="derived:saved_selection_snapshot",
+        repair_load=True),
     f"DELETE {SCENE}/saved_selections/{{index}}": WriteRoute(
         commit="versioned", addressing="derived:saved_selection_snapshot",
         repair_load=True),
@@ -275,7 +283,6 @@ _BARE_HANDLERS = {
     "api_update_project": f"PUT {P}",
     "api_create_asset_folder": f"POST {P}/assets/folders",
     "api_rename_asset_folder": f"PUT {P}/assets/folders",
-    "api_delete_asset_folder": f"DELETE {P}/assets/folders",
     "api_viewport_snapshot_asset": f"POST {P}/assets/viewport_snapshot",
     "api_extract_frame": f"POST {P}/assets/extract_frame",
     "api_bulk_move_assets": f"PUT {P}/assets/bulk-move",
@@ -286,12 +293,11 @@ _BARE_HANDLERS = {
     "api_delete_asset": f"DELETE {P}/assets/{{asset_id}}",
     "api_create_scene": f"POST {P}/scenes",
     "api_add_saved_selection": f"POST {SCENE}/saved_selections",
-    "api_update_saved_selection": f"PUT {SCENE}/saved_selections/{{index}}",
 }
 
 _EMPTY_VERSION = (
-    " It computes its precondition as `str(... or \"\")`, which `save_project` treats as "
-    "bare when the project has no version; 1b makes an empty version refuse.")
+    " An empty version is its precondition too, so a versionless project gets its first "
+    "version here instead of a bare save.")
 
 WRITERS: dict[str, Writer] = {
     # -- the guarded machinery ----------------------------------------------------
@@ -316,21 +322,25 @@ WRITERS: dict[str, Writer] = {
         reason="The generated-output commit. Its base-less branch saves bare.",
         expiry_condition="A generated commit always carries its run's base.",
         routes=(f"POST {P}/render_timeline",)),
-    # -- guarded except on an empty version (1b) ----------------------------------
+    # -- self-reloading commits ---------------------------------------------------
     "server.routes:_save_versioned_sync_phase": Writer(
-        sites=2, kind="empty_version", expires="1b", reason="Media sync's versioned save." + _EMPTY_VERSION,
+        sites=2, reason="Media sync's discovery, back-fill and replacement save." + _EMPTY_VERSION,
+        routes=(f"POST {P}/assets/sync",)),
+    "server.routes:_commit_sync_purge": Writer(
+        sites=1, reason="Media sync's Trash purge: staged media, a bumping save, and the "
+                        "unlink only after it commits." + _EMPTY_VERSION,
         routes=(f"POST {P}/assets/sync",)),
     "server.routes:_streamed_import_commit": Writer(
-        sites=1, kind="empty_version", expires="1b", reason="Streamed import's fresh-state commit." + _EMPTY_VERSION,
+        sites=1, reason="Streamed import's fresh-state commit." + _EMPTY_VERSION,
         routes=(f"POST {P}/assets/import",)),
     "server.routes:_streamed_replace_commit": Writer(
-        sites=1, kind="empty_version", expires="1b", reason="Streamed replace's commit." + _EMPTY_VERSION,
+        sites=1, reason="Streamed replace's commit." + _EMPTY_VERSION,
         routes=(f"POST {P}/assets/{{asset_id}}/replace",)),
     "server.routes:api_restore_scene": Writer(
-        sites=1, kind="empty_version", expires="1b", reason="Scene restore's own compare-and-swap loop." + _EMPTY_VERSION,
+        sites=1, reason="Scene restore's own compare-and-swap loop." + _EMPTY_VERSION,
         routes=(f"PUT {SCENE}/restore",)),
     "server.routes:_load_project_from_request": Writer(
-        sites=1, kind="empty_version", expires="1b",
+        sites=1,
         reason="The loader's repair save: a non-bumping back-fill against the version it "
                "loaded, reached by every load that keeps `repair_missing_frames` on."
                + _EMPTY_VERSION),
@@ -339,10 +349,6 @@ WRITERS: dict[str, Writer] = {
         sites=1, kind="bare", expires="1c", reason="A bare route save; 1c converts it.",
         routes=(key,))
        for name, key in _BARE_HANDLERS.items()},
-    "server.routes:_apply_reference_mutations_sync": Writer(
-        sites=1, kind="bare", expires="1c",
-        reason="The Reference batch's bare save; 1c converts it per operation.",
-        routes=(f"POST {P}/references/mutations",)),
     # -- node writers -------------------------------------------------------------
     "nodes.editor_node:SonderEditor._consume_queue_job": Writer(
         sites=2, kind="bare", expires="1c",
@@ -353,19 +359,18 @@ WRITERS: dict[str, Writer] = {
         reason="Marks a job failed against the version it loaded; its fallback saves "
                "bare, and 1c makes it refuse loudly."),
     "nodes.io_nodes:_return_leased_job_to_pending": Writer(
-        sites=1, kind="empty_version", expires="1b",
-        reason="Returns a leased job to pending; `… or None` saves bare when the project "
-               "has no version, which 1b refuses."),
+        sites=1, reason="Returns a leased job to pending against the version it loaded."
+                        + _EMPTY_VERSION),
     "nodes.io_nodes:_save_generated_project": Writer(
         sites=1, kind="bare",
         reason="Save Bridge's generated commit with no base.",
         expiry_condition="A generated commit always carries its run's base."),
 }
 
-# The routes allowed to be `unguarded` at 1a. The set can only shrink; 1c empties
-# it and deletes the kind.
-UNGUARDED_AT_1A = frozenset(
-    [*_BARE_HANDLERS.values(), f"POST {P}/references/mutations"])
+# The routes still allowed to be `unguarded`. The set can only shrink: 1b moved folder
+# delete, the saved-selection edit and the Reference batch onto the helper, and 1c
+# empties it and deletes the kind.
+UNGUARDED_AT_1A = frozenset(_BARE_HANDLERS.values())
 
 
 def route_record(route_key: str) -> WriteRoute:

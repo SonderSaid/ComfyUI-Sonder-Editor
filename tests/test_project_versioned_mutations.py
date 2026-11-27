@@ -402,39 +402,101 @@ def test_a_positional_saved_selection_delete_refuses_rather_than_shifting(tmp_pa
     assert names == ["inserted", "keep-0", "target-1", "keep-2"], names
 
 
-def test_a_project_without_a_version_is_refused_rather_than_saved_unguarded(tmp_path, monkeypatch):
-    """`save_project` skips the CAS on an empty precondition, so never reach it.
+def _strip_version(project_dir, how):
+    """Make the stored root versionless the way a hand edit or outside tool would."""
+    path = Path(project_dir) / "project.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if how == "missing":
+        data.pop("modified_at", None)
+    else:
+        data["modified_at"] = {"empty": "", "null": None}[how]
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
 
-    An empty `modified_at` would silently downgrade a versioned mutation to an
-    unguarded write, making `addressing` meaningless with no error anywhere.
-    """
+
+@pytest.mark.parametrize("how", ["missing", "empty", "null"])
+def test_a_versionless_project_gets_its_first_version_from_a_guarded_write(
+        how, tmp_path, monkeypatch):
+    """A project is never locked by a missing version: the empty version is the
+    precondition "no version yet", and the first guarded commit gives it one."""
     routes = _load_route_module(monkeypatch)
     project = pm.create_project("Unversioned", 24, 512, 512, "free", str(tmp_path))
     project_dir = project.project_dir
+    before = _strip_version(project_dir, how)
     monkeypatch.setattr(routes, "_get_base_dir", lambda: str(tmp_path))
 
-    real_load = routes._load_project_from_request
+    loaded = pm.load_project(project_dir)
+    assert loaded.modified_at == "", "a version is read, never invented per load"
+    assert pm.load_project(project_dir).modified_at == ""
 
-    def load_with_a_blank_version(request, **kwargs):
-        loaded = real_load(request, **kwargs)
-        loaded.modified_at = ""
-        return loaded
+    def rename(target):
+        target.name = "Versioned now"
+        return True, {}
 
-    monkeypatch.setattr(routes, "_load_project_from_request", load_with_a_blank_version)
-    saves = []
-    monkeypatch.setattr(routes, "save_project", lambda saved, **kwargs: saves.append(kwargs))
+    committed, _payload = routes._apply_project_versioned_sync(
+        DummyRequest(match_info={"project_id": Path(project_dir).name}, method="POST"),
+        rename, addressing="identity")
 
-    with pytest.raises(routes.ProjectMutationRequestError) as raised:
-        routes._apply_project_versioned_sync(
-            DummyRequest(match_info={"project_id": Path(project_dir).name}, method="POST"),
-            lambda loaded: (True, {}), addressing="identity")
+    after = json.loads((Path(project_dir) / "project.json").read_text(encoding="utf-8"))
+    assert after["modified_at"] and committed.modified_at == after["modified_at"]
+    assert after["name"] == "Versioned now"
+    assert {key for key in before if key != "modified_at"} <= set(after)
 
-    assert saves == [], "an unguarded save must never be reached"
-    # A shaped refusal the route's own handler renders, carrying no path.
-    assert raised.value.code == "project_version_missing"
-    assert raised.value.status == 500
-    assert str(tmp_path) not in raised.value.message
-    assert Path(project_dir).name not in raised.value.message
+
+def test_a_second_writer_meets_the_first_version_as_a_conflict(tmp_path, monkeypatch):
+    routes = _load_route_module(monkeypatch)
+    project = pm.create_project("Unversioned", 24, 512, 512, "free", str(tmp_path))
+    project_dir = project.project_dir
+    _strip_version(project_dir, "empty")
+    stale = pm.load_project(project_dir)
+    first = pm.load_project(project_dir)
+    first.metadata["first"] = True
+    pm.save_project(first, expected_modified_at="", notify=False)
+
+    stale.metadata["second"] = True
+    with pytest.raises(pm.ProjectVersionConflict):
+        pm.save_project(stale, expected_modified_at="", notify=False)
+    assert "second" not in pm.load_project(project_dir).metadata
+
+
+def test_an_empty_version_never_stands_for_a_missing_file(tmp_path):
+    project = pm.create_project("Gone", 24, 512, 512, "free", str(tmp_path))
+    loaded = pm.load_project(project.project_dir)
+    (Path(project.project_dir) / "project.json").unlink()
+
+    with pytest.raises(FileNotFoundError):
+        pm.save_project(loaded, expected_modified_at="", notify=False)
+    assert not (Path(project.project_dir) / "project.json").exists()
+
+
+@pytest.mark.parametrize("versioned", [True, False])
+def test_a_read_never_writes_a_versionless_project(versioned, tmp_path, monkeypatch):
+    """The loader's back-fill repair saves a versioned project in place, but a read
+    never gives a versionless one its first version: that is its first edit's job."""
+    from server.timeline_state import ClipReference, Scene
+    routes = _load_route_module(monkeypatch)
+    project = pm.create_project("Repair", 24, 512, 512, "free", str(tmp_path))
+    loaded = pm.load_project(project.project_dir)
+    if not loaded.scenes:
+        loaded.scenes.append(Scene(scene_id="s1", name="S"))
+    # A clip missing `total_source_frames`: every load would back-fill it.
+    clip = ClipReference(source_path="media/a.mp4", source_out_frame=10, timeline_end_frame=10)
+    clip.total_source_frames = 0
+    loaded.scenes[0].clips.append(clip)
+    pm.save_project(loaded, notify=False)
+    if not versioned:
+        _strip_version(project.project_dir, "missing")
+    path = Path(project.project_dir) / "project.json"
+    before = path.read_bytes()
+    monkeypatch.setattr(routes, "_get_base_dir", lambda: str(tmp_path))
+
+    routes._load_project_from_request(DummyRequest(
+        match_info={"project_id": Path(project.project_dir).name}, method="GET"))
+
+    rewritten = path.read_bytes() != before
+    assert rewritten is versioned
+    if not versioned:
+        assert "modified_at" not in json.loads(path.read_text(encoding="utf-8"))
 
 
 def test_a_version_conflict_409_carries_the_editor_security_headers(tmp_path, monkeypatch):
@@ -584,12 +646,102 @@ def test_two_indistinguishable_selections_refuse_rather_than_guess(tmp_path, mon
 
     _lose_the_first_save_to(routes, monkeypatch, project_dir, insert_ahead_of_both)
 
-    response = _delete_selection(routes, project_dir, scene_id, 0, body={"expected": twin})
+    response = _delete_selection(routes, project_dir, scene_id, 0, body={
+        "expected": twin, "expected_list": [twin, _selection("between"), twin]})
 
     assert response.status == 409
     assert json.loads(response.body)["code"] == "identity_ambiguous"
     assert _selection_names(project_dir) == ["inserted", "twin", "between", "twin"], (
         "an ambiguous delete removed a row anyway")
+
+
+def test_a_shifted_hint_that_lands_on_the_other_twin_refuses(tmp_path, monkeypatch):
+    """The user clicks the second of two twins; an insert ahead of both moves the first
+    twin into the clicked index. Its row still matches, but it is not the clicked one."""
+    routes = _load_route_module(monkeypatch)
+    twin_a = _selection("twin", 4, 8)
+    twin_b = _selection("twin", 4, 8)
+    listed = [_selection("a"), twin_a, twin_b]
+    project_dir, scene_id = _project_with_selections(tmp_path, listed)
+    monkeypatch.setattr(routes, "_get_base_dir", lambda: str(tmp_path))
+
+    def insert_at_front(other):
+        other.scenes[0].saved_selections.insert(0, _selection("inserted"))
+
+    _lose_the_first_save_to(routes, monkeypatch, project_dir, insert_at_front)
+
+    response = _delete_selection(routes, project_dir, scene_id, 2, body={
+        "expected": twin_b, "expected_list": listed})
+
+    assert response.status == 409
+    assert json.loads(response.body)["code"] == "identity_ambiguous"
+    assert _selection_names(project_dir) == ["inserted", "a", "twin", "twin"]
+
+
+def test_an_unchanged_list_proves_the_clicked_twin_through_an_unrelated_commit(
+        tmp_path, monkeypatch):
+    routes = _load_route_module(monkeypatch)
+    twin = _selection("twin", 4, 8)
+    listed = [twin, _selection("between"), dict(twin, mask_post_offset=0)]
+    project_dir, scene_id = _project_with_selections(tmp_path, listed)
+    monkeypatch.setattr(routes, "_get_base_dir", lambda: str(tmp_path))
+
+    def unrelated(other):
+        other.metadata["unrelated"] = True
+
+    _lose_the_first_save_to(routes, monkeypatch, project_dir, unrelated)
+
+    response = _delete_selection(routes, project_dir, scene_id, 2, body={
+        "expected": twin, "expected_list": listed})
+
+    assert response.status == 200, response.body
+    assert json.loads(response.body)["index"] == 2
+    assert _selection_names(project_dir) == ["twin", "between"]
+
+
+def _rename_selection(routes, project_dir, scene_id, index, body):
+    handler = _route_handler(
+        routes, "PUT",
+        "/sonder-editor/project/{project_id}/scenes/{scene_id}/saved_selections/{index}")
+    return asyncio.run(handler(DummyRequest(
+        match_info={"project_id": Path(project_dir).name,
+                    "scene_id": scene_id, "index": str(index)},
+        method="PUT", body=body)))
+
+
+def test_a_rename_follows_the_same_proof_and_refuses_a_shifted_twin(tmp_path, monkeypatch):
+    routes = _load_route_module(monkeypatch)
+    twin = _selection("twin", 4, 8)
+    listed = [_selection("a"), twin, dict(twin)]
+    project_dir, scene_id = _project_with_selections(tmp_path, listed)
+    monkeypatch.setattr(routes, "_get_base_dir", lambda: str(tmp_path))
+
+    def insert_at_front(other):
+        other.scenes[0].saved_selections.insert(0, _selection("inserted"))
+
+    _lose_the_first_save_to(routes, monkeypatch, project_dir, insert_at_front)
+
+    response = _rename_selection(routes, project_dir, scene_id, 2, {
+        "name": "renamed", "expected": twin, "expected_list": listed})
+
+    assert response.status == 409
+    assert json.loads(response.body)["code"] == "identity_ambiguous"
+    assert _selection_names(project_dir) == ["inserted", "a", "twin", "twin"]
+
+
+def test_a_rename_with_an_unchanged_list_renames_the_clicked_row(tmp_path, monkeypatch):
+    routes = _load_route_module(monkeypatch)
+    twin = _selection("twin", 4, 8)
+    listed = [twin, dict(twin)]
+    project_dir, scene_id = _project_with_selections(tmp_path, listed)
+    monkeypatch.setattr(routes, "_get_base_dir", lambda: str(tmp_path))
+
+    response = _rename_selection(routes, project_dir, scene_id, 1, {
+        "name": "renamed", "expected": twin, "expected_list": listed})
+
+    assert response.status == 200, response.body
+    assert json.loads(response.body)["name"] == "renamed"
+    assert _selection_names(project_dir) == ["twin", "renamed"]
 
 
 def test_a_row_that_changed_under_the_caller_is_an_identity_mismatch(tmp_path, monkeypatch):

@@ -123,8 +123,6 @@ def test_each_writer_record_is_well_formed(qual):
     assert set(writer.routes) <= registry.ROUTES.keys()
     if writer.kind == "machinery":
         assert not writer.expires and not writer.expiry_condition
-    elif writer.kind == "empty_version":
-        assert writer.expires == "1b"
     else:
         assert writer.expires or writer.expiry_condition.strip(), "a bare writer says what retires it"
 
@@ -230,11 +228,12 @@ def test_every_project_json_literal_is_allowlisted(scan):
 
 # -- 5. the unguarded ratchet --------------------------------------------------------
 
+# 1b moved folder delete, the saved-selection edit and the Reference batch onto the
+# helper; the rest go in 1c.
 FROZEN_UNGUARDED = frozenset({
     f"PUT {P}",
     f"POST {P}/assets/folders",
     f"PUT {P}/assets/folders",
-    f"DELETE {P}/assets/folders",
     f"POST {P}/assets/viewport_snapshot",
     f"POST {P}/assets/extract_frame",
     f"PUT {P}/assets/bulk-move",
@@ -245,8 +244,6 @@ FROZEN_UNGUARDED = frozenset({
     f"DELETE {P}/assets/{{asset_id}}",
     f"POST {P}/scenes",
     f"POST {SCENE}/saved_selections",
-    f"PUT {SCENE}/saved_selections/{{index}}",
-    f"POST {P}/references/mutations",
 })
 
 
@@ -274,9 +271,8 @@ FROZEN_WRITERS = {
         "server.project_manager:create_project",
         "server.routes:api_create_project.create_configured_project",
         "server.project_repair:repair_storage",
-    },
-    "empty_version": {
         "server.routes:_save_versioned_sync_phase",
+        "server.routes:_commit_sync_purge",
         "server.routes:_streamed_import_commit",
         "server.routes:_streamed_replace_commit",
         "server.routes:api_restore_scene",
@@ -288,13 +284,12 @@ FROZEN_WRITERS = {
         "nodes.io_nodes:_save_generated_project",
         "nodes.editor_node:SonderEditor._consume_queue_job",
         "nodes.editor_node:SonderEditor._mark_queue_job_failed",
-        "server.routes:_apply_reference_mutations_sync",
         *(f"server.routes:{name}" for name in (
             "api_update_project", "api_create_asset_folder", "api_rename_asset_folder",
-            "api_delete_asset_folder", "api_viewport_snapshot_asset", "api_extract_frame",
+            "api_viewport_snapshot_asset", "api_extract_frame",
             "api_bulk_move_assets", "api_bulk_delete_assets", "api_restore_asset",
             "api_bulk_restore_assets", "api_update_asset", "api_delete_asset",
-            "api_create_scene", "api_add_saved_selection", "api_update_saved_selection")),
+            "api_create_scene", "api_add_saved_selection")),
     },
 }
 
@@ -571,6 +566,9 @@ def _fixture(tmp_path):
         (media / f"{asset_id}.png").write_bytes(b"png")
         project.assets.append(Asset(asset_id=asset_id, name=f"{asset_id}.png", asset_type="image",
                                     path=f"media/{asset_id}.png", trashed_at=trashed))
+    (media / "shot-1.png").write_bytes(b"png")
+    project.assets.append(Asset(asset_id="shot-1", name="shot-1.png", asset_type="image",
+                                path="media/shot-1.png", folder="Shots"))
     scene = Scene(scene_id="s1", name="One", duration_frames=48)
     scene.saved_selections = [{"name": "Keep", "start": 0, "end": 10},
                               {"name": "Drop", "start": 10, "end": 20}]
@@ -658,8 +656,23 @@ _ROUTE_CASES = {
         body={"asset_ids": ["gone-1", "gone-2"]},
         applied=lambda p: p.get_asset("gone-1") is None and p.get_asset("gone-2") is None),
     f"POST {P}/assets/empty-trash": dict(
-        body={},
+        body={"asset_ids": ["gone-1", "gone-2"]},
         applied=lambda p: not [a for a in p.assets if a.trashed_at]),
+    f"DELETE {P}/assets/folders": dict(
+        method="DELETE", body={"folder": "Shots", "force": False, "asset_ids": ["shot-1"]},
+        applied=lambda p: bool(p.get_asset("shot-1").trashed_at)),
+    f"PUT {SCENE}/saved_selections/{{index}}": dict(
+        match={"scene_id": "s1", "index": "1"}, method="PUT",
+        body={"name": "Renamed", "expected": {"name": "Drop", "start": 10, "end": 20},
+              "expected_list": [{"name": "Keep", "start": 0, "end": 10},
+                                {"name": "Drop", "start": 10, "end": 20}]},
+        applied=lambda p: [s["name"] for s in p.get_scene("s1").saved_selections]
+        == ["Keep", "Renamed"]),
+    f"POST {P}/references/mutations": dict(
+        body={"operations": [{"type": "create_reference", "reference_id": "ref-registry",
+                              "fields": {"name": "Created", "kind": "character",
+                                         "reference_class": "subject"}}]},
+        applied=lambda p: [r.reference_id for r in p.references] == ["ref-registry"]),
     f"POST {P}/queue": dict(
         body={"scene_id": "s1", "prompt": "registry",
               "prompt_sections": [{"start_frame": 0, "end_frame": 24, "prompt": "registry"}]},

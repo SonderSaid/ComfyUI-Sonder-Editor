@@ -215,10 +215,11 @@ def test_a_new_member_is_usable_while_it_saves_and_remove_sends_its_whole_record
             [{ type: 'create_member', reference_id: 'r', member_id: minted }]));
         const remove = requests[1].body.operations[0];
         assert.equal(remove.type, 'delete_member');
-        // Every `to_dict` key `delete_member` requires, and no view decoration.
+        // Every `to_dict` key `delete_member` requires, no view decoration, and the
+        // placements and Subject sources its cascade removes (`usages`, write pipeline 1b).
         assert.deepEqual(Object.keys(remove.expected).sort(), ['asset_id', 'attachment_defaults',
             'audio_intent', 'crop', 'disabled_capabilities', 'handle', 'member_id', 'name', 'order',
-            'prompt', 'source_end_sec', 'source_start_sec', 'tags', 'visual_intent']);
+            'prompt', 'source_end_sec', 'source_start_sec', 'tags', 'usages', 'visual_intent']);
         assert.equal(remove.expected.order, 2);
         await reply('POST', 200, library([ref('r', 'Rider', [mem('m0'), mem('m1')])],
             [{ type: 'delete_member', reference_id: 'r', member_id: minted }]));

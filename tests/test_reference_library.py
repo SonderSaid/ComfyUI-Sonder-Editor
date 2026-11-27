@@ -61,6 +61,28 @@ def _project(tmp_path):
     return project
 
 
+def _cascade(project, member_ids, entity_ids=()):
+    """What a delete of these members (and entities) will remove, as the delete's
+    confirmation carries it."""
+    return routes._reference_cascade_usages(project, set(member_ids), set(entity_ids))
+
+
+def _delete_member_expected(project, member):
+    return {**member.to_dict(), "usages": _cascade(project, [member.member_id])}
+
+
+def _delete_reference_expected(project, reference):
+    return {
+        "name": reference.name, "kind": reference.kind,
+        "reference_class": reference.reference_class, "description": reference.description,
+        "visual_intent": reference.visual_intent, "audio_intent": reference.audio_intent,
+        "member_ids": [member.member_id for member in reference.members],
+        "members": [member.to_dict() for member in reference.members],
+        "usages": _cascade(project, [member.member_id for member in reference.members],
+                           [reference.reference_id]),
+    }
+
+
 def _member_fields(asset_id="image-1", **overrides):
     fields = {
         "asset_id": asset_id,
@@ -210,7 +232,7 @@ def test_blank_legacy_member_suffix_is_optional_in_delete_expected(tmp_path):
     member = ReferenceMember(member_id="member-1", asset_id="image-1", name="")
     project.references = [ReferenceEntity(
         reference_id="ref-1", name="Legacy", members=[member])]
-    expected = member.to_dict()
+    expected = _delete_member_expected(project, member)
     expected.pop("name")
     routes._apply_reference_mutation_operations(project, [{
         "type": "delete_member", "reference_id": "ref-1",
@@ -239,7 +261,7 @@ def test_reference_and_member_deletion_prune_sources_and_legacy_voice(tmp_path):
     portrait = project.references[0].members[0]
     routes._apply_reference_mutation_operations(project, [{
         "type": "delete_member", "reference_id": "ref-1",
-        "member_id": "portrait", "expected": portrait.to_dict(),
+        "member_id": "portrait", "expected": _delete_member_expected(project, portrait),
     }])
     unit = project.prompt_semantic_units[0]
     assert [source["member_id"] for source in unit["sources"]] == ["voice"]
@@ -248,14 +270,7 @@ def test_reference_and_member_deletion_prune_sources_and_legacy_voice(tmp_path):
     reference = project.references[0]
     routes._apply_reference_mutation_operations(project, [{
         "type": "delete_reference", "reference_id": "ref-1",
-        "expected": {
-            "name": reference.name, "kind": reference.kind,
-            "reference_class": reference.reference_class,
-            "description": reference.description,
-            "visual_intent": reference.visual_intent,
-            "audio_intent": reference.audio_intent,
-            "member_ids": ["voice"],
-        },
+        "expected": _delete_reference_expected(project, reference),
     }])
     assert unit["sources"] == []
     assert "voice" not in unit
@@ -453,7 +468,7 @@ def test_reference_mutations_reject_stale_expected_values(tmp_path):
         }])
     assert (exc_info.value.status, exc_info.value.code) == (409, "identity_mismatch")
 
-    stale_member = member.to_dict()
+    stale_member = _delete_member_expected(project, member)
     stale_member["tags"] = ["stale"]
     with pytest.raises(routes.ProjectMutationRequestError) as exc_info:
         routes._apply_reference_mutation_operations(project, [{
@@ -470,7 +485,8 @@ def test_reference_mutations_reject_stale_expected_values(tmp_path):
             "reference_id": "ref-1",
             "expected": {
                 "name": "Current", "kind": "character", "reference_class": "subject",
-                "description": "", "member_ids": [],
+                "description": "", "member_ids": [], "members": [],
+                "usages": _cascade(project, ["member-1"], ["ref-1"]),
             },
         }])
     assert (exc_info.value.status, exc_info.value.code) == (409, "identity_mismatch")
@@ -613,7 +629,8 @@ def test_single_bulk_and_empty_trash_prune_reference_edges(monkeypatch, tmp_path
     restored.get_asset("audio-1").trashed_at = "2026-08-01T00:00:00"
     save_project(restored)
     empty = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/empty-trash")
-    response = asyncio.run(empty(DummyRequest(match_info={"project_id": "project"}, method="POST")))
+    response = asyncio.run(empty(DummyRequest(match_info={"project_id": "project"}, method="POST",
+                                              body={"asset_ids": ["audio-1"]})))
     payload = json.loads(response.body.decode("utf-8"))
     assert payload["reference_members_removed"] == 1
     assert load_project(project.project_dir).references[0].members == []
@@ -644,9 +661,12 @@ def test_automatic_asset_purge_preserves_unresolved_member(tmp_path):
         name="Character",
         members=[ReferenceMember(member_id="member-1", asset_id="image-1")],
     )]
-    assert routes._purge_expired_trashed_assets(project, retention_days=0) is True
-    assert project.get_asset("image-1") is None
-    assert project.references[0].members[0].asset_id == "image-1"
+    save_project(project)
+    routes._commit_sync_purge(load_project(project.project_dir), 0, None,
+                              reload_project=lambda: load_project(project.project_dir))
+    disk = load_project(project.project_dir)
+    assert disk.get_asset("image-1") is None
+    assert disk.references[0].members[0].asset_id == "image-1"
 
 
 def test_read_only_load_does_not_persist_deterministic_repairs(tmp_path):
@@ -909,7 +929,7 @@ def test_delete_member_thins_and_removes_staged_items_and_reports_each_scene(tmp
     member = project.references[0].members[0]
     payload = routes._apply_reference_mutation_operations(project, [{
         "type": "delete_member", "reference_id": "ref-1", "member_id": "member-a",
-        "expected": member.to_dict()}])
+        "expected": _delete_member_expected(project, member)}])
     assert _staged_ids(project) == {
         "scene-1": {"pair": ["member-b"], "other": ["member-b"]},
         "scene-2": {},
@@ -936,8 +956,7 @@ def test_delete_reference_removes_every_item_its_members_staged(tmp_path):
     project = _staged_cascade_project(tmp_path)
     payload = routes._apply_reference_mutation_operations(project, [{
         "type": "delete_reference", "reference_id": "ref-1",
-        "expected": {"name": "Lead", "kind": "character", "reference_class": "subject",
-                     "description": "", "member_ids": ["member-a", "member-b"]}}])
+        "expected": _delete_reference_expected(project, project.references[0])}])
     assert _staged_ids(project) == {"scene-1": {}, "scene-2": {}, "scene-3": {}}
     [result] = payload["results"]
     assert result["cascade"]["scenes"] == {
@@ -955,7 +974,7 @@ def test_a_delete_that_touches_no_staged_item_reports_no_scene(tmp_path):
     member = project.references[0].members[1]
     payload = routes._apply_reference_mutation_operations(project, [{
         "type": "delete_member", "reference_id": "ref-1", "member_id": "member-b",
-        "expected": member.to_dict()}])
+        "expected": _delete_member_expected(project, member)}])
     assert payload["results"][0]["cascade"]["scenes"] == {}
 
 
@@ -1081,15 +1100,14 @@ def test_an_id_a_delete_retired_earlier_in_the_batch_is_taken(tmp_path):
     raw = project.to_dict()
     raw["references"][0]["future_field"] = "kept for R"
     raw["references"][0]["members"][0]["future_field"] = "kept for M"
-    delete_reference = {"type": "delete_reference", "reference_id": "ref-1", "expected": {
-        "name": "Old", "kind": "character", "reference_class": "subject", "description": "",
-        "member_ids": ["member-1"]}}
+    delete_reference = {"type": "delete_reference", "reference_id": "ref-1",
+                        "expected": _delete_reference_expected(project, project.references[0])}
     assert _library_error(project, [delete_reference, _create_reference_op("ref-1")]) == (
         409, "id_conflict")
     assert _library_error(project, [delete_reference, _create_reference_op("fresh-ref"),
                                     _create_member_op("fresh-ref", "member-1")]) == (409, "id_conflict")
     delete_member = {"type": "delete_member", "reference_id": "ref-1", "member_id": "member-1",
-                     "expected": member.to_dict()}
+                     "expected": _delete_member_expected(project, member)}
     assert _library_error(project, [delete_member, _create_member_op("ref-1", "member-1")]) == (
         409, "id_conflict")
 
@@ -1211,3 +1229,151 @@ def test_a_lane_write_behind_the_create_of_its_recipe_is_accepted(tmp_path):
         "id": recipe_id, "name": "Fork", "media_kind": "image", "hard": {}, "soft": {}}}])
     routes._apply_lane_config(project, project.scenes[0], _lane_recipe_op(recipe_id))
     assert project.scenes[0].reference_lane_recipes[0].recipe_id == recipe_id
+
+
+# -- a destructive Library delete confirms what its cascade removes (write pipeline 1b)
+
+def _delete_error(project, operation):
+    with pytest.raises(routes.ProjectMutationRequestError) as exc_info:
+        routes._apply_reference_mutation_operations(project, [operation])
+    return exc_info.value
+
+
+def test_a_reference_delete_refuses_a_member_edited_since_the_confirmation(tmp_path):
+    project = _staged_cascade_project(tmp_path)
+    expected = _delete_reference_expected(project, project.references[0])
+    project.references[0].members[1].prompt = "edited in another window"
+
+    error = _delete_error(project, {"type": "delete_reference", "reference_id": "ref-1",
+                                    "expected": expected})
+
+    assert (error.status, error.code) == (409, "identity_mismatch")
+    assert [member.member_id for member in project.references[0].members] == ["member-a", "member-b"]
+
+
+def test_a_reference_delete_refuses_a_placement_added_since_the_confirmation(tmp_path):
+    project = _staged_cascade_project(tmp_path)
+    expected = _delete_reference_expected(project, project.references[0])
+    project.scenes[2].reference_items.append(ReferenceItem(
+        reference_item_id="late", lane_index=0, start_frame=50, end_frame=60,
+        members=[{"entity_id": "ref-1", "member_id": "member-a"}]))
+
+    error = _delete_error(project, {"type": "delete_reference", "reference_id": "ref-1",
+                                    "expected": expected})
+
+    assert (error.status, error.code) == (409, "identity_mismatch")
+    assert error.details["usages"]["reference_items"]["scene-3"] == ["keep", "late"]
+    assert any(item.reference_item_id == "late" for item in project.scenes[2].reference_items)
+
+
+def test_a_member_delete_refuses_a_subject_source_added_since_the_confirmation(tmp_path):
+    project = _staged_cascade_project(tmp_path)
+    member = project.references[0].members[0]
+    expected = _delete_member_expected(project, member)
+    project.prompt_semantic_units = [prompt_context.normalize_semantic_unit({
+        "semantic_unit_id": "lead", "name": "Lead", "definition": "a lead",
+        "sources": [{"entity_id": "ref-1", "member_id": "member-a",
+                     "contribution": "appearance", "inherit_description": True}]})]
+
+    error = _delete_error(project, {"type": "delete_member", "reference_id": "ref-1",
+                                    "member_id": "member-a", "expected": expected})
+
+    assert (error.status, error.code) == (409, "identity_mismatch")
+    assert error.details["usages"]["semantic_unit_ids"] == ["lead"]
+    assert project.prompt_semantic_units[0]["sources"]
+
+
+def test_a_delete_without_its_cascade_is_refused_as_incomplete(tmp_path):
+    project = _staged_cascade_project(tmp_path)
+    reference = project.references[0]
+    for missing in ("members", "usages"):
+        expected = _delete_reference_expected(project, reference)
+        expected.pop(missing)
+        error = _delete_error(project, {"type": "delete_reference", "reference_id": "ref-1",
+                                        "expected": expected})
+        assert (error.status, error.code) == (400, "missing_expected_identity")
+    member_expected = reference.members[0].to_dict()
+    error = _delete_error(project, {"type": "delete_member", "reference_id": "ref-1",
+                                    "member_id": "member-a", "expected": member_expected})
+    assert (error.status, error.code) == (400, "missing_expected_identity")
+
+
+def test_a_legacy_row_naming_no_current_member_does_not_block_a_delete(tmp_path):
+    """A staged row naming a member the Reference no longer has is outside the
+    cascade on both sides, so it neither appears in the guard nor refuses it."""
+    project = _staged_cascade_project(tmp_path)
+    project.scenes[2].reference_items.append(ReferenceItem(
+        reference_item_id="orphan", lane_index=0, start_frame=50, end_frame=60,
+        members=[{"entity_id": "ref-1", "member_id": "member-gone"}]))
+    expected = _delete_reference_expected(project, project.references[0])
+
+    routes._apply_reference_mutation_operations(project, [{
+        "type": "delete_reference", "reference_id": "ref-1", "expected": expected}])
+
+    assert project.references == []
+    assert [item.reference_item_id for item in project.scenes[2].reference_items] == ["orphan"]
+
+
+def test_a_reference_delete_re_applies_after_an_unrelated_commit(monkeypatch, tmp_path):
+    route_module = _load_route_module(monkeypatch)
+    project = _staged_cascade_project(tmp_path)
+    save_project(project)
+    expected = _delete_reference_expected(load_project(project.project_dir), project.references[0])
+    monkeypatch.setattr(route_module, "_get_base_dir", lambda: str(tmp_path))
+    real_load = route_module._load_project_from_request
+    armed = {"left": 1}
+
+    def load_then_commit_elsewhere(*args, **kwargs):
+        loaded = real_load(*args, **kwargs)
+        if armed["left"]:
+            armed["left"] -= 1
+            other = load_project(project.project_dir)
+            other.metadata["unrelated"] = True
+            save_project(other, notify=False)
+        return loaded
+
+    monkeypatch.setattr(route_module, "_load_project_from_request", load_then_commit_elsewhere)
+    handler = _route_handler(route_module, "POST",
+                             "/sonder-editor/project/{project_id}/references/mutations")
+    response = asyncio.run(handler(DummyRequest(
+        match_info={"project_id": "project"}, method="POST",
+        body={"operations": [{"type": "delete_reference", "reference_id": "ref-1",
+                              "expected": expected}]})))
+
+    assert response.status == 200, response.body
+    disk = load_project(project.project_dir)
+    assert disk.references == [] and disk.metadata["unrelated"] is True
+
+
+def test_a_subject_unit_stored_without_an_id_keeps_one_id_and_its_member_deletes(
+        monkeypatch, tmp_path):
+    """A delete confirms the Subject units its cascade prunes by id, so a unit's id
+    must be the same on every load. A blank stored id gets the deterministic repair,
+    never a fresh random id per load (which refused such a delete forever)."""
+    route_module = _load_route_module(monkeypatch)
+    project = _staged_cascade_project(tmp_path)
+    save_project(project)
+    path = os.path.join(project.project_dir, "project.json")
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    data["prompt_semantic_units"] = [{"name": "Lead", "sources": [
+        {"entity_id": "ref-1", "member_id": "member-a", "contribution": ""}]}]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+
+    first = load_project(project.project_dir).prompt_semantic_units[0]["semantic_unit_id"]
+    second = load_project(project.project_dir).prompt_semantic_units[0]["semantic_unit_id"]
+    assert first and first == second
+
+    monkeypatch.setattr(route_module, "_get_base_dir", lambda: str(tmp_path))
+    handler = _route_handler(route_module, "POST",
+                             "/sonder-editor/project/{project_id}/references/mutations")
+    fresh = load_project(project.project_dir)
+    member = next(m for m in fresh.references[0].members if m.member_id == "member-a")
+    expected = _delete_member_expected(fresh, member)
+    assert expected["usages"]["semantic_unit_ids"] == [first]
+    response = asyncio.run(handler(DummyRequest(
+        match_info={"project_id": "project"}, method="POST",
+        body={"operations": [{"type": "delete_member", "reference_id": "ref-1",
+                              "member_id": "member-a", "expected": expected}]})))
+    assert response.status == 200, json.loads(response.body)

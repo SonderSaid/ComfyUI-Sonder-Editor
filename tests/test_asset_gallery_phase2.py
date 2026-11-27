@@ -75,10 +75,10 @@ def test_discovery_includes_only_direct_exports_and_media_root(tmp_path):
         path = Path(project.project_dir) / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (2, 2)).save(path)
-    assert routes._sync_media_folder(project, purge_trashed=False)
+    assert routes._sync_media_folder(project)
     assert {asset.path.replace("\\", "/") for asset in project.assets} == expected
     assert all(asset.folder == "" and not asset.generation_params for asset in project.assets)
-    assert not routes._sync_media_folder(project, purge_trashed=False)
+    assert not routes._sync_media_folder(project)
 
 
 def test_discovered_export_conflict_merge_preserves_provenance_and_placeholder_id(tmp_path):
@@ -98,7 +98,7 @@ def test_discovered_export_conflict_merge_preserves_provenance_and_placeholder_i
         path="media/Exports/export.png", folder="Exports", width=4, height=4,
         generation_params={"editor_export": {"scene_id": "scene", "diagnostic": "must survive merge"}}))
     discovery = load_project(project.project_dir)
-    assert routes._sync_media_folder(discovery, purge_trashed=False)
+    assert routes._sync_media_folder(discovery)
     placeholder_id = discovery.assets[0].asset_id
     assert not discovery.assets[0].folder and not has_generation_provenance(discovery.assets[0])
     # A concurrent authoring write forces the established conflict/merge path.
@@ -765,26 +765,34 @@ def test_rename_project_asset_folder_updates_assets_and_returns_assets_moved(tmp
     assert assets_moved == 2
 
 
-def test_delete_project_asset_removes_registry_entry_and_leaves_references(tmp_path):
+def test_the_trash_purge_removes_the_record_and_its_media_and_leaves_references(tmp_path):
+    from server import project_manager as pm
     project = _make_project(tmp_path)
-    asset = Asset(asset_id="asset-1", asset_type="video", path="media/clip.mp4", name="Clip")
+    asset = Asset(asset_id="asset-1", asset_type="video", path="media/clip.mp4", name="Clip",
+                  trashed_at=(datetime.now() - timedelta(days=40)).isoformat())
     scene = Scene(scene_id="scene-1", name="Opening", order=1)
     scene.clips = [ClipReference(clip_id="clip-1", source_path="media/clip.mp4", timeline_start_frame=0, timeline_end_frame=24)]
     scene.guide_frames = [GuideFrame(frame_index=12, asset_id="asset-1")]
     project.assets = [asset]
     project.scenes = [scene]
+    pm.save_project(project, notify=False)
+    loaded = pm.load_project(project.project_dir)
+    base = loaded.modified_at
 
     source_path = _write_project_file(project, "media/clip.mp4", b"video")
     cache_paths = _write_asset_cache(project, asset.asset_id)
 
-    payload = routes._delete_project_asset(project, asset, usages_orphaned=2)
+    purged = routes._commit_sync_purge(
+        loaded, 30, None, reload_project=lambda: pm.load_project(project.project_dir))
 
-    assert payload == {"deleted": True, "asset_id": "asset-1", "usages_orphaned": 2}
-    assert project.get_asset("asset-1") is None
-    assert scene.clips[0].source_path == "media/clip.mp4"
-    assert scene.guide_frames[0].asset_id == "asset-1"
+    disk = pm.load_project(project.project_dir)
+    assert purged.get_asset("asset-1") is None and disk.get_asset("asset-1") is None
+    assert disk.modified_at > base, "the purge is a real deletion: it bumps the version"
+    assert disk.get_scene("scene-1").clips[0].source_path == "media/clip.mp4"
+    assert disk.get_scene("scene-1").guide_frames[0].asset_id == "asset-1"
     assert not os.path.exists(source_path)
     assert all(not os.path.exists(path) for path in cache_paths)
+    assert not os.path.exists(os.path.join(project.project_dir, "media", routes.TRASH_STAGING_DIRNAME))
 
 
 def test_delete_project_asset_folder_removes_contained_assets_and_files(tmp_path):
@@ -1282,16 +1290,18 @@ def test_delete_asset_folder_route_soft_deletes_contained_assets(tmp_path, monke
     scene.clips = [ClipReference(clip_id="clip-1", source_path="media/a1.mp4", timeline_start_frame=0, timeline_end_frame=24)]
     project.scenes = [scene]
 
-    monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
+    monkeypatch.setattr(module, "_load_project_from_request", lambda request, **kwargs: project)
     monkeypatch.setattr(module, "save_project", lambda project, **kwargs: None)
 
-    request = DummyRequest(match_info={"project_id": "phase-2"}, body={"folder": "Shots", "force": True})
+    request = DummyRequest(match_info={"project_id": "phase-2"},
+                           body={"folder": "Shots", "force": True, "asset_ids": ["a1", "a2"]})
     response = asyncio.run(module.api_delete_asset_folder(request))
     payload = _response_json(response)
 
     assert response.status == 200
     assert payload["trashed_folder"] == "Shots"
     assert payload["trashed_assets"] == 2
+    assert sorted(payload["trashed_asset_ids"]) == ["a1", "a2"]
     assert project.get_asset("a1").trashed_at
     assert project.get_asset("a2").trashed_at
     assert project.get_asset("a1").folder == ""
@@ -1312,10 +1322,11 @@ def test_delete_asset_folder_route_returns_409_for_used_or_favorite_contents(tmp
     scene.clips = [ClipReference(clip_id="clip-1", source_path="media/a1.mp4", timeline_start_frame=0, timeline_end_frame=24)]
     project.scenes = [scene]
 
-    monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
+    monkeypatch.setattr(module, "_load_project_from_request", lambda request, **kwargs: project)
     monkeypatch.setattr(module, "save_project", lambda project, **kwargs: None)
 
-    request = DummyRequest(match_info={"project_id": "phase-2"}, body={"folder": "Shots", "force": False})
+    request = DummyRequest(match_info={"project_id": "phase-2"},
+                           body={"folder": "Shots", "force": False, "asset_ids": ["a1", "a2"]})
     response = asyncio.run(module.api_delete_asset_folder(request))
     payload = _response_json(response)
 
@@ -1326,6 +1337,104 @@ def test_delete_asset_folder_route_returns_409_for_used_or_favorite_contents(tmp
     assert project.get_asset("a1").trashed_at == ""
     assert project.get_asset("a2").trashed_at == ""
     assert project.get_asset("a3").trashed_at == ""
+
+
+def _folder_delete(module, project, body):
+    request = DummyRequest(match_info={"project_id": "phase-2"}, body=body)
+    response = asyncio.run(module.api_delete_asset_folder(request))
+    return response, _response_json(response)
+
+
+def _folder_project(module, tmp_path, monkeypatch):
+    project = _make_project(tmp_path)
+    project.assets = [
+        Asset(asset_id="a1", folder="Shots", path="media/a1.mp4"),
+        Asset(asset_id="a2", folder="Shots/Cutaways", path="media/a2.png", asset_type="image"),
+    ]
+    project.metadata["asset_folders"] = ["Shots", "Shots/Cutaways"]
+    saves = []
+    monkeypatch.setattr(module, "_load_project_from_request", lambda request, **kwargs: project)
+    monkeypatch.setattr(module, "save_project", lambda saved, **kwargs: saves.append(saved))
+    return project, saves
+
+
+def test_a_folder_delete_refuses_an_asset_added_after_the_confirmation(tmp_path, monkeypatch):
+    module = _load_route_module(monkeypatch)
+    project, saves = _folder_project(module, tmp_path, monkeypatch)
+    project.assets.append(Asset(asset_id="late", folder="Shots", path="media/late.png",
+                                asset_type="image"))
+
+    response, payload = _folder_delete(module, project,
+                                       {"folder": "Shots", "force": True, "asset_ids": ["a1", "a2"]})
+
+    assert response.status == 409
+    assert payload["code"] == "confirmed_set_changed"
+    assert payload["conflict"] == {"asset_ids": ["a1", "a2", "late"], "count": 3}
+    assert saves == []
+    assert all(not asset.trashed_at for asset in project.assets)
+
+
+def test_a_folder_delete_acts_on_what_is_left_of_the_confirmed_set(tmp_path, monkeypatch):
+    """An asset moved away since the confirmation is simply not trashed: everything
+    the delete does touch was confirmed."""
+    module = _load_route_module(monkeypatch)
+    project, saves = _folder_project(module, tmp_path, monkeypatch)
+    project.get_asset("a2").folder = ""
+
+    response, payload = _folder_delete(module, project,
+                                       {"folder": "Shots", "force": True, "asset_ids": ["a1", "a2"]})
+
+    assert response.status == 200
+    assert payload["trashed_asset_ids"] == ["a1"]
+    assert project.get_asset("a1").trashed_at and not project.get_asset("a2").trashed_at
+    assert len(saves) == 1
+
+
+@pytest.mark.parametrize("body", [
+    {"folder": "Shots", "force": True},
+    {"folder": "Shots", "force": True, "asset_ids": "a1"},
+    {"folder": "Shots", "force": True, "asset_ids": [1]},
+])
+def test_a_folder_delete_without_its_confirmed_set_changes_nothing(body, tmp_path, monkeypatch):
+    module = _load_route_module(monkeypatch)
+    project, saves = _folder_project(module, tmp_path, monkeypatch)
+
+    response, payload = _folder_delete(module, project, body)
+
+    assert response.status == 400
+    assert payload["code"] == "confirmed_set_required"
+    assert saves == []
+    assert all(not asset.trashed_at for asset in project.assets)
+
+
+def test_a_folder_delete_leaves_an_asset_already_in_trash_alone(tmp_path, monkeypatch):
+    """The dialog counts the folder's untrashed assets, so a trashed one that still
+    names the folder (a bulk move can do that) is neither a reason to refuse nor
+    re-trashed, which would restart its retention."""
+    module = _load_route_module(monkeypatch)
+    project, saves = _folder_project(module, tmp_path, monkeypatch)
+    project.assets.append(Asset(asset_id="old", folder="Shots", path="media/old.png",
+                                asset_type="image", trashed_at="2000-01-01T00:00:00"))
+
+    response, payload = _folder_delete(module, project,
+                                       {"folder": "Shots", "force": True, "asset_ids": ["a1", "a2"]})
+
+    assert response.status == 200, payload
+    assert sorted(payload["trashed_asset_ids"]) == ["a1", "a2"]
+    assert project.get_asset("old").trashed_at == "2000-01-01T00:00:00"
+    assert len(saves) == 1
+
+
+def test_a_folder_delete_of_a_missing_folder_names_it(tmp_path, monkeypatch):
+    module = _load_route_module(monkeypatch)
+    project, saves = _folder_project(module, tmp_path, monkeypatch)
+
+    response, payload = _folder_delete(module, project,
+                                       {"folder": "Gone", "force": True, "asset_ids": []})
+
+    assert response.status == 404
+    assert payload["code"] == "folder_not_found"
+    assert saves == []
 
 
 def test_render_cache_routes_list_and_delete_project_cache_files(tmp_path, monkeypatch):
@@ -1505,18 +1614,14 @@ def test_trash_purge_honors_retention_days_and_decimal_mb_cap(tmp_path):
     recent_middle_path = _write_project_file(project, "media/recent-middle.mp4", b"x" * 100)
     recent_newest_path = _write_project_file(project, "media/recent-newest.mp4", b"x" * 50)
 
-    changed = routes._purge_expired_trashed_assets(
-        project,
-        retention_days=7,
-        max_size_mb=0.00025,
-    )
+    chosen = routes._expired_trashed_assets(project, retention_days=7, max_size_mb=0.00025)
 
-    assert changed is True
-    assert project.get_asset("old") is None
-    assert project.get_asset("recent-oldest") is None
-    assert project.get_asset("recent-middle") is recent_middle
-    assert project.get_asset("recent-newest") is recent_newest
-    assert not os.path.exists(recent_oldest_path)
+    # Past retention first, then the oldest of the rest until Trash fits the cap.
+    assert [asset.asset_id for asset in chosen] == ["old", "recent-oldest"]
+    # Choosing deletes nothing: `_commit_sync_purge` does, after its commit.
+    assert [asset.asset_id for asset in project.assets] == [
+        "old", "recent-oldest", "recent-middle", "recent-newest"]
+    assert os.path.exists(recent_oldest_path)
     assert os.path.exists(recent_middle_path)
     assert os.path.exists(recent_newest_path)
 
@@ -1554,15 +1659,21 @@ def test_asset_sync_route_forwards_trash_retention_query_params(tmp_path, monkey
     project = _make_project(tmp_path)
     captured = {}
 
-    def fake_sync(sync_project, retention_days, max_size_mb, *, purge_trashed=True):
-        captured["project"] = sync_project
+    loads = []
+
+    def fake_purge(purge_project, retention_days, max_size_mb, *, reload_project):
+        captured["project"] = purge_project
         captured["retention_days"] = retention_days
         captured["max_size_mb"] = max_size_mb
-        captured["purge_trashed"] = purge_trashed
-        return False
+        return purge_project
 
-    monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(module, "_sync_media_folder", fake_sync)
+    def fake_load(request, **kwargs):
+        loads.append(kwargs)
+        return project
+
+    monkeypatch.setattr(module, "_load_project_from_request", fake_load)
+    monkeypatch.setattr(module, "_sync_media_folder", lambda sync_project: False)
+    monkeypatch.setattr(module, "_commit_sync_purge", fake_purge)
 
     handler = _route_handler(module, "POST", "/sonder-editor/project/{project_id}/assets/sync")
     request = DummyRequest(
@@ -1572,9 +1683,8 @@ def test_asset_sync_route_forwards_trash_retention_query_params(tmp_path, monkey
     response = asyncio.run(handler(request))
 
     assert response.status == 200
-    assert captured == {
-        "project": project,
-        "retention_days": 7,
-        "max_size_mb": 1.5,
-        "purge_trashed": False,
-    }
+    assert captured == {"project": project, "retention_days": 7, "max_size_mb": 1.5}
+    # The first load checks the client's version; the phases' reloads do not, and
+    # none of them runs the loader's repair save.
+    assert loads == [{"repair_missing_frames": False},
+                     {"repair_missing_frames": False, "version_checked": False}]

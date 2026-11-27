@@ -1183,3 +1183,60 @@ console.log(JSON.stringify({{ fresh: after.members !== before, untouched: before
   none: mod.referenceRowAfterMemberRemoval(row, ['member-z']) }}));
 """
     assert _node(script) == {"fresh": True, "untouched": 2, "kept": ["member-b"], "none": None}
+
+
+# -- what a Library delete confirms (write pipeline 1b) ------------------------------
+#
+# The delete guards compare the usages the client counted with what the route's cascade
+# will remove (`_reference_cascade_usages`). A predicate that differs between the two
+# would refuse a delete forever, a refresh cannot fix it, so they are compared here,
+# both ways, including the cases a tolerant load keeps: a malformed source, a voice
+# binding, a source naming only the entity.
+
+SEMANTIC_UNITS = [
+    {"semantic_unit_id": "by-member", "sources": [{"entity_id": "entity-1", "member_id": "member-a"}]},
+    {"semantic_unit_id": "by-entity", "sources": [{"entity_id": "entity-1", "member_id": "member-z"}]},
+    {"semantic_unit_id": "other-entity", "sources": [{"entity_id": "entity-2", "member_id": "member-c"}]},
+    {"semantic_unit_id": "voice-only", "sources": [], "voice": {"member_id": "member-d"}},
+    {"semantic_unit_id": "malformed", "sources": ["not a source"]},
+    {"semantic_unit_id": "no-sources"},
+    {"semantic_unit_id": "sources-not-a-list", "sources": {"entity_id": "entity-1"}},
+]
+
+USAGE_CASES = [
+    (["member-a"], []),
+    (["member-d"], []),
+    (["member-a", "member-b"], ["entity-1"]),
+    (["member-z"], []),
+    ([], ["entity-2"]),
+]
+
+
+def test_the_delete_confirmation_counts_what_the_route_will_remove():
+    script = f"""
+const mod = await import({json.dumps(MODULE_URL)});
+const scenes = {json.dumps(_cascade_scene_dicts())};
+const units = {json.dumps(SEMANTIC_UNITS)};
+const cases = {json.dumps(USAGE_CASES)};
+console.log(JSON.stringify(cases.map(([members, entities]) =>
+  mod.plannedReferenceDeleteUsages(scenes, units, members, entities))));
+"""
+    javascript = _node(script)
+    python = []
+    for members, entities in USAGE_CASES:
+        project = TimelineProject(project_id="p", scenes=[
+            Scene.from_dict(raw) for raw in _cascade_scene_dicts()])
+        project.prompt_semantic_units = json.loads(json.dumps(SEMANTIC_UNITS))
+        usages = routes._reference_cascade_usages(project, set(members), set(entities))
+        # The cascade itself agrees with the guard's count: one authority.
+        report = routes._reconcile_staged_reference_members(project, set(members), set(entities))
+        assert sorted(report["affected_prompt_identity_ids"]) == usages["semantic_unit_ids"]
+        touched = {scene_id: sorted(entry["removed_reference_item_ids"]
+                                    + entry["thinned_reference_item_ids"])
+                   for scene_id, entry in report["scenes"].items()}
+        assert touched == usages["reference_items"]
+        python.append(usages)
+    assert javascript == python
+    assert python[0]["semantic_unit_ids"] == ["by-member", "malformed"]
+    assert python[1]["semantic_unit_ids"] == ["malformed", "voice-only"]
+    assert "by-entity" in python[2]["semantic_unit_ids"]

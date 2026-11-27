@@ -19,6 +19,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
 from test_project_mutation_pipeline_backend import (
@@ -120,6 +121,13 @@ def test_empty_trash_reports_unreadable_storage_as_a_shaped_server_error(tmp_pat
 
     path = "/sonder-editor/project/{project_id}/assets/empty-trash"
     handler = _full_stack(module, _route_handler(module, "POST", path))
+
+    # The confirmed set the gallery sends, so the request reaches the project load
+    # instead of being refused for naming no assets.
+    async def confirmed_body(_request):
+        return {"asset_ids": [ASSET_ID]}
+
+    monkeypatch.setattr(web.BaseRequest, "json", confirmed_body)
     request = make_mocked_request(
         "POST", "/api" + path.format(project_id=project_id),
         headers={"Host": "localhost"}, match_info={"project_id": project_id})

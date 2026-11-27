@@ -3939,7 +3939,7 @@ _STORAGE_FAMILIES = {
     "bulk_permanent_delete": ("POST", "/sonder-editor/project/{project_id}/assets/bulk-permanent-delete",
                               "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"]}),
     "empty_trash": ("POST", "/sonder-editor/project/{project_id}/assets/empty-trash",
-                    "_apply_asset_delete_gesture", {}),
+                    "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"]}),
     "profile_verify": ("POST", "/sonder-editor/project/{project_id}/prompt-context/profiles/verify",
                        "_load_project_from_request", {"content_hash": "x"}),
 }

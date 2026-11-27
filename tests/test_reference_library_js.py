@@ -631,3 +631,116 @@ def test_shared_media_scrub_bar_maps_active_window_and_cleans_up():
         assert.equal(track.listeners.get('pointerdown').size, 0);
         assert.equal(mediaListeners.get('timeupdate').size, 0);
     """)
+
+
+def test_a_library_delete_counts_the_scenes_the_host_holds_at_the_click():
+    # A refused delete re-reads the scenes without re-rendering the Library, so the
+    # retry must take its usages from the host at the click, not from the last render.
+    library = (ROOT / "web" / "js" / "editor_reference_library.js").as_uri()
+    _run_node(f"""
+        import assert from 'node:assert/strict';
+
+        class Element {{
+            constructor(tag) {{
+                this.tag = tag; this.style = {{}}; this.dataset = {{}}; this.attributes = {{}};
+                this.children = []; this.parentElement = null; this.listeners = new Map();
+                this.scrollTop = 0; this.value = ''; this.textContent = ''; this.title = '';
+            }}
+            set innerHTML(value) {{
+                for (const child of this.children) child.parentElement = null;
+                this.children = [];
+            }}
+            get innerHTML() {{ return ''; }}
+            append(...items) {{ for (const item of items) this.appendChild(item); }}
+            appendChild(child) {{ this.children.push(child); child.parentElement = this; return child; }}
+            setAttribute(key, value) {{ this.attributes[key] = String(value); }}
+            addEventListener(key, fn) {{
+                if (!this.listeners.has(key)) this.listeners.set(key, []);
+                this.listeners.get(key).push(fn);
+            }}
+            removeEventListener(key, fn) {{
+                this.listeners.set(key, (this.listeners.get(key) || []).filter(item => item !== fn));
+            }}
+            emit(key, event = {{}}) {{
+                for (const fn of this.listeners.get(key) || []) fn({{
+                    preventDefault() {{}}, stopPropagation() {{}}, ...event,
+                }});
+            }}
+            get isConnected() {{ return this === document.body || !!this.parentElement?.isConnected; }}
+            contains(node) {{ return node === this || this.children.some(child => child.contains(node)); }}
+            getClientRects() {{ return [{{ width: 300 }}]; }}
+            focus() {{}}
+            setSelectionRange() {{}}
+            remove() {{
+                if (!this.parentElement) return;
+                const siblings = this.parentElement.children;
+                siblings.splice(siblings.indexOf(this), 1);
+                this.parentElement = null;
+            }}
+            querySelector(selector) {{ return this.querySelectorAll(selector)[0] || null; }}
+            querySelectorAll(selector) {{
+                const match = (node) => selector === '[data-reference-library-body="true"]'
+                    ? node.dataset.referenceLibraryBody === 'true' : node.tag === selector;
+                const found = [];
+                const visit = (node) => {{
+                    for (const child of node.children || []) {{ if (match(child)) found.push(child); visit(child); }}
+                }};
+                visit(this);
+                return found;
+            }}
+        }}
+
+        globalThis.document = new Element('document');
+        document.createElement = tag => new Element(tag);
+        document.body = new Element('body');
+        globalThis.window = new Element('window');
+        globalThis.requestAnimationFrame = () => 0;
+        const {{ mountReferenceLibrary }} = await import({library!r});
+        const container = new Element('container');
+        document.body.appendChild(container);
+        const member = {{ member_id: 'm1', asset_id: 'image-1', name: '', tags: [], prompt: '',
+            crop: null, source_start_sec: 0, source_end_sec: null, order: 0 }};
+        const placed = (id) => ({{ reference_item_id: id,
+            members: [{{ entity_id: 'ref-1', member_id: 'm1' }}] }});
+        const data = {{
+            projectKey: 'project-a', catalog: [], loading: false, error: '', semanticUnits: [],
+            references: [{{ reference_id: 'ref-1', name: 'Lead', kind: 'character',
+                reference_class: 'subject', description: '', members: [member] }}],
+            assets: [{{ asset_id: 'image-1', asset_type: 'image', name: 'lead.png' }}],
+            scenes: [{{ scene_id: 's1', reference_items: [placed('p1')] }}],
+        }};
+        const sent = []; const confirms = [];
+        const host = {{
+            getData: () => data,
+            mutate: async (operations) => {{ sent.push(operations); }},
+            confirm: (message) => {{ confirms.push(message); return true; }},
+            pickAsset() {{}}, assetPreviewUrl: () => null,
+        }};
+        const mounted = mountReferenceLibrary(container, host);
+        container.children[0].children[1].emit('click');  // Manage: show delete controls
+        const deleteButton = () => container.querySelectorAll('button')
+            .find((button) => button.title === 'Delete Reference');
+
+        // The host's scenes are replaced by a read (as a refused delete's re-read
+        // does), with no Library render in between.
+        data.scenes = [{{ scene_id: 's1', reference_items: [placed('p1')] }},
+            {{ scene_id: 's2', reference_items: [placed('p2')] }}];
+        deleteButton().emit('click');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.ok(confirms.at(-1).includes('2 staged item(s)'), confirms.at(-1));
+        assert.deepEqual(sent.at(-1)[0].expected.usages,
+            {{ reference_items: {{ s1: ['p1'], s2: ['p2'] }}, semantic_unit_ids: [] }});
+
+        // A Subject unit this editor is still creating is not on the server: only
+        // the stored one is counted (a stored unit without a handle still counts).
+        const source = [{{ entity_id: 'ref-1', member_id: 'm1' }}];
+        data.semanticUnits = [
+            {{ semantic_unit_id: 'u-stored', handle: 'Lead', sources: source }},
+            {{ semantic_unit_id: 'u-legacy', handle: '', sources: source }},
+            {{ semantic_unit_id: 'u-pending', handle: '', sources: source }}];
+        data.pendingSemanticUnitIds = ['u-pending'];
+        deleteButton().emit('click');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.deepEqual(sent.at(-1)[0].expected.usages.semantic_unit_ids, ['u-legacy', 'u-stored']);
+        mounted.destroy();
+    """)

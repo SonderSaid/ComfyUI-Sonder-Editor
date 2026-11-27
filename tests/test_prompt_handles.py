@@ -316,7 +316,9 @@ def test_member_update_and_delete_expected_use_stored_handle_not_suggestion():
     }])
     assert member.handle == "KoreanWoman"
 
-    stale = member.to_dict()
+    # A delete also confirms the placements and Subject sources it removes (1b).
+    usages = routes._reference_cascade_usages(project, {member.member_id})
+    stale = {**member.to_dict(), "usages": usages}
     stale["handle"] = "KWoman"
     with pytest.raises(routes.ProjectMutationRequestError) as refused:
         routes._apply_reference_mutation_operations(project, [{
@@ -326,7 +328,7 @@ def test_member_update_and_delete_expected_use_stored_handle_not_suggestion():
     assert refused.value.code == "identity_mismatch"
     routes._apply_reference_mutation_operations(project, [{
         "type": "delete_member", "reference_id": "woman",
-        "member_id": member.member_id, "expected": member.to_dict(),
+        "member_id": member.member_id, "expected": {**member.to_dict(), "usages": usages},
     }])
     assert project.references[0].members == []
 

@@ -256,7 +256,7 @@ def test_media_repair_rebuilds_clip_and_audio_lengths_in_owning_scene_units(tmp_
         "color_probed": False,
     })
 
-    assert route_module._sync_media_folder(project, purge_trashed=False) is True
+    assert route_module._sync_media_folder(project) is True
     assert scene.clips[0].timeline_end_frame - scene.clips[0].timeline_start_frame == 184
     assert scene.clips[0].total_source_frames == 184
     assert scene.audio_tracks[0].timeline_end_frame - scene.audio_tracks[0].timeline_start_frame == 184

@@ -225,7 +225,7 @@ def test_media_folder_discovery_registers_without_eager_thumbnail(tmp_path, monk
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("discovery must stay registration-only")),
     )
 
-    assert routes._sync_media_folder(project, purge_trashed=False) is True
+    assert routes._sync_media_folder(project) is True
     assert len(project.assets) == 1
     assert project.assets[0].path.replace("\\", "/") == "media/discovered.png"
     assert not (tmp_path / "project" / "cache" / "thumbnails" / f"{project.assets[0].asset_id}.png").exists()

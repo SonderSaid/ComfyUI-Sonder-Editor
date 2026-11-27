@@ -9,7 +9,7 @@ import {
     templateIdResolves,
     updateEditorSettings,
 } from "./editor_settings.js";
-import { installProjectVersionFetchPatch, getProjectVersion } from "./api_client.js";
+import { installProjectVersionFetchPatch, getProjectVersion, postProjectJsonWithReconcile } from "./api_client.js";
 import {
     emitEditorRenderWindowChanged,
     isEditorRenderWindowField,
@@ -1363,6 +1363,27 @@ function assetWriteError(message, response) {
     const error = new Error(message);
     error.status = response?.status;
     return error;
+}
+
+// A confirmed-set gallery write (Empty Trash, folder delete): a stale version is
+// healed and resent once (the body names the confirmed ids, which the server
+// re-validates), only a code-less 409 is a usage/favorite conflict to confirm, and
+// every other refusal throws with its status, code and payload.
+async function confirmedSetAssetWrite(projectId, path, method, body) {
+    try {
+        const { payload } = await postProjectJsonWithReconcile(
+            api.apiURL(`/sonder-editor/project/${projectId}${path}`),
+            { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+            { projectId, retryOnConflict: true, maxAttempts: 2 });
+        return payload && typeof payload === "object" ? payload : {};
+    } catch (error) {
+        const payload = error?.payload;
+        if (error?.status === 409 && payload && typeof payload === "object" && !payload.code) {
+            return { status: "conflict", ...payload };
+        }
+        if (!error?.code && payload?.code) error.code = payload.code;
+        throw error;
+    }
 }
 
 export class EditorNodeController {
@@ -3707,17 +3728,12 @@ export class EditorNodeController {
         return { status: "deleted", ...(payload || {}) };
     }
 
-    async _emptyTrash() {
+    async _emptyTrash(assetIds = []) {
         if (!this.state.projectDir) return { status: "noop" };
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_empty_trash");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/empty-trash`), {
-            method: "POST",
-        });
-        if (!resp.ok) {
-            throw new Error(`Empty trash failed: ${resp.status}`);
-        }
-
-        const payload = await resp.json();
+        const projectId = projectIdFromDir(this.state.projectDir);
+        markProjectAssetMutation(projectId, "asset_empty_trash");
+        const payload = await confirmedSetAssetWrite(projectId, "/assets/empty-trash", "POST",
+            { asset_ids: Array.isArray(assetIds) ? assetIds : [] });
         this._invalidateModules(["assets", "scene", "queue"]);
         this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
         await this._refreshAfterAssetMutation("asset_empty_trash_complete");
@@ -3764,22 +3780,13 @@ export class EditorNodeController {
         return payload || { folders: [] };
     }
 
-    async _deleteAssetFolder(folderName, force = false) {
+    async _deleteAssetFolder(folderName, force = false, assetIds = []) {
         if (!this.state.projectDir || !folderName) return { status: "noop" };
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_delete");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/folders`), {
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ folder: folderName, force: !!force }),
-        });
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw new Error(`Asset folder delete failed: ${resp.status}`);
-        }
-        const payload = await resp.json();
+        const projectId = projectIdFromDir(this.state.projectDir);
+        markProjectAssetMutation(projectId, "asset_folder_delete");
+        const payload = await confirmedSetAssetWrite(projectId, "/assets/folders", "DELETE",
+            { folder: folderName, force: !!force, asset_ids: Array.isArray(assetIds) ? assetIds : [] });
+        if (payload?.status === "conflict") return payload;
         this._invalidateModules(["assets", "scene", "queue"]);
         this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
         await this._refreshAfterAssetMutation("asset_folder_delete_complete");
@@ -3977,10 +3984,12 @@ export class EditorNodeController {
             onBulkRestoreAssets: async (assetIds) => await this._bulkRestoreAssets(assetIds),
             onPermanentDeleteAsset: async (assetId, force) => await this._permanentDeleteAsset(assetId, force),
             onBulkPermanentDeleteAssets: async (assetIds, force) => await this._bulkPermanentDeleteAssets(assetIds, force),
-            onEmptyTrash: async () => await this._emptyTrash(),
+            onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),
-            onDeleteFolder: async (folderName, force) => await this._deleteAssetFolder(folderName, force),
+            // The canvas host keeps no gesture diagnostics; the confirmed ids come last.
+            onDeleteFolder: async (folderName, force, _diagnostics, assetIds) =>
+                await this._deleteAssetFolder(folderName, force, assetIds),
             onReplaceAsset: async (assetId, file) => await this._replaceAsset(assetId, file),
             // Create, Rebuild, Remove Proxy and Build now (proxy_actions.js).
             onProxyAction: (action, assetIds) => runProxyAction(projectIdFromDir(this.state.projectDir), action, assetIds),

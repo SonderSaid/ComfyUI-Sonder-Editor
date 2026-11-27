@@ -353,7 +353,14 @@ def _require_stored_version(project, project_file: str, expected_modified_at: st
     precondition it was going to write under. Duplicating it would be worse than
     extracting it: two copies of a conflict check that drift is how a guard ends
     up reporting a version it did not compare.
+
+    An empty expected version is a precondition too: "the file exists and has no
+    version yet". A versionless project gets its first version from the first guarded
+    write instead of being refused or saved bare. It never stands for a missing file,
+    which stays a creation (`expected_absent`).
     """
+    if expected_modified_at == "" and not os.path.isfile(project_file):
+        raise FileNotFoundError(f"Project file not found: {project_file}")
     if os.path.isfile(project_file):
         current_data = _read_project_json(project_file, version_source=project)
         actual_modified_at = str(current_data.get("modified_at", "") or "")
@@ -390,11 +397,12 @@ def verify_project_version(project: TimelineProject,
     Raises `ProjectVersionConflict` exactly as the save would, so the caller's
     409 path and the client's heal-and-retry are unchanged. With no expected
     version there is no precondition to keep and this is a no-op, which is the
-    same unguarded write the caller was going to make.
+    same unguarded write the caller was going to make. An empty expected version is
+    a precondition, not its absence (see `_require_stored_version`).
     """
     if expected_modified_at is None:
         expected_modified_at = getattr(project, "_expected_modified_at", None) or None
-    if not expected_modified_at:
+    if expected_modified_at is None:
         return
     project_file = os.path.join(project.project_dir, "project.json")
     with _project_write_lock(project.project_dir):
@@ -475,7 +483,9 @@ def save_project(
                 project_dir=project.project_dir, expected_modified_at="",
                 actual_modified_at=str(current_data.get("modified_at", "") or ""),
                 current_data=project_conflict_projection(current_data))
-        if expected_modified_at:
+        # Any str is a compare-and-swap, "" included (the first version of a project
+        # that has none); only None saves bare.
+        if expected_modified_at is not None:
             current_data = _require_stored_version(
                 project, project_file, expected_modified_at)
         elif os.path.isfile(project_file):

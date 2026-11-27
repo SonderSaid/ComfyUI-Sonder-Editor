@@ -25,6 +25,9 @@ _WRITE_FUNCTIONS = (
     "handleAssetRestore", "handleBulkRestore", "restoreAssetsWithGesture",
     "handleOverlayAssetDelete", "handleFolderDelete", "handleFolderDeleteWithinGesture",
     "handleAssetPermanentDelete", "handleEmptyTrash",
+    # The confirmed-set helpers Empty Trash and folder delete use (write pipeline 1b).
+    "allTrashedAssetIds", "writeErrorCode", "changedConfirmedSet", "withinConfirmedSet",
+    "acknowledgedFolderAssetIds",
 )
 
 
@@ -84,13 +87,18 @@ GALLERY_HARNESS = """
         const selectedAsset = () => data.assets.find((entry) => entry.asset_id === state.selectedAssetId) || null;
         const resetOverlayTransform = () => {};
         const closeInspectOverlay = () => { state.overlayState.open = false; };
-        const folderAssetsRecursive = () => [], removeFolderLocally = () => {}, updateAsset = () => {};
+        let folderAssetsRecursive = () => [];
+        const removeFolderLocally = () => {}, updateAsset = () => {};
+        const folderContainsPath = (folder, path) => {
+            const root = normalizeFolderName(folder), value = normalizeFolderName(path);
+            return value === root || value.startsWith(`${root}/`);
+        };
         let confirm = () => true;
         const getBulkUsagePayload = async () => ({ usages: [], usage_count: 0 });
         const summarizeUsageTypes = () => ({});
         const assetDisplayName = (entry) => entry?.name || '';
         const removeAssetsByIds = (ids) => { data.assets = data.assets.filter((entry) => !ids.includes(entry.asset_id)); };
-        const trashedAssets = () => data.assets.filter(isTrashed);
+        let trashedAssets = () => data.assets.filter(isTrashed);
         const settleTurns = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0)); };
         const httpError = (status, message = 'refused') => Object.assign(new Error(message), { status });
         const asset = (id, extra = {}) => ({ asset_id: id, name: id, folder: '', favorite: false,
@@ -670,4 +678,163 @@ def test_the_dormant_host_keeps_its_gallery_and_classifies_409s():
         await assert.rejects(c._deleteAsset('a', true), (error) => error.status === 409 && error.message === 'Frozen');
         reply = new Response(JSON.stringify({{ code: 'project_version_conflict' }}), {{ status: 409 }});
         await assert.rejects(c._bulkDeleteAssets(['a']), (error) => error.status === 409);
+    """)
+
+
+# -- Write pipeline 1b: Empty Trash and folder delete send the confirmed set ----------
+
+_CHANGED = """
+        const changed = (ids) => Object.assign(new Error('changed'), { status: 409,
+            code: 'confirmed_set_changed',
+            payload: { code: 'confirmed_set_changed', conflict: { asset_ids: ids, count: ids.length } } });
+        const asked = [];
+        confirm = (message) => { asked.push(message); return true; };
+"""
+
+
+def test_empty_trash_sends_what_it_confirmed_and_asks_once_more_when_trash_gained_assets():
+    _run(_CHANGED + """
+        data.assets = [asset('a', { trashed_at: 't' }), asset('b', { trashed_at: 't' }), asset('live')];
+        const emptied = handleEmptyTrash();
+        await settleTurns();
+        assert.deepEqual(calls.map((c) => [c.kind, c.args[0]]), [['emptyTrash', ['a', 'b']]]);
+        await fail(changed(['a', 'b', 'late']));
+        assert.equal(asked.length, 2);
+        assert.ok(asked[1].includes('now holds 3 asset'), asked[1]);
+        assert.deepEqual(calls.at(-1).args[0], ['a', 'b', 'late']);
+        await answer({ deleted: ['a', 'b', 'late'] });
+        await emptied;
+        assert.deepEqual(data.assets.map((entry) => entry.asset_id), ['live']);
+    """)
+
+
+def test_empty_trash_changed_twice_deletes_nothing_and_a_declined_re_ask_refreshes():
+    _run(_CHANGED + """
+        data.assets = [asset('a', { trashed_at: 't' })];
+        let emptied = handleEmptyTrash();
+        await settleTurns();
+        await fail(changed(['a', 'b']));
+        await fail(changed(['a', 'b', 'c']));
+        await emptied;
+        assert.equal(calls.length, 2);
+        assert.ok(toasts.some((t) => t.message.includes('Trash changed again, so nothing was deleted')),
+            JSON.stringify(toasts));
+        assert.ok(shown('a'), 'nothing removed locally');
+
+        confirm = (message) => { asked.push(message); return asked.length < 4; };
+        emptied = handleEmptyTrash();
+        await settleTurns();
+        await fail(changed(['a', 'd']));
+        await emptied;
+        assert.equal(calls.length, 3, 'a declined re-ask sends nothing');
+        assert.deepEqual(refreshes.at(-1), { reason: 'confirmed_set_changed' });
+    """)
+
+
+def test_empty_trash_confirms_what_the_filter_hides_too():
+    _run(_CHANGED + """
+        data.assets = [asset('a', { trashed_at: 't' }), asset('hidden', { trashed_at: 't' })];
+        trashedAssets = () => data.assets.filter((entry) => isTrashed(entry) && entry.asset_id !== 'hidden');
+        const emptied = handleEmptyTrash();
+        await settleTurns();
+        assert.ok(asked[0].includes('all 2 asset(s) in Trash (1 hidden by the current filter)'), asked[0]);
+        assert.deepEqual(calls[0].args[0], ['a', 'hidden']);
+        await answer({ deleted: ['a', 'hidden'] });
+        await emptied;
+    """)
+
+
+def test_a_folder_delete_re_asks_once_then_re_checks_protection_for_the_new_set():
+    _run(_CHANGED + """
+        folderAssetsRecursive = (name) => data.assets.filter((entry) => folderContainsPath(name, entry.folder));
+        options.onDeleteFolder = hostCall('deleteFolder');
+        data.assets = [asset('f1', { folder: 'Shots' }), asset('f2', { folder: 'Shots/Close' })];
+        const done = handleFolderDeleteWithinGesture('Shots', null);
+        await settleTurns();
+        assert.deepEqual(calls.map((c) => c.args), [['Shots', false, null, ['f1', 'f2']]]);
+        await fail(changed(['f1', 'f2', 'late']));
+        assert.ok(asked.at(-1).includes('now holds 3 asset'), asked.at(-1));
+        // The new set is sent unforced, so usage and favorites are checked for it ...
+        assert.deepEqual(calls.at(-1).args, ['Shots', false, null, ['f1', 'f2', 'late']]);
+        await answer({ status: 'conflict', usage_count: 1 });
+        // ... and once the protection is confirmed, forced.
+        assert.equal(confirms, 1);
+        assert.deepEqual(calls.at(-1).args, ['Shots', true, null, ['f1', 'f2', 'late']]);
+        await answer({ trashed_folder: 'Shots', trashed_asset_ids: ['f1', 'f2', 'late'] });
+        await done;
+        assert.equal(calls.length, 3);
+    """)
+
+
+def test_a_folder_delete_changed_twice_or_gone_moves_nothing():
+    _run(_CHANGED + """
+        folderAssetsRecursive = (name) => data.assets.filter((entry) => folderContainsPath(name, entry.folder));
+        options.onDeleteFolder = hostCall('deleteFolder');
+        data.assets = [asset('f1', { folder: 'Shots' })];
+        let done = handleFolderDeleteWithinGesture('Shots', null);
+        await settleTurns();
+        await fail(changed(['f1', 'x']));
+        await fail(changed(['f1', 'x', 'y']));
+        await done;
+        assert.ok(toasts.some((t) => t.message.includes('The folder changed again, so nothing was moved')),
+            JSON.stringify(toasts));
+
+        done = handleFolderDeleteWithinGesture('Shots', null);
+        await settleTurns();
+        await fail(Object.assign(new Error('gone'), { status: 404, code: 'folder_not_found',
+            payload: { code: 'folder_not_found' } }));
+        await done;
+        assert.ok(toasts.some((t) => t.message.includes('This folder no longer exists')));
+        assert.deepEqual(refreshes.at(-1), { reason: 'folder_not_found' });
+    """)
+
+
+def test_the_fullscreen_host_sends_the_confirmed_set_and_classifies_a_folder_delete():
+    _run_gesture_node(_HOST + """
+        // A code-less 409 is a protection for the gallery to confirm.
+        replies.push([409, { error: 'used', usage_count: 1 }]);
+        const guarded = await w._deleteAssetFolder('Shots', false, null, ['a']);
+        assert.equal(guarded.status, 'conflict');
+        assert.deepEqual(requests.at(-1).body, { folder: 'Shots', force: false, asset_ids: ['a'] });
+        // A stale version is healed and resent once, ids and all.
+        replies.push([409, { code: 'project_version_conflict', actual_modified_at: 'v2' }]);
+        replies.push([200, { trashed_folder: 'Shots', trashed_asset_ids: ['a'] }]);
+        const trashed = await w._deleteAssetFolder('Shots', false, null, ['a']);
+        assert.equal(trashed.status, 'deleted');
+        assert.deepEqual(requests.slice(-2).map((r) => r.body.asset_ids), [['a'], ['a']]);
+        // Every other refusal throws with its code and payload.
+        replies.push([409, { code: 'confirmed_set_changed', conflict: { asset_ids: ['a', 'b'], count: 2 } }]);
+        await assert.rejects(w._deleteAssetFolder('Shots', false, null, ['a']), (error) =>
+            (error.code || error.payload?.code) === 'confirmed_set_changed'
+            && error.payload.conflict.asset_ids.length === 2);
+        replies.push([404, { code: 'folder_not_found', error: 'gone' }]);
+        await assert.rejects(w._deleteAssetFolder('Shots', false, null, ['a']), (error) =>
+            (error.code || error.payload?.code) === 'folder_not_found' && error.status === 404);
+    """)
+
+
+def test_the_dormant_host_sends_the_confirmed_set_and_classifies_a_folder_delete():
+    controller_url = CONTROLLER.as_uri()
+    _run_gesture_node(f"""
+        const {{ EditorNodeController }} = await import({controller_url!r});
+        const c = Object.create(EditorNodeController.prototype);
+        c.state = {{ projectDir: 'project' }};
+        c._invalidateModules = () => {{}};
+        c._reloadExpandedModuleIfNeeded = () => {{}};
+        c._refreshAfterAssetMutation = async () => {{}};
+        const bodies = [], replies = [];
+        globalThis.fetch = async (url, init) => {{
+            bodies.push(init.body ? JSON.parse(init.body) : null);
+            const [status, body] = replies.shift();
+            return new Response(JSON.stringify(body), {{ status }});
+        }};
+        replies.push([409, {{ usage_count: 1 }}]);
+        assert.equal((await c._deleteAssetFolder('Shots', false, ['a'])).status, 'conflict');
+        assert.deepEqual(bodies.at(-1), {{ folder: 'Shots', force: false, asset_ids: ['a'] }});
+        replies.push([409, {{ code: 'confirmed_set_changed', conflict: {{ asset_ids: ['a', 'b'], count: 2 }} }}]);
+        await assert.rejects(c._deleteAssetFolder('Shots', false, ['a']), (error) =>
+            error.code === 'confirmed_set_changed' && error.status === 409);
+        replies.push([200, {{ deleted: ['a'], emptied: 1 }}]);
+        await c._emptyTrash(['a']);
+        assert.deepEqual(bodies.at(-1), {{ asset_ids: ['a'] }});
     """)

@@ -4081,24 +4081,68 @@ export function mountSharedAssetGallery(container, options = {}) {
         }
     }
 
+    /** Every asset in Trash, whatever the gallery filter shows: Empty Trash
+     *  empties all of it, so that is the set it confirms. */
+    function allTrashedAssetIds() {
+        return data.assets.filter((asset) => isTrashed(asset)).map((asset) => asset.asset_id);
+    }
+
+    /** The current set a `confirmed_set_changed` refusal carries, or null. */
+    function writeErrorCode(error) {
+        return error?.code || error?.payload?.code || "";
+    }
+
+    function changedConfirmedSet(error) {
+        if (writeErrorCode(error) !== "confirmed_set_changed") return null;
+        const ids = error?.payload?.conflict?.asset_ids;
+        return Array.isArray(ids) ? ids.map(String) : [];
+    }
+
+    /** Whether every id in `held` was confirmed: the server refuses only targets
+     *  the user did not confirm, so fewer is fine and one more is not. */
+    function withinConfirmedSet(held, confirmed) {
+        return held.every((assetId) => confirmed.includes(assetId));
+    }
+
     async function handleEmptyTrash() {
         if (!options.onEmptyTrash) return;
-        const ids = trashedAssets().map((asset) => asset.asset_id);
+        const ids = allTrashedAssetIds();
         if (!ids.length) return;
-        if (!confirm(`Permanently delete all ${ids.length} asset(s) in Trash? This cannot be undone.`)) return;
+        const hidden = ids.length - trashedAssets().length;
+        const hiddenNote = hidden > 0 ? ` (${hidden} hidden by the current filter)` : "";
+        if (!confirm(`Permanently delete all ${ids.length} asset(s) in Trash${hiddenNote}? This cannot be undone.`)) return;
+        let confirmed = ids;
         try {
-            await enqueueAssetWrite(() => {
-                // The route empties whatever the server holds in Trash, so the
-                // set confirmed must still be exactly that set -- a restore or
-                // trash painted before the confirm may since have failed.
-                const held = data.assets.filter((entry) => isTrashed(acknowledgedAsset(entry.asset_id)))
-                    .map((entry) => entry.asset_id);
-                if (held.length !== ids.length || held.some((assetId) => !ids.includes(assetId))) {
-                    throw skippedAssetWrite("Trash changed before it was emptied, so nothing was deleted.");
+            let result = null;
+            // The server deletes only the set the user confirmed and refuses a
+            // different one with its current set; that gets one fresh confirmation.
+            for (let round = 0; ; round += 1) {
+                try {
+                    result = await enqueueAssetWrite(() => {
+                        // A restore or trash painted before the confirm may since have
+                        // failed: the set confirmed must be what the server acknowledged.
+                        const held = data.assets.filter((entry) => isTrashed(acknowledgedAsset(entry.asset_id)))
+                            .map((entry) => entry.asset_id);
+                        if (round === 0 && !withinConfirmedSet(held, confirmed)) {
+                            throw skippedAssetWrite("Trash changed before it was emptied, so nothing was deleted.");
+                        }
+                        return options.onEmptyTrash(confirmed);
+                    });
+                    break;
+                } catch (error) {
+                    const current = changedConfirmedSet(error);
+                    if (current === null) throw error;
+                    if (round > 0) throw skippedAssetWrite("Trash changed again, so nothing was deleted.");
+                    // Never empty: the server refuses only for an asset it holds that
+                    // the user did not confirm, and names it in this set.
+                    if (!confirm(`Trash gained assets since you confirmed: it now holds ${current.length} asset(s). Permanently delete all ${current.length}? This cannot be undone.`)) {
+                        void options.onRequestAssetListRefresh?.({ reason: "confirmed_set_changed" });
+                        return;
+                    }
+                    confirmed = current;
                 }
-                return options.onEmptyTrash();
-            });
-            removeAssetsByIds(ids);
+            }
+            removeAssetsByIds(Array.isArray(result?.deleted) ? result.deleted : confirmed);
             clearUsageView();
             render();
         } catch (error) {
@@ -7695,10 +7739,21 @@ export function mountSharedAssetGallery(container, options = {}) {
             ? options.withMutationGesture("asset_folder_delete", run) : run(null);
     }
 
+    /** The folder's untrashed assets as the server acknowledged them: what a
+     *  folder delete is about to trash, once every write ahead of it settled. */
+    function acknowledgedFolderAssetIds(folderName) {
+        return data.assets.filter((entry) => {
+            const acknowledged = acknowledgedAsset(entry.asset_id);
+            return acknowledged && !isTrashed(acknowledged)
+                && folderContainsPath(folderName, acknowledged.folder || "");
+        }).map((entry) => entry.asset_id);
+    }
+
     async function handleFolderDeleteWithinGesture(folderName, diagnostics) {
         if (!folderName || !options.onDeleteFolder) return;
         try {
-            const containedAssets = folderAssetsRecursive(folderName).filter((asset) => !isTrashed(asset));
+            let containedAssets = folderAssetsRecursive(folderName).filter((asset) => !isTrashed(asset));
+            let confirmedIds = containedAssets.map((asset) => asset.asset_id);
             let force = false;
             const protectedDecision = containedAssets.length > 0
                 ? await resolveTrashForceDecision(containedAssets, { folderName })
@@ -7713,17 +7768,47 @@ export function mountSharedAssetGallery(container, options = {}) {
                 if (!confirm(message)) return;
             }
 
-            let result = await enqueueAssetWrite(() => options.onDeleteFolder(folderName, force, diagnostics));
-            if (result?.status === "conflict") {
-                force = confirmTrashProtection(containedAssets, result, { folderName });
-                if (force !== true) return;
-                result = await enqueueAssetWrite(() => options.onDeleteFolder(folderName, true, diagnostics));
-                if (result?.status === "conflict") {
-                    throw new Error(result?.error || "Folder trash still reported a conflict.");
+            // The server trashes only the assets this dialog confirmed; a different
+            // set is refused with the current one, which gets one fresh confirmation.
+            let result = null;
+            let reasked = false;
+            for (;;) {
+                const round = reasked;
+                try {
+                    result = await enqueueAssetWrite(() => {
+                        if (!round && !withinConfirmedSet(acknowledgedFolderAssetIds(folderName), confirmedIds)) {
+                            throw skippedAssetWrite("The folder changed before it was moved to Trash, so nothing was moved.");
+                        }
+                        return options.onDeleteFolder(folderName, force, diagnostics, confirmedIds);
+                    });
+                } catch (error) {
+                    const current = changedConfirmedSet(error);
+                    if (current === null) throw error;
+                    if (reasked) throw skippedAssetWrite("The folder changed again, so nothing was moved.");
+                    reasked = true;
+                    // Never empty: the refusal names an asset the user did not confirm.
+                    const message = `The folder gained assets since you confirmed: it now holds ${current.length} asset(s). Move folder "${folderName}" and its ${current.length} asset(s) to Trash?`;
+                    if (!confirm(message)) {
+                        void options.onRequestAssetListRefresh?.({ reason: "confirmed_set_changed" });
+                        return;
+                    }
+                    confirmedIds = current;
+                    containedAssets = current.map((assetId) => shownAsset(assetId)).filter(Boolean);
+                    // Usage and favorites are re-checked for the new set.
+                    force = false;
+                    continue;
                 }
+                if (result?.status !== "conflict") break;
+                const decision = confirmTrashProtection(containedAssets, result, { folderName });
+                if (decision !== true) return;
+                if (force) throw new Error(result?.error || "Folder trash still reported a conflict.");
+                force = true;
             }
 
-            for (const asset of containedAssets) {
+            const trashedIds = Array.isArray(result?.trashed_asset_ids) ? result.trashed_asset_ids : confirmedIds;
+            for (const assetId of trashedIds) {
+                const asset = shownAsset(assetId);
+                if (!asset) continue;
                 updateAsset({
                     ...asset,
                     folder: "",
@@ -7735,6 +7820,16 @@ export function mountSharedAssetGallery(container, options = {}) {
             clearUsageView();
             render();
         } catch (error) {
+            if (writeErrorCode(error) === "folder_not_found") {
+                notifyWarning("This folder no longer exists. Reloading the asset list.",
+                    { source: "gallery-folder-delete" });
+                void options.onRequestAssetListRefresh?.({ reason: "folder_not_found" });
+                return;
+            }
+            if (error?.code === "asset_write_skipped") {
+                reportAssetWriteFailure(error, "Failed to move folder to Trash.");
+                return;
+            }
             console.warn("[Sonder] Failed to trash folder:", error);
             notifyError(error?.message || "Failed to move folder to Trash.");
         }
@@ -7752,11 +7847,16 @@ export function mountSharedAssetGallery(container, options = {}) {
         const normalized = normalizeFolderName(folderName);
         if (normalized === TRASH_FOLDER_COLLAPSE_KEY) {
             const trashCount = trashedAssets().length;
+            // Empty Trash empties all of Trash, including what the filter hides.
+            const allTrashCount = allTrashedAssetIds().length;
+            const emptyLabel = allTrashCount > trashCount
+                ? `Empty Trash (${allTrashCount}, ${allTrashCount - trashCount} hidden by the filter)`
+                : "Empty Trash";
             return [
                 { label: isFolderCollapsed(TRASH_FOLDER_COLLAPSE_KEY) ? "Expand Trash" : "Collapse Trash", action: () => toggleFolderCollapsed(TRASH_FOLDER_COLLAPSE_KEY) },
                 { type: "separator" },
                 { label: `Restore All (${trashCount})`, disabled: !trashCount || !options.onBulkRestoreAssets, action: async () => await handleBulkRestore(trashedAssets().map((asset) => asset.asset_id)) },
-                { label: "Empty Trash", disabled: !trashCount || !options.onEmptyTrash, danger: true, action: async () => await handleEmptyTrash() },
+                { label: emptyLabel, disabled: !allTrashCount || !options.onEmptyTrash, danger: true, action: async () => await handleEmptyTrash() },
             ];
         }
         if (!normalized) {

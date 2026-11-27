@@ -1250,6 +1250,9 @@ def _return_leased_job_to_pending(project_dir: str, job_id: str, note: str) -> b
     """Return a job its run left ``running`` to ``pending``, retrying contended saves."""
     for _attempt in range(3):
         project = load_project(project_dir)
+        # Always a compare-and-swap: an empty version is the precondition "no version
+        # yet", which this save turns into the project's first version.
+        base_modified_at = str(getattr(project, "modified_at", "") or "")
         # Status lives on the root record; hydrating the job's frozen payload would
         # make this recovery path depend on that component being readable.
         job = next((item for item in getattr(project, "generation_queue", []) or []
@@ -1260,7 +1263,7 @@ def _return_leased_job_to_pending(project_dir: str, job_id: str, note: str) -> b
         job.progress = 0.0
         job.error = note
         try:
-            save_project(project, expected_modified_at=getattr(project, "modified_at", "") or None)
+            save_project(project, expected_modified_at=base_modified_at)
             return True
         except (ProjectVersionConflict, ProjectBusyError):
             continue

@@ -1888,10 +1888,11 @@ export class EditorWidget {
                 await this._bulkRestoreAssets(assetIds, diagnostics),
             onPermanentDeleteAsset: async (assetId, force) => await this._permanentDeleteAsset(assetId, force),
             onBulkPermanentDeleteAssets: async (assetIds, force) => await this._bulkPermanentDeleteAssets(assetIds, force),
-            onEmptyTrash: async () => await this._emptyTrash(),
+            onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),
-            onDeleteFolder: async (folderName, force, diagnostics) => await this._deleteAssetFolder(folderName, force, diagnostics),
+            onDeleteFolder: async (folderName, force, diagnostics, assetIds) =>
+                await this._deleteAssetFolder(folderName, force, diagnostics, assetIds),
             onReplaceAsset: async (assetId, file) => await this._replaceAsset(assetId, file),
             // Create, Rebuild, Remove Proxy and Build now (proxy_actions.js).
             onProxyAction: (action, assetIds) => runProxyAction(this._projectDirName(), action, assetIds),
@@ -3064,6 +3065,9 @@ export class EditorWidget {
             assets: this._allProjectAssetsForGallery(),
             scenes: this.scenes || [],
             semanticUnits: this._promptSemanticUnits || [],
+            // Subject units this editor is still creating: shown before the server
+            // holds them, so a delete's usages must not count them.
+            pendingSemanticUnitIds: [...(this._pendingPromptIdentityCreateIntents?.keys?.() || [])],
             loading: this._referencesLoading,
             loaded: this._referencesLoaded,
             error: this._referencesError,
@@ -3620,8 +3624,16 @@ export class EditorWidget {
             if (answered) {
                 // The route's code is on the payload; `fetchProjectJson` lifts
                 // only a version conflict onto `error.code`.
-                this._restoreReferenceCascade(cascade,
-                    String(error?.payload?.code || error?.code || ""));
+                const refusalCode = String(error?.payload?.code || error?.code || "");
+                this._restoreReferenceCascade(cascade, refusalCode);
+                if (removedMemberIds.length && refusalCode === "identity_mismatch"
+                        && error?.payload?.conflict?.usages) {
+                    // A delete confirms the placements and Subject sources its
+                    // cascade removes, counted from the scenes this editor holds.
+                    // Refused because those changed: re-read the scenes too, so the
+                    // next attempt counts the current ones and is not refused again.
+                    this._deferProjectBackedRefresh(["scenes"], "reference_delete_refused");
+                }
                 // A stage queued behind a refused create names a member the
                 // project never held; its failure can then say why.
                 for (const operation of operations) {
@@ -5526,18 +5538,17 @@ export class EditorWidget {
             "asset_empty_trash", (diagnostics) => this._emptyTrashWithinGesture(diagnostics, ...args));
     }
 
-    async _emptyTrashWithinGesture(diagnostics) {
+    async _emptyTrashWithinGesture(diagnostics, assetIds = []) {
         if (!this.projectDir) return { status: "noop" };
         const dirName = this.projectDir.split(/[/\\]/).pop();
         const projectDir = this.projectDir;
         markProjectAssetMutation(dirName, "asset_empty_trash");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/empty-trash`), withEditorMutationDiagnostics({
-            method: "POST",
-        }, diagnostics));
-        if (!resp.ok) {
-            throw new Error(`Empty trash failed: ${resp.status}`);
-        }
-        const payload = await resp.json();
+        // The ids the user confirmed: the server deletes exactly these or refuses
+        // with `confirmed_set_changed`, which the gallery asks about again. A stale
+        // version is healed and resent once; the ids re-validate on the server.
+        const payload = await this._runGalleryAssetWrite(
+            dirName, "/assets/empty-trash", "POST",
+            { asset_ids: Array.isArray(assetIds) ? assetIds : [] }, diagnostics);
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
         await Promise.all([
             this._fetchAssets(),
@@ -5591,31 +5602,26 @@ export class EditorWidget {
         return payload || { folders: [] };
     }
 
-    async _deleteAssetFolder(folderName, force = false, diagnostics = null) {
-        if (diagnostics) return this._deleteAssetFolderWithinGesture(diagnostics, folderName, force);
+    async _deleteAssetFolder(folderName, force = false, diagnostics = null, assetIds = []) {
+        if (diagnostics) return this._deleteAssetFolderWithinGesture(diagnostics, folderName, force, assetIds);
         return this._withMutationGesture("asset_folder_delete", (gesture) =>
-            this._deleteAssetFolderWithinGesture(gesture, folderName, force));
+            this._deleteAssetFolderWithinGesture(gesture, folderName, force, assetIds));
     }
 
-    async _deleteAssetFolderWithinGesture(diagnostics, folderName, force = false) {
+    async _deleteAssetFolderWithinGesture(diagnostics, folderName, force = false, assetIds = []) {
         if (!this.projectDir || !folderName) return { status: "noop" };
         const dirName = this.projectDir.split(/[/\\]/).pop();
         markProjectAssetMutation(dirName, "asset_folder_delete");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/folders`), withEditorMutationDiagnostics({
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ folder: folderName, force: !!force }),
-        }, diagnostics));
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw new Error(`Folder delete failed: ${resp.status}`);
-        }
-        const payload = await resp.json();
+        // Only a code-less 409 (usage or favorites) is a conflict the gallery
+        // confirms; a changed folder, a missing one or any other refusal throws
+        // with its status, code and payload.
+        const result = await this._runGalleryAssetWrite(
+            dirName, "/assets/folders", "DELETE",
+            { folder: folderName, force: !!force, asset_ids: Array.isArray(assetIds) ? assetIds : [] },
+            diagnostics);
+        if (result?.status === "conflict") return result;
         await this._fetchAssets();
-        return { status: "deleted", ...(payload || {}) };
+        return { status: "deleted", ...(result || {}) };
     }
 
     // Kind is shared with replaceAssetInProject's asset refresh reason.
@@ -25619,6 +25625,12 @@ export class EditorWidget {
 
         // List saved selections
         const selections = this.activeScene?.saved_selections || [];
+        // What this dropdown shows, captured now: a delete or rename names its row
+        // by this snapshot and proves its position with the whole list, so a row
+        // the user clicked is never resolved against a list they did not see.
+        const listedSceneId = this.activeScene?.scene_id;
+        const listed = selections.map((row) => (row && typeof row === "object" ? { ...row } : row));
+        const proofFor = (idx) => ({ sceneId: listedSceneId, expected: listed[idx], expectedList: listed });
         if (selections.length === 0) {
             const empty = document.createElement("div");
             empty.style.cssText = `padding: 8px 10px; color: ${COLORS.textMuted}; font-style: italic;`;
@@ -25650,7 +25662,7 @@ export class EditorWidget {
                 delBtn.title = "Delete saved selection";
                 delBtn.addEventListener("click", (ev) => {
                     ev.stopPropagation();
-                    this._deleteSavedSelection(idx);
+                    this._deleteSavedSelection(idx, proofFor(idx));
                     dd.remove();
                     this._savedSelDropdown = null;
                 });
@@ -25668,7 +25680,7 @@ export class EditorWidget {
                     ev.stopPropagation();
                     const newName = prompt("Rename selection:", sel.name);
                     if (newName && newName.trim()) {
-                        this._renameSavedSelection(idx, newName.trim());
+                        this._renameSavedSelection(idx, newName.trim(), proofFor(idx));
                         dd.remove();
                         this._savedSelDropdown = null;
                     }
@@ -25753,15 +25765,14 @@ export class EditorWidget {
             "deleteSavedSelection", (diagnostics) => this._deleteSavedSelectionWithinGesture(diagnostics, ...args));
     }
 
-    async _deleteSavedSelectionWithinGesture(diagnostics, idx) {
+    async _deleteSavedSelectionWithinGesture(diagnostics, idx, proof = null) {
         if (!this.activeScene) return;
-        const expected = this.activeScene.saved_selections?.[idx];
+        const { sceneId, expected, expectedList } = this._savedSelectionProof(idx, proof);
         // Nothing to name means nothing to delete; a bare index would be a positional
         // request against a list this client can no longer describe.
-        if (!expected || typeof expected !== "object") return;
+        if (!expected || typeof expected !== "object" || !sceneId) return;
         try {
             const dirName = encodeURIComponent(this._projectDirName());
-            const sceneId = this.activeScene.scene_id;
             // The index is a hint; this snapshot of the row the user clicked is the
             // authority. Sending it lets the server re-resolve after a concurrent
             // commit instead of refusing — the prompt worker writes job status out of
@@ -25773,12 +25784,16 @@ export class EditorWidget {
             // moved. It covers the one case the server cannot — an `If-Match` already
             // stale on arrival — and heals from the 409 body, so it costs a single
             // round trip and no scene refetch.
+            //
+            // `expected_list` is the whole list the user saw. While the server's list
+            // still equals it, the index is proven and names the clicked row even
+            // between two identical ones; once it differs, only a unique match counts.
             await this._runVersionedProjectMutation(
                 `/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections/${idx}`,
                 withEditorMutationDiagnostics({
                     method: "DELETE",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ expected }),
+                    body: JSON.stringify({ expected, expected_list: expectedList }),
                 }, diagnostics),
                 { projectId: this._projectDirName() });
         } catch (e) {
@@ -25793,23 +25808,45 @@ export class EditorWidget {
         await this._fetchScenes();
     }
 
+    /** The row a saved-selection gesture names and the list it was shown in: the
+     *  dropdown's capture, or else the current scene's (a caller with no dropdown). */
+    _savedSelectionProof(idx, proof) {
+        if (proof && typeof proof === "object" && proof.expected && typeof proof.expected === "object") {
+            return proof;
+        }
+        const rows = this.activeScene?.saved_selections || [];
+        return { sceneId: this.activeScene?.scene_id, expected: rows[idx],
+            expectedList: rows.map((row) => (row && typeof row === "object" ? { ...row } : row)) };
+    }
+
     async _renameSavedSelection(...args) {
         return this._withMutationGesture(
             "renameSavedSelection", (diagnostics) => this._renameSavedSelectionWithinGesture(diagnostics, ...args));
     }
 
-    async _renameSavedSelectionWithinGesture(diagnostics, idx, newName) {
+    async _renameSavedSelectionWithinGesture(diagnostics, idx, newName, proof = null) {
         if (!this.activeScene) return;
+        const { sceneId, expected, expectedList } = this._savedSelectionProof(idx, proof);
+        if (!expected || typeof expected !== "object" || !sceneId) return;
         try {
             const dirName = encodeURIComponent(this._projectDirName());
-            const sceneId = this.activeScene.scene_id;
-            await fetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections/${idx}`), withEditorMutationDiagnostics({
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: newName }),
-            }, diagnostics));
-            await this._fetchScenes();
-        } catch (e) { console.error("Rename saved selection failed:", e); }
+            // Named and proven like the delete above, and its answer is checked: a
+            // refused rename says so instead of silently leaving the old name.
+            await this._runVersionedProjectMutation(
+                `/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections/${idx}`,
+                withEditorMutationDiagnostics({
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ name: newName, expected, expected_list: expectedList }),
+                }, diagnostics),
+                { projectId: this._projectDirName() });
+        } catch (e) {
+            console.error("Rename saved selection failed:", e);
+            this._notifyMutationRefusal(e, "Renaming the saved selection");
+            await this._fetchScenes().catch(() => {});
+            return;
+        }
+        await this._fetchScenes();
     }
 
     // -- Timeline Export --------------------------------------------------

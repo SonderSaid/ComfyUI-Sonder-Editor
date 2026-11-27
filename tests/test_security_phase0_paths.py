@@ -92,7 +92,7 @@ def test_asset_abspath_quarantines_absolute_paths_and_delete_refuses_asset(tmp_p
     assert routes._asset_abspath(project, asset) == ""
 
     with pytest.raises(ValueError, match="under project media"):
-        routes._delete_project_asset(project, asset)
+        routes._StagedMediaBatch(str(project_dir)).stage(project, asset)
 
     assert external.exists()
     assert project.get_asset("asset-1") is asset
@@ -110,7 +110,7 @@ def test_asset_operations_reject_project_contained_non_media_source(tmp_path):
     assert routes._project_asset_for_source_path(project, "project.json") is None
 
     with pytest.raises(ValueError, match="under project media"):
-        routes._delete_project_asset(project, asset)
+        routes._StagedMediaBatch(str(project_dir)).stage(project, asset)
 
     assert protected.read_bytes() == b"protected"
     assert project.get_asset("asset-1") is asset
@@ -143,69 +143,64 @@ def _make_hostile_asset_id_project(tmp_path, *, trashed: bool = False, folder: s
     return project, asset, external_files
 
 
-# `_delete_project_asset` is no longer what the permanent-delete and empty-trash
-# ROUTES call — they stage media through `_StagedMediaBatch` and refuse a hostile id
-# outright (see `tests/test_asset_trash_staging.py`). These three keep covering the
-# helper itself, which the trash purge and the folder delete still use; they are named
-# for the helper so they cannot be mistaken for route coverage again.
+# The routes that delete media (permanent delete, Empty Trash, the sync purge) stage it
+# through `_StagedMediaBatch` and clear caches with `_delete_asset_cache_files`; a
+# hostile id refuses staging outright (see `tests/test_asset_trash_staging.py`). These
+# cover the cache helper itself, and the purge end to end.
 
-def test_asset_removal_helper_skips_hostile_asset_id_cache_paths(tmp_path):
+def test_asset_cache_helper_skips_hostile_asset_id_cache_paths(tmp_path):
     project, asset, external_files = _make_hostile_asset_id_project(tmp_path)
 
-    routes._delete_project_asset(project, asset)
+    routes._delete_asset_cache_files(project, asset)
 
-    assert project.get_asset(asset.asset_id) is None
     assert all(path.exists() for path in external_files)
 
 
-def test_asset_removal_helper_skips_hostile_cache_paths_for_every_asset(tmp_path):
-    project, asset, external_files = _make_hostile_asset_id_project(tmp_path)
-
-    for target in list(project.assets):
-        routes._delete_project_asset(project, target)
-
-    assert project.get_asset(asset.asset_id) is None
-    assert all(path.exists() for path in external_files)
-
-
-def test_asset_removal_helper_skips_hostile_cache_paths_for_trashed_assets(tmp_path):
+def test_asset_cache_helper_skips_hostile_cache_paths_for_trashed_assets(tmp_path):
     project, asset, external_files = _make_hostile_asset_id_project(tmp_path, trashed=True)
 
     for target in list(routes._project_trashed_assets(project)):
-        routes._delete_project_asset(project, target)
+        routes._delete_asset_cache_files(project, target)
 
-    assert project.get_asset(asset.asset_id) is None
     assert all(path.exists() for path in external_files)
+
+
+def _purge_on_disk(project, **kwargs):
+    """Save the fixture, run the sync purge's own commit on it, return the disk."""
+    from server import project_manager as pm
+    pm.save_project(project, notify=False)
+    loaded = pm.load_project(project.project_dir)
+    routes._commit_sync_purge(loaded, kwargs.get("retention_days", 0), kwargs.get("max_size_mb"),
+                              reload_project=lambda: pm.load_project(project.project_dir))
+    return pm.load_project(project.project_dir)
 
 
 def test_trash_purge_skips_hostile_asset_id_cache_paths(tmp_path):
     project, asset, external_files = _make_hostile_asset_id_project(tmp_path, trashed=True)
 
-    changed = routes._purge_expired_trashed_assets(project, retention_days=0)
+    disk = _purge_on_disk(project, retention_days=0)
 
-    assert changed is True
-    assert project.get_asset(asset.asset_id) is None
+    assert disk.get_asset(asset.asset_id) is None
     assert all(path.exists() for path in external_files)
 
 
 def test_trash_purge_skips_quarantined_non_media_asset_source(tmp_path, caplog):
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    protected = project_dir / "project.json"
+    protected = project_dir / "notes.txt"
     protected.write_bytes(b"protected")
     asset = Asset(
         asset_id="asset-1",
-        path="project.json",
+        path="notes.txt",
         asset_type="video",
         trashed_at=(datetime.now() - timedelta(days=1)).isoformat(),
     )
     project = TimelineProject(project_dir=str(project_dir), assets=[asset])
     caplog.set_level(logging.WARNING, logger="sonder_editor")
 
-    changed = routes._purge_expired_trashed_assets(project, retention_days=0)
+    disk = _purge_on_disk(project, retention_days=0)
 
-    assert changed is False
-    assert project.get_asset("asset-1") is asset
+    assert disk.get_asset("asset-1") is not None
     assert protected.read_bytes() == b"protected"
     assert "Skipping trashed asset purge for quarantined source" in caplog.text
 
@@ -214,13 +209,13 @@ def test_trash_size_cap_skips_quarantined_non_media_asset_and_continues(tmp_path
     project_dir = tmp_path / "project"
     media_dir = project_dir / "media"
     media_dir.mkdir(parents=True)
-    protected = project_dir / "project.json"
+    protected = project_dir / "notes.txt"
     protected.write_bytes(b"protected")
     valid_path = media_dir / "valid.mp4"
     valid_path.write_bytes(b"x" * 100)
     quarantined = Asset(
         asset_id="quarantined",
-        path="project.json",
+        path="notes.txt",
         asset_type="video",
         trashed_at=(datetime.now() - timedelta(days=2)).isoformat(),
     )
@@ -233,18 +228,13 @@ def test_trash_size_cap_skips_quarantined_non_media_asset_and_continues(tmp_path
     project = TimelineProject(project_dir=str(project_dir), assets=[quarantined, valid])
     caplog.set_level(logging.WARNING, logger="sonder_editor")
 
-    changed = routes._purge_expired_trashed_assets(
-        project,
-        retention_days=30,
-        max_size_mb=0,
-    )
+    disk = _purge_on_disk(project, retention_days=30, max_size_mb=0)
 
-    assert changed is True
-    assert project.get_asset("quarantined") is quarantined
-    assert project.get_asset("valid") is None
+    assert disk.get_asset("quarantined") is not None
+    assert disk.get_asset("valid") is None
     assert protected.read_bytes() == b"protected"
     assert not valid_path.exists()
-    assert "Skipping trashed asset purge by size cap for quarantined source" in caplog.text
+    assert "Skipping trashed asset purge for quarantined source" in caplog.text
 
 
 def test_prepare_video_audio_asset_skips_hostile_asset_id_destination(tmp_path, monkeypatch):

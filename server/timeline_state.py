@@ -2981,7 +2981,10 @@ class TimelineProject:
             audio_constraint=data.get("audio_constraint"),
             metadata=data.get("metadata", {}),
             created_at=data.get("created_at", datetime.now().isoformat()),
-            modified_at=data.get("modified_at", datetime.now().isoformat()),
+            # The version is read, never invented: a time made up here would differ on
+            # every load, so no guarded write could ever match it. A project without
+            # one loads as "" and gets its first version from its first guarded write.
+            modified_at=str(data.get("modified_at") or ""),
         )
         project.scenes = [
             Scene.from_dict(s) for s in data.get("scenes", [])
@@ -3031,7 +3034,7 @@ class TimelineProject:
             unit.pop("source_members", None)
             converted_units.append(unit)
         project.prompt_semantic_units = [
-            prompt_context.normalize_semantic_unit(unit)
+            prompt_context.normalize_semantic_unit(unit, mint_id=False)
             for unit in converted_units
         ]
         repair_prompt_semantic_unit_ids(project)

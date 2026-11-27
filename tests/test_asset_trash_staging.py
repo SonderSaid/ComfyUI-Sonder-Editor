@@ -48,11 +48,17 @@ def _project_with_trashed_media(tmp_path, *, name="doomed.png"):
     return project_dir, media_file
 
 
-def _empty_trash(routes, project_dir):
+def _empty_trash(routes, project_dir, asset_ids=None):
+    """Empty Trash as the gallery sends it: with the ids its confirmation showed,
+    by default everything Trash holds on disk when the user confirms."""
+    if asset_ids is None:
+        asset_ids = [asset.asset_id for asset in pm.load_project(str(project_dir)).assets
+                     if asset.trashed_at]
     handler = _route_handler(
         routes, "POST", "/sonder-editor/project/{project_id}/assets/empty-trash")
     return asyncio.run(handler(DummyRequest(
-        match_info={"project_id": project_dir.name}, method="POST", body={})))
+        match_info={"project_id": project_dir.name}, method="POST",
+        body={"asset_ids": asset_ids})))
 
 
 def test_a_refused_commit_leaves_the_media_exactly_where_it_was(tmp_path, monkeypatch):
@@ -159,7 +165,7 @@ def test_a_staged_file_whose_record_survives_is_restored(tmp_path, monkeypatch):
     # The return is False even though the sweep did its work, and that is the contract,
     # not an oversight: it reports whether the DOCUMENT needs saving, and moving bytes
     # back to a path already recorded changes nothing to save. The recovery is on disk.
-    assert routes._sync_media_folder(project, purge_trashed=False) is False
+    assert routes._sync_media_folder(project) is False
     assert media_file.is_file(), "staged media was not recovered"
     assert media_file.read_bytes() == _png_bytes()
     assert not staging.exists()
@@ -317,7 +323,7 @@ def test_a_refresh_during_the_staging_window_does_not_resurrect_the_media(
         # Precondition: we are inside the window — bytes staged, record still there.
         observed.append(("staged", not media_file.exists()))
         scanning = pm.load_project(str(project_dir))
-        routes._sync_media_folder(scanning, purge_trashed=False)
+        routes._sync_media_folder(scanning)
         observed.append(("restored_by_refresh", media_file.exists()))
         return real_save(saved, **kwargs)
 
@@ -436,7 +442,7 @@ def test_one_unresolvable_record_does_not_abort_the_whole_media_scan(tmp_path, m
     # itself is asserted on disk below, not through this return.
     # `purge_trashed=False` keeps the pass to the one phase under test; neither asset
     # here carries `trashed_at`, so the retention purge has nothing to do either way.
-    assert routes._sync_media_folder(scanning, purge_trashed=False) is False
+    assert routes._sync_media_folder(scanning) is False
 
     assert recoverable.is_file(), "the resolvable staged file was not recovered"
     assert recoverable.read_bytes() == _png_bytes()

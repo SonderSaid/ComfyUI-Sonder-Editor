@@ -1922,7 +1922,11 @@ SEMANTIC_UNIT_FIELDS = (
 )
 
 
-def normalize_semantic_unit(raw) -> dict:
+def normalize_semantic_unit(raw, *, mint_id: bool = True) -> dict:
+    """One Subject unit in canonical shape. A blank id gets a fresh one, unless
+    ``mint_id`` is False: loading a stored project leaves it blank for
+    `timeline_state.repair_prompt_semantic_unit_ids`, whose id is the same on every
+    load, so a delete that confirmed it still matches."""
     raw = raw if isinstance(raw, dict) else {}
     contributions = []
     seen = set()
@@ -1946,7 +1950,7 @@ def normalize_semantic_unit(raw) -> dict:
         order = 0
     result = {
         "semantic_unit_id": str(raw.get("semantic_unit_id") or "").strip()
-                            or _new_id(),
+                            or (_new_id() if mint_id else ""),
         "handle": normalize_prompt_handle(raw.get("handle")),
         "name": str(raw.get("name") or "Identity"),
         "kind": str(raw.get("kind") or "subject").strip() or "subject",

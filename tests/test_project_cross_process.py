@@ -965,10 +965,13 @@ def test_the_purge_waits_in_full_once_it_has_deleted(tmp_path, monkeypatch):
     project_dir = make_project(tmp_path)
     routes = _load_route_module(monkeypatch)
     waits = []
+    trashed = pm.load_project(project_dir)
+    trashed.assets.append(Asset(asset_id="old", path="media/old.png", asset_type="image",
+                                trashed_at="2020-01-01T00:00:00"))
+    pm.save_project(trashed, notify=False)
     monkeypatch.setattr(routes, "save_project", lambda _project, **kwargs: waits.append(kwargs["lock_wait"]))
     monkeypatch.setattr(routes, "_sync_media_folder", lambda *_a, **_k: True)
-    monkeypatch.setattr(routes, "_purge_expired_trashed_assets", lambda *_a, **_k: True)
-    routes._sync_media_folder_versioned(pm.load_project(project_dir))
+    routes._sync_media_folder_versioned(pm.load_project(project_dir), 0)
     assert waits == [0, pm.COMMIT_LOCK_WAIT_SECONDS]
 
 
@@ -996,7 +999,7 @@ def test_a_busy_sync_returns_the_committed_project_and_purges_nothing(held, monk
                         lambda project, *_args, **_kwargs: bool(project.assets.append(Asset(asset_id="found")) or True))
     proxied, purged = [], []
     monkeypatch.setattr(routes.proxy_media, "enqueue_after_commit", lambda _dir, ids: proxied.append(ids))
-    monkeypatch.setattr(routes, "_purge_expired_trashed_assets", lambda *_a, **_k: purged.append(1))
+    monkeypatch.setattr(routes, "_commit_sync_purge", lambda *_a, **_k: purged.append(1))
 
     def reload():
         project = pm.load_project(project_dir)

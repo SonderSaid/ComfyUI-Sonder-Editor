@@ -50,6 +50,7 @@ import {
     validateReferenceDraft,
 } from "./reference_library_model.js";
 import { openContextMenu } from "./editor_context_menu.js";
+import { plannedReferenceDeleteUsages } from "./scene_reference_geometry.js";
 import { THEME, setButtonDisabled } from "./editor_theme.js";
 
 const css = {
@@ -212,6 +213,37 @@ export function mountReferenceLibrary(container, host) {
     };
     const displayedReference = (referenceId) => (host.getData().references || [])
         .find((entry) => entry.reference_id === referenceId) || null;
+    // What a delete's cascade will remove, as the server computes it to guard the
+    // delete, and the confirmation's counts from the same sets: what is shown is
+    // what is checked. Chips name a removed item or unit; they are pruned only when
+    // the prompt compiles, so they are counted but not guarded. Read from the host
+    // at the click, not from the last render: a refused delete re-reads the scenes
+    // without re-rendering the Library, and the retry must count what that read found.
+    const deleteUsages = (removedMemberIds, removedEntityIds = []) => {
+        const data = host.getData();
+        // A unit this editor is still creating (optimistic, no handle yet) is not on
+        // the server, so counting it would refuse the delete for the user's own work.
+        const pending = new Set((data.pendingSemanticUnitIds || []).map(String));
+        const storedUnits = (data.semanticUnits || []).filter((unit) =>
+            !(pending.has(String(unit?.semantic_unit_id || "")) && !unit?.handle));
+        const usages = plannedReferenceDeleteUsages(
+            data.scenes || [], storedUnits, removedMemberIds, removedEntityIds);
+        const unitIds = new Set(usages.semantic_unit_ids);
+        let staged = 0; let chips = 0;
+        for (const scene of data.scenes || []) {
+            const itemIds = new Set(usages.reference_items[String(scene?.scene_id)] || []);
+            staged += itemIds.size;
+            const attachments = [...(scene.global_attachments || []),
+                ...(scene.prompt_sections || []).flatMap((section) => section.attachments || [])];
+            chips += attachments.filter((attachment) =>
+                itemIds.has(String(attachment?.source?.reference_item_id ?? ""))
+                || (attachment?.source?.semantic_unit_ids || []).some((id) => unitIds.has(String(id)))).length;
+        }
+        const note = staged || chips || unitIds.size
+            ? `\n\nWhere used: ${staged} staged item(s), ${unitIds.size} Subject unit(s), ${chips} Context chip(s). The parts of chips that name it are left out when you generate; Prompt Management marks those chips Source removed.`
+            : "";
+        return { usages, note };
+    };
     const pendingLabel = (status) => status === "unconfirmed" ? "Not confirmed — checking…" : "Saving…";
     const WAIT_FOR_MEMBER = "Wait for the new member to finish saving.";
 
@@ -832,34 +864,17 @@ export function mountReferenceLibrary(container, host) {
                 });
                 remove.addEventListener("click", (event) => {
                     event.stopPropagation();
-                    const unitIds = new Set((data.semanticUnits || [])
-                        .filter((unit) => (unit.sources || []).some((value) =>
-                            value.entity_id === reference.reference_id))
-                        .map((unit) => unit.semantic_unit_id));
-                    let staged = 0; let chips = 0;
-                    for (const scene of data.scenes || []) {
-                        const itemIds = new Set((scene.reference_items || [])
-                            .filter((item) => (item.members || []).some((value) =>
-                                value.entity_id === reference.reference_id))
-                            .map((item) => item.reference_item_id));
-                        staged += itemIds.size;
-                        const attachments = [...(scene.global_attachments || []),
-                            ...(scene.prompt_sections || []).flatMap((section) =>
-                                section.attachments || [])];
-                        chips += attachments.filter((attachment) =>
-                            itemIds.has(attachment?.source?.reference_item_id)
-                            || (attachment?.source?.semantic_unit_ids || []).some((id) =>
-                                unitIds.has(id))).length;
-                    }
-                    const usage = staged || chips || unitIds.size
-                        ? `\n\nWhere used: ${staged} staged item(s), ${unitIds.size} Subject unit(s), ${chips} Context chip(s). The parts of chips that name it are left out when you generate; Prompt Management marks those chips Source removed.`
-                        : "";
-                    if (!host.confirm(`Delete “${reference.name}” and its ${reference.members?.length || 0} member(s)?${usage}`)) return;
                     // The displayed row at the click, own pending edits included:
                     // the queue lands them before this delete is checked.
                     const shown = displayedReference(reference.reference_id);
                     if (!shown) { state.error = "This Reference no longer exists."; render(); return; }
-                    void perform([{ type: "delete_reference", reference_id: shown.reference_id, expected: { name: shown.name, kind: shown.kind, reference_class: shown.reference_class, description: shown.description || "", visual_intent: shown.visual_intent || "preserve", audio_intent: shown.audio_intent || "reference_characteristics", member_ids: (shown.members || []).map((member) => member.member_id) } }],
+                    const memberIds = (shown.members || []).map((member) => member.member_id);
+                    const { usages, note } = deleteUsages(memberIds, [shown.reference_id]);
+                    if (!host.confirm(`Delete “${reference.name}” and its ${reference.members?.length || 0} member(s)?${note}`)) return;
+                    // The delete confirms everything its cascade removes: the entity,
+                    // each member's record, and the placements and Subject sources
+                    // counted above. Anything changed since refuses it.
+                    void perform([{ type: "delete_reference", reference_id: shown.reference_id, expected: { name: shown.name, kind: shown.kind, reference_class: shown.reference_class, description: shown.description || "", visual_intent: shown.visual_intent || "preserve", audio_intent: shown.audio_intent || "reference_characteristics", member_ids: memberIds, members: (shown.members || []).map((member) => storedRecord(member)), usages } }],
                     { paintFirst: true });
                 });
                 // Its exact member list is part of the delete's guard, and a
@@ -956,39 +971,17 @@ export function mountReferenceLibrary(container, host) {
                         for (const [label, handler] of [
                             ["Edit", () => { state.memberDraft = createMemberDraft(member, asset); state.memberDraft.has_audio = asset?.has_audio === true; state.memberBase = storedRecord(member); state.memberOrigin = null; state.memberNotice = ""; state.memberMode = member.member_id; render(); }],
                             ["Remove", () => {
-                                const unitIds = new Set((data.semanticUnits || [])
-                                    .filter((unit) => (unit.sources || []).some((value) =>
-                                        value.entity_id === reference.reference_id
-                                        && value.member_id === member.member_id))
-                                    .map((unit) => unit.semantic_unit_id));
-                                let staged = 0; let chips = 0;
-                                for (const scene of data.scenes || []) {
-                                    const itemIds = new Set((scene.reference_items || [])
-                                        .filter((item) => (item.members || []).some((value) =>
-                                            value.entity_id === reference.reference_id
-                                            && value.member_id === member.member_id))
-                                        .map((item) => item.reference_item_id));
-                                    staged += itemIds.size;
-                                    const attachments = [...(scene.global_attachments || []),
-                                        ...(scene.prompt_sections || []).flatMap((section) =>
-                                            section.attachments || [])];
-                                    chips += attachments.filter((attachment) =>
-                                        itemIds.has(attachment?.source?.reference_item_id)
-                                        || (attachment?.source?.semantic_unit_ids || []).some((id) =>
-                                            unitIds.has(id))).length;
-                                }
-                                const usage = staged || chips || unitIds.size
-                                    ? `\n\nWhere used: ${staged} staged item(s), ${unitIds.size} Subject unit(s), ${chips} Context chip(s). The parts of chips that name it are left out when you generate; Prompt Management marks those chips Source removed.`
-                                    : "";
-                                if (host.confirm(`Remove this Library member?${usage}`)) {
+                                const { usages, note } = deleteUsages([member.member_id]);
+                                if (host.confirm(`Remove this Library member?${note}`)) {
                                     // The displayed row at the click, as stored:
                                     // the route requires every `to_dict` key and
-                                    // no overlay decoration.
+                                    // no overlay decoration, plus the placements
+                                    // and Subject sources the confirm counted.
                                     const shown = (displayedReference(reference.reference_id)?.members || [])
                                         .find((entry) => entry.member_id === member.member_id);
                                     if (!shown) { state.error = "This Library member no longer exists."; render(); return; }
                                     void perform([{ type: "delete_member", reference_id: reference.reference_id,
-                                        member_id: shown.member_id, expected: storedRecord(shown) }],
+                                        member_id: shown.member_id, expected: { ...storedRecord(shown), usages } }],
                                     { paintFirst: true });
                                 }
                             }],

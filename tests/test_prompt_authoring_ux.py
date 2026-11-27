@@ -7136,8 +7136,12 @@ console.log(JSON.stringify({{calls,notices,refreshed}}));
             "path": "/sonder-editor/project/project/scenes/S/saved_selections/2",
             "method": "DELETE",
             # The row the user clicked, so a retry resolves by identity rather than
-            # by a position another writer may already have shifted.
-            "body": {"expected": {"name": "two", "start": 4, "end": 5}},
+            # by a position another writer may already have shifted, and the list it
+            # was shown in, which proves the position while the list is unchanged.
+            "body": {"expected": {"name": "two", "start": 4, "end": 5},
+                     "expected_list": [{"name": "zero", "start": 0, "end": 1},
+                                       {"name": "one", "start": 2, "end": 3},
+                                       {"name": "two", "start": 4, "end": 5}]},
             "projectId": "project",
         }],
         # A refusal the server would not settle is still shown, and still resyncs.
@@ -7168,6 +7172,49 @@ await h._deleteSavedSelectionWithinGesture(null, 4);
 console.log(JSON.stringify({{calls,notices,refreshed}}));
 """)
     assert result == {"calls": [], "notices": [], "refreshed": 0}
+
+
+def test_saved_selection_gestures_send_the_list_the_dropdown_showed():
+    """The proof is captured when the dropdown is built: a scene refreshed while it
+    was open must not change which row, or which list, the gesture names. The rename
+    sends the same proof and reports its refusal instead of swallowing it."""
+    widget = _source("web/js/editor_widget.js")
+    methods = _method(widget, "_deleteSavedSelectionWithinGesture", "_sceneHasAudio")
+    result = _run_node(f"""
+globalThis.api={{apiURL:(value)=>value}};
+globalThis.withEditorMutationDiagnostics=(init)=>init;
+const calls=[]; const notices=[]; let refreshed=0;
+class Harness {{
+{methods}
+  constructor(){{this.activeScene={{scene_id:"NOW",saved_selections:[{{name:"refreshed"}}]}};}}
+  _projectDirName(){{return "project";}}
+  _withMutationGesture(kind, run){{return run(null);}}
+  _runVersionedProjectMutation(path,init,opts){{
+    calls.push({{path,method:init.method,body:JSON.parse(init.body)}});
+    if (init.method === "PUT") {{ const e=new Error("x"); e.status=409; throw e; }}
+    return {{payload:{{}}}};}}
+  _notifyMutationRefusal(error,label){{notices.push(label);}}
+  async _fetchScenes(){{refreshed += 1;}}
+}}
+const h=new Harness();
+const listed=[{{name:"twin",start:1,end:2}},{{name:"twin",start:1,end:2}}];
+const proof={{sceneId:"SHOWN",expected:listed[1],expectedList:listed}};
+await h._deleteSavedSelectionWithinGesture(null, 1, proof);
+await h._renameSavedSelectionWithinGesture(null, 1, "renamed", proof);
+console.log(JSON.stringify({{calls,notices,refreshed}}));
+""")
+    listed = [{"name": "twin", "start": 1, "end": 2}, {"name": "twin", "start": 1, "end": 2}]
+    assert result == {
+        "calls": [
+            {"path": "/sonder-editor/project/project/scenes/SHOWN/saved_selections/1",
+             "method": "DELETE", "body": {"expected": listed[1], "expected_list": listed}},
+            {"path": "/sonder-editor/project/project/scenes/SHOWN/saved_selections/1",
+             "method": "PUT",
+             "body": {"name": "renamed", "expected": listed[1], "expected_list": listed}},
+        ],
+        "notices": ["Renaming the saved selection"],
+        "refreshed": 2,
+    }
 
 
 def test_scene_refresh_cannot_supersede_a_foreign_lifecycle_owner():

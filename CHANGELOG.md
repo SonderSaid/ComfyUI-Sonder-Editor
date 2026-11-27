@@ -11,6 +11,14 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+### Fixed
+- **Empty Trash** deletes only the assets you confirmed. If another window trashed something after you confirmed, it asks again instead of deleting that too. The confirmation now counts assets the gallery filter hides, and Empty Trash no longer refuses to run while a filter hides some of Trash.
+- Deleting a folder moves only the assets the dialog showed to Trash, and asks again if the folder gained assets in the meantime. A folder delete that crossed a save from another window no longer silently does nothing: it tries again, and says so if it still can't.
+- The automatic Trash cleanup that runs when the gallery refreshes deletes an asset's file only after the project has saved its removal. An asset restored at the same moment keeps its file, instead of coming back with its media gone.
+- Deleting a Reference or one of its members no longer removes member changes, placements or Subject sources added in another window after you confirmed. The delete is refused and the Library and timeline refresh, so you can delete again with what's there now.
+- Deleting or renaming one of two identical saved selections acts on the one you clicked, or is refused if the list changed in the meantime. A rename that fails now says so.
+- A project whose `project.json` has no saved version (edited by hand or by another tool) can be edited again: the first change gives it a version. Before, its edits were refused or saved without checking for changes made elsewhere.
+
 ### Removed
 - The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.
 

@@ -604,3 +604,41 @@ export function plannedReferenceMemberCascade(scene, removedMemberIds) {
     }
     return plan;
 }
+
+/** Whether a member or Reference delete prunes this Subject unit, as the
+ *  route decides it (`_semantic_unit_cascade_touches`): a source naming a
+ *  removed member or entity (or a malformed source, which the prune drops),
+ *  or a voice bound to a removed member. */
+export function plannedSemanticUnitCascade(unit, removedMemberIds, removedEntityIds = []) {
+    if (!unit || typeof unit !== "object" || Array.isArray(unit)) return false;
+    const members = removedMemberIdSet(removedMemberIds);
+    const entities = removedMemberIdSet(removedEntityIds);
+    const sources = Array.isArray(unit.sources) ? unit.sources : [];
+    for (const source of sources) {
+        if (!source || typeof source !== "object" || Array.isArray(source)) return true;
+        if (members.has(String(source.member_id || "")) || entities.has(String(source.entity_id || ""))) {
+            return true;
+        }
+    }
+    const voice = unit.voice && typeof unit.voice === "object" && !Array.isArray(unit.voice) ? unit.voice : {};
+    return members.has(String(voice.member_id || ""));
+}
+
+/** What a Library delete's cascade will remove or thin, exactly as the route
+ *  computes it to guard the delete (`_reference_cascade_usages`):
+ *  `{ reference_items: { sceneId: [itemId] }, semantic_unit_ids: [unitId] }`,
+ *  sorted, scenes with nothing left out. The confirmation counts from this
+ *  too, so what the user is shown is what the server checks. */
+export function plannedReferenceDeleteUsages(scenes, semanticUnits, removedMemberIds, removedEntityIds = []) {
+    const referenceItems = {};
+    for (const scene of Array.isArray(scenes) ? scenes : []) {
+        const plan = plannedReferenceMemberCascade(scene, removedMemberIds);
+        const itemIds = [...plan.removed, ...plan.thinned.map((entry) => entry.itemId)]
+            .map((itemId) => String(itemId)).sort();
+        if (itemIds.length) referenceItems[String(scene?.scene_id)] = itemIds;
+    }
+    const semanticUnitIds = (Array.isArray(semanticUnits) ? semanticUnits : [])
+        .filter((unit) => plannedSemanticUnitCascade(unit, removedMemberIds, removedEntityIds))
+        .map((unit) => String(unit.semantic_unit_id || "")).sort();
+    return { reference_items: referenceItems, semantic_unit_ids: semanticUnitIds };
+}

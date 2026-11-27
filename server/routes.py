@@ -1490,25 +1490,47 @@ def _saved_selection_matches(entry, expected: dict) -> bool:
     )
 
 
-def _resolve_saved_selection_index(selections, idx: int, expected: dict | None) -> int:
+def saved_selection_list_snapshot(expected_list) -> list | None:
+    """The whole list the caller saw, row snapshots in order, or None when unusable."""
+    if not isinstance(expected_list, list):
+        return None
+    if not all(saved_selection_identity_snapshot(row) is not None for row in expected_list):
+        return None
+    return expected_list
+
+
+def _saved_selection_list_unchanged(selections, expected_list: list | None) -> bool:
+    """Whether the list still holds exactly the rows the caller saw, in order: the only
+    proof that a position means what it meant. A version cannot prove it (the client's
+    is the newest it has seen, not the one its list was read at); the content can."""
+    if expected_list is None or len(expected_list) != len(selections):
+        return False
+    return all(_saved_selection_matches(entry, row)
+               for entry, row in zip(selections, expected_list))
+
+
+def _resolve_saved_selection_index(selections, idx: int, expected: dict | None,
+                                   expected_list: list | None = None) -> int:
     """Which row the caller named, with the index as a hint and the snapshot as authority.
 
     Without a snapshot the index means whatever the document the caller read said it
     meant, and nothing else — so it is used as-is and the mutation gets no retry.
 
-    With one, the index is still tried first, which keeps two identical selections
-    resolving to the row the caller actually clicked. Only when the document has moved
-    under it do we search, and then a single match is the caller's row wherever it
-    drifted to. Two matches are genuinely ambiguous: the rows are indistinguishable by
-    value and their positions are all that separate them, so removing either would be
-    a guess. Refusing is recoverable — the editor resyncs and the user clicks again —
-    while deleting the wrong row is not.
+    With one, the index is used as-is only while the list is provably the one the
+    caller saw (`expected_list`, the whole list in order). That keeps two identical
+    selections resolving to the row the caller actually clicked, through any unrelated
+    commit or resend. Once the list has changed, a position is no longer evidence, even
+    one whose row still matches, because it may now hold the other twin: a single match
+    is the caller's row wherever it drifted to, and two matches are genuinely
+    ambiguous. Refusing is recoverable — the editor resyncs and the user clicks again —
+    while acting on the wrong row is not.
     """
     if expected is None:
         if idx < 0 or idx >= len(selections):
             _mutation_error("Selection index out of range", 404, "selection_index_out_of_range")
         return idx
-    if 0 <= idx < len(selections) and _saved_selection_matches(selections[idx], expected):
+    if (0 <= idx < len(selections) and _saved_selection_matches(selections[idx], expected)
+            and _saved_selection_list_unchanged(selections, expected_list)):
         return idx
     matches = [position for position, entry in enumerate(selections)
                if _saved_selection_matches(entry, expected)]
@@ -7450,18 +7472,10 @@ def _apply_project_versioned_sync(
                     project = _load_project_after_queue_conflict(exc)
             else:
                 project = _load_project_from_request(request)
+        # An empty version is a precondition like any other ("the file has no version
+        # yet"): the save compares it and gives the project its first version, so a
+        # versionless project is never refused nor written unguarded.
         base_modified_at = str(getattr(project, "modified_at", "") or "")
-        if not base_modified_at:
-            # `save_project` only compares when this is truthy, so an empty version
-            # would quietly downgrade this call to an unguarded write and make
-            # `addressing` meaningless. Fail loudly instead: a project with no
-            # version cannot be committed under a precondition at all. The path
-            # goes to the log only (`durable_rules.md`: never render a path).
-            logger.error("Project at %r has no modified_at; refusing to commit a "
-                         "versioned mutation without a precondition",
-                         getattr(project, "project_dir", ""))
-            _mutation_error("This project has no saved version, so the change cannot "
-                            "be committed safely.", 500, "project_version_missing")
         changed, payload = apply_fn(project)
         try:
             if not changed:
@@ -7790,6 +7804,102 @@ def _validate_reference_member_expected(member: ReferenceMember, expected: dict,
     for key in keys:
         if not _expected_matches(current.get(key), expected.get(key)):
             _mutation_error("Reference member identity mismatch", 409, "identity_mismatch")
+
+
+def _member_delete_required(member: ReferenceMember) -> set[str]:
+    """The member fields a destructive operation must confirm: all of them, except a
+    blank `name` (an additive suffix field older snapshots may lack)."""
+    required = set(member.to_dict())
+    if not member.name:
+        required.discard("name")
+    return required
+
+
+def _staged_item_cascade_touches(item, removed_member_ids: set[str]) -> bool:
+    """Whether a member delete removes or thins this staged item. One authority for
+    `_reconcile_staged_reference_members` and the delete guards; the editor mirrors
+    it (`scene_reference_geometry.js::plannedReferenceMemberCascade`)."""
+    return any(member.get("member_id") in removed_member_ids for member in item.members)
+
+
+def _semantic_unit_cascade_touches(unit, removed_member_ids: set[str],
+                                   removed_entity_ids: set[str]) -> bool:
+    """Whether a member or Reference delete prunes this Subject unit: a source naming
+    a removed member or entity, or a voice bound to a removed member. The editor
+    mirrors it (`scene_reference_geometry.js::plannedSemanticUnitCascade`)."""
+    if not isinstance(unit, dict):
+        return False
+    sources = unit.get("sources") if isinstance(unit.get("sources"), list) else []
+    for source in sources:
+        if not isinstance(source, dict):
+            # The cascade drops a malformed source too, so it counts as touched.
+            return True
+        if (str(source.get("member_id") or "") in removed_member_ids
+                or str(source.get("entity_id") or "") in removed_entity_ids):
+            return True
+    voice = unit.get("voice") if isinstance(unit.get("voice"), dict) else {}
+    return str(voice.get("member_id") or "") in removed_member_ids
+
+
+def _reference_cascade_usages(project: TimelineProject, removed_member_ids: set[str],
+                              removed_entity_ids: set[str] | None = None) -> dict:
+    """What a delete's cascade would remove or thin on this document:
+    `{reference_items: {scene_id: [item_id]}, semantic_unit_ids: [unit_id]}`, sorted,
+    scenes with nothing left out."""
+    removed_member_ids = {str(value) for value in removed_member_ids}
+    removed_entity_ids = {str(value) for value in (removed_entity_ids or set())}
+    items = {}
+    for scene in project.scenes:
+        touched = sorted(str(item.reference_item_id)
+                         for item in getattr(scene, "reference_items", []) or []
+                         if _staged_item_cascade_touches(item, removed_member_ids))
+        if touched:
+            items[str(scene.scene_id)] = touched
+    units = sorted(str(unit.get("semantic_unit_id") or "")
+                   for unit in project.prompt_semantic_units or []
+                   if _semantic_unit_cascade_touches(unit, removed_member_ids, removed_entity_ids))
+    return {"reference_items": items, "semantic_unit_ids": units}
+
+
+def _normalized_usages(value) -> tuple[dict, set] | None:
+    if not isinstance(value, dict):
+        return None
+    items = value.get("reference_items")
+    units = value.get("semantic_unit_ids")
+    if not isinstance(items, dict) or not isinstance(units, list):
+        return None
+    normalized = {}
+    for scene_id, item_ids in items.items():
+        if not isinstance(item_ids, list):
+            return None
+        if item_ids:
+            normalized[str(scene_id)] = {str(item_id) for item_id in item_ids}
+    return normalized, {str(unit_id) for unit_id in units}
+
+
+def _require_cascade_usages(expected: dict, actual: dict) -> None:
+    """A destructive Reference operation removes only the placements and Subject
+    sources its confirmation counted; anything added since refuses it, with the
+    current usages so the client can show them."""
+    if _normalized_usages(expected.get("usages")) != _normalized_usages(actual):
+        _mutation_error("This Reference's uses changed since you confirmed, so nothing "
+                        "was deleted.", 409, "identity_mismatch", {"usages": actual})
+
+
+def _validate_expected_members(reference: ReferenceEntity, expected: dict) -> None:
+    """Every member a Reference delete removes is confirmed record for record, as
+    `delete_member` confirms its one."""
+    records = expected.get("members")
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        _mutation_error("delete_reference requires expected prior values", 400,
+                        "missing_expected_identity")
+    by_id = {str(record.get("member_id") or ""): record for record in records}
+    if set(by_id) != {member.member_id for member in reference.members}:
+        _mutation_error("Reference identity mismatch", 409, "identity_mismatch")
+    for member in reference.members:
+        required = _member_delete_required(member)
+        _require_expected(by_id[member.member_id], required, "delete_reference")
+        _validate_reference_member_expected(member, by_id[member.member_id], required)
 
 
 def _validated_reference_name(value) -> str:
@@ -8140,7 +8250,8 @@ def _apply_delete_reference(project: TimelineProject,
     # would destroy work the deleting client never saw. The cost is that a
     # stale browser tab's delete fails loudly, which is the correct outcome
     # for a client acting on stale Library state.
-    required = {"name", "kind", "reference_class", "description", "member_ids"}
+    required = {"name", "kind", "reference_class", "description", "member_ids",
+                "members", "usages"}
     # The intents are model-facing too, so a delete must confirm them whenever
     # the stored value has moved off its schema default; otherwise a tab that
     # loaded before someone changed conditioning intent deletes work it never
@@ -8150,9 +8261,15 @@ def _apply_delete_reference(project: TimelineProject,
         if str(getattr(reference, field, default) or default) != default:
             required.add(field)
     expected = _require_expected(operation.get("expected"), required, "delete_reference")
-    guarded = required | ({"visual_intent", "audio_intent"} & set(expected))
+    guarded = (required - {"members", "usages"}) | ({"visual_intent", "audio_intent"} & set(expected))
     _validate_reference_expected(reference, expected, guarded)
+    # The cascade removes the members' content and every placement and Subject source
+    # naming them, so the delete confirms all of that, not just the entity's fields:
+    # re-applied after an unrelated commit it then still removes only what was shown.
+    _validate_expected_members(reference, expected)
     removed_member_ids = {member.member_id for member in reference.members}
+    _require_cascade_usages(expected, _reference_cascade_usages(
+        project, removed_member_ids, {reference.reference_id}))
     project.references = [candidate for candidate in project.references if candidate is not reference]
     cascade = _reconcile_staged_reference_members(project, removed_member_ids,
                                                   {reference.reference_id})
@@ -8228,14 +8345,13 @@ def _apply_delete_reference_member(project: TimelineProject,
     """Delete one Library member; returns it and its staged-item cascade."""
     reference = _find_reference(project, str(operation.get("reference_id", "") or ""))
     member = _find_reference_member(reference, str(operation.get("member_id", "") or ""))
-    required = set(member.to_dict())
     # `name` is an additive suffix field.  Older clients may legitimately hold
     # an expected snapshot from before it existed; retain that compatibility
     # only while the stored suffix is still blank.
-    if not member.name:
-        required.discard("name")
-    expected = _require_expected(operation.get("expected"), required, "delete_member")
+    required = _member_delete_required(member)
+    expected = _require_expected(operation.get("expected"), required | {"usages"}, "delete_member")
     _validate_reference_member_expected(member, expected, required)
+    _require_cascade_usages(expected, _reference_cascade_usages(project, {member.member_id}))
     reference.members = [candidate for candidate in reference.members if candidate is not member]
     for order, candidate in enumerate(reference.members):
         candidate.order = order
@@ -8591,8 +8707,8 @@ def _reconcile_staged_reference_members(project: TimelineProject, removed_member
         scene_removed = []
         scene_thinned = []
         for item in getattr(scene, "reference_items", []) or []:
-            kept = [member for member in item.members if member.get("member_id") not in removed_member_ids]
-            if len(kept) != len(item.members):
+            if _staged_item_cascade_touches(item, removed_member_ids):
+                kept = [member for member in item.members if member.get("member_id") not in removed_member_ids]
                 changed = True
                 if kept:
                     item.members = kept
@@ -8614,7 +8730,9 @@ def _reconcile_staged_reference_members(project: TimelineProject, removed_member
     affected_identity_ids = []
     pruned_source_count = 0
     for unit in project.prompt_semantic_units or []:
-        if not isinstance(unit, dict):
+        # The same predicate the delete guards count with, so what a delete
+        # confirms is exactly what this prunes.
+        if not _semantic_unit_cascade_touches(unit, removed_member_ids, removed_entity_ids):
             continue
         sources = unit.get("sources") if isinstance(unit.get("sources"), list) else []
         kept_sources = [source for source in sources if isinstance(source, dict)
@@ -8768,9 +8886,16 @@ def _apply_reference_mutation_operations(project: TimelineProject, operations: l
 
 
 def _apply_reference_mutations_sync(request: web.Request, operations: list) -> tuple[TimelineProject, dict]:
-    project = _load_project_from_request(request)
-    payload = _apply_reference_mutation_operations(project, operations)
-    save_project(project)
+    """Commit one Reference batch through the registered helper, identity-addressed:
+    every operation names its target by id and checks its `expected` prior values on
+    each attempt's document, so a re-application after a save conflict acts only on
+    what the caller confirmed. Each attempt gets its own copy of the operations."""
+    def apply(project: TimelineProject) -> tuple[bool, dict]:
+        # Every operation writes, so an applied batch always saves (as it always has).
+        return True, _apply_reference_mutation_operations(project, copy.deepcopy(operations))
+
+    project, payload = _commit_registered_write(
+        request, "POST /sonder-editor/project/{project_id}/references/mutations", apply)
     payload.update(_references_payload(project))
     return project, payload
 
@@ -9326,16 +9451,11 @@ def _media_probe_signature(filepath: str) -> str:
         return ""
 
 
-def _sync_media_folder(
-    project: TimelineProject,
-    trash_retention_days: int = TRASH_RETENTION_DAYS,
-    trash_max_size_mb: float | None = None,
-    *,
-    purge_trashed: bool = True,
-) -> bool:
+def _sync_media_folder(project: TimelineProject) -> bool:
     """Scan media/ folder for files not yet in the asset registry and add them.
 
-    Returns True if any changes were made (new assets discovered or repaired).
+    Returns True if any changes were made (new assets discovered or repaired). It never
+    deletes: the Trash purge is its own commit (`_commit_sync_purge`).
     """
     # Reconcile any media a crash left in trash staging before deciding what the
     # folder contains; a restored file must be visible to the scan below.
@@ -9351,12 +9471,6 @@ def _sync_media_folder(
     # back — the repair passes below detect that and report it themselves.
     _sweep_trash_staging(project)
     changed = False
-    if purge_trashed:
-        changed = _purge_expired_trashed_assets(
-            project,
-            retention_days=trash_retention_days,
-            max_size_mb=trash_max_size_mb,
-        ) or changed
     media_dir = project_media_root(project, must_exist=True)
     if not os.path.isdir(media_dir):
         return changed
@@ -9583,23 +9697,31 @@ def _sync_media_folder(
 
 
 def _save_versioned_sync_phase(project: TimelineProject, sync_fn, reload_project, *,
-                               lock_wait: float = 0) -> TimelineProject:
+                               lock_wait: float = 0, announce=None) -> TimelineProject:
     """Run one sync phase and save it. While another ComfyUI process holds the project
     the save is skipped and the committed document returned, so nothing acts on changes
-    that were never saved; the next sync finds them again."""
+    that were never saved; the next sync finds them again.
+
+    The save is silent unless ``announce()``, read after each attempt's ``sync_fn``,
+    says this attempt changed something clients act on (a media replacement): then it
+    bumps and notifies like any other edit. The version precondition holds either way,
+    an empty one included (the project's first version)."""
     for _attempt in range(3):
         base_modified_at = str(getattr(project, "modified_at", "") or "")
         changed = sync_fn(project)
         if not changed:
             return project
+        loud = bool(announce and announce())
         try:
             # Discovery-sync is opportunistic GET-side repair, not a user edit:
             # save WITHOUT a version bump or a project_updated broadcast (durable_rules
             # #279). A bump here re-arms the WS→/assets refresh loop (~10/sec churn) AND
             # spuriously 409s in-flight save-node commits (their expected_modified_at goes
-            # stale mid-render). Discovered assets re-surface on the next load.
-            save_project(project, expected_modified_at=base_modified_at, bump_modified_at=False,
-                         notify=False, lock_wait=lock_wait)
+            # stale mid-render). Discovered assets re-surface on the next load. A media
+            # replacement is the exception: it is recorded in the same save as the new
+            # probe signature, so the next sync finds nothing and the notify cannot loop.
+            save_project(project, expected_modified_at=base_modified_at, bump_modified_at=loud,
+                         notify=loud, lock_wait=lock_wait)
             return project
         except ProjectVersionConflict:
             project = reload_project()
@@ -9608,9 +9730,10 @@ def _save_versioned_sync_phase(project: TimelineProject, sync_fn, reload_project
     base_modified_at = str(getattr(project, "modified_at", "") or "")
     changed = sync_fn(project)
     if changed:
+        loud = bool(announce and announce())
         try:
-            save_project(project, expected_modified_at=base_modified_at, bump_modified_at=False,
-                         notify=False, lock_wait=lock_wait)
+            save_project(project, expected_modified_at=base_modified_at, bump_modified_at=loud,
+                         notify=loud, lock_wait=lock_wait)
         except ProjectBusyError:
             return reload_project()
     return project
@@ -9627,16 +9750,20 @@ def _sync_media_folder_versioned(
         reload_project = lambda: load_project(project.project_dir)
 
     known_ids = {asset.asset_id for asset in project.assets}
+    replaced = [False]
+
+    def scan(sync_project: TimelineProject) -> bool:
+        before = {asset.asset_id: getattr(asset, "media_replaced_at", "")
+                  for asset in sync_project.assets}
+        changed = _sync_media_folder(sync_project)
+        replaced[0] = any(
+            asset.asset_id in before
+            and getattr(asset, "media_replaced_at", "") != before[asset.asset_id]
+            for asset in sync_project.assets)
+        return changed
+
     project = _save_versioned_sync_phase(
-        project,
-        lambda sync_project: _sync_media_folder(
-            sync_project,
-            trash_retention_days,
-            trash_max_size_mb,
-            purge_trashed=False,
-        ),
-        reload_project,
-    )
+        project, scan, reload_project, announce=lambda: replaced[0])
     proxy_media.enqueue_after_commit(project.project_dir, [
         asset.asset_id for asset in project.assets
         if asset.asset_type == "video" and asset.asset_id not in known_ids
@@ -9646,21 +9773,13 @@ def _sync_media_folder_versioned(
     # snapshot after the non-destructive scan/repair phase instead of against a
     # request object that may have spent seconds ffprobing.
     project = reload_project()
-    # It deletes before it saves, so it does not start while another process is saving,
-    # and its save gets the full wait.
+    # It stages media before it saves, so it does not start while another process is
+    # saving, and its save gets the full wait.
     if (any(getattr(asset, "trashed_at", "") for asset in project.assets)
             and project_held_elsewhere(project.project_dir)):
         return project
-    return _save_versioned_sync_phase(
-        project,
-        lambda sync_project: _purge_expired_trashed_assets(
-            sync_project,
-            retention_days=trash_retention_days,
-            max_size_mb=trash_max_size_mb,
-        ),
-        reload_project,
-        lock_wait=COMMIT_LOCK_WAIT_SECONDS,
-    )
+    return _commit_sync_purge(
+        project, trash_retention_days, trash_max_size_mb, reload_project=reload_project)
 
 
 
@@ -9934,7 +10053,9 @@ def _load_project_from_request(request: web.Request, *, repair_missing_frames: b
     project = load_project(project_dir)
     _validate_loaded_project_request(project, project_id, project_dir, base_dir)
     loaded_modified_at = str(getattr(project, "modified_at", "") or "")
-    if not repair_missing_frames:
+    # A read never gives a versionless project its first version: that is its first
+    # edit's job. The repair is not lost; it runs on the first load after that edit.
+    if not repair_missing_frames or not loaded_modified_at:
         if version_checked:
             _validate_request_project_version(request, project)
         _remember_request_project(request, project)
@@ -9969,7 +10090,7 @@ def _load_project_from_request(request: web.Request, *, repair_missing_frames: b
                 notify=False,
                 lock_wait=0,
             )
-        except (ProjectVersionConflict, PermissionError) as exc:  # ProjectBusyError included
+        except (ProjectVersionConflict, PermissionError, FileNotFoundError) as exc:  # ProjectBusyError included
             logger.debug("Skipped contended total_source_frames repair save for %s: %s", project_dir, exc)
 
     _validate_request_project_version(request, project)
@@ -10373,6 +10494,35 @@ def _folder_contains_path(folder: str, candidate: str) -> bool:
     if not normalized_folder or not normalized_candidate:
         return False
     return normalized_candidate == normalized_folder or normalized_candidate.startswith(f"{normalized_folder}/")
+
+
+def _confirmed_asset_ids(body) -> set[str]:
+    """The asset ids a destructive confirmation showed the user (`asset_ids`).
+
+    A destructive write acts on the set the user confirmed, never on whatever the
+    document holds when it commits, so a request without that set (an older page) is
+    refused with nothing changed rather than trusted."""
+    raw = body.get("asset_ids") if isinstance(body, dict) else None
+    if not isinstance(raw, list) or not all(isinstance(value, str) for value in raw):
+        _mutation_error("Confirm this again: the request does not name the assets it "
+                        "was confirmed for, so nothing was changed. Reload the page if "
+                        "this repeats.", 400, "confirmed_set_required")
+    return set(raw)
+
+
+def _require_confirmed_set(confirmed: set[str], current, message: str) -> None:
+    """Refuse a destructive write whose current targets include one the user did not
+    confirm.
+
+    Checked on every attempt, so an identity re-application after a save conflict never
+    acts on an asset added since the confirmation. Fewer targets is not a refusal: an
+    asset another writer already removed, restored or moved away is simply not acted
+    on, and everything that is acted on was confirmed. The refusal carries the current
+    set so the client can ask again with it."""
+    current_ids = sorted({str(asset.asset_id) for asset in current})
+    if set(current_ids) - confirmed:
+        _mutation_error(message, 409, "confirmed_set_changed",
+                        {"asset_ids": current_ids, "count": len(current_ids)})
 
 
 def _find_assets_in_folder(project: TimelineProject, folder: str) -> list[Asset]:
@@ -11100,17 +11250,6 @@ class _AssetDeleteRefused(Exception):
         self.status = status
 
 
-def _delete_project_asset(project: TimelineProject, asset: Asset, usages_orphaned: int = 0) -> dict:
-    _delete_asset_source_file(project, asset)
-    _delete_asset_cache_files(project, asset)
-    project.remove_asset(asset.asset_id)
-    return {
-        "deleted": True,
-        "asset_id": asset.asset_id,
-        "usages_orphaned": usages_orphaned,
-    }
-
-
 def _parse_trashed_at(asset: Asset) -> datetime | None:
     trashed_at = str(getattr(asset, "trashed_at", "") or "").strip()
     if not trashed_at:
@@ -11121,46 +11260,42 @@ def _parse_trashed_at(asset: Asset) -> datetime | None:
         return None
 
 
-def _purge_expired_trashed_assets(
+def _expired_trashed_assets(
     project: TimelineProject,
     retention_days: int = TRASH_RETENTION_DAYS,
     max_size_mb: float | None = None,
-) -> bool:
-    changed = False
+) -> list[Asset]:
+    """The trashed assets the retention policy removes from THIS document: every one
+    older than ``retention_days``, then, while the rest of Trash is over the decimal-MB
+    cap, the oldest of the rest. It chooses only; `_commit_sync_purge` deletes."""
     retention_days = max(0, int(retention_days if retention_days is not None else TRASH_RETENTION_DAYS))
-    for asset in list(project.assets):
+    chosen: list[Asset] = []
+    for asset in project.assets:
         parsed = _parse_trashed_at(asset)
         if not parsed:
             continue
         compare_now = datetime.now(parsed.tzinfo) if parsed.tzinfo else datetime.now()
         if parsed <= (compare_now - timedelta(days=retention_days)):
-            try:
-                _delete_project_asset(project, asset)
-                changed = True
-            except ValueError as exc:
-                logger.warning(
-                    "Skipping trashed asset purge for quarantined source %s: %s",
-                    getattr(asset, "path", ""),
-                    exc,
-                )
-            except PermissionError:
-                logger.warning("Permission denied purging trashed asset: %s", getattr(asset, "path", ""))
-
+            chosen.append(asset)
     if max_size_mb is None:
-        return changed
+        return chosen
 
+    chosen_ids = {asset.asset_id for asset in chosen}
     max_size_bytes = int(max(0.0, float(max_size_mb)) * MB_BYTES_DECIMAL)
-    trashed_assets = [
+    remaining = [
         asset for asset in project.assets
         if getattr(asset, "trashed_at", "") and _parse_trashed_at(asset)
+        and asset.asset_id not in chosen_ids
     ]
-    sizes = {
-        asset.asset_id: _asset_file_size(_asset_abspath(project, asset))
-        for asset in trashed_assets
-    }
+    sizes = {}
+    for asset in remaining:
+        try:
+            sizes[asset.asset_id] = _asset_file_size(_asset_abspath(project, asset))
+        except ValueError:
+            sizes[asset.asset_id] = 0  # a quarantined source is skipped at deletion
     total_size = sum(sizes.values())
     if total_size <= max_size_bytes:
-        return changed
+        return chosen
 
     def oldest_first(asset: Asset):
         parsed = _parse_trashed_at(asset)
@@ -11168,22 +11303,89 @@ def _purge_expired_trashed_assets(
             parsed = parsed.astimezone().replace(tzinfo=None)
         return (parsed or datetime.min, asset.asset_id)
 
-    for asset in sorted(trashed_assets, key=oldest_first):
+    for asset in sorted(remaining, key=oldest_first):
         if total_size <= max_size_bytes:
             break
+        chosen.append(asset)
+        total_size -= sizes.get(asset.asset_id, 0)
+    return chosen
+
+
+def _commit_sync_purge(
+    project: TimelineProject,
+    retention_days: int = TRASH_RETENTION_DAYS,
+    max_size_mb: float | None = None,
+    *,
+    reload_project,
+) -> TimelineProject:
+    """The Trash purge's own commit: media leaves the disk only once the document that
+    drops it has committed.
+
+    Each attempt chooses on its own document, stages each source through
+    `_StagedMediaBatch` and removes the record, then saves against the version it
+    loaded, with a bump and a notify like any other deletion. Only after that save
+    returns are the staged bytes unlinked and the caches and proxies cleared; a
+    conflict or any failure puts the bytes back first. An asset that cannot be staged
+    (an unsafe id, a quarantined source, a path staging cannot take) or that a pending
+    generation has frozen as an input is skipped and stays in Trash.
+
+    The purge is background policy, not a user gesture: when it loses every attempt,
+    or another process holds the project, it returns the committed document with
+    nothing purged, and the next sync tries again.
+    """
+    for attempt in range(3):
+        base_modified_at = str(getattr(project, "modified_at", "") or "")
+        staged = _StagedMediaBatch(project.project_dir)
+        purged: list[Asset] = []
+        # One guard over the whole attempt: whatever escapes it (a usage scan that
+        # cannot read storage, a reload that fails) puts the staged bytes back first.
         try:
-            _delete_project_asset(project, asset)
-            total_size -= sizes.get(asset.asset_id, 0)
-            changed = True
-        except ValueError as exc:
-            logger.warning(
-                "Skipping trashed asset purge by size cap for quarantined source %s: %s",
-                getattr(asset, "path", ""),
-                exc,
-            )
-        except PermissionError:
-            logger.warning("Permission denied purging trashed asset by size cap: %s", getattr(asset, "path", ""))
-    return changed
+            for asset in _expired_trashed_assets(project, retention_days, max_size_mb):
+                try:
+                    usage = _aggregate_asset_usages(project, [asset])
+                    if _has_pending_frozen_input_usage(usage):
+                        logger.info("Kept trashed asset %s: a pending generation uses it as an input",
+                                    asset.asset_id)
+                        continue
+                    staged.stage(project, asset)
+                except _AssetDeleteRefused as exc:
+                    logger.warning("Skipping trashed asset purge: %s", exc)
+                    continue
+                except ValueError as exc:
+                    logger.warning("Skipping trashed asset purge for quarantined source %s: %s",
+                                   getattr(asset, "path", ""), exc)
+                    continue
+                except OSError as exc:  # PermissionError included
+                    logger.warning("Could not stage trashed asset %s for purge: %s",
+                                   getattr(asset, "path", ""), exc)
+                    continue
+                project.remove_asset(asset.asset_id)
+                purged.append(asset)
+            if not purged:
+                staged.discard()
+                return project
+            save_project(project, expected_modified_at=base_modified_at,
+                         lock_wait=COMMIT_LOCK_WAIT_SECONDS)
+        except ProjectVersionConflict:
+            # Back on disk before the reload, so the next attempt chooses from a
+            # document and a folder that agree.
+            staged.rollback()
+            if attempt >= 2:
+                logger.info("Trash purge lost three attempts to other writers; the next sync retries")
+                return reload_project()
+            project = reload_project()
+            continue
+        except ProjectBusyError:
+            staged.rollback()
+            return reload_project()
+        except BaseException:
+            staged.rollback()
+            raise
+        staged.discard()
+        for asset in purged:
+            _delete_asset_cache_files(project, asset)
+        return project
+    return project
 
 
 def _list_render_cache_entries(project_or_dir: str) -> list[dict]:
@@ -11200,7 +11402,9 @@ def _trash_project_asset_folder(project: TimelineProject, folder: str) -> tuple[
     if not descendants:
         raise FileNotFoundError(f"Folder not found: {current}")
 
-    assets_to_trash = _find_assets_in_folder(project, current)
+    # Already in Trash stays as it is: re-trashing would restart its retention.
+    assets_to_trash = [asset for asset in _find_assets_in_folder(project, current)
+                       if not _asset_is_trashed(asset)]
     _require_asset_media_sources(project, assets_to_trash, operation="Asset folder trash")
     for asset in assets_to_trash:
         _trash_project_asset(project, asset)
@@ -13305,7 +13509,10 @@ if routes is not None:
     async def api_sync_assets(request: web.Request) -> web.Response:
         """Synchronize media-folder discovery/repair/trash cleanup, then return assets."""
         try:
-            project = await run_project_io(_load_project_from_request, request)
+            # No loader repair save: a sync writes only through its own phases. The
+            # `total_source_frames` back-fill is left to the next ordinary load.
+            project = await run_project_io(
+                _load_project_from_request, request, repair_missing_frames=False)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
 
@@ -13323,7 +13530,12 @@ if routes is not None:
             project,
             trash_retention_days,
             trash_max_size_mb,
-            reload_project=lambda: _load_project_from_request(request),
+            # The client's `If-Match` gated the first load. Every later phase works
+            # from preconditions the server derives itself, and the phase before it
+            # may already have committed, so re-checking the header here would refuse
+            # the sync's own progress. No loader repair save either.
+            reload_project=lambda: _load_project_from_request(
+                request, repair_missing_frames=False, version_checked=False),
         )
         _remember_request_project(request, project)
 
@@ -13514,57 +13726,71 @@ if routes is not None:
             body = await request.json()
         except Exception:
             pass
+        if not isinstance(body, dict):
+            body = {}
 
         folder = body.get("folder", "")
-
-        # The usage scan takes the per-project write lock through `hydrate_job`.
-        def load_and_aggregate_usages():
-            project = _load_project_from_request(request)
-            assets_to_delete = _find_assets_in_folder(project, folder)
-            usage = _aggregate_asset_usages(project, assets_to_delete)
-            return (project, assets_to_delete, usage,
-                    _asset_trash_protection(project, assets_to_delete, usage=usage))
-
-        try:
-            project, assets_to_delete, queued_usage, protection = await run_project_io(
-                load_and_aggregate_usages)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ValueError as e:
-            return _json_error(str(e), 400)
-
-        if _has_pending_frozen_input_usage(queued_usage):
-            return web.json_response({
-                "error": "One or more assets are frozen by a pending Reference generation",
-                "code": "queued_reference_input",
-                "usages": queued_usage["usages"],
-                "usage_count": queued_usage["usage_count"],
-            }, status=409)
         force = bool(body.get("force", False))
-        if not force and assets_to_delete:
-            if protection["protected"]:
-                return web.json_response(
-                    _asset_trash_conflict_payload(
-                        project, assets_to_delete,
+        try:
+            confirmed = _confirmed_asset_ids(body)
+        except ProjectMutationRequestError as e:
+            return _mutation_json_error(e)
+
+        # Every check runs inside the commit, on each attempt's document: a
+        # re-application after a save conflict trashes the folder only while it still
+        # holds exactly what the user confirmed, and re-checks frozen inputs and, unless
+        # forced, usage and favorites on that document. (A forced re-application can
+        # trash an asset whose new use the user never saw; trash is restorable.) The
+        # usage scan takes the per-project write lock through `hydrate_job`, so all of
+        # it runs in a worker.
+        def trash_folder(project: TimelineProject) -> tuple[bool, dict]:
+            try:
+                # The untrashed assets, as the dialog counted them and as
+                # `_trash_project_asset_folder` trashes them.
+                assets_to_trash = [asset for asset in _find_assets_in_folder(project, folder)
+                                   if not _asset_is_trashed(asset)]
+            except FileNotFoundError:
+                _mutation_error("This folder no longer exists.", 404, "folder_not_found")
+            _require_confirmed_set(
+                confirmed, assets_to_trash,
+                "The folder gained assets since you confirmed, so nothing was moved.")
+            usage = _aggregate_asset_usages(project, assets_to_trash)
+            if _has_pending_frozen_input_usage(usage):
+                raise _AssetDeleteRefused({
+                    "error": "One or more assets are frozen by a pending Reference generation",
+                    "code": "queued_reference_input",
+                    "usages": usage["usages"],
+                    "usage_count": usage["usage_count"],
+                })
+            if not force and assets_to_trash:
+                protection = _asset_trash_protection(project, assets_to_trash, usage=usage)
+                if protection["protected"]:
+                    raise _AssetDeleteRefused(_asset_trash_conflict_payload(
+                        project, assets_to_trash,
                         "One or more assets in this folder are used or favorited",
-                        protection=protection),
-                    status=409,
-                )
+                        protection=protection))
+            _folders, trashed_assets = _trash_project_asset_folder(project, folder)
+            return True, {
+                "trashed_folder": _normalize_asset_folder(folder),
+                "trashed_assets": len(trashed_assets),
+                "trashed_asset_ids": [asset.asset_id for asset in trashed_assets],
+            }
 
         try:
-            _folders, trashed_assets = _trash_project_asset_folder(project, folder)
+            _project, payload = await run_project_io(
+                _commit_registered_write, request,
+                "DELETE /sonder-editor/project/{project_id}/assets/folders", trash_folder)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
+        except _AssetDeleteRefused as exc:
+            return web.json_response(exc.body, status=exc.status)
+        except ProjectMutationRequestError as e:
+            return _mutation_json_error(e)
         except ValueError as e:
             return _json_error(str(e), 400)
         except OSError as e:
             return _json_error(str(e), 500)
-
-        await run_project_io(save_project, project)
-        return web.json_response({
-            "trashed_folder": _normalize_asset_folder(folder),
-            "trashed_assets": len(trashed_assets),
-        })
+        return web.json_response(payload)
 
     @routes.post("/sonder-editor/project/{project_id}/assets/viewport_snapshot")
     async def api_viewport_snapshot_asset(request: web.Request) -> web.Response:
@@ -14049,11 +14275,27 @@ if routes is not None:
 
     @routes.post("/sonder-editor/project/{project_id}/assets/empty-trash")
     async def api_empty_asset_trash(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            confirmed = _confirmed_asset_ids(body)
+        except ProjectMutationRequestError as e:
+            return _mutation_json_error(e)
+
         # One worker owns the whole gesture: `_aggregate_asset_usages` reaches
         # `hydrate_job`, which takes the per-project write lock, and the media moves
         # are filesystem work. Neither belongs on the event loop.
         def empty_trash(project: TimelineProject, staged) -> tuple[bool, dict]:
             trashed_assets = list(_project_trashed_assets(project))
+            # Every attempt, so a re-application after a save conflict deletes only
+            # while Trash still holds exactly what the user confirmed.
+            _require_confirmed_set(
+                confirmed, trashed_assets,
+                "Trash gained assets since you confirmed it, so nothing was deleted.")
+            if not trashed_assets:
+                return False, {"deleted": [], "emptied": 0}
             queued_usage = _aggregate_asset_usages(project, trashed_assets)
             if _has_pending_frozen_input_usage(queued_usage):
                 raise _AssetDeleteRefused({
@@ -15843,41 +16085,51 @@ if routes is not None:
 
     @routes.put("/sonder-editor/project/{project_id}/scenes/{scene_id}/saved_selections/{index}")
     async def api_update_saved_selection(request: web.Request) -> web.Response:
+        scene_id = request.match_info["scene_id"]
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene = project.get_scene(request.match_info["scene_id"])
-        if not scene:
-            return _json_error("Scene not found", 404)
-
-        idx = int(request.match_info["index"])
-        if idx < 0 or idx >= len(scene.saved_selections):
-            return _json_error("Selection index out of range", 404)
-
+            idx = int(request.match_info["index"])
+        except ValueError:
+            return _json_error("Invalid selection index", 400)
         try:
             body = await request.json()
         except json.JSONDecodeError:
             return _json_error("Invalid JSON body", 400)
-
+        if not isinstance(body, dict):
+            return _json_error("Saved selection body must be an object", 400)
+        # Addressed like the delete: the row the caller saw (`expected`) and the whole
+        # list it saw (`expected_list`) decide which row this is on every attempt.
+        expected = saved_selection_identity_snapshot(body.get("expected"))
+        expected_list = saved_selection_list_snapshot(body.get("expected_list"))
+        updates = {}
         if "name" in body:
-            scene.saved_selections[idx]["name"] = body["name"]
-        if "start" in body:
-            scene.saved_selections[idx]["start"] = _coerce_nonnegative_int(body["start"])
-        if "end" in body:
-            scene.saved_selections[idx]["end"] = _coerce_nonnegative_int(body["end"])
-        if "pre_context_frames" in body:
-            scene.saved_selections[idx]["pre_context_frames"] = _coerce_nonnegative_int(body["pre_context_frames"])
-        if "post_context_frames" in body:
-            scene.saved_selections[idx]["post_context_frames"] = _coerce_nonnegative_int(body["post_context_frames"])
-        if "mask_pre_offset" in body:
-            scene.saved_selections[idx]["mask_pre_offset"] = _coerce_nonnegative_int(body["mask_pre_offset"])
-        if "mask_post_offset" in body:
-            scene.saved_selections[idx]["mask_post_offset"] = _coerce_nonnegative_int(body["mask_post_offset"])
+            updates["name"] = body["name"]
+        for key in ("start", "end", "pre_context_frames", "post_context_frames",
+                    "mask_pre_offset", "mask_post_offset"):
+            if key in body:
+                updates[key] = _coerce_nonnegative_int(body[key])
 
-        await run_project_io(save_project, project)
-        return web.json_response(scene.saved_selections[idx])
+        def update_saved_selection(project: TimelineProject) -> tuple[bool, dict]:
+            scene = project.get_scene(scene_id)
+            if not scene:
+                _mutation_error("Scene not found", 404, "scene_not_found")
+            target = _resolve_saved_selection_index(
+                scene.saved_selections, idx, expected, expected_list)
+            row = scene.saved_selections[target]
+            changed = any(row.get(key) != value for key, value in updates.items())
+            row.update(updates)
+            return changed, copy.deepcopy(row)
+
+        try:
+            _project, payload = await run_project_io(
+                _commit_registered_write, request,
+                "PUT /sonder-editor/project/{project_id}/scenes/{scene_id}"
+                "/saved_selections/{index}",
+                update_saved_selection, body={"expected": expected})
+        except FileNotFoundError as e:
+            return _json_error(str(e), 404)
+        except ProjectMutationRequestError as e:
+            return _mutation_json_error(e)
+        return web.json_response(payload)
 
     @routes.delete("/sonder-editor/project/{project_id}/scenes/{scene_id}/saved_selections/{index}")
     async def api_delete_saved_selection(request: web.Request) -> web.Response:
@@ -15891,6 +16143,8 @@ if routes is not None:
             body = {}
         expected = saved_selection_identity_snapshot(
             body.get("expected") if isinstance(body, dict) else None)
+        expected_list = saved_selection_list_snapshot(
+            body.get("expected_list") if isinstance(body, dict) else None)
 
         # The addressing follows the evidence the caller supplied, not the call site.
         # A snapshot makes the operation genuinely identity-addressed — the row means
@@ -15906,7 +16160,8 @@ if routes is not None:
             scene = project.get_scene(scene_id)
             if not scene:
                 _mutation_error("Scene not found", 404, "scene_not_found")
-            target = _resolve_saved_selection_index(scene.saved_selections, idx, expected)
+            target = _resolve_saved_selection_index(
+                scene.saved_selections, idx, expected, expected_list)
             removed = scene.saved_selections.pop(target)
             return True, {"status": "deleted", "index": target, "entry": removed}
 

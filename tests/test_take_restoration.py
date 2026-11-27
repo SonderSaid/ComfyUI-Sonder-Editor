@@ -534,14 +534,14 @@ def test_media_changed_on_disk_to_another_length_ends_restoration(take_project, 
     monkeypatch.setattr(routes, "_extract_asset_media_metadata",
                         lambda *_a, **_k: {**probed, "frame_count": 44, "duration_sec": 44 / 24})
     monkeypatch.setattr(routes, "probe_video_color_metadata", lambda *_a, **_k: {})
-    routes._sync_media_folder(project, purge_trashed=False)
+    routes._sync_media_folder(project)
     assert video.frame_count == 44 and video.media_replaced_at
 
     # One frame of probe disagreement on a touched file is not a replacement.
     video.media_replaced_at, video.frame_count, video.media_probe_signature = "", 40, "2000:1"
     monkeypatch.setattr(routes, "_extract_asset_media_metadata",
                         lambda *_a, **_k: {**probed, "frame_count": 41, "duration_sec": 41 / 24})
-    routes._sync_media_folder(project, purge_trashed=False)
+    routes._sync_media_folder(project)
     assert video.media_replaced_at == ""
 
 

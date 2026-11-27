@@ -82,7 +82,8 @@ for line in sys.stdin:
             _committed, payload = routes._apply_scene_mutation_batch(
                 candidate, request["sceneId"], request["operations"])
     except routes.ProjectMutationRequestError as exc:
-        answer({"ok": False, "status": exc.status, "code": exc.code, "message": exc.message})
+        answer({"ok": False, "status": exc.status, "code": exc.code, "message": exc.message,
+                "conflict": exc.details})
         continue
     except Exception as exc:  # the route would answer 500; keep the child alive
         answer({"ok": False, "status": 500, "code": "server_error", "message": repr(exc)})
@@ -119,7 +120,9 @@ globalThis.fetch = async (url, init = {}) => {
     if (script?.kind === 'lost-before') throw new TypeError('Failed to fetch');
     const reply = await ask({ references: operations });
     if (script?.kind === 'lost') throw new TypeError('Failed to fetch');
-    if (!reply.ok) return json(reply.status, { error: reply.message, code: reply.code });
+    // The route's `_mutation_json_error`: `conflict` only when the refusal has details.
+    if (!reply.ok) return json(reply.status, { error: reply.message, code: reply.code,
+      ...(reply.conflict ? { conflict: reply.conflict } : {}) });
     if (script?.kind === 'old-server') {
       for (const result of reply.payload.results) delete result.cascade;
     }
@@ -142,8 +145,14 @@ const libraryLostNext = () => libraryScripted.push({ kind: 'lost' });
 const oldServerNext = () => libraryScripted.push({ kind: 'old-server' });
 const libraryMember = (id) => structuredClone(w._references.flatMap((ref) => ref.members)
   .find((member) => member.member_id === id));
+// A Library delete confirms what its cascade removes, counted as the Library
+// counts it: from the scenes and Subject units the editor holds (write pipeline 1b).
+const geometry = await import(__GEOMETRY__);
+const usagesFor = (memberIds, entityIds = []) => geometry.plannedReferenceDeleteUsages(
+  w._referenceLibraryData().scenes, w._referenceLibraryData().semanticUnits, memberIds, entityIds);
+const memberDeleteExpected = (id) => ({ ...libraryMember(id), usages: usagesFor([id]) });
 const removeMember = (id) => w._mutateReferences([{ type: 'delete_member', reference_id: 'entity-1',
-  member_id: id, expected: libraryMember(id) }], 'remove Library member').catch((error) => error);
+  member_id: id, expected: memberDeleteExpected(id) }], 'remove Library member').catch((error) => error);
 const rows = (scene = w.activeScene) => Object.fromEntries((scene.reference_items || [])
   .map((row) => [row.reference_item_id, row.members.map((member) => member.member_id)]));
 const serverRows = async (sceneId = 'scene') => rows((await ask({ read: true, sceneId })).scene);
@@ -175,7 +184,9 @@ def run_library(body, tmp_path, project=None):
               .replace("__PANEL__", json.dumps((ROOT / "web/js/editor_reference_panel.js").as_uri()))
               .replace("__NOTES__", json.dumps((ROOT / "web/js/editor_notifications.js").as_uri()))
               .replace("__FIXTURE__", json.dumps(fixture, sort_keys=True))
-              .replace("__BODY__", _LIBRARY + body))
+              .replace("__BODY__", _LIBRARY.replace(
+                  "__GEOMETRY__", json.dumps((ROOT / "web/js/scene_reference_geometry.js").as_uri()))
+                  + body))
     completed = subprocess.run([node, "--input-type=module"], input=script,
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
                                timeout=120)
@@ -434,8 +445,11 @@ def test_an_unpainted_member_write_on_a_thinned_row_is_healed_by_a_read(tmp_path
 
 def test_a_reported_scene_the_editor_does_not_hold_is_healed_by_a_read(tmp_path):
     result = run_library("""
+    // Confirmed while the editor held every scene, as the Library counts it.
+    const expected = memberDeleteExpected('member-c');
     w.scenes = w.scenes.filter((scene) => scene.scene_id !== 'scene-b');
-    await removeMember('member-c');
+    await w._mutateReferences([{ type: 'delete_member', reference_id: 'entity-1',
+      member_id: 'member-c', expected }], 'remove Library member').catch((error) => error);
     await settle(12);
     return { gets: gets.length,
       reasons: diag('reference_cascade_heal').map((event) => event.reason ?? event.data?.reason) };
@@ -625,7 +639,9 @@ def test_a_member_delete_then_its_reference_delete_both_refused_bring_the_item_b
       expected: { name: shown.name, kind: shown.kind, reference_class: shown.reference_class,
         description: shown.description || '', visual_intent: shown.visual_intent || 'preserve',
         audio_intent: shown.audio_intent || 'reference_characteristics',
-        member_ids: shown.members.map((m) => m.member_id) } }]).catch((error) => error);
+        member_ids: shown.members.map((m) => m.member_id),
+        members: shown.members.map(({ pendingStatus, pendingInert, pendingCreate, ...m }) => m),
+        usages: usagesFor(shown.members.map((m) => m.member_id), ['entity-1']) } }]).catch((error) => error);
     const painted = rows();
     await release();
     await removing; await deleting;
@@ -644,7 +660,7 @@ def test_a_refused_member_delete_behind_a_panel_edit_of_its_item_converges(tmp_p
     const editing = w._writeReferenceItemFromPanel('item-1', { strength: 0.5 }, 'change reference strength');
     libraryRefuseNext('identity_mismatch');
     const removing = w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-a', expected: libraryMember('member-a') }]).catch((error) => error);
+      member_id: 'member-a', expected: memberDeleteExpected('member-a') }]).catch((error) => error);
     const painted = rows()['item-1'];
     await release();
     await editing; await removing;
@@ -663,7 +679,7 @@ def test_a_lost_delete_keeps_its_bars_hidden_and_a_read_that_still_holds_it_brin
     result = run_library("""
     libraryScripted.push({ kind: 'lost-before' });
     const outcome = await w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-c', expected: libraryMember('member-c') }]).catch((error) => error);
+      member_id: 'member-c', expected: memberDeleteExpected('member-c') }]).catch((error) => error);
     // Kept hidden once the answer is lost: the delete may have landed.
     const hidden = !item('item-2');
     // The lost answer's own Library read decides: the member is still there.
@@ -681,7 +697,7 @@ def test_the_lane_setup_picker_hides_a_member_being_deleted_and_staging_refuses_
     result = run_library(r"""
     hold(1);
     const removing = w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-c', expected: libraryMember('member-c') }]).catch((error) => error);
+      member_id: 'member-c', expected: memberDeleteExpected('member-c') }]).catch((error) => error);
     mount();
     nodes().find((n) => n.tagName === 'BUTTON' && n.textContent === '+ Add item').dispatch('click');
     const offered = nodes().filter((n) => n.tagName === 'BUTTON' && n.title === 'Stage this member')
@@ -703,7 +719,7 @@ def test_a_lost_delete_that_did_land_releases_its_holds_and_heals_with_one_read(
     result = run_library("""
     libraryLostNext();
     await w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-c', expected: libraryMember('member-c') }]).catch((error) => error);
+      member_id: 'member-c', expected: memberDeleteExpected('member-c') }]).catch((error) => error);
     const hidden = !item('item-2');
     await settle(16);
     return { hidden, local: rows(), server: await serverRows(), gets: gets.length,
@@ -724,7 +740,7 @@ def test_a_member_being_deleted_is_not_offered_to_chip_creation_until_the_delete
     result = run_library("""
     hold(1);
     const removing = w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-c', expected: libraryMember('member-c') }]).catch((error) => error);
+      member_id: 'member-c', expected: memberDeleteExpected('member-c') }]).catch((error) => error);
     const offered = () => w._referencesOfferable().flatMap((ref) => ref.members.map((m) => m.member_id));
     const during = { offered: offered(), deleting: w._referenceMemberBeingDeleted('member-c'),
       acknowledged: w._references.flatMap((ref) => ref.members.map((m) => m.member_id)) };
@@ -750,7 +766,7 @@ def test_a_gesture_made_while_a_refused_delete_was_queued_cannot_undo_the_delete
     hold(1);
     libraryRefuseNext('identity_mismatch');
     const removing = w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-c', expected: libraryMember('member-c') }]).catch((error) => error);
+      member_id: 'member-c', expected: memberDeleteExpected('member-c') }]).catch((error) => error);
     const painted = rows();
     const entry = w._pushUndo('change strength');
     const writing = w._runSceneMutation([{ type: 'update_reference_item', reference_item_id: 'item-4',
@@ -783,7 +799,7 @@ def test_a_lost_edit_then_an_accepted_remove_of_the_same_member_says_nothing_abo
       .catch((error) => error);
     const { pendingStatus, pendingInert, ...guard } = shown();
     const removing = w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-c', expected: guard }]).catch((error) => error);
+      member_id: 'member-c', expected: { ...guard, usages: usagesFor(['member-c']) } }]).catch((error) => error);
     await editing; await removing;
     await settle(16);
     const stored = (await serverLibrary()).flatMap((ref) => ref.members).map((m) => m.member_id);
@@ -800,7 +816,7 @@ def test_a_delete_answered_item_not_found_leaves_a_thinned_row_to_the_heal(tmp_p
     result = run_library("""
     libraryRefuseNext('item_not_found', 404);
     await w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: 'member-a', expected: libraryMember('member-a') }]).catch((error) => error);
+      member_id: 'member-a', expected: memberDeleteExpected('member-a') }]).catch((error) => error);
     const right = rows()['item-1'];
     await settle(12);
     return { right, reasons: diag('reference_cascade_rollback_deferred').map((event) => event.reason ?? event.data?.reason),
@@ -881,7 +897,7 @@ def test_a_minted_member_can_be_removed_before_its_create_answers(tmp_path):
     const shown = w._referencesView().flatMap((ref) => ref.members).find((m) => m.member_id === minted);
     const { pendingStatus, pendingCreate, ...guard } = shown;
     const removing = w._mutateReferencesPaintFirst([{ type: 'delete_member', reference_id: 'entity-1',
-      member_id: minted, expected: guard }]).catch((error) => error);
+      member_id: minted, expected: { ...guard, usages: usagesFor([minted]) } }]).catch((error) => error);
     await release();
     const created = await creating;
     const removed = await removing;
@@ -1261,7 +1277,7 @@ _ORDER = """
 const order = (scene = w.activeScene) => (scene.reference_items || []).map((row) => row.reference_item_id);
 const serverOrder = async () => order((await ask({ read: true, sceneId: 'scene' })).scene);
 const deleteMember = (key) => w._mutateReferencesPaintFirst([{ type: 'delete_member',
-  reference_id: 'entity-1', member_id: `member-${key}`, expected: libraryMember(`member-${key}`) }])
+  reference_id: 'entity-1', member_id: `member-${key}`, expected: memberDeleteExpected(`member-${key}`) }])
   .catch((error) => error);
 """
 
@@ -1352,3 +1368,22 @@ def test_an_acknowledged_recipe_delete_detaches_the_named_lane_in_its_gesture(tm
       undo: w._undoStack.filter((entry) => entry.label === 'detach deleted recipe').length };
     """, tmp_path)
     assert result == {"outcome": "ok", "lane": "", "server": "", "sameGesture": True, "undo": 1}
+
+
+def test_a_delete_refused_because_its_placements_changed_re_reads_the_scenes(tmp_path):
+    """The usages refusal is the one a scenes read fixes: the next attempt counts the
+    placements the server holds now, so the author is never stuck."""
+    result = run_library("""
+    const stale = memberDeleteExpected('member-c');
+    stale.usages = { reference_items: {}, semantic_unit_ids: [] };
+    const outcome = await w._mutateReferences([{ type: 'delete_member', reference_id: 'entity-1',
+      member_id: 'member-c', expected: stale }], 'remove Library member').catch((error) => error);
+    await settle(12);
+    const retried = await removeMember('member-c');
+    await settle(12);
+    return { refused: outcome?.payload?.code ?? null, carried: !!outcome?.payload?.conflict?.usages,
+      gets: gets.length, server: await serverRows() };
+    """, tmp_path)
+    assert result["refused"] == "identity_mismatch" and result["carried"] is True
+    assert result["gets"] >= 1
+    assert "item-2" not in result["server"]
