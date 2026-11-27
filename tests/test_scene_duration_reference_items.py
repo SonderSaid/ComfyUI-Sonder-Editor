@@ -15,8 +15,6 @@ Decisions D1, D2 and D9 of the plan "Backlog Cleanup Step 1":
   `max(start + 1, duration)`, through one parity-tested helper.
 """
 
-import asyncio
-import importlib
 import json
 import shutil
 import subprocess
@@ -24,9 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from aiohttp import web
 
-import server
 from server import routes
 from server.reference_resolution import resolve_reference_verdicts
 from server.timeline_state import (
@@ -104,57 +100,6 @@ def test_a_scalar_write_on_a_row_past_the_end_keeps_its_range():
                       "expected": {"start_frame": 92, "end_frame": 98, "strength": 1.0},
                       "fields": {"strength": 0.5}}])
     assert _stored(project) == AUTHORED
-
-
-def _load_route_module(monkeypatch):
-    fake_prompt_server = SimpleNamespace(
-        instance=SimpleNamespace(routes=web.RouteTableDef(), app=web.Application()))
-    monkeypatch.setattr(server, "PromptServer", fake_prompt_server, raising=False)
-    return importlib.reload(routes)
-
-
-def _route_handler(route_module, method, path):
-    for route in route_module.routes:
-        if route.method == method and route.path == path:
-            return route.handler
-    raise AssertionError(f"Route not found: {method} {path}")
-
-
-class _Request(dict):
-    def __init__(self, *, match_info=None, body=None):
-        super().__init__()
-        self.match_info = match_info or {}
-        self.query = {}
-        self.headers = {}
-        self._body = body
-
-    async def json(self):
-        return self._body
-
-
-def _legacy_put(monkeypatch, project, body):
-    route_module = _load_route_module(monkeypatch)
-    saves = []
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request, **_kwargs: project)
-    monkeypatch.setattr(route_module, "save_project",
-                        lambda saved, **_kwargs: saves.append(saved))
-    handler = _route_handler(route_module, "PUT",
-                             "/sonder-editor/project/{project_id}/scenes/{scene_id}")
-    response = asyncio.run(handler(_Request(
-        match_info={"project_id": "p", "scene_id": "scene-1"}, body=body)))
-    return response, saves
-
-
-def test_a_shrink_through_the_legacy_scene_put_leaves_every_reference_item_as_authored(monkeypatch):
-    project = _project()
-    response, saves = _legacy_put(monkeypatch, project, {"duration_frames": 60})
-    assert response.status == 200
-    assert len(saves) == 1
-    assert project.get_scene("scene-1").duration_frames == 60
-    assert _stored(project) == AUTHORED
-    served = {row["reference_item_id"]: (row["lane_index"], row["start_frame"], row["end_frame"])
-              for row in json.loads(response.body.decode("utf-8"))["reference_items"]}
-    assert served == AUTHORED
 
 
 # -- D2: an fps retime scales, and clamps nothing ---------------------------------

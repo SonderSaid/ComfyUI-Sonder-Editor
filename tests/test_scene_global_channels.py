@@ -47,8 +47,8 @@ def test_mirror_is_derived_from_channels():
 
 
 def test_setting_the_flat_prompt_is_destructive():
-    # Mirrors PromptSection.prompt's setter. `api_update_scene` writes
-    # body["prompt"] directly, so without this an ordinary scene update would
+    # Mirrors PromptSection.prompt's setter. `_apply_scene_fields` writes
+    # fields["prompt"] directly, so without this an ordinary scene update would
     # silently wipe global channels 2..n.
     scene = _scene()
     scene.set_global_channels({"visual": "v", "speech": "s", "sounds": "n"})

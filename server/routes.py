@@ -45,7 +45,6 @@ from .path_security import (
     path_within as _security_path_within,
     project_media_path,
     project_media_root,
-    resolve_comfy_input_path,
     resolve_existing_project_path,
     resolve_project_path,
     resolve_static_path,
@@ -157,7 +156,6 @@ from .lane_registry import (
     item_matches_descriptor,
     lane_items as registry_lane_items,
     pad_config_list,
-    pad_lane_configs,
     pad_lane_recipes,
     swap_list_entries,
     trim_lane_recipes,
@@ -176,6 +174,7 @@ from . import prompt_payload
 from . import scene_history_delta
 from . import scene_mutation_addressing
 from . import change_certificates
+from . import project_write_registry
 from . import project_repair
 from . import proxy_media
 from . import control_descriptors
@@ -865,14 +864,6 @@ def _ffmpeg_no_audio_stderr(stderr: str) -> bool:
     )
 
 
-def _resolve_source_path(source_path: str) -> str:
-    return resolve_comfy_input_path(
-        str(source_path or ""),
-        purpose="comfy input source",
-        must_exist=True,
-    )
-
-
 def _detect_asset_type(source_path: str, fallback: str = "video") -> str:
     asset_type, _artifact_kind = classify_asset_path(source_path)
     return asset_type or fallback
@@ -1368,8 +1359,9 @@ def _validate_guide_identity(guide: GuideFrame, expected: dict | None) -> None:
 # clip: a concurrent conversion must refuse here rather than 409 deeper in.
 #
 # Permissive per key, like `_validate_guide_identity`: the dispatch decides which
-# keys are MANDATORY through `_require_expected`, so the two legacy REST split
-# routes, which send no `expected` at all, keep working unchanged.
+# keys are MANDATORY through `_require_expected`. (That placement kept the legacy
+# REST split routes working without `expected`. They were retired in write
+# pipeline 1a, so nothing still needs it; the requirement has not moved yet.)
 #
 # Values are compared RAW, as the guide and prompt validators do. An earlier
 # draft coerced with `int(... or 0)`, which would both mask a real difference on
@@ -3163,7 +3155,13 @@ def _scene_history_content_violations(scene):
     # No scene-window bounds or media-overlap check: ordinary writers can
     # produce these states. Differential validation must not resurrect them.
     duration = int(getattr(scene, "duration_frames", 0) or 0)
-    # Expiry: remove after legacy PUT /scenes/{id} clamps like scene mutations.
+    # No authored writer produces a negative duration: all of them floor it through
+    # `_authored_scene_duration`. One arrives only through `Scene.from_dict`, when a
+    # document already carrying it is loaded, duplicated or restored, and this
+    # differential check tolerates exactly that. Expiry: remove it, with
+    # `test_negative_duration_and_reversed_prompt_are_differential`, or make it
+    # unconditional, once `Scene.from_dict` or a load migration floors
+    # `duration_frames`.
     if duration < 0:
         yield _history_violation("scene_duration_negative", "Scene duration cannot be negative",
                                  bounds=[0, duration])
@@ -4187,10 +4185,9 @@ def _validate_guide_creation_identity(scene: Scene, fields: dict, expected) -> N
     replacement through and refuses the blind one. An empty string is the
     positive claim that the frame held nothing.
 
-    Deliberately scoped to the mutation dispatcher. `api_add_guide`, the legacy
-    `POST .../guides` route, calls `_apply_create_guide` with a bare body and no
-    client base version; it has no caller in this repository and stays as it was
-    rather than growing a contract nothing exercises.
+    The mutation dispatcher is the only creator: the legacy `POST .../guides` route,
+    which called `_apply_create_guide` with a bare body, was retired in write
+    pipeline 1a.
     """
     _validate_guide_destination(
         scene, _mutation_int(fields.get("frame_index", 0), "frame_index", 0),
@@ -4291,7 +4288,7 @@ def _apply_create_prompt_section(scene: Scene, fields: dict) -> PromptSection:
     start_frame = _mutation_int(fields.get("start_frame", 0), "start_frame", 0)
     end_frame = _mutation_int(fields.get("end_frame", 0), "end_frame", 0)
     _require_no_prompt_overlap(scene, start_frame, end_frame)
-    # Both the mutation op and the legacy POST route create through here.
+    # The mutation op is the only creator since the legacy POST route was retired.
     if _newly_unanchored_inline(
             {}, [], fields.get("channel_docs") if isinstance(fields.get("channel_docs"), dict) else {},
             fields.get("attachments") if isinstance(fields.get("attachments"), list) else []):
@@ -6356,8 +6353,8 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         # from the row the guard just compared, so the guard and
         # `_apply_split_linked`'s own resolution cannot name different clips.
         # `_require_expected` makes the key set mandatory HERE rather than in
-        # `_validate_clip_identity`, so the legacy REST split route, which sends
-        # no `expected`, keeps working and still gains the anchor bounds check.
+        # `_validate_clip_identity`, a placement kept from the retired legacy REST
+        # split route, which sent no `expected`.
         clip = _find_clip(scene, str(op.get("clip_id", "")))
         _validate_clip_identity(clip, _require_expected(
             op.get("expected"),
@@ -6555,12 +6552,9 @@ def _apply_scene_mutations_sync(request: web.Request, scene_id: str, operations:
     client's table -- never a flag passed beside them. A positional batch, which
     includes every batch that can invoke media extraction, gets one attempt. A
     caller that declined its own replay says so in a demote-only header, and the
-    server then declines too; the header cannot acquire one.
+    server then declines too; the header cannot acquire one. The derivation is the
+    registry's `derived:scene_mutation_batch` (`_derive_scene_mutation_batch`).
     """
-    headers = getattr(request, "headers", None) or {}
-    replay_declined = str(
-        headers.get(scene_mutation_addressing.REPLAY_DECLINED_HEADER, "") or ""
-    ).strip().lower() == scene_mutation_addressing.REPLAY_DECLINED_VALUE
     # Refilled by every attempt, so a re-applied batch certifies what ITS
     # document changed, never what the attempt that lost the race saw.
     evidence: dict = {}
@@ -6569,12 +6563,11 @@ def _apply_scene_mutations_sync(request: web.Request, scene_id: str, operations:
         evidence.clear()
         return _apply_scene_mutation_batch(project, scene_id, operations, evidence=evidence)
 
-    return _apply_project_versioned_sync(
+    return _commit_registered_write(
         request,
+        "POST /sonder-editor/project/{project_id}/scenes/{scene_id}/mutations",
         apply,
-        addressing=scene_mutation_addressing.derive_batch_addressing(
-            operations, replay_declined=replay_declined),
-        verify_unchanged=True,
+        body={"operations": operations},
         change_evidence=lambda: evidence.get("flags"),
     )
 
@@ -7400,6 +7393,10 @@ def _apply_project_versioned_sync(
 ):
     """Load, apply and commit one project mutation as a compare-and-swap.
 
+    Called only by `_commit_registered_write`, which takes every argument below from
+    the route's `project_write_registry` record (`tests/test_project_write_registry.py`
+    fails on any other caller).
+
     `apply_fn(project) -> (changed, payload)` does pure in-memory work and may raise
     to refuse; the caller renders the refusal on the event loop, because a worker
     must not build a `web.Response`. `base_modified_at` is read BEFORE `apply_fn`
@@ -7421,14 +7418,16 @@ def _apply_project_versioned_sync(
     `rebase_stale_precondition` is separate and narrower: it governs only the INITIAL
     load, when the client's `If-Match` is already stale before any work happens. It
     is a deliberate tolerance for callers whose version legitimately lags through no
-    fault of their own — see `_apply_queue_versioned_sync`, the only place it is set,
-    for the reason and its limits.
+    fault of their own. It is set only for `queue_rebase` routes, whose registry entry
+    gives the reason and its limits.
 
     `verify_unchanged` makes a no-op (`changed` false) re-check the loaded version
     under the write lock instead of returning unchecked, and treats a mismatch as
-    the same conflict a save would raise, including the identity retry. The scene
-    mutation route sets it: its response hands the client a canonical scene, and
-    one from a document disk has already left is adopted with no gate of its own.
+    the same conflict a save would raise, including the identity retry. Every
+    registered write sets it except the `queue_rebase` routes
+    (`project_write_registry.NOOP_UNVERIFIED_COMMITS` gives the reason and expiry): a
+    response describing a document disk has already left is adopted with no gate of
+    its own (the scene mutation route's canonical scene is the worked example).
 
     `change_evidence()` is read after each attempt's `apply_fn` and returns that
     attempt's `{scene_id, prompt, bridge}` dependency flags, or None. When it
@@ -7469,8 +7468,8 @@ def _apply_project_versioned_sync(
                 # A write skipped because nothing changed still owes its caller the
                 # precondition it would have been written under (`durable_rules.md`):
                 # the payload describes THIS loaded document, and a concurrent
-                # writer may have moved disk past it since the load. Opt-in, because
-                # the queue callers' tolerance of a stale version is deliberate.
+                # writer may have moved disk past it since the load. The queue routes
+                # are the registered exception (`NOOP_UNVERIFIED_COMMITS`).
                 if verify_unchanged:
                     verify_project_version(project, expected_modified_at=base_modified_at)
                 _remember_request_project(request, project)
@@ -7513,37 +7512,61 @@ def _apply_project_versioned_sync(
     raise RuntimeError("Project mutation retry loop exhausted")
 
 
-def _apply_queue_versioned_sync(request: web.Request, apply_fn):
-    """Queue mutations rebase a stale `If-Match` instead of refusing it.
+def _derive_scene_mutation_batch(request, body: dict) -> str:
+    """`derived:scene_mutation_batch`: the addressing in the batch's own operations,
+    demoted when the caller declined its own replay (the header cannot acquire one)."""
+    headers = getattr(request, "headers", None) or {}
+    replay_declined = str(
+        headers.get(scene_mutation_addressing.REPLAY_DECLINED_HEADER, "") or ""
+    ).strip().lower() == scene_mutation_addressing.REPLAY_DECLINED_VALUE
+    return scene_mutation_addressing.derive_batch_addressing(
+        body.get("operations") or [], replay_declined=replay_declined)
 
-    The reason is not the client's fault and it cannot avoid it: the ComfyUI prompt
-    worker writes job status outside the request cycle. `_consume_queue_job` flips
-    pending → running and saves, and its failure path saves again, each bumping
-    `modified_at` with no HTTP response the browser can learn it from — and the
-    websocket self-echo is deliberately delayed (see durable_rules). So during any
-    active render every queue gesture arrives already stale, and refusing it would
-    make the queue unusable exactly when it is being used. `5eab30c` introduced this
-    tolerance; rapid gestures coalescing on `POST /queue/mutations` compound it but
-    are not its cause — add and batch use unique keys and never coalesce.
 
-    What the tolerance costs, stated plainly rather than assumed away. Three of the
-    five callers name a durable `job_id` or a status set predicate, so rebasing cannot
-    touch a row the caller did not name. The two enqueue callers (`add_one`,
-    `add_batch`) are creates: they mint a new job and freeze a compiled prompt
-    context, channel template and setup manifest from the scene of whatever document
-    they loaded. Rebased onto a version the caller never saw, they freeze that
-    version's scene. That is benign for the case this tolerance exists for, because
-    an out-of-band status write does not touch scene content — but it is NOT benign
-    if another editor changed the scene in the same window, and nothing here can tell
-    those apart.
+def _derive_saved_selection_snapshot(_request, body: dict) -> str:
+    """`derived:saved_selection_snapshot`: a value snapshot makes the delete
+    identity-addressed; without one the index means only what the caller's document
+    said. `body["expected"]` is the snapshot the handler's resolver uses."""
+    return "identity" if body.get("expected") is not None else "positional"
 
-    Expiry: delete this wrapper and call `_apply_project_versioned_sync` directly once
-    queue status transitions stop being written outside the request cycle, or once the
-    client can observe them before its next gesture. At that point a stale version
-    means what it says and should be refused.
+
+# The `derived:<name>` addressings in `project_write_registry.ROUTES`. The inventory
+# test fails on a name either side lacks.
+_ADDRESSING_DERIVATIONS = {
+    "scene_mutation_batch": _derive_scene_mutation_batch,
+    "saved_selection_snapshot": _derive_saved_selection_snapshot,
+}
+
+
+def _commit_registered_write(request: web.Request, route_key: str, apply_fn, *,
+                             body: dict | None = None, change_evidence=None):
+    """Commit one registered route's write: the only caller of
+    `_apply_project_versioned_sync`.
+
+    Everything that decides how the write commits comes from the route's
+    `project_write_registry` record, never from the caller: the addressing (a
+    `derived:` name resolves through `_ADDRESSING_DERIVATIONS` over ``body``), the
+    queue rebase, whether a no-op re-checks its version under the write lock (all but
+    `NOOP_UNVERIFIED_COMMITS`), and whether a change certificate may be armed. A route
+    whose record is not a helper commit is a programming error.
     """
+    record = project_write_registry.route_record(route_key)
+    if record.commit not in project_write_registry.HELPER_COMMITS:
+        raise RuntimeError(f"{route_key} does not commit through the registered helper")
+    addressing = record.addressing
+    if addressing.startswith(project_write_registry.DERIVED_PREFIX):
+        derive = _ADDRESSING_DERIVATIONS[addressing[len(project_write_registry.DERIVED_PREFIX):]]
+        addressing = derive(request, body or {})
+    if change_evidence is not None and record.evidence != "scene_certificate":
+        raise RuntimeError(f"{route_key} is not registered to arm a change certificate")
     return _apply_project_versioned_sync(
-        request, apply_fn, addressing="identity", rebase_stale_precondition=True)
+        request,
+        apply_fn,
+        addressing=addressing,
+        rebase_stale_precondition=record.commit == "queue_rebase",
+        verify_unchanged=record.commit not in project_write_registry.NOOP_UNVERIFIED_COMMITS,
+        change_evidence=change_evidence,
+    )
 
 
 def _apply_queue_mutation_operations(project: TimelineProject, operations: list) -> tuple[bool, dict]:
@@ -10817,10 +10840,10 @@ class _StagedMediaBatch:
         question is about the PATH: does the committed document still reference the
         location these bytes came from?
 
-        Dropping them when it does not is not a guess. Both replacement paths
-        (`_replace_project_asset`, `_streamed_replace_commit`) delete the old file
-        themselves once the path changes and no other asset shares it; they skipped it
-        only because we had already moved it aside.
+        Dropping them when it does not is not a guess. The replacement commit
+        (`_streamed_replace_commit`) deletes the old file itself once the path changes
+        and no other asset shares it; it skipped it only because we had already moved
+        it aside.
         """
         recorded_paths = self._recorded_media_paths()
         unresolved: list[tuple[str, str, str, str]] = []
@@ -11029,7 +11052,7 @@ def _sweep_trash_staging(project: TimelineProject) -> bool:
     return restored
 
 
-def _apply_asset_delete_gesture(request: web.Request, build_payload, *, addressing="identity"):
+def _apply_asset_delete_gesture(request: web.Request, route_key: str, build_payload):
     """Run a media-destroying mutation with its whole staging lifecycle in ONE worker.
 
     The stage → commit → discard-or-rollback decision must not straddle the event-loop
@@ -11051,8 +11074,7 @@ def _apply_asset_delete_gesture(request: web.Request, build_payload, *, addressi
         return build_payload(project, staged)
 
     try:
-        project, payload = _apply_project_versioned_sync(
-            request, apply_fn, addressing=addressing)
+        project, payload = _commit_registered_write(request, route_key, apply_fn)
     except BaseException:
         if batch:
             batch[-1].rollback()
@@ -11668,90 +11690,6 @@ def _generate_waveform_if_current(project_dir: str, asset_id: str) -> bool:
                         os.remove(temp_path)
                     except OSError:
                         pass
-
-
-def _replace_project_asset(project: TimelineProject, asset: Asset, source_path: str) -> Asset:
-    old_abs_path = _require_asset_media_source(project, asset, operation="Asset replace")
-    resolved_source = _resolve_source_path(source_path)
-    if not resolved_source or not os.path.isfile(resolved_source):
-        raise FileNotFoundError(f"File not found: {source_path}")
-
-    replacement_type, replacement_artifact_kind = _classify_asset_for_registration(resolved_source)
-    if replacement_type != asset.asset_type:
-        raise ValueError(f"Replacement type mismatch: expected {asset.asset_type}, got {replacement_type}")
-    metadata = _extract_asset_media_metadata(
-        resolved_source,
-        asset.asset_type,
-        strict=_media_asset_requires_probe(asset.asset_type),
-    )
-
-    media_dir = project_media_root(project)
-    if not media_dir:
-        raise ValueError("Invalid project media directory")
-    os.makedirs(media_dir, exist_ok=True)
-
-    old_rel_path = asset.path
-    old_ext = os.path.splitext(old_rel_path or "")[1].lower()
-    new_ext = os.path.splitext(resolved_source)[1].lower()
-
-    if old_abs_path and old_rel_path and old_ext and old_ext == new_ext:
-        next_rel_path = old_rel_path
-    else:
-        next_rel_path = os.path.join("media", f"{uuid.uuid4().hex[:8]}_{os.path.basename(resolved_source)}")
-    next_abs_path = resolve_project_path(project, next_rel_path, purpose="asset replacement destination")
-    if not next_abs_path:
-        raise ValueError("Invalid replacement destination")
-    os.makedirs(os.path.dirname(next_abs_path), exist_ok=True)
-
-    # In trust mode a same-extension replacement can target a linked media file.
-    # Copying directly through that link would overwrite the external original; replace
-    # the link itself with a normal project file instead.
-    if (
-        external_links.is_enabled()
-        and old_rel_path == next_rel_path
-        and os.path.islink(next_abs_path)
-    ):
-        os.unlink(next_abs_path)
-
-    if os.path.abspath(resolved_source) != os.path.abspath(next_abs_path):
-        shutil.copy2(resolved_source, next_abs_path)
-
-    if old_rel_path != next_rel_path:
-        _update_asset_references_for_path(project, old_rel_path, next_rel_path)
-        asset.path = next_rel_path
-        if old_abs_path and os.path.isfile(old_abs_path):
-            shared_old_path = any(
-                other.asset_id != asset.asset_id and other.path == old_rel_path
-                for other in project.assets
-            )
-            if not shared_old_path:
-                try:
-                    os.remove(old_abs_path)
-                except OSError:
-                    logger.warning("Failed to remove replaced asset file: %s", old_abs_path)
-
-    asset.width = metadata["width"]
-    asset.height = metadata["height"]
-    asset.frame_count = metadata["frame_count"]
-    asset.fps = metadata["fps"]
-    asset.duration_sec = metadata["duration_sec"]
-    asset.sample_rate = metadata["sample_rate"]
-    asset.has_audio = metadata["has_audio"]
-    asset.has_audio_checked = asset.asset_type == "video" and _metadata_checked_for_asset(asset.asset_type, metadata)
-    asset.duration_checked = asset.asset_type == "audio" and _metadata_checked_for_asset(asset.asset_type, metadata)
-    asset.media_probe_signature = _media_probe_signature(next_abs_path)
-    asset.media_replaced_at = datetime.now().isoformat()
-    if asset.asset_type == "video":
-        apply_color_metadata(asset, metadata)
-    else:
-        apply_color_metadata(asset, {})
-    asset.artifact_kind = replacement_artifact_kind if asset.asset_type == "artifact" else ""
-
-    old_basename = os.path.basename(old_rel_path or "")
-    if not asset.name or asset.name == old_basename:
-        asset.name = os.path.basename(asset.path)
-
-    return asset
 
 
 def _timeline_export_job_response(request: web.Request, job) -> dict:
@@ -13450,7 +13388,7 @@ if routes is not None:
     @routes.post("/sonder-editor/project/{project_id}/assets/import")
     async def api_import_asset(request: web.Request) -> web.Response:
         """Import a media file into the project's media directory."""
-        request_content_type = getattr(request, "content_type", "application/json")
+        request_content_type = getattr(request, "content_type", "")
         if request_content_type == "multipart/form-data":
             try:
                 # Upload bytes are not derived from a client project version.
@@ -13517,91 +13455,9 @@ if routes is not None:
                 )
                 return _json_error(str(exc), 400)
 
-        if request_content_type != "application/json":
-            return _json_error("Content-Type must be application/json or multipart/form-data", 415)
-
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        source_path = _resolve_source_path(body.get("source_path", ""))
-
-        if not source_path or not os.path.isfile(source_path):
-            return _json_error(f"File not found: {source_path}", 400)
-
-        requested_type = str(body.get("type") or "").strip().lower()
-        asset_type, artifact_kind = _classify_asset_for_registration(source_path)
-        if requested_type in {"video", "image", "audio", "artifact"}:
-            asset_type = requested_type
-            artifact_kind = artifact_kind if asset_type == "artifact" else ""
-
-        # Copy to project media directory
-        media_dir = project_media_root(project)
-        if not media_dir:
-            return _json_error("Invalid project media directory", 400)
-        os.makedirs(media_dir, exist_ok=True)
-        basename = os.path.basename(source_path)
-        dest_filename = f"{uuid.uuid4().hex[:8]}_{basename}"
-        dest_rel_path = os.path.join("media", dest_filename)
-        dest_path = resolve_project_path(project, dest_rel_path, purpose="asset import destination")
-        if not dest_path:
-            return _json_error("Invalid asset import destination", 400)
-        shutil.copy2(source_path, dest_path)
-
-        try:
-            metadata = _extract_asset_media_metadata(
-                dest_path,
-                asset_type,
-                strict=_media_asset_requires_probe(asset_type),
-            )
-        except MediaProbeError as exc:
-            try:
-                os.remove(dest_path)
-            except OSError:
-                pass
-            return _json_error(str(exc), 400)
-
-        # Create asset entry
-        asset = Asset(
-            name=basename,
-            asset_type=asset_type,
-            artifact_kind=artifact_kind,
-            path=dest_rel_path,
-            width=metadata["width"],
-            height=metadata["height"],
-            frame_count=metadata["frame_count"],
-            fps=metadata["fps"],
-            duration_sec=metadata["duration_sec"],
-            sample_rate=metadata["sample_rate"],
-            has_audio=metadata["has_audio"],
-            has_audio_checked=asset_type == "video" and _metadata_checked_for_asset(asset_type, metadata),
-            duration_checked=asset_type == "audio" and _metadata_checked_for_asset(asset_type, metadata),
-            media_probe_signature=_media_probe_signature(dest_path),
-            prompt=body.get("prompt", ""),
-            generation_params=body.get("generation_params", {}),
-        )
-        if asset_type == "video":
-            apply_color_metadata(asset, metadata)
-        if body.get("folder"):
-            asset.folder = _normalize_asset_folder(body["folder"])
-            _ensure_asset_folder(project, asset.folder)
-        project.add_asset(asset)
-        await run_project_io(save_project, project)
-        if asset_type == "video":
-            proxy_media.enqueue_after_commit(project.project_dir, [asset.asset_id])
-
-        if asset_type in {"video", "image", "audio"}:
-            thumb_path = _asset_thumbnail_path(project, asset)
-            if thumb_path:
-                await asyncio.to_thread(ensure_thumbnail, asset_type, dest_path, thumb_path)
-
-        return web.json_response(await run_project_io(_asset_payload, project, asset), status=201)
+        # Multipart only: the server-path JSON body (a file already inside ComfyUI's
+        # input folder) was retired in write pipeline 1a; no client sent it.
+        return _json_error("Content-Type must be multipart/form-data", 415)
 
     @routes.post("/sonder-editor/project/{project_id}/assets/folders")
     async def api_create_asset_folder(request: web.Request) -> web.Response:
@@ -14117,7 +13973,8 @@ if routes is not None:
 
         try:
             _project, payload = await run_project_io(
-                _apply_asset_delete_gesture, request, permanent_delete)
+                _apply_asset_delete_gesture, request,
+                "POST /sonder-editor/project/{project_id}/assets/permanent", permanent_delete)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except _AssetDeleteRefused as exc:
@@ -14176,7 +14033,8 @@ if routes is not None:
 
         try:
             _project, payload = await run_project_io(
-                _apply_asset_delete_gesture, request, bulk_permanent_delete)
+                _apply_asset_delete_gesture, request,
+                "POST /sonder-editor/project/{project_id}/assets/bulk-permanent-delete", bulk_permanent_delete)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except _AssetDeleteRefused as exc:
@@ -14226,7 +14084,8 @@ if routes is not None:
 
         try:
             _project, payload = await run_project_io(
-                _apply_asset_delete_gesture, request, empty_trash)
+                _apply_asset_delete_gesture, request,
+                "POST /sonder-editor/project/{project_id}/assets/empty-trash", empty_trash)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except _AssetDeleteRefused as exc:
@@ -14367,7 +14226,7 @@ if routes is not None:
 
     @routes.post("/sonder-editor/project/{project_id}/assets/{asset_id}/replace")
     async def api_replace_asset(request: web.Request) -> web.Response:
-        request_content_type = getattr(request, "content_type", "application/json")
+        request_content_type = getattr(request, "content_type", "")
         if request_content_type == "multipart/form-data":
             asset_id = request.match_info["asset_id"]
 
@@ -14478,66 +14337,9 @@ if routes is not None:
                 )
                 return _json_error(str(exc), 400)
 
-        if request_content_type != "application/json":
-            return _json_error("Content-Type must be application/json or multipart/form-data", 415)
-
-        asset_id = request.match_info["asset_id"]
-
-        def load_and_check_frozen_usage():
-            project = _load_project_from_request(request)
-            asset = project.get_asset(asset_id)
-            if not asset:
-                _mutation_error(f"Asset not found: {asset_id}", 404, "asset_not_found")
-            return project, asset, _has_pending_frozen_input_usage(
-                _find_asset_usages(project, asset))
-
-        try:
-            project, asset, frozen_usage = await run_project_io(load_and_check_frozen_usage)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-        if frozen_usage:
-            return _json_error(
-                "Asset is frozen by a pending Reference generation", 409)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        source_path = body.get("source_path", "")
-        try:
-            _replace_project_asset(project, asset, source_path)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 400)
-        except (ValueError, MediaProbeError) as e:
-            return _json_error(str(e), 400)
-
-        await asyncio.to_thread(_delete_asset_cache_files, project, asset)
-
-        if not _asset_missing(project, asset):
-            thumb_path = _asset_thumbnail_path(project, asset)
-            if thumb_path:
-                await asyncio.to_thread(
-                    ensure_thumbnail,
-                    asset.asset_type,
-                    _asset_abspath(project, asset),
-                    thumb_path,
-                )
-
-        await run_project_io(save_project, project)
-        if asset.asset_type == "video":
-            proxy_media.enqueue_after_commit(project.project_dir, [asset.asset_id])
-        # Mirrors the multipart path: the usage scan takes the project lock, so it is
-        # built in a worker rather than while constructing the response.
-        payload = await run_project_io(
-            lambda: {
-                "asset": _asset_payload(project, asset),
-                "usage": _find_asset_usages(project, asset),
-            }
-        )
-        return web.json_response(payload)
+        # Multipart only: the server-path JSON body (a file already inside ComfyUI's
+        # input folder) was retired in write pipeline 1a; no client sent it.
+        return _json_error("Content-Type must be multipart/form-data", 415)
 
     # -----------------------------------------------------------------------
     # Proxy media
@@ -15003,7 +14805,9 @@ if routes is not None:
 
         try:
             _project, payload = await run_project_io(
-                _apply_project_versioned_sync, request, duplicate_scene, addressing="identity")
+                _commit_registered_write, request,
+                "POST /sonder-editor/project/{project_id}/scenes/{scene_id}/duplicate",
+                duplicate_scene)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as e:
@@ -15022,93 +14826,6 @@ if routes is not None:
         if not scene:
             return _json_error(f"Scene not found: {scene_id}", 404)
 
-        return web.json_response(scene.to_dict())
-
-    @routes.put("/sonder-editor/project/{project_id}/scenes/{scene_id}")
-    async def api_update_scene(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        old_effective_fps = effective_scene_fps(project, scene)
-        previous_duration = int(getattr(scene, "duration_frames", 0) or 0)
-
-        if "name" in body:
-            scene.name = body["name"]
-        if "duration_frames" in body:
-            try:
-                scene.duration_frames = _authored_scene_duration(body["duration_frames"])
-            except ProjectMutationRequestError as e:
-                return _mutation_json_error(e)
-        if "prompt" in body:
-            if getattr(scene.global_prompt_track_config, "locked", False):
-                return _json_error("Global prompt track is locked", 409)
-            scene.set_global_prompt(body["prompt"])
-        if "prompt_sections" in body:
-            scene.prompt_sections = [
-                PromptSection.from_dict(p) for p in body["prompt_sections"]
-            ]
-        if "generation_params" in body:
-            scene.generation_params = body["generation_params"]
-        for descriptor in VARIABLE_LANE_DESCRIPTORS:
-            if descriptor.count_attr in body:
-                _set_scene_lane_count(
-                    scene,
-                    descriptor.lane_type,
-                    max(1, int(body[descriptor.count_attr])),
-                )
-            if descriptor.configs_attr in body:
-                replace_lane_configs(scene, descriptor, body[descriptor.configs_attr])
-            if descriptor.recipe_attr and descriptor.recipe_attr in body:
-                _replace_reference_lane_recipes(scene, body[descriptor.recipe_attr])
-        if "guide_track_config" in body:
-            scene.guide_track_config.take_settings(
-                LaneConfig.from_dict(body["guide_track_config"]))
-        if "prompt_track_config" in body:
-            scene.prompt_track_config.take_settings(
-                LaneConfig.from_dict(body["prompt_track_config"]))
-        if "global_prompt_track_config" in body:
-            scene.global_prompt_track_config.take_settings(
-                LaneConfig.from_dict(body["global_prompt_track_config"]))
-        if "width" in body:
-            scene.width = int(body["width"])
-        if "height" in body:
-            scene.height = int(body["height"])
-        if "fps" in body:
-            new_scene_fps = max(0.0, float(body["fps"]))
-            previous_scene_fps = scene.fps
-            scene.fps = new_scene_fps
-            new_effective_fps = effective_scene_fps(project, scene)
-            scene.fps = previous_scene_fps
-            try:
-                if new_effective_fps != old_effective_fps:
-                    _require_scene_queue_idle(project, scene.scene_id)
-                    retime_scene_geometry(scene, old_effective_fps, new_effective_fps)
-            except ProjectMutationRequestError as e:
-                return _mutation_json_error(e)
-            scene.fps = new_scene_fps
-        # Auto-pad configs to match lane counts.
-        pad_lane_configs(scene, LaneConfig)
-        pad_lane_recipes(scene, ReferenceLaneRecipe)
-
-        try:
-            _validate_single_driver_per_lane(scene)
-            _require_scene_duration_within_cap(scene, previous_duration)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-
-        await run_project_io(save_project, project)
         return web.json_response(scene.to_dict())
 
     @routes.post("/sonder-editor/project/{project_id}/scenes/{scene_id}/mutations")
@@ -15161,7 +14878,9 @@ if routes is not None:
 
         try:
             _project, payload = await run_project_io(
-                _apply_project_versioned_sync, request, delete_scene, addressing="identity")
+                _commit_registered_write, request,
+                "DELETE /sonder-editor/project/{project_id}/scenes/{scene_id}",
+                delete_scene)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as e:
@@ -15413,33 +15132,6 @@ if routes is not None:
     # -----------------------------------------------------------------------
     # Guide frames
     # -----------------------------------------------------------------------
-
-    @routes.post("/sonder-editor/project/{project_id}/scenes/{scene_id}/guides")
-    async def api_add_guide(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-        if getattr(scene.guide_track_config, "locked", False):
-            return _json_error("Guide track is locked", 409)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        try:
-            guide = _apply_create_guide(scene, body)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-
-        await run_project_io(save_project, project)
-        return web.json_response(guide.to_dict(), status=201)
 
     @routes.get("/sonder-editor/project/{project_id}/scenes/{scene_id}/bridge-guides")
     async def api_bridge_guides(request: web.Request) -> web.Response:
@@ -16096,356 +15788,12 @@ if routes is not None:
             },
         })
 
-    # Dedicated guide swap retired: it could not carry expected identities and
-    # its only client sent no If-Match. swap_guides now uses the shared mutation
-    # queue/response/history path. No published node or durable data contract.
-
-    @routes.patch("/sonder-editor/project/{project_id}/scenes/{scene_id}/guides/{frame_index}")
-    async def api_update_guide(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-        if getattr(scene.guide_track_config, "locked", False):
-            return _json_error("Guide track is locked", 409)
-
-        try:
-            frame_index = int(request.match_info["frame_index"])
-        except (TypeError, ValueError):
-            return _json_error("Invalid guide frame index", 400)
-
-        guide = next((g for g in scene.guide_frames if g.frame_index == frame_index), None)
-        if not guide:
-            return _json_error(f"No guide at frame {frame_index}", 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        try:
-            guide = _apply_update_guide(scene, frame_index, body)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-
-        await run_project_io(save_project, project)
-        return web.json_response(guide.to_dict())
-
-    # Guide deletion is owned by the scene mutations pipeline's `delete_guide`
-    # operation. The standalone DELETE route was retired when the pipeline took
-    # ownership: guides resolve identity by durable `guide_id`, so addressing one
-    # by `frame_index` alone can delete a guide another writer just moved into
-    # that frame. The pipeline still takes `frame_index`, but it also ACCEPTS an
-    # `expected` identity snapshot (optional server-side, always sent by the
-    # shipped client) which this route had no way to send.
-
-    # -----------------------------------------------------------------------
-    # Clips (video on timeline)
-    # -----------------------------------------------------------------------
-
-    # Clip deletion is owned by the scene mutations pipeline's `delete_clip`
-    # operation. The standalone DELETE route was retired when the pipeline took
-    # ownership: `_delete_clip` is a strict superset of what it did — same lock
-    # check, same `preserve_lane` compaction — and additionally rewrites link
-    # groups for the deleted clip, which this route omitted, leaving stale link
-    # references behind. Both address the clip by `clip_id`; the difference is
-    # the link rewrite, not the addressing.
-
-    @routes.put("/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}")
-    async def api_update_clip(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-
-        clip_id = request.match_info["clip_id"]
-        clip = next((c for c in scene.clips if c.clip_id == clip_id), None)
-        if not clip:
-            return _json_error(f"Clip not found: {clip_id}", 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-        try:
-            clip = _apply_update_clip(project, scene, clip_id, body)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-
-        await run_project_io(save_project, project)
-        return web.json_response(clip.to_dict())
-
-    @routes.post("/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}/split")
-    async def api_split_clip(request: web.Request) -> web.Response:
-        """Split a clip at a given frame into two clips."""
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-
-        clip_id = request.match_info["clip_id"]
-        clip = next((c for c in scene.clips if c.clip_id == clip_id), None)
-        if not clip:
-            return _json_error(f"Clip not found: {clip_id}", 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        split_frame = int(body.get("frame", 0))
-        try:
-            result = _apply_split_linked(
-                scene,
-                _link_ref("clip", clip_id),
-                split_frame,
-                bool(body.get("apply_linked", False)),
-            )
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-        await run_project_io(save_project, project)
-
-        if body.get("apply_linked"):
-            return web.json_response({"scene": scene.to_dict(), **result})
-        # Reading `right_items[0]` is only correct because `_apply_split_linked`
-        # now refuses a frame the anchor does not contain. On the old no-op path
-        # the anchor itself was filed into one of the two groups, so this line
-        # could report the UNSPLIT clip as the "right" half.
-        right_ref = result.get("right_items", [None])[0]
-        right_clip = _find_clip(scene, right_ref["id"]) if right_ref else None
-        return web.json_response({"left": clip.to_dict(), "right": right_clip.to_dict() if right_clip else None})
-
-    # -----------------------------------------------------------------------
-    # Audio tracks (audio on timeline)
-    # -----------------------------------------------------------------------
-
-    # Audio-track deletion is owned by the scene mutations pipeline's
-    # `delete_audio_track` operation. The standalone DELETE route was retired when
-    # the pipeline took ownership: `_delete_audio_track` is a strict superset of
-    # what it did, additionally rewriting link groups for the deleted track. Both
-    # address the track by `track_id`; the difference is the link rewrite.
-
-    @routes.put("/sonder-editor/project/{project_id}/scenes/{scene_id}/audio_tracks/{track_id}")
-    async def api_update_audio_track(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-
-        track_id = request.match_info["track_id"]
-        track = next((t for t in scene.audio_tracks if t.track_id == track_id), None)
-        if not track:
-            return _json_error(f"Audio track not found: {track_id}", 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-        try:
-            target_lane = (_require_lane_index_in_range(scene, "audio", body["lane_index"], "lane_index")
-                           if "lane_index" in body else None)
-            _require_audio_unlocked(scene, track)
-            if target_lane is not None:
-                _require_lane_unlocked(scene, "audio", target_lane)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-
-        if "timeline_start_frame" in body:
-            new_start = int(body["timeline_start_frame"])
-            if "timeline_end_frame" not in body:
-                # Move: preserve duration
-                duration = track.timeline_end_frame - track.timeline_start_frame
-                track.timeline_start_frame = max(0, new_start)
-                track.timeline_end_frame = track.timeline_start_frame + duration
-            else:
-                track.timeline_start_frame = max(0, new_start)
-
-        if "timeline_end_frame" in body:
-            track.timeline_end_frame = int(body["timeline_end_frame"])
-
-        if "source_in_frame" in body:
-            track.source_in_frame = int(body["source_in_frame"])
-
-        if "muted" in body:
-            track.muted = bool(body["muted"])
-
-        if "volume" in body:
-            track.volume = float(body["volume"])
-        if target_lane is not None:
-            track.lane_index = target_lane
-
-        await run_project_io(save_project, project)
-        return web.json_response(track.to_dict())
-
-    @routes.post("/sonder-editor/project/{project_id}/scenes/{scene_id}/audio_tracks/{track_id}/split")
-    async def api_split_audio_track(request: web.Request) -> web.Response:
-        """Split an audio track at a given frame into two tracks."""
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-
-        track_id = request.match_info["track_id"]
-        track = next((t for t in scene.audio_tracks if t.track_id == track_id), None)
-        if not track:
-            return _json_error(f"Audio track not found: {track_id}", 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        split_frame = int(body.get("frame", 0))
-        try:
-            result = _apply_split_linked(
-                scene,
-                _link_ref("audio", track_id),
-                split_frame,
-                bool(body.get("apply_linked", False)),
-            )
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-        await run_project_io(save_project, project)
-
-        if body.get("apply_linked"):
-            return web.json_response({"scene": scene.to_dict(), **result})
-        right_ref = result.get("right_items", [None])[0]
-        right_track = _find_audio_track(scene, right_ref["id"]) if right_ref else None
-        return web.json_response({"left": track.to_dict(), "right": right_track.to_dict() if right_track else None})
-
-    # -----------------------------------------------------------------------
-    # Prompt sections
-    # -----------------------------------------------------------------------
-
-    @routes.post("/sonder-editor/project/{project_id}/scenes/{scene_id}/prompt_sections")
-    async def api_add_prompt_section(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-        if getattr(scene.prompt_track_config, "locked", False):
-            return _json_error("Prompt track is locked", 409)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        start_frame = int(body.get("start_frame", 0))
-        end_frame = int(body.get("end_frame", 0))
-        if end_frame <= start_frame:
-            return _json_error("Prompt section range is invalid", 400)
-        overlapping = any(
-            other.start_frame < end_frame and other.end_frame > start_frame
-            for other in scene.prompt_sections
-        )
-        if overlapping:
-            return _json_error("Prompt sections cannot overlap", 409)
-        try:
-            section = _apply_create_prompt_section(scene, body)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-        await run_project_io(save_project, project)
-
-        return web.json_response(section.to_dict(), status=201)
-
-    @routes.put("/sonder-editor/project/{project_id}/scenes/{scene_id}/prompt_sections/{index}")
-    async def api_update_prompt_section(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene_id = request.match_info["scene_id"]
-        scene = project.get_scene(scene_id)
-        if not scene:
-            return _json_error(f"Scene not found: {scene_id}", 404)
-        if getattr(scene.prompt_track_config, "locked", False):
-            return _json_error("Prompt track is locked", 409)
-
-        idx = int(request.match_info["index"])
-        if idx < 0 or idx >= len(scene.prompt_sections):
-            return _json_error(f"Prompt section index out of range: {idx}", 404)
-
-        try:
-            body = await request.json()
-        except json.JSONDecodeError:
-            return _json_error("Invalid JSON body", 400)
-
-        section = scene.prompt_sections[idx]
-        range_changed = "start_frame" in body or "end_frame" in body
-        new_start = int(body["start_frame"]) if "start_frame" in body else section.start_frame
-        new_end = int(body["end_frame"]) if "end_frame" in body else section.end_frame
-        if range_changed:
-            if new_end <= new_start:
-                return _json_error("Prompt section range is invalid", 400)
-            overlapping = any(
-                other is not section
-                and other.start_frame < new_end and other.end_frame > new_start
-                for other in scene.prompt_sections
-            )
-            if overlapping:
-                return _json_error("Prompt sections cannot overlap", 409)
-        try:
-            next_docs, next_channels = _next_prompt_section_content(section, body)
-        except ProjectMutationRequestError as exc:
-            return _mutation_json_error(exc)
-        section.start_frame = new_start
-        section.end_frame = new_end
-        section.channel_docs = next_docs
-        section.channels = next_channels
-        if "muted" in body:
-            section.muted = bool(body["muted"])
-        if "attachments" in body:
-            section.attachments = _validated_attachments(
-                body["attachments"], scene=scene, exclude_section=section)
-        if "global_channel_exceptions" in body:
-            section.global_channel_exceptions = prompt_payload.normalize_channel_exceptions(
-                body["global_channel_exceptions"])
-
-        scene.prompt_sections.sort(key=lambda s: s.start_frame)
-        await run_project_io(save_project, project)
-
-        return web.json_response(section.to_dict())
-
-    # Prompt-section deletion is owned by the scene mutations pipeline's
-    # `delete_prompt_section` operation. The standalone DELETE route was retired
-    # when the pipeline took ownership: addressing a section by list position
-    # alone means a concurrent insert or delete silently shifts the target, so the
-    # caller removes a section it never named. The pipeline still takes `index`,
-    # but it also ACCEPTS an `expected` identity snapshot — optional server-side
-    # (`_validate_prompt_identity` returns early without one), always sent by the
-    # shipped client — which this route had no way to send.
+    # Per-item REST routes retired (write pipeline 1a, 2026-11): clips, audio
+    # tracks, guides and prompt sections are created, updated, split and deleted
+    # only through the scene mutations pipeline (`POST .../scenes/{scene_id}/
+    # mutations`), whose operations carry the identity snapshots these routes
+    # could not send and commit under one registered compare-and-swap. No client
+    # called them. Scene fields go through `update_scene_fields` the same way.
 
     # -----------------------------------------------------------------------
     # Saved selections
@@ -16564,8 +15912,10 @@ if routes is not None:
 
         try:
             _project, payload = await run_project_io(
-                _apply_project_versioned_sync, request, delete_saved_selection,
-                addressing="identity" if expected is not None else "positional")
+                _commit_registered_write, request,
+                "DELETE /sonder-editor/project/{project_id}/scenes/{scene_id}"
+                "/saved_selections/{index}",
+                delete_saved_selection, body={"expected": expected})
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as e:
@@ -16620,7 +15970,8 @@ if routes is not None:
             return True, job.to_dict()
 
         try:
-            project, payload = await run_project_io(_apply_queue_versioned_sync, request, add_one)
+            project, payload = await run_project_io(
+                _commit_registered_write, request, "POST /sonder-editor/project/{project_id}/queue", add_one)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as e:
@@ -16663,7 +16014,8 @@ if routes is not None:
             }
 
         try:
-            project, payload = await run_project_io(_apply_queue_versioned_sync, request, add_batch)
+            project, payload = await run_project_io(
+                _commit_registered_write, request, "POST /sonder-editor/project/{project_id}/queue/batch", add_batch)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as e:
@@ -16687,8 +16039,9 @@ if routes is not None:
 
         try:
             project, payload = await run_project_io(
-                _apply_queue_versioned_sync,
+                _commit_registered_write,
                 request,
+                "POST /sonder-editor/project/{project_id}/queue/mutations",
                 lambda queue_project: _apply_queue_mutation_operations(queue_project, operations),
             )
         except FileNotFoundError as e:
@@ -16709,7 +16062,8 @@ if routes is not None:
             return changed, {"status": "deleted", "removed": removed, "queue": payload["queue"]}
 
         try:
-            project, payload = await run_project_io(_apply_queue_versioned_sync, request, delete_one)
+            project, payload = await run_project_io(
+                _commit_registered_write, request, "DELETE /sonder-editor/project/{project_id}/queue/{job_id}", delete_one)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as exc:
@@ -16729,7 +16083,8 @@ if routes is not None:
             return changed, {"status": "cleared", "removed": removed, "queue": payload["queue"]}
 
         try:
-            project, payload = await run_project_io(_apply_queue_versioned_sync, request, clear_queue)
+            project, payload = await run_project_io(
+                _commit_registered_write, request, "DELETE /sonder-editor/project/{project_id}/queue", clear_queue)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as exc:

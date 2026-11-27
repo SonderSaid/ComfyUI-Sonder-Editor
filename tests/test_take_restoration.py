@@ -546,21 +546,30 @@ def test_media_changed_on_disk_to_another_length_ends_restoration(take_project, 
 
 
 def test_replacing_media_marks_the_asset_and_keeps_its_provenance(take_project, tmp_path, monkeypatch):
+    from server import upload_streaming
+    from server.project_manager import load_project, save_project
+
     project, _calls = take_project
-    video = project.get_asset("v1")
-    replacement = tmp_path / "replacement.mp4"
-    replacement.write_bytes(b"new video")
-    monkeypatch.setattr(routes, "_resolve_source_path", lambda path: path)
+    save_project(project)
+    staging_dir = tmp_path / "media" / upload_streaming.UPLOAD_STAGING_DIRNAME
+    staging_dir.mkdir()
+    staged = staging_dir / ("3" * 32 + ".part.mp4")
+    staged.write_bytes(b"new video")
     monkeypatch.setattr(routes, "_classify_asset_for_registration", lambda _path: ("video", ""))
     monkeypatch.setattr(routes, "_extract_asset_media_metadata", lambda *_a, **_k: {
         "width": 8, "height": 8, "frame_count": 40, "fps": 24.0, "duration_sec": 40 / 24,
         "sample_rate": 0, "has_audio": True})
-    routes._replace_project_asset(project, video, str(replacement))
+
+    _committed, video = routes._streamed_replace_commit(
+        project.project_dir, "v1", "video", "media/take.mp4",
+        routes._media_probe_signature(str(tmp_path / "media" / "take.mp4")),
+        str(staged), "replacement.mp4")
+
     assert video.media_replaced_at
     assert video.generation_params["take_placement_policy"] == "authored_v1"
     assert take_restoration_source(video.generation_params, "video")["status"] == "supported"
     assert Asset.from_dict(video.to_dict()).media_replaced_at == video.media_replaced_at
-
+    assert load_project(project.project_dir).get_asset("v1").media_replaced_at == video.media_replaced_at
 
 def test_lazy_storage_hydrates_only_the_dropped_take_and_its_audio(tmp_path, monkeypatch):
     project = pm.create_project("Lazy", base_dir=str(tmp_path))

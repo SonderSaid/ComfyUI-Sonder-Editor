@@ -311,8 +311,8 @@ def test_single_and_batch_routes_freeze_settings_and_preserve_explicit_params(mo
     module = _load_route_module(monkeypatch)
     project = patterned_project(tmp_path)
     project.metadata.update(reference_fit_mode="fit", reference_crop_position="bottom")
-    monkeypatch.setattr(module, "_apply_queue_versioned_sync",
-                        lambda request, apply: (project, apply(project)[1]))
+    monkeypatch.setattr(module, "_commit_registered_write",
+                        lambda request, _route_key, apply, **_kwargs: (project, apply(project)[1]))
     body = {"scene_id": "scene", "selection_start": 12, "selection_end": 30,
             "scene_width": 16, "scene_height": 16,
             "params": {"prompt_context_format": "prompt_context_v1"}}

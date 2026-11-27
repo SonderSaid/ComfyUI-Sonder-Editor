@@ -3,12 +3,14 @@
 import os
 import sys
 import tempfile
-from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from server.project_manager import create_project
-from server.routes import _build_dormant_summary, _replace_project_asset, _sync_media_folder
+from server import routes
+from server.project_manager import load_project, save_project
+from server.routes import _build_dormant_summary, _sync_media_folder
+from server.upload_streaming import UPLOAD_STAGING_DIRNAME
 from server.timeline_state import Asset, TimelineProject
 
 
@@ -74,32 +76,37 @@ def test_summary_counts_include_artifacts():
     }
 
 
-def test_replace_artifact_updates_artifact_kind(monkeypatch):
+def test_replace_artifact_updates_artifact_kind():
     with tempfile.TemporaryDirectory() as base_dir:
         project = create_project("Artifact Replace", base_dir=base_dir)
         original_path = os.path.join(project.project_dir, "media", "metadata.json")
-        input_dir = os.path.join(base_dir, "input")
-        os.makedirs(input_dir, exist_ok=True)
-        replacement_path = os.path.join(input_dir, "notes.txt")
         with open(original_path, "w", encoding="utf-8") as handle:
             handle.write('{"hello":"world"}')
-        with open(replacement_path, "w", encoding="utf-8") as handle:
-            handle.write("hello")
-        monkeypatch.setitem(sys.modules, "folder_paths", SimpleNamespace(
-            get_input_directory=lambda: input_dir,
-            get_output_directory=lambda: base_dir,
-        ))
-
-        asset = Asset(
+        project.assets.append(Asset(
             asset_id="artifact-1",
             name="metadata.json",
             asset_type="artifact",
             artifact_kind="json",
             path="media/metadata.json",
-        )
-        project.assets.append(asset)
+        ))
+        save_project(project)
+        project = load_project(project.project_dir)
+        staging_dir = os.path.join(project.project_dir, "media", UPLOAD_STAGING_DIRNAME)
+        os.makedirs(staging_dir)
+        staged = os.path.join(staging_dir, "1" * 32 + ".part.txt")
+        with open(staged, "w", encoding="utf-8") as handle:
+            handle.write("hello")
 
-        _replace_project_asset(project, asset, "notes.txt")
+        _committed, asset = routes._streamed_replace_commit(
+            project.project_dir,
+            "artifact-1",
+            "artifact",
+            "media/metadata.json",
+            routes._media_probe_signature(original_path),
+            staged,
+            "notes.txt",
+        )
 
         assert asset.asset_type == "artifact"
         assert asset.artifact_kind == "text"
+        assert load_project(project.project_dir).get_asset("artifact-1").artifact_kind == "text"

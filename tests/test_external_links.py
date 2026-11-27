@@ -244,6 +244,9 @@ def test_project_subroots_and_snapshot_follow_asset_link_only_when_enabled(tmp_p
 
 
 def test_same_extension_replace_swaps_a_link_without_overwriting_external_media(tmp_path, monkeypatch):
+    from server import upload_streaming
+    from server.project_manager import save_project
+
     project_dir = tmp_path / "project"
     media_dir = project_dir / "media"
     media_dir.mkdir(parents=True)
@@ -251,14 +254,6 @@ def test_same_extension_replace_swaps_a_link_without_overwriting_external_media(
     external_file.write_bytes(b"external original")
     linked_asset = media_dir / "linked.png"
     _make_symlink(linked_asset, external_file)
-    input_dir = tmp_path / "input"
-    input_dir.mkdir()
-    (input_dir / "replacement.png").write_bytes(b"replacement")
-    fake_folder_paths = SimpleNamespace(
-        get_input_directory=lambda: str(input_dir),
-        get_output_directory=lambda: str(tmp_path / "output"),
-    )
-    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder_paths)
     monkeypatch.setattr(external_links, "is_enabled", lambda: True)
     monkeypatch.setattr(
         routes,
@@ -275,13 +270,19 @@ def test_same_extension_replace_swaps_a_link_without_overwriting_external_media(
     )
     asset = Asset(asset_id="asset-1", asset_type="image", path="media/linked.png")
     project = TimelineProject(project_dir=str(project_dir), assets=[asset])
+    save_project(project)
+    staging_dir = media_dir / upload_streaming.UPLOAD_STAGING_DIRNAME
+    staging_dir.mkdir()
+    staged = staging_dir / ("4" * 32 + ".part.png")
+    staged.write_bytes(b"replacement")
 
-    routes._replace_project_asset(project, asset, "replacement.png")
+    routes._streamed_replace_commit(
+        str(project_dir), "asset-1", "image", "media/linked.png",
+        routes._media_probe_signature(str(linked_asset)), str(staged), "replacement.png")
 
     assert not os.path.islink(linked_asset)
     assert linked_asset.read_bytes() == b"replacement"
     assert external_file.read_bytes() == b"external original"
-
 
 def test_list_projects_exposes_link_only_when_enabled(tmp_path, monkeypatch):
     base_dir = tmp_path / "sonder-projects"

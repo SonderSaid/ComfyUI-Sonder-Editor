@@ -2239,9 +2239,9 @@ GUARD_CONTRACTS = {
         "`_find_clip` just resolved, with `_require_expected` making all five "
         "keys mandatory. The anchor ref handed to `_apply_split_linked` is "
         "built from that same validated object, so the guard and the split's "
-        "own resolution cannot name different clips. The branch is also where "
-        "the requirement lives rather than inside the validator, which keeps "
-        "the legacy REST split route -- no `expected` at all -- working."),
+        "own resolution cannot name different clips. The requirement lives in "
+        "the branch rather than inside the validator, a placement kept from the "
+        "retired legacy REST split route, which sent no `expected` at all."),
     "split_audio_track": (_FIXED, _AUDIO_KEYS,
         "`_validate_audio_identity`, the same shape as `split_clip`."),
     "swap_guides": (_FIXED, _GUIDE_KEYS,
@@ -2285,9 +2285,8 @@ GUARD_CONTRACTS = {
         "`_rewrite_link_groups_for_deleted` -- and the client mirrors that in "
         "`_applyLocalCreateGuide`, so replacement is deliberate. The guard names "
         "what is being replaced rather than requiring an empty frame, which lets "
-        "the deliberate case through and refuses the blind one. Scoped to the "
-        "dispatcher: `api_add_guide` still calls `_apply_create_guide` "
-        "unguarded, and has no caller in this repository."),
+        "the deliberate case through and refuses the blind one. The dispatcher "
+        "is the only creator since the legacy guide route was retired."),
     "remove_lane": (_FIXED, frozenset({"lane_count", "config", "lane_id"}),
         "`_remove_media_lane` calls `_validate_lane_removal_identity`, which "
         "requires `expected` and compares three things. `config` is the lane's "

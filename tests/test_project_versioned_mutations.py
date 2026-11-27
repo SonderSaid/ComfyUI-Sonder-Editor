@@ -69,7 +69,8 @@ def test_queue_mutations_still_rebase_a_stale_precondition(tmp_path, monkeypatch
     request = DummyRequest(match_info={"project_id": dir_name},
                            method="POST", headers={"If-Match": stale_version})
 
-    project, _payload = routes._apply_queue_versioned_sync(request, apply_fn)
+    project, _payload = routes._commit_registered_write(
+        request, "POST /sonder-editor/project/{project_id}/queue/mutations", apply_fn)
 
     assert reached == ["Moved on"], "queue path must rebase onto the newer document"
     assert pm.load_project(project_dir).name == "Rebased"

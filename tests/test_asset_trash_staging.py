@@ -344,16 +344,16 @@ def test_rollback_does_not_restore_media_the_document_no_longer_records(
 
     Rollback asked whether the *asset id* was still recorded, not whether the path we
     took the bytes from still was. A replacement keeps the id and changes the path
-    (`_replace_project_asset` mints a new name whenever the extension differs), so the
+    (`_streamed_replace_commit` mints a new name whenever the extension differs), so the
     id test passes and the bytes go back to a location nothing references. The next
     media scan adopts that unreferenced file under `media/` as a brand-new untrashed
     asset — the resurrection this class exists to prevent, arriving from the side the
     `os.path.exists(original_path)` guard does not cover, because a path-changing
     replacement leaves the old path empty.
 
-    The winning writer *intended* to delete those bytes: both replace paths
-    (`routes.py:9221` and the streamed commit at `:8964`) remove the old file when the
-    path changes and no other asset shares it. It could not, because we had already
+    The winning writer *intended* to delete those bytes: the replace commit
+    (`_streamed_replace_commit`) removes the old file when the path changes and no
+    other asset shares it. It could not, because we had already
     moved the file aside. Dropping them here completes that removal rather than
     guessing.
     """

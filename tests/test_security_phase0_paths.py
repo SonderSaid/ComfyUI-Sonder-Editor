@@ -18,7 +18,6 @@ from server.path_security import (
     project_media_path,
     project_media_root,
     project_root,
-    resolve_comfy_input_path,
     resolve_existing_project_path,
     resolve_project_path,
     resolve_static_path,
@@ -325,19 +324,15 @@ def test_shared_future_root_helpers_reject_escape_paths(tmp_path):
     project_dir.mkdir()
     static_root = tmp_path / "static"
     static_root.mkdir()
-    input_root = tmp_path / "input"
-    input_root.mkdir()
 
     assert project_root(str(project_dir)) == os.path.realpath(project_dir)
     assert project_cache_path(str(project_dir), "thumbnails/asset.png")
     assert project_bridge_path(str(project_dir), "prompt/node/output.png")
     assert resolve_static_path(str(static_root), "app.js", must_exist=False)
-    assert resolve_comfy_input_path("upload.png", input_root=str(input_root), must_exist=False)
 
     assert project_cache_path(str(project_dir), "../outside.png", log=False) == ""
     assert project_bridge_path(str(project_dir), "../outside.png", log=False) == ""
     assert resolve_static_path(str(static_root), "../outside.js", log=False) == ""
-    assert resolve_comfy_input_path("../outside.png", input_root=str(input_root), must_exist=False, log=False) == ""
 
 
 def test_project_subroot_helpers_reject_in_project_symlink_redirects(tmp_path):

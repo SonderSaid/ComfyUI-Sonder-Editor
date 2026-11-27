@@ -307,27 +307,23 @@ def test_fps_change_retimes_inherit_transition_and_refuses_active_queue():
     assert scene.duration_frames == 480
 
 
-def test_legacy_scene_put_retimes_and_returns_queue_refusal(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+def test_scene_fields_retime_moves_a_late_clip_and_refuses_a_running_job():
+    # Carried over from the retired PUT /scenes/{id} test: a clip that does not
+    # start at zero moves with the retime, and a running job refuses it too.
     scene = Scene(scene_id="scene", fps=30.0, duration_frames=900)
     scene.clips = [ClipReference(timeline_start_frame=300, timeline_end_frame=600, source_out_frame=300, total_source_frames=300)]
-    project = TimelineProject(project_dir=str(tmp_path), fps=24.0, scenes=[scene])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda _project, **_kwargs: None)
-    handler = _route_handler(route_module, "PUT", "/sonder-editor/project/{project_id}/scenes/{scene_id}")
+    project = TimelineProject(fps=24.0, scenes=[scene])
 
-    response = asyncio.run(handler(DummyRequest(match_info={"scene_id": "scene"}, body={"fps": 24.0})))
-    payload = _payload(response)
-    assert response.status == 200
-    assert payload["duration_frames"] == 720
-    assert payload["clips"][0]["timeline_start_frame"] == 240
-    assert payload["clips"][0]["timeline_end_frame"] == 480
+    routes._apply_scene_fields(project, scene, {"fps": 24.0})
+    assert scene.duration_frames == 720
+    assert scene.clips[0].timeline_start_frame == 240
+    assert scene.clips[0].timeline_end_frame == 480
 
     project.generation_queue = [GenerationJob(scene_id="scene", status="running")]
-    refused = asyncio.run(handler(DummyRequest(match_info={"scene_id": "scene"}, body={"fps": 30.0})))
-    refused_payload = _payload(refused)
-    assert refused.status == 409
-    assert refused_payload["code"] == "queue_jobs_pending"
+    with pytest.raises(routes.ProjectMutationRequestError) as exc_info:
+        routes._apply_scene_fields(project, scene, {"fps": 30.0})
+    assert exc_info.value.status == 409
+    assert exc_info.value.code == "queue_jobs_pending"
     assert scene.fps == 24.0
     assert scene.duration_frames == 720
 

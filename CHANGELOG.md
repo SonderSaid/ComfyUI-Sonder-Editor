@@ -11,6 +11,9 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+### Removed
+- The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.
+
 ## [0.9.4] - 2026-11-26
 
 ### Added

@@ -82,6 +82,21 @@ def _first_mutation_result(response):
     return _response_json(response)["results"][0]
 
 
+def _batch(project, *operations, scene_id="scene-1"):
+    """One in-memory scene batch, as the mutations route applies it."""
+    return routes._apply_scene_mutation_batch(project, scene_id, list(operations))
+
+
+def _batch_refused(project, *operations, scene_id="scene-1"):
+    with pytest.raises(routes.ProjectMutationRequestError) as caught:
+        _batch(project, *operations, scene_id=scene_id)
+    return caught.value
+
+
+def _update_clip(clip_id, **fields):
+    return {"type": "update_clip", "clip_id": clip_id, "fields": fields}
+
+
 def test_workflow_endpoint_extracts_from_png_when_cache_empty(tmp_path, monkeypatch):
     route_module = _load_route_module(monkeypatch)
     project_dir = tmp_path / "project"
@@ -220,7 +235,7 @@ def test_workflow_video_extraction_falls_back_to_ffmpeg_ffmetadata(monkeypatch):
         assert kwargs.get("errors") == "replace"
 
 
-def test_clip_post_put_role_validation_and_defaults(tmp_path, monkeypatch):
+def test_clip_create_and_update_role_validation_and_defaults(tmp_path, monkeypatch):
     route_module = _load_route_module(monkeypatch)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
@@ -239,12 +254,6 @@ def test_clip_post_put_role_validation_and_defaults(tmp_path, monkeypatch):
         "POST",
         "/sonder-editor/project/{project_id}/scenes/{scene_id}/mutations",
     )
-    update_clip = _route_handler(
-        route_module,
-        "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}",
-    )
-
     invalid = asyncio.run(add_clip(DummyRequest(
         match_info={"scene_id": "scene-1"},
         body=_mutation_body("create_clip", {"asset_id": "asset-1", "role": "bad"}),
@@ -288,18 +297,20 @@ def test_clip_post_put_role_validation_and_defaults(tmp_path, monkeypatch):
     assert created_json["strength"] == 1.0
 
     clip_id = created_json["clip_id"]
-    invalid_update = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": clip_id},
-        body={"role": "bad"},
+    invalid_update = asyncio.run(add_clip(DummyRequest(
+        match_info={"scene_id": "scene-1"},
+        body={"operations": [_update_clip(clip_id, role="bad")]},
     )))
     assert invalid_update.status == 400
 
-    updated = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": clip_id},
-        body={"role": "motion_driver", "track_index": 1, "strength": 0.42},
+    updated = asyncio.run(add_clip(DummyRequest(
+        match_info={"scene_id": "scene-1"},
+        body={"operations": [_update_clip(
+            clip_id, role="motion_driver", track_index=1, strength=0.42)]},
     )))
-    updated_json = _response_json(updated)
     assert updated.status == 200
+    updated_json = next(clip for clip in _response_json(updated)["scene"]["clips"]
+                        if clip["clip_id"] == clip_id)
     assert updated_json["role"] == "motion_driver"
     assert updated_json["strength"] == 0.42
 
@@ -318,64 +329,42 @@ def test_clip_post_put_role_validation_and_defaults(tmp_path, monkeypatch):
     )))
     render_for_collision_json = _first_mutation_result(render_for_collision)["clip"]
     collision_id = render_for_collision_json["clip_id"]
-    collision_update = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": collision_id},
-        body={"role": "motion_driver", "track_index": 1},
-    )))
-    assert collision_update.status == 409
-    assert _response_json(collision_update)["code"] == "driver_lane_occupied"
-    collision_clip = next(clip for clip in scene.clips if clip.clip_id == collision_id)
-    assert collision_clip.role == "render"
+    # A refused batch is discarded with its document, so refusals run on a copy:
+    # the shared fake project stands in for disk.
+    collision = _batch_refused(
+        copy.deepcopy(project), _update_clip(collision_id, role="motion_driver", track_index=1))
+    assert (collision.status, collision.code) == (409, "driver_lane_occupied")
 
     image_clip = ClipReference(clip_id="image-clip", source_path="media/ref.png")
     scene.clips.append(image_clip)
-    invalid_image_update = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "image-clip"},
-        body={"role": "motion_driver"},
-    )))
+    invalid_image_update = _batch_refused(
+        copy.deepcopy(project), _update_clip("image-clip", role="motion_driver"))
     assert invalid_image_update.status == 400
 
 
-def test_post_guide_to_scene_with_empty_guide_frames(tmp_path, monkeypatch):
-    # #5: POST /guides must accept additions to a scene with no existing guides.
-    # Regression guard for the "delete all guides → drag broken" repro shape;
-    # confirms the backend POST is not gated on a non-empty guide list.
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+def test_create_guide_on_a_scene_with_no_guides():
+    # #5: a guide must be accepted by a scene with no existing guides.
+    # Regression guard for the "delete all guides, then drag" repro shape;
+    # confirms the create is not gated on a non-empty guide list.
     scene = Scene(scene_id="scene-1", name="Scene", duration_frames=48)
     scene.guide_frames = []
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
-    project.assets = [
-        Asset(asset_id="img-1", asset_type="image", path="media/ref.png"),
-    ]
+    project = TimelineProject(name="Project", scenes=[scene])
+    project.assets = [Asset(asset_id="img-1", asset_type="image", path="media/ref.png")]
 
-    monkeypatch.setattr(route_module, "_load_project_from_request",
-                        lambda request, **kwargs: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **kwargs: None)
+    _batch(project, {
+        "type": "create_guide",
+        "fields": {"frame_index": 5, "asset_id": "img-1", "source": "asset", "strength": 0.8},
+        "expected": {"replaces_guide_id": ""},
+    })
 
-    add_guide = _route_handler(
-        route_module,
-        "POST",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/guides",
-    )
-    response = asyncio.run(add_guide(DummyRequest(
-        match_info={"scene_id": "scene-1"},
-        body={"frame_index": 5, "asset_id": "img-1", "source": "asset", "strength": 0.8},
-    )))
-
-    assert response.status == 201
     assert len(scene.guide_frames) == 1
     assert scene.guide_frames[0].frame_index == 5
     assert scene.guide_frames[0].asset_id == "img-1"
 
 
-def test_clip_put_accepts_same_lane_move_when_no_other_clip_overlaps(tmp_path, monkeypatch):
+def test_clip_update_accepts_same_lane_move_when_no_other_clip_overlaps():
     # #35: single-clip move forward/backward must not be rejected when nothing collides.
-    # Confirms the backend stays permissive — frontend owns overlap policy.
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+    # Confirms the backend stays permissive; the frontend owns overlap policy.
     clip = ClipReference(
         clip_id="lonely",
         source_path="media/a.mp4",
@@ -388,43 +377,18 @@ def test_clip_put_accepts_same_lane_move_when_no_other_clip_overlaps(tmp_path, m
     scene = Scene(scene_id="scene-1", name="Scene", video_lane_count=1)
     scene.video_lane_configs = [LaneConfig(name="Lane 1")]
     scene.clips = [clip]
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
+    project = TimelineProject(name="Project", scenes=[scene])
 
-    monkeypatch.setattr(route_module, "_load_project_from_request",
-                        lambda request, **kwargs: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **kwargs: None)
+    _batch(project, _update_clip("lonely", timeline_start_frame=20, timeline_end_frame=30))
+    assert (clip.timeline_start_frame, clip.timeline_end_frame) == (20, 30)
 
-    update_clip = _route_handler(
-        route_module,
-        "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}",
-    )
-
-    # Forward move
-    forward = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "lonely"},
-        body={"timeline_start_frame": 20, "timeline_end_frame": 30},
-    )))
-    assert forward.status == 200
-    assert clip.timeline_start_frame == 20
-    assert clip.timeline_end_frame == 30
-
-    # Backward move
-    backward = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "lonely"},
-        body={"timeline_start_frame": 5, "timeline_end_frame": 15},
-    )))
-    assert backward.status == 200
-    assert clip.timeline_start_frame == 5
-    assert clip.timeline_end_frame == 15
+    _batch(project, _update_clip("lonely", timeline_start_frame=5, timeline_end_frame=15))
+    assert (clip.timeline_start_frame, clip.timeline_end_frame) == (5, 15)
 
 
-def test_clip_put_round_trips_cross_lane_swap(tmp_path, monkeypatch):
-    # #35: full position+lane swap commits as two PUTs. Anchor moves to target's
-    # original (start, lane); target moves to anchor's original (start, lane).
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+def test_clip_update_round_trips_cross_lane_swap():
+    # #35: a full position+lane swap. Anchor moves to target's original
+    # (start, lane); target moves to anchor's original (start, lane), in one batch.
     anchor = ClipReference(
         clip_id="anchor",
         source_path="media/a.mp4",
@@ -446,41 +410,19 @@ def test_clip_put_round_trips_cross_lane_swap(tmp_path, monkeypatch):
     scene = Scene(scene_id="scene-1", name="Scene", video_lane_count=2)
     scene.video_lane_configs = [LaneConfig(name="Lane 1"), LaneConfig(name="Lane 2")]
     scene.clips = [anchor, target]
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
+    project = TimelineProject(name="Project", scenes=[scene])
 
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **_kwargs: None)
+    _batch(project,
+           _update_clip("anchor", timeline_start_frame=20, timeline_end_frame=30, track_index=1),
+           _update_clip("target", timeline_start_frame=0, timeline_end_frame=10, track_index=0))
 
-    update_clip = _route_handler(
-        route_module,
-        "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}",
-    )
-
-    # Frontend commits both halves of the swap as two PUTs
-    anchor_resp = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "anchor"},
-        body={"timeline_start_frame": 20, "timeline_end_frame": 30, "track_index": 1},
-    )))
-    target_resp = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "target"},
-        body={"timeline_start_frame": 0, "timeline_end_frame": 10, "track_index": 0},
-    )))
-
-    assert anchor_resp.status == 200
-    assert target_resp.status == 200
-    assert anchor.timeline_start_frame == 20
-    assert anchor.track_index == 1
-    assert target.timeline_start_frame == 0
-    assert target.track_index == 0
+    assert (anchor.timeline_start_frame, anchor.track_index) == (20, 1)
+    assert (target.timeline_start_frame, target.track_index) == (0, 0)
 
 
-def test_clip_right_trim_extends_when_split_ceiling_allows(tmp_path, monkeypatch):
+def test_clip_right_trim_extends_when_split_ceiling_allows():
     # #9: end-trim restore. A clip with total_source_frames=20 trimmed to source_out_frame=5
-    # must accept a PUT that re-extends source_out_frame back up to 20.
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+    # must accept an update that re-extends source_out_frame back up to 20.
     clip = ClipReference(
         clip_id="trim-restore",
         source_path="media/clip.mp4",
@@ -494,27 +436,14 @@ def test_clip_right_trim_extends_when_split_ceiling_allows(tmp_path, monkeypatch
     scene = Scene(scene_id="scene-1", name="Scene", video_lane_count=1)
     scene.video_lane_configs = [LaneConfig(name="Lane 1")]
     scene.clips = [clip]
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
+    project = TimelineProject(name="Project", scenes=[scene])
 
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **_kwargs: None)
+    _changed, payload = _batch(
+        project, _update_clip("trim-restore", timeline_end_frame=20, source_out_frame=20))
 
-    update_clip = _route_handler(
-        route_module,
-        "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}",
-    )
-    response = asyncio.run(update_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "trim-restore"},
-        body={"timeline_end_frame": 20, "source_out_frame": 20},
-    )))
-    payload = _response_json(response)
-
-    assert response.status == 200
-    assert payload["timeline_end_frame"] == 20
-    assert payload["source_out_frame"] == 20
-    assert clip.timeline_end_frame == 20
-    assert clip.source_out_frame == 20
+    served = payload["scene"]["clips"][0]
+    assert (served["timeline_end_frame"], served["source_out_frame"]) == (20, 20)
+    assert (clip.timeline_end_frame, clip.source_out_frame) == (20, 20)
 
 
 def test_dual_drop_skips_audio_when_video_asset_has_no_audio(tmp_path, monkeypatch):
@@ -847,91 +776,48 @@ def test_dual_drop_rejects_partial_audio_extraction(tmp_path, monkeypatch):
     assert not audio_path.exists()
 
 
-def test_scene_put_accepts_motion_driver_lane_config(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+def test_lane_operations_accept_motion_driver_lane_config():
     scene = Scene(scene_id="scene-1", name="Scene")
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
+    project = TimelineProject(name="Project", scenes=[scene])
 
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **_kwargs: None)
-
-    update_scene = _route_handler(
-        route_module,
-        "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}",
-    )
-    response = asyncio.run(update_scene(DummyRequest(
-        match_info={"scene_id": "scene-1"},
-        body={
-            "motion_driver_lane_count": 2,
+    _changed, response = _batch(
+        project,
+        {"type": "set_lane_count", "lane_type": "motion_driver", "count": 2},
+        {"type": "update_lane_configs", "fields": {
             "motion_driver_lane_configs": [
                 {"name": "Driver", "color": "#2a9b9e", "locked": True, "hidden": True},
             ],
             "guide_track_config": {"locked": True, "hidden": True},
             "prompt_track_config": {"locked": True, "hidden": False},
-        },
-    )))
-    payload = _response_json(response)
+        }},
+    )
+    payload = response["scene"]
 
     assert payload["motion_driver_lane_count"] == 2
     assert len(payload["motion_driver_lane_configs"]) == 2
-    assert payload["motion_driver_lane_configs"][0] == {
-        "name": "Driver",
-        "color": "#2a9b9e",
-        "locked": True,
-        "hidden": True,
-    }
-    assert payload["motion_driver_lane_configs"][1] == {
-        "name": "",
-        "color": "",
-        "locked": False,
-        "hidden": False,
-    }
+    first, second = (
+        {key: config[key] for key in ("name", "color", "locked", "hidden")}
+        for config in payload["motion_driver_lane_configs"])
+    assert first == {"name": "Driver", "color": "#2a9b9e", "locked": True, "hidden": True}
+    assert second == {"name": "", "color": "", "locked": False, "hidden": False}
     assert payload["guide_track_config"] == {
-        "name": "",
-        "color": "",
-        "locked": True,
-        "hidden": True,
-    }
+        "name": "", "color": "", "locked": True, "hidden": True}
     assert payload["prompt_track_config"] == {
-        "name": "",
-        "color": "",
-        "locked": True,
-        "hidden": False,
-    }
+        "name": "", "color": "", "locked": True, "hidden": False}
 
 
-def test_scene_put_rejects_duplicate_driver_lane_state(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+def test_scene_fields_refuse_duplicate_driver_lane_state():
     scene = Scene(scene_id="scene-1", name="Scene", motion_driver_lane_count=1)
     scene.clips = [
         ClipReference(clip_id="driver-a", source_path="media/a.mp4", timeline_end_frame=10, role="motion_driver"),
         ClipReference(clip_id="driver-b", source_path="media/b.mp4", timeline_end_frame=10, role="motion_driver"),
     ]
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
-    save_calls = []
+    project = TimelineProject(name="Project", scenes=[scene])
 
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **_kwargs: save_calls.append(project))
+    error = _batch_refused(
+        project, {"type": "update_scene_fields", "fields": {"name": "Still invalid"}})
 
-    update_scene = _route_handler(
-        route_module,
-        "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}",
-    )
-    response = asyncio.run(update_scene(DummyRequest(
-        match_info={"scene_id": "scene-1"},
-        body={"name": "Still invalid"},
-    )))
-    payload = _response_json(response)
-
-    assert response.status == 409
-    assert payload["code"] == "driver_lane_occupied"
-    assert save_calls == []
+    assert (error.status, error.code) == (409, "driver_lane_occupied")
 
 
 def test_scene_restore_accepts_guide_and_prompt_track_config(tmp_path, monkeypatch):
@@ -1168,10 +1054,7 @@ def test_scene_restore_preserves_unknown_scene_and_typed_member_fields(
         "owner": "future"}
 
 
-def test_scene_put_preserves_omitted_reference_lane_id_and_setup_binding(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+def test_lane_configs_preserve_omitted_reference_lane_id_and_setup_binding():
     scene = Scene.from_dict({**Scene(scene_id="scene-1", reference_lane_count=1, reference_lane_configs=[LaneConfig()], reference_lane_recipes=[ReferenceLaneRecipe(
             lane_id="stable", recipe={"soft": {"physical_population": "pictures"}})]).to_dict(), 'minimax_h3_conditioning_setups': [{
             "schema": "minimax_h3_setup_v1", "setup_id": "setup",
@@ -1179,36 +1062,25 @@ def test_scene_put_preserves_omitted_reference_lane_id_and_setup_binding(tmp_pat
             "picture_lane_ids": ["stable"], "video_lane_ids": [],
             "audio_lane_ids": [],
         }], 'active_minimax_h3_setup_id': "setup"})
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **_kwargs: None)
-    update_scene = _route_handler(
-        route_module, "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}")
-    response = asyncio.run(update_scene(DummyRequest(
-        match_info={"scene_id": "scene-1"},
-        body={"reference_lane_recipes": [{
+    project = TimelineProject(name="Project", scenes=[scene])
+    _changed, response = _batch(project, {"type": "update_lane_configs", "fields": {
+        "reference_lane_recipes": [{
             "media_kind": "image", "recipe_id": "edited",
             "recipe": {"soft": {"physical_population": "pictures"}},
-        }]},
-    )))
-    payload = _response_json(response)
-    assert response.status == 200
+        }]}})
+    payload = response["scene"]
     assert payload["reference_lane_recipes"][0]["lane_id"] == "stable"
     assert payload["minimax_h3_conditioning_setups"][0]["picture_lane_ids"] == [
         "stable"]
 
 
-def test_scene_put_count_only_shrink_drops_removed_h3_population_lane(tmp_path, monkeypatch):
+def test_lane_count_shrink_drops_removed_h3_population_lane():
     """Shrinking the lane count removes the lane, and its population with it.
 
     There is no setup binding to prune: membership is derived from each
     recipe's declared model input, so the removed lane simply stops being a
     candidate.
     """
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
     recipes = [ReferenceLaneRecipe(
         lane_id=lane_id,
         recipe={"soft": {
@@ -1222,19 +1094,11 @@ def test_scene_put_count_only_shrink_drops_removed_h3_population_lane(tmp_path, 
         reference_lane_configs=[LaneConfig(), LaneConfig()],
         reference_lane_recipes=recipes,
     )
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project, **_kwargs: None)
-    update_scene = _route_handler(
-        route_module, "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}")
+    project = TimelineProject(name="Project", scenes=[scene])
 
-    response = asyncio.run(update_scene(DummyRequest(
-        match_info={"scene_id": "scene-1"},
-        body={"reference_lane_count": 1},
-    )))
-    payload = _response_json(response)
-    assert response.status == 200
+    _changed, response = _batch(
+        project, {"type": "set_lane_count", "lane_type": "reference", "count": 1})
+    payload = response["scene"]
     assert [value["lane_id"] for value in payload["reference_lane_recipes"]] == [
         "keep"]
     assert minimax_h3.population_lane_ids(
@@ -2147,10 +2011,7 @@ def test_guide_swap_operation_swaps_frames_and_respects_lock(tmp_path, monkeypat
                    for route in route_module.routes)
 
 
-def test_clip_split_rejects_motion_driver_atomically(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
+def test_clip_split_rejects_motion_driver_atomically():
     clip = ClipReference(
         clip_id="clip-1",
         source_path="media/driver.mp4",
@@ -2165,112 +2026,23 @@ def test_clip_split_rejects_motion_driver_atomically(tmp_path, monkeypatch):
     )
     scene = Scene(scene_id="scene-1", name="Scene")
     scene.clips = [clip]
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
+    project = TimelineProject(name="Project", scenes=[scene])
 
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    save_calls = []
-    monkeypatch.setattr(route_module, "save_project", lambda project, **_kwargs: save_calls.append(project))
+    error = _batch_refused(project, {
+        "type": "split_clip", "clip_id": "clip-1", "frame": 4,
+        "expected": {"clip_id": "clip-1", "timeline_start_frame": 0,
+                     "track_index": 0, "role": "motion_driver"},
+    })
 
-    split_clip = _route_handler(
-        route_module,
-        "POST",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}/split",
-    )
-    response = asyncio.run(split_clip(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "clip-1"},
-        body={"frame": 4},
-    )))
-    payload = _response_json(response)
-
-    assert response.status == 409
-    assert payload["code"] == "driver_clip_split_refused"
+    assert (error.status, error.code) == (409, "driver_clip_split_refused")
     assert len(scene.clips) == 1
     assert scene.clips[0] is clip
-    assert clip.timeline_start_frame == 0
-    assert clip.timeline_end_frame == 10
-    assert save_calls == []
+    assert (clip.timeline_start_frame, clip.timeline_end_frame) == (0, 10)
 
 
-# The two legacy REST split routes have zero frontend callers and predate
-# prior-identity guards. Umbrella Phase C stage 2 L1 put the `expected`
-# requirement in the SCENE MUTATION dispatch branch rather than inside
-# `_apply_split_linked`, precisely so these keep working -- while still gaining
-# the anchor bounds check, which is what stops an out-of-range frame returning
-# 200 with nothing changed.
-
-def _legacy_split_scene(tmp_path, monkeypatch, route_module):
-    clip = ClipReference(
-        clip_id="clip-1",
-        source_path="media/a.mp4",
-        timeline_start_frame=0,
-        timeline_end_frame=20,
-        source_in_frame=0,
-        source_out_frame=20,
-        total_source_frames=20,
-        track_index=0,
-    )
-    scene = Scene(scene_id="scene-1", name="Scene")
-    scene.clips = [clip]
-    project_dir = tmp_path / "project"
-    project_dir.mkdir(exist_ok=True)
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    save_calls = []
-    monkeypatch.setattr(route_module, "save_project",
-                        lambda saved, **_kwargs: save_calls.append(saved))
-    handler = _route_handler(
-        route_module,
-        "POST",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/clips/{clip_id}/split",
-    )
-    return scene, clip, save_calls, handler
-
-
-def test_legacy_clip_split_route_still_succeeds_without_expected(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    scene, clip, save_calls, handler = _legacy_split_scene(
-        tmp_path, monkeypatch, route_module)
-
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "clip-1"},
-        body={"frame": 10},
-    )))
-
-    assert response.status == 200
-    assert clip.timeline_end_frame == 10
-    assert len(scene.clips) == 2
-    assert len(save_calls) == 1
-
-
-def test_legacy_clip_split_route_refuses_an_out_of_bounds_frame(tmp_path, monkeypatch):
-    """Gained for free with the anchor bounds check. Before it, this returned
-    200 with an unchanged clip and still paid a document write."""
-    route_module = _load_route_module(monkeypatch)
-    scene, clip, save_calls, handler = _legacy_split_scene(
-        tmp_path, monkeypatch, route_module)
-
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"scene_id": "scene-1", "clip_id": "clip-1"},
-        body={"frame": 30},
-    )))
-
-    assert response.status == 400
-    assert _response_json(response)["code"] == "invalid_range"
-    assert len(scene.clips) == 1
-    assert clip.timeline_end_frame == 20
-    assert save_calls == []
-
-
-def test_legacy_audio_split_route_keeps_working_and_gains_the_bounds_check(
-        tmp_path, monkeypatch):
-    """The plan says "the two legacy REST routes keep working"; both are pinned.
-
-    The audio route is the one a reader is most likely to assume is covered by
-    the clip route's test. It is not -- they are separate handlers with separate
-    bodies, and only the shared `_apply_split_linked` makes their behaviour
-    agree.
-    """
-    route_module = _load_route_module(monkeypatch)
+def test_audio_split_refuses_an_out_of_bounds_frame_and_splits_inside():
+    """Carried over from the retired audio split route: no pipeline test pinned
+    the audio `invalid_range` case."""
     track = AudioTrack(
         track_id="track-1",
         source_path="media/a.wav",
@@ -2282,35 +2054,17 @@ def test_legacy_audio_split_route_keeps_working_and_gains_the_bounds_check(
     )
     scene = Scene(scene_id="scene-1", name="Scene")
     scene.audio_tracks = [track]
-    project_dir = tmp_path / "project"
-    project_dir.mkdir(exist_ok=True)
-    project = TimelineProject(project_dir=str(project_dir), name="Project", scenes=[scene])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    save_calls = []
-    monkeypatch.setattr(route_module, "save_project", lambda saved, **_kwargs: save_calls.append(saved))
-    handler = _route_handler(
-        route_module,
-        "POST",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/audio_tracks/{track_id}/split",
-    )
+    project = TimelineProject(name="Project", scenes=[scene])
+    expected = {"track_id": "track-1", "timeline_start_frame": 0, "lane_index": 0}
 
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"scene_id": "scene-1", "track_id": "track-1"},
-        body={"frame": 99},
-    )))
-    assert response.status == 400
-    assert _response_json(response)["code"] == "invalid_range"
-    assert len(scene.audio_tracks) == 1
-    assert save_calls == []
+    error = _batch_refused(copy.deepcopy(project), {
+        "type": "split_audio_track", "track_id": "track-1", "frame": 99, "expected": expected})
+    assert (error.status, error.code) == (400, "invalid_range")
 
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"scene_id": "scene-1", "track_id": "track-1"},
-        body={"frame": 10},
-    )))
-    assert response.status == 200
+    _batch(project, {"type": "split_audio_track", "track_id": "track-1", "frame": 10,
+                     "expected": expected})
     assert track.timeline_end_frame == 10
     assert len(scene.audio_tracks) == 2
-    assert len(save_calls) == 1
 
 
 def test_clear_queue_route_removes_only_completed_jobs(tmp_path, monkeypatch):

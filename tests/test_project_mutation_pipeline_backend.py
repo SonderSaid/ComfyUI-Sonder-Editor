@@ -43,44 +43,6 @@ def test_prompt_split_preserves_global_channel_exclusions():
     assert set(right.global_channel_exceptions) == {"speech", "sounds"}
 
 
-def test_direct_section_route_returns_structured_conflict_without_partial_mutation(
-        monkeypatch, tmp_path):
-    route_module = _load_route_module(monkeypatch)
-    attachment = prompt_context.normalize_attachment({"kind": "guide"})
-    section = PromptSection(
-        0, 20, channels={"visual": "before"}, attachments=[attachment],
-        channel_docs={"visual": {"nodes": [
-            {"type": "text", "node_id": "text", "text": "before"},
-            {"type": "attachment", "node_id": "anchor",
-             "attachment_id": attachment["attachment_id"]},
-        ]}},
-    )
-    scene = Scene(scene_id="scene", duration_frames=20,
-                  prompt_sections=[section])
-    project = TimelineProject(project_dir=str(tmp_path), project_id="proj",
-                              scenes=[scene])
-    before = section.to_dict()
-    saves = []
-    monkeypatch.setattr(route_module, "_load_project_from_request",
-                        lambda request: project)
-    monkeypatch.setattr(route_module, "save_project",
-                        lambda saved, **kwargs: saves.append(saved))
-    handler = _route_handler(
-        route_module, "PUT",
-        "/sonder-editor/project/{project_id}/scenes/{scene_id}/prompt_sections/{index}")
-
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"project_id": "proj", "scene_id": "scene", "index": "0"},
-        body={"start_frame": 1, "channels": {"visual": "replacement"}},
-        method="PUT",
-    )))
-
-    assert response.status == 409
-    assert _response_json(response)["code"] == "structured_edit_conflict"
-    assert section.to_dict() == before
-    assert saves == []
-
-
 def _load_route_module(monkeypatch):
     fake_prompt_server = SimpleNamespace(
         instance=SimpleNamespace(routes=web.RouteTableDef(), app=web.Application())
@@ -1454,7 +1416,7 @@ def test_split_clip_with_matching_expected_splits_normally(monkeypatch, tmp_path
 
 
 def test_split_clip_without_expected_is_refused_before_any_write(monkeypatch, tmp_path):
-    """The legacy REST route may omit `expected`; a dispatcher operation may not."""
+    """A dispatcher split must carry `expected`."""
     route_module = _load_route_module(monkeypatch)
     scene, clip, _audio, saves = _split_scene_project(monkeypatch, route_module, tmp_path)
 
@@ -2217,6 +2179,10 @@ def test_queue_mutation_delete_absent_job_is_noop(monkeypatch, tmp_path):
     saves = []
     monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
     monkeypatch.setattr(route_module, "save_project", lambda saved_project, **kwargs: saves.append(saved_project))
+    # A queue no-op skips the in-lock version check (`NOOP_UNVERIFIED_COMMITS`).
+    verified = []
+    monkeypatch.setattr(route_module, "verify_project_version",
+                        lambda checked, **kwargs: verified.append(kwargs["expected_modified_at"]))
 
     response = asyncio.run(_queue_mutations_handler(route_module)(DummyRequest(
         match_info={"project_id": "proj"},
@@ -2229,15 +2195,20 @@ def test_queue_mutation_delete_absent_job_is_noop(monkeypatch, tmp_path):
     assert [job["job_id"] for job in payload["queue"]] == ["job-a", "job-b"]
     assert payload["results"][0]["removed"] == 0
     assert saves == []
+    assert verified == []
 
 
-def test_legacy_queue_delete_absent_job_is_idempotent(monkeypatch, tmp_path):
+def test_queue_delete_absent_job_is_idempotent(monkeypatch, tmp_path):
     route_module = _load_route_module(monkeypatch)
     project = TimelineProject(project_dir=str(tmp_path), name="Project")
     project.generation_queue = [GenerationJob(job_id="job-a")]
     saves = []
     monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
     monkeypatch.setattr(route_module, "save_project", lambda saved_project, **kwargs: saves.append(saved_project))
+    # A queue no-op skips the in-lock version check (`NOOP_UNVERIFIED_COMMITS`).
+    verified = []
+    monkeypatch.setattr(route_module, "verify_project_version",
+                        lambda checked, **kwargs: verified.append(kwargs["expected_modified_at"]))
 
     handler = _route_handler(route_module, "DELETE", "/sonder-editor/project/{project_id}/queue/{job_id}")
     response = asyncio.run(handler(DummyRequest(
@@ -2250,6 +2221,7 @@ def test_legacy_queue_delete_absent_job_is_idempotent(monkeypatch, tmp_path):
     assert payload["removed"] == 0
     assert _queue_ids(project) == ["job-a"]
     assert saves == []
+    assert verified == []
 
 
 def test_queue_mutations_clear_completed_and_clear_all(monkeypatch, tmp_path):
@@ -4892,7 +4864,7 @@ def test_an_unusable_split_half_id_is_refused_rather_than_stored(
 
 
 def test_a_split_with_no_right_ids_at_all_still_works(monkeypatch, tmp_path):
-    """The two legacy REST split routes and any older client send none."""
+    """An older client sends none."""
     route_module = _load_route_module(monkeypatch)
     scene, project = _scene_with_one_clip(tmp_path)
     saves = []

@@ -1,16 +1,16 @@
 """A scene may be at most 99,999 frames long (backlog step 1, Phase 3).
 
 Adopts the approved plan "Scene Duration Upper Bound": the cap REFUSES rather
-than clamps, binds every authored writer (the mutation route, the legacy scene
-PUT and scene create), and never binds a write that lowers the duration, so a
+than clamps, binds every authored writer (the mutation route and scene
+create), and never binds a write that lowers the duration, so a
 project already holding an over-cap scene loads, accepts unrelated edits and
 can be corrected downward. History restore, scene import and project load go
 through `Scene.from_dict` and are deliberately not capped.
 
-Also #29: the legacy PUT stored a negative or unreadable duration as given, and
-scene create stored the request body's value with no coercion at all. All three
-writers now parse with `_mutation_int` and floor at 0, as the mutation route
-already did.
+Also #29: the legacy scene PUT (retired in write pipeline 1a) stored a negative
+or unreadable duration as given, and scene create stored the request body's
+value with no coercion at all. Both remaining writers parse with
+`_mutation_int` and floor at 0.
 """
 
 import asyncio
@@ -110,7 +110,7 @@ def test_an_unreadable_duration_is_refused_rather_than_raising(value):
     assert error.status == 400
 
 
-# -- the legacy scene PUT and scene create ------------------------------------------
+# -- the mutation route and scene create ---------------------------------------------
 
 def _load_route_module(monkeypatch):
     fake_prompt_server = SimpleNamespace(
@@ -155,16 +155,8 @@ def _call(monkeypatch, project, method, path, body):
     return response, json.loads(response.body.decode("utf-8")), saves
 
 
-SCENE_PUT = "/sonder-editor/project/{project_id}/scenes/{scene_id}"
 SCENE_CREATE = "/sonder-editor/project/{project_id}/scenes"
 SCENE_MUTATIONS = "/sonder-editor/project/{project_id}/scenes/{scene_id}/mutations"
-
-
-def test_the_legacy_put_refuses_an_over_cap_duration(monkeypatch):
-    project = _project()
-    response, payload, saves = _call(monkeypatch, project, "PUT", SCENE_PUT,
-                                     {"duration_frames": 15351532})
-    assert (response.status, payload["code"], saves) == (400, "duration_limit", [])
 
 
 def test_the_mutation_route_saves_nothing_when_it_refuses(monkeypatch):
@@ -175,33 +167,12 @@ def test_the_mutation_route_saves_nothing_when_it_refuses(monkeypatch):
     assert (response.status, payload["code"], saves) == (400, "duration_limit", [])
 
 
-def test_the_legacy_put_refuses_an_fps_retime_past_the_cap(monkeypatch):
-    project = _project(duration=CAP)
-    response, payload, saves = _call(monkeypatch, project, "PUT", SCENE_PUT, {"fps": 48.0})
-    assert (response.status, payload["code"], saves) == (400, "duration_limit", [])
-
-
-def test_the_legacy_put_lowers_an_over_cap_scene(monkeypatch):
-    project = _project(duration=15351532)
-    response, payload, saves = _call(monkeypatch, project, "PUT", SCENE_PUT,
-                                     {"duration_frames": 300})
-    assert (response.status, payload["duration_frames"], len(saves)) == (200, 300, 1)
-
-
-def test_the_legacy_put_floors_a_negative_duration_at_zero(monkeypatch):
-    """#29: it stored the value as given."""
+def test_the_mutation_route_floors_a_negative_duration_at_zero(monkeypatch):
+    """#29: the retired legacy PUT stored the value as given."""
     project = _project()
-    response, payload, saves = _call(monkeypatch, project, "PUT", SCENE_PUT,
-                                     {"duration_frames": -5})
-    assert (response.status, payload["duration_frames"], len(saves)) == (200, 0, 1)
-
-
-def test_the_legacy_put_refuses_an_unreadable_duration_as_json(monkeypatch):
-    project = _project()
-    response, payload, saves = _call(monkeypatch, project, "PUT", SCENE_PUT,
-                                     {"duration_frames": "abc"})
-    assert (response.status, saves) == (400, [])
-    assert "duration_frames" in payload["error"]
+    response, payload, saves = _call(monkeypatch, project, "POST", SCENE_MUTATIONS,
+                                     {"operations": _fields(duration_frames=-5)})
+    assert (response.status, payload["scene"]["duration_frames"], len(saves)) == (200, 0, 1)
 
 
 def test_scene_create_refuses_an_over_cap_duration(monkeypatch):

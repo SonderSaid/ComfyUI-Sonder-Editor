@@ -13,15 +13,9 @@ Create already refuses an index out of range (`_apply_create_clip`,
 so a refusal leaves the config list exactly as it was.
 """
 
-import asyncio
-import importlib
-import json
-from types import SimpleNamespace
 
 import pytest
-from aiohttp import web
 
-import server
 from server import routes
 from server.timeline_state import (
     Asset,
@@ -149,54 +143,3 @@ def test_an_unreadable_audio_lane_is_a_400():
     error = _refused(_project(), {"type": "update_audio_track", "track_id": "audio-1",
                                   "fields": {"lane_index": "two"}})
     assert error.status == 400
-
-
-# -- the legacy audio PUT -----------------------------------------------------------
-
-def _load_route_module(monkeypatch):
-    fake_prompt_server = SimpleNamespace(
-        instance=SimpleNamespace(routes=web.RouteTableDef(), app=web.Application()))
-    monkeypatch.setattr(server, "PromptServer", fake_prompt_server, raising=False)
-    return importlib.reload(routes)
-
-
-class _Request(dict):
-    def __init__(self, *, match_info=None, body=None):
-        super().__init__()
-        self.match_info = match_info or {}
-        self.query = {}
-        self.headers = {}
-        self._body = body
-
-    async def json(self):
-        return self._body
-
-
-def _legacy_audio_put(monkeypatch, project, body):
-    route_module = _load_route_module(monkeypatch)
-    saves = []
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request, **_kwargs: project)
-    monkeypatch.setattr(route_module, "save_project",
-                        lambda saved, **_kwargs: saves.append(saved))
-    path = "/sonder-editor/project/{project_id}/scenes/{scene_id}/audio_tracks/{track_id}"
-    handler = next(route.handler for route in route_module.routes
-                   if route.method == "PUT" and route.path == path)
-    response = asyncio.run(handler(_Request(
-        match_info={"project_id": "p", "scene_id": "scene-1", "track_id": "audio-1"},
-        body=body)))
-    return response, json.loads(response.body.decode("utf-8")), saves
-
-
-def test_the_legacy_audio_put_refuses_a_missing_lane_without_padding(monkeypatch):
-    project = _project()
-    scene = project.get_scene("scene-1")
-    response, payload, saves = _legacy_audio_put(monkeypatch, project, {"lane_index": 6})
-    assert (response.status, payload["code"], saves) == (404, "item_not_found", [])
-    assert len(scene.audio_lane_configs) == 2
-    assert _audio(project).lane_index == 1
-
-
-def test_the_legacy_audio_put_moves_within_range(monkeypatch):
-    project = _project()
-    response, payload, saves = _legacy_audio_put(monkeypatch, project, {"lane_index": 0})
-    assert (response.status, payload["lane_index"], len(saves)) == (200, 0, 1)

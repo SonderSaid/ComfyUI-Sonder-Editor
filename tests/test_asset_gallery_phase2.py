@@ -436,37 +436,48 @@ def test_sync_media_folder_skips_new_unprobeable_media(tmp_path, monkeypatch):
     assert project.assets == []
 
 
-def test_import_rejects_unprobeable_media_and_removes_copy(tmp_path, monkeypatch):
+def test_import_rejects_unprobeable_media_and_removes_the_upload(tmp_path, monkeypatch):
+    """A multipart import whose media cannot be probed answers 400 and leaves no
+    asset, no published file and no staged upload behind."""
+    from aiohttp import FormData
+    from aiohttp.test_utils import TestClient, TestServer
+    from server import upload_streaming
+
     route_module = _load_route_module(monkeypatch)
     project = _make_project(tmp_path)
-    input_dir = tmp_path / "input"
-    input_dir.mkdir()
-    source_path = input_dir / "source.mp3"
-    source_path.write_bytes(b"not-media")
-    save_calls = []
-    monkeypatch.setitem(sys.modules, "folder_paths", SimpleNamespace(
-        get_input_directory=lambda: str(input_dir),
-        get_output_directory=lambda: str(tmp_path / "output"),
-    ))
-
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda saved_project, **kwargs: save_calls.append(saved_project))
+    save_project(project)
+    monkeypatch.setattr(upload_streaming, "UPLOAD_DISK_RESERVE_BYTES", 0)
+    monkeypatch.setattr(route_module, "_load_project_from_request",
+                        lambda _request, **_kwargs: load_project(project.project_dir))
 
     def fail_probe(*_args, **_kwargs):
         raise route_module.MediaProbeError("Could not probe audio metadata")
 
     monkeypatch.setattr(route_module, "_extract_asset_media_metadata", fail_probe)
-
     handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/import")
-    response = asyncio.run(handler(DummyRequest(body={"source_path": "source.mp3"})))
-    payload = _response_json(response)
 
-    assert response.status == 400
+    async def scenario():
+        app = web.Application()
+        app.router.add_post("/sonder-editor/project/{project_id}/assets/import", handler)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            form = FormData()
+            form.add_field("file", b"not-media", filename="source.mp3", content_type="audio/mpeg")
+            response = await client.post("/sonder-editor/project/project/assets/import", data=form)
+            return response.status, await response.json()
+        finally:
+            await client.close()
+
+    status, payload = asyncio.run(scenario())
+
+    assert status == 400
     assert payload["error"] == "Could not probe audio metadata"
-    assert project.assets == []
-    assert save_calls == []
-    assert list((tmp_path / "project" / "media").iterdir()) == []
-
+    assert load_project(project.project_dir).assets == []
+    media_dir = tmp_path / "project" / "media"
+    assert [entry.name for entry in media_dir.rglob("*") if entry.is_file()] == []
+    staging_dir = media_dir / upload_streaming.UPLOAD_STAGING_DIRNAME
+    assert not staging_dir.exists() or not list(staging_dir.iterdir())
 
 def test_sync_media_folder_reprobes_when_media_signature_changes(tmp_path, monkeypatch):
     project = _make_project(tmp_path)
@@ -714,7 +725,7 @@ def test_pending_reference_snapshot_blocks_delete_and_replace_even_with_force(tm
         reference_input_snapshots=[{"kind": "asset", "value": asset.to_dict()}],
     )]
     _write_project_file(project, asset.path, b"original")
-    monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
+    monkeypatch.setattr(module, "_load_project_from_request", lambda request, **_kwargs: project)
     monkeypatch.setattr(module, "save_project", lambda project, **kwargs: None)
 
     delete_request = DummyRequest(
@@ -722,10 +733,9 @@ def test_pending_reference_snapshot_blocks_delete_and_replace_even_with_force(tm
         body={"force": True},
     )
     delete_response = asyncio.run(module.api_delete_asset(delete_request))
-    replace_request = DummyRequest(
-        match_info={"project_id": "phase-2", "asset_id": "asset-1"},
-        body={"source_path": "replacement.png"},
-    )
+    # The multipart replace refuses a frozen asset before it reads the upload.
+    replace_request = DummyRequest(match_info={"project_id": "phase-2", "asset_id": "asset-1"})
+    replace_request.content_type = "multipart/form-data"
     replace_response = asyncio.run(module.api_replace_asset(replace_request))
 
     assert delete_response.status == 409
@@ -804,19 +814,13 @@ def test_delete_project_asset_folder_removes_contained_assets_and_files(tmp_path
     assert all(os.path.exists(path) for path in kept_cache)
 
 
-def test_replace_project_asset_updates_references_when_path_changes(tmp_path, monkeypatch):
+def test_streamed_replace_updates_references_when_path_changes(tmp_path, monkeypatch):
+    from server import upload_streaming
+
     project = _make_project(tmp_path)
     media_dir = tmp_path / "project" / "media"
     old_path = media_dir / "clip.mp4"
     old_path.write_bytes(b"old")
-    input_dir = tmp_path / "input"
-    input_dir.mkdir()
-    replacement_source = input_dir / "replacement.mov"
-    replacement_source.write_bytes(b"new")
-    monkeypatch.setitem(sys.modules, "folder_paths", SimpleNamespace(
-        get_input_directory=lambda: str(input_dir),
-        get_output_directory=lambda: str(tmp_path / "output"),
-    ))
 
     asset = Asset(asset_id="asset-1", asset_type="video", path="media/clip.mp4", name="clip.mp4")
     scene = Scene(scene_id="scene-1", name="Opening", order=1)
@@ -824,10 +828,15 @@ def test_replace_project_asset_updates_references_when_path_changes(tmp_path, mo
     scene.audio_tracks = [AudioTrack(track_id="audio-1", source_path="media/clip.mp4")]
     project.assets = [asset]
     project.scenes = [scene]
+    save_project(project)
+    staging_dir = media_dir / upload_streaming.UPLOAD_STAGING_DIRNAME
+    staging_dir.mkdir()
+    staged = staging_dir / ("2" * 32 + ".part.mov")
+    staged.write_bytes(b"new")
 
     monkeypatch.setattr(
         "server.routes._extract_asset_media_metadata",
-            lambda path, asset_type, **_kwargs: {
+        lambda path, asset_type, **_kwargs: {
             "width": 1280,
             "height": 720,
             "frame_count": 48,
@@ -838,19 +847,20 @@ def test_replace_project_asset_updates_references_when_path_changes(tmp_path, mo
         },
     )
 
-    updated = routes._replace_project_asset(project, asset, "replacement.mov")
+    committed, updated = routes._streamed_replace_commit(
+        project.project_dir, "asset-1", "video", "media/clip.mp4",
+        routes._media_probe_signature(str(old_path)), str(staged), "replacement.mov")
     normalized_path = updated.path.replace("\\", "/")
+    saved_scene = load_project(project.project_dir).get_scene("scene-1")
 
     assert normalized_path.startswith("media/")
     assert normalized_path.endswith("_replacement.mov")
-    assert updated.width == 1280
-    assert updated.height == 720
-    assert updated.frame_count == 48
-    assert scene.clips[0].source_path == updated.path
-    assert scene.audio_tracks[0].source_path == updated.path
+    assert (updated.width, updated.height, updated.frame_count) == (1280, 720, 48)
+    assert saved_scene.clips[0].source_path == updated.path
+    assert saved_scene.audio_tracks[0].source_path == updated.path
+    assert committed.get_scene("scene-1").clips[0].source_path == updated.path
     assert not old_path.exists()
     assert os.path.isfile(os.path.join(project.project_dir, updated.path))
-
 
 def test_rename_project_asset_folder_rejects_conflicting_merge(tmp_path):
     project = _make_project(tmp_path)

@@ -2,7 +2,6 @@ import asyncio
 import importlib
 import json
 import os
-import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,27 +42,6 @@ def _route_handler(route_module, method, path):
 
 def _response_json(response):
     return json.loads(response.body.decode("utf-8"))
-
-
-def _install_fake_folder_paths(monkeypatch, *, input_dir, output_dir):
-    fake = SimpleNamespace(
-        get_input_directory=lambda: str(input_dir),
-        get_output_directory=lambda: str(output_dir),
-    )
-    monkeypatch.setitem(sys.modules, "folder_paths", fake)
-    return fake
-
-
-def _valid_video_metadata():
-    return {
-        "width": 16,
-        "height": 16,
-        "frame_count": 4,
-        "fps": 24.0,
-        "duration_sec": 4 / 24.0,
-        "sample_rate": 0,
-        "has_audio": False,
-    }
 
 
 def test_project_route_rejects_path_query(tmp_path, monkeypatch):
@@ -185,102 +163,29 @@ def test_list_projects_rejects_symlink_escape_when_supported(tmp_path):
     assert all("external" not in os.path.realpath(project["path"]).lower() for project in projects)
 
 
-def test_import_asset_rejects_absolute_host_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", [
+    "/sonder-editor/project/{project_id}/assets/import",
+    "/sonder-editor/project/{project_id}/assets/{asset_id}/replace",
+])
+@pytest.mark.parametrize("content_type", ["application/json", ""])
+def test_import_and_replace_refuse_a_server_path_body(tmp_path, monkeypatch, path, content_type):
+    """The server-path JSON body was retired: only a multipart upload is accepted,
+    and a refused body loads and writes nothing."""
     route_module = _load_route_module(monkeypatch)
-    project = TimelineProject(project_dir=str(tmp_path / "project"))
-    (tmp_path / "project" / "media").mkdir(parents=True)
-    external = tmp_path / "outside.mp4"
-    external.write_bytes(b"video")
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
-
-    handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/import")
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"project_id": "project"},
-        body={"source_path": str(external)},
-    )))
-
-    assert response.status == 400
-    assert project.assets == []
-
-
-def test_import_asset_accepts_comfy_input_handle(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    input_dir = tmp_path / "input"
-    output_dir = tmp_path / "output"
-    input_dir.mkdir()
-    output_dir.mkdir()
-    source = input_dir / "clip.mp4"
-    source.write_bytes(b"video")
-    _install_fake_folder_paths(monkeypatch, input_dir=input_dir, output_dir=output_dir)
-    project = TimelineProject(project_dir=str(tmp_path / "project"))
-    (tmp_path / "project" / "media").mkdir(parents=True)
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
-    monkeypatch.setattr(route_module, "_extract_asset_media_metadata", lambda *_args, **_kwargs: _valid_video_metadata())
-    monkeypatch.setattr(route_module, "ensure_thumbnail", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(route_module, "save_project", lambda *_args, **_kwargs: None)
-
-    handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/import")
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"project_id": "project"},
-        body={"source_path": "clip.mp4"},
-    )))
-
-    assert response.status == 201
-    assert len(project.assets) == 1
-    assert project.assets[0].path.replace("\\", "/").startswith("media/")
-    assert os.path.isfile(os.path.join(project.project_dir, project.assets[0].path))
-
-
-def test_replace_asset_rejects_absolute_host_path(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    project_dir = tmp_path / "project"
-    media_dir = project_dir / "media"
-    media_dir.mkdir(parents=True)
-    (media_dir / "clip.mp4").write_bytes(b"old")
-    external = tmp_path / "replacement.mp4"
-    external.write_bytes(b"new")
-    asset = Asset(asset_id="asset-1", asset_type="video", path=os.path.join("media", "clip.mp4"))
-    project = TimelineProject(project_dir=str(project_dir), assets=[asset])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
-
-    handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/{asset_id}/replace")
-    response = asyncio.run(handler(DummyRequest(
+    monkeypatch.setattr(route_module, "_load_project_from_request",
+                        lambda *_args, **_kwargs: pytest.fail("a refused body must not load"))
+    monkeypatch.setattr(route_module, "save_project",
+                        lambda *_args, **_kwargs: pytest.fail("a refused body must not save"))
+    request = DummyRequest(
         match_info={"project_id": "project", "asset_id": "asset-1"},
-        body={"source_path": str(external)},
-    )))
+        body={"source_path": str(tmp_path / "clip.mp4")})
+    if content_type:
+        request.content_type = content_type
 
-    assert response.status == 400
-    assert (media_dir / "clip.mp4").read_bytes() == b"old"
+    response = asyncio.run(_route_handler(route_module, "POST", path)(request))
 
-
-def test_replace_asset_accepts_comfy_input_handle(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
-    input_dir = tmp_path / "input"
-    output_dir = tmp_path / "output"
-    input_dir.mkdir()
-    output_dir.mkdir()
-    replacement = input_dir / "replacement.mp4"
-    replacement.write_bytes(b"new")
-    _install_fake_folder_paths(monkeypatch, input_dir=input_dir, output_dir=output_dir)
-    project_dir = tmp_path / "project"
-    media_dir = project_dir / "media"
-    media_dir.mkdir(parents=True)
-    (media_dir / "clip.mp4").write_bytes(b"old")
-    asset = Asset(asset_id="asset-1", asset_type="video", path=os.path.join("media", "clip.mp4"))
-    project = TimelineProject(project_dir=str(project_dir), assets=[asset])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
-    monkeypatch.setattr(route_module, "_extract_asset_media_metadata", lambda *_args, **_kwargs: _valid_video_metadata())
-    monkeypatch.setattr(route_module, "ensure_thumbnail", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(route_module, "save_project", lambda *_args, **_kwargs: None)
-
-    handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/{asset_id}/replace")
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"project_id": "project", "asset_id": "asset-1"},
-        body={"source_path": "replacement.mp4"},
-    )))
-
-    assert response.status == 200
-    assert (media_dir / "clip.mp4").read_bytes() == b"new"
+    assert response.status == 415
+    assert "multipart/form-data" in _response_json(response)["error"]
 
 
 def test_delete_asset_rejects_registered_non_media_source_path(tmp_path, monkeypatch):
@@ -336,14 +241,14 @@ def test_replace_asset_rejects_registered_non_media_source_path(tmp_path, monkey
     protected.write_bytes(b"protected")
     asset = Asset(asset_id="asset-1", asset_type="video", path="project.json")
     project = TimelineProject(project_dir=str(project_dir), assets=[asset])
-    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
+    monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request, **_kwargs: project)
     monkeypatch.setattr(route_module, "save_project", lambda *_args, **_kwargs: pytest.fail("save should not run"))
 
     handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/{asset_id}/replace")
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"project_id": "project", "asset_id": "asset-1"},
-        body={"source_path": "replacement.mp4"},
-    )))
+    # The source check runs before the upload body is read, so no parts are needed.
+    request = DummyRequest(match_info={"project_id": "project", "asset_id": "asset-1"})
+    request.content_type = "multipart/form-data"
+    response = asyncio.run(handler(request))
 
     assert response.status == 400
     assert "under project media" in _response_json(response)["error"]

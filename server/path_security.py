@@ -413,44 +413,6 @@ def resolve_static_path(
     )
 
 
-def comfy_input_root(*, must_exist: bool = False) -> str:
-    try:
-        import folder_paths
-
-        root = folder_paths.get_input_directory()
-    except Exception as exc:
-        log_path_quarantine(
-            purpose="comfy input root",
-            path="",
-            reason=f"unavailable: {exc}",
-        )
-        return ""
-    root_real = os.path.realpath(str(root or ""))
-    if must_exist and not os.path.isdir(root_real):
-        return ""
-    return root_real
-
-
-def resolve_comfy_input_path(
-    input_relative_path: str,
-    *,
-    input_root: str = "",
-    purpose: str = "comfy input file",
-    must_exist: bool = True,
-    log: bool = True,
-) -> str:
-    root = input_root or comfy_input_root(must_exist=must_exist)
-    if not root:
-        return ""
-    return resolve_under_root(
-        root,
-        input_relative_path,
-        purpose=purpose,
-        must_exist=must_exist,
-        log=log,
-    )
-
-
 def project_media_path(
     project_or_dir,
     media_relative_path: str,

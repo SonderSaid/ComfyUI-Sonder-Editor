@@ -4,8 +4,8 @@ re-apply it after a compare-and-swap conflict.
 `durable_rules.md`: *a mutation's re-application policy is decided by the evidence
 in the request, and a weaker request can only get the weaker policy.* This module
 is the server's reading of that rule for `POST .../scenes/{id}/mutations`, and it
-decides the `addressing=` that `_apply_scene_mutations_sync` hands to
-`_apply_project_versioned_sync`:
+decides the addressing that the registry's `derived:scene_mutation_batch`
+(`routes._derive_scene_mutation_batch`) gives `_commit_registered_write`:
 
 * ``"identity"`` -- every operation names its row by a durable id, or by a value
   snapshot a branch validator compares where it resolves the row, so a batch that

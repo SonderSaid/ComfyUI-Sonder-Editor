@@ -124,21 +124,13 @@ def test_a_repeated_reference_id_is_repaired_at_load_and_never_written():
     {"prompt_track_config": {**BLANK, "evil": 1}},
     {"reference_lane_configs": [{**BLANK, "evil": 1}]},
 ])
-def test_a_request_cannot_store_fields_of_its_own(fields, monkeypatch, tmp_path):
+def test_a_request_cannot_store_fields_of_its_own(fields):
     raw = _legacy_scene(count=1, configs=[], guide_track_config={"name": "old", "future": 1})
     scene = Scene.from_dict(raw)
     _, payload = _batch(scene, {"type": "update_lane_configs", "fields": fields})
     assert "evil" not in json.dumps(payload["scene"]) and "client-lane-1" not in json.dumps(payload)
     assert payload["scene"]["guide_track_config"]["future"] == 1
-    module = _load_route_module(monkeypatch)
-    project = TimelineProject(project_id="project", project_dir=str(tmp_path),
-                              scenes=[Scene.from_dict(raw)])
-    monkeypatch.setattr(module, "_load_project_from_request", lambda request, **kw: project)
-    monkeypatch.setattr(module, "save_project", lambda project, **kw: None)
-    handler = _route_handler(module, "PUT", "/sonder-editor/project/{project_id}/scenes/{scene_id}")
-    response = asyncio.run(handler(DummyRequest(
-        match_info={"project_id": "project", "scene_id": "scene-1"}, body=dict(fields))))
-    assert response.status == 200 and "evil" not in json.dumps(project.scenes[0].to_dict())
+    assert "evil" not in json.dumps(scene.to_dict())
 
 
 @pytest.mark.parametrize("rows", [None, {}, "x", 5, [None, 3, "x"]])
@@ -222,24 +214,12 @@ def test_configs_past_the_count_keep_their_ids_when_a_take_adopts_them():
     assert _ids(scene) == ids and scene.video_lane_count == 2
 
 
-@pytest.mark.parametrize("writer", ["operation", "put"])
-def test_a_whole_array_keeps_identity_and_unknown_fields(writer, monkeypatch, tmp_path):
+def test_a_whole_array_keeps_identity_and_unknown_fields():
     raw = _legacy_scene(configs=[{**BLANK, "lane_id": f"id{index}", "future": index}
                                  for index in range(3)])
     rows = [{**BLANK, "name": "new", "lane_id": "id2"}, {**BLANK, "lane_id": "id2"}]
     scene = Scene.from_dict(raw)
-    if writer == "operation":
-        _batch(scene, {"type": "update_lane_configs", "fields": {"video_lane_configs": rows}})
-    else:
-        module = _load_route_module(monkeypatch)
-        project = TimelineProject(project_id="project", project_dir=str(tmp_path), scenes=[scene])
-        monkeypatch.setattr(module, "_load_project_from_request", lambda request, **kw: project)
-        monkeypatch.setattr(module, "save_project", lambda project, **kw: None)
-        handler = _route_handler(module, "PUT", "/sonder-editor/project/{project_id}/scenes/{scene_id}")
-        response = asyncio.run(handler(DummyRequest(
-            match_info={"project_id": "project", "scene_id": "scene-1"},
-            body={"video_lane_configs": rows})))
-        assert response.status == 200, _response_json(response)
+    _batch(scene, {"type": "update_lane_configs", "fields": {"video_lane_configs": rows}})
     saved = scene.to_dict()["video_lane_configs"]
     assert [row["lane_id"] for row in saved] == ["id0", "id1", "id2"]
     assert [row["future"] for row in saved] == [0, 1, 2]
