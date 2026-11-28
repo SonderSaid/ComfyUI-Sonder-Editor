@@ -649,6 +649,9 @@ def test_bridge_terminal_marks_queue_complete_after_registration(tmp_path, monke
     observed = []
     actual_save = project_manager.save_project
     monkeypatch.setattr(io_nodes, "save_project", lambda project_obj: (observed.append((project_obj.generation_queue[0].status, len(project_obj.assets), project_obj.generation_queue[0].result_asset_id)), actual_save(project_obj)))
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
 
     bridge = io_nodes.SonderSaveBridge()
     output_dir, _ = bridge.prepare_output(project, mark_queue_complete=True, prompt={}, unique_id="bridge-1")
@@ -1076,6 +1079,9 @@ def test_save_video_sanitizes_prefix_to_project_media(tmp_path, monkeypatch):
 
     monkeypatch.setattr(io_nodes, "encode_video", fake_encode)
     monkeypatch.setattr(io_nodes, "save_project", lambda _project: None)
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
 
     result = io_nodes.SonderSaveVideo().save_video(
         project,
@@ -1622,20 +1628,26 @@ def test_group_commit_that_wrote_then_raised_registers_nothing_twice(tmp_path, m
 
 
 def test_group_with_empty_base_commit_that_wrote_then_raised_adds_nothing_twice(tmp_path, monkeypatch):
-    """Test 11: a blind save (no base) that reached disk before raising."""
+    """Test 11: a run with no base (`""`) whose save reached disk before raising. Since
+    write pipeline 1c an empty base is a precondition, never a blind save: against a
+    project that has a version it conflicts, and the merge save is the one that wrote
+    and raised."""
     io_nodes, _ts, project_manager, project = _group_setup(tmp_path, monkeypatch, base=False)
+    commit = importlib.import_module(f"{TEST_PACKAGE}.server.project_commit")
     prompt = {}
     _add_bridge(io_nodes, project, prompt, "a")
     _add_bridge(io_nodes, project, prompt, "b")
-    state = _write_then_raise_once(monkeypatch, io_nodes)
+    state = _write_then_raise_once(monkeypatch, commit)
     saves = _count_project_saves(monkeypatch, io_nodes)
 
     io_nodes._finalize_prompt_bridges(_registry_key(io_nodes))
 
     assert state["raised"] is True
-    # Only the group's blind save: the fallback finds both assets held and saves
-    # nothing (a duplicate id would otherwise be collapsed silently on save).
-    assert saves == [None]
+    # The group's guarded save on "", refused; its merge save (which wrote, then
+    # raised); then nothing: the fallback finds both assets held and saves nothing
+    # (a duplicate id would otherwise be collapsed silently on save).
+    assert None not in saves, "no save is blind"
+    assert saves[0] == "" and len(saves) == 2
     restored = _load_saved_project(project_manager, project)
     assert sorted(a.name for a in restored.assets) == ["a_stem_0001.png", "b_stem_0001.png"]
     _assert_no_duplicates(restored)

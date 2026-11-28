@@ -37,17 +37,16 @@ from dataclasses import dataclass
 #   user confirmed, under the commit lock.
 # * deferred_job: the handler submits a job that commits later through
 #   `project_commit.save_generated_project`.
-# * unguarded: a bare save, compare-and-swap only when the client sent
-#   `If-Match`. Transitional: every entry expires in write pipeline 1c, which
-#   converts them and deletes this kind.
-#
-# A versionless project is not an exception to any of these: an empty expected
-# version is the precondition "the file has no version yet", and the first guarded
-# save gives the project its version (`project_manager._require_stored_version`).
 # * none: writes no `project.json` (it may write other files or process state).
+#
+# There is no bare route kind (write pipeline 1c deleted `unguarded`): every route
+# write is a compare-and-swap. A versionless project is not an exception to any of
+# these: an empty expected version is the precondition "the file has no version yet",
+# and the first guarded save gives the project its version
+# (`project_manager._require_stored_version`).
 COMMITS = frozenset({
     "versioned", "queue_rebase", "self_reload", "create_or_configure",
-    "repair_digest", "deferred_job", "unguarded", "none",
+    "repair_digest", "deferred_job", "none",
 })
 HELPER_COMMITS = frozenset({"versioned", "queue_rebase"})
 # Helper commits whose no-op answers from the document it loaded, without re-checking
@@ -65,8 +64,6 @@ ADDRESSING = frozenset({"identity", "positional", "n/a"})
 DERIVED_PREFIX = "derived:"
 EVIDENCE = frozenset({"scene_certificate", "uncertified"})
 HISTORY = frozenset({"scene_delta", "client_snapshot", "none"})
-# The write pipeline subphase by which an entry must change.
-SUBPHASES = frozenset({"1c"})
 
 
 @dataclass(frozen=True)
@@ -80,14 +77,12 @@ class WriteRoute:
     run_reads: bool = False
     history: str = "none"
     # Whether the route loads with the loader's repair save on: a deterministic
-    # back-fill that writes `project.json` without a version bump. The helper
-    # routes do, through `_apply_project_versioned_sync`'s load.
+    # back-fill that writes `project.json` without a version bump. Only the helper
+    # routes may, through `_apply_project_versioned_sync`'s load (the test enforces
+    # it): a route that only reads, or commits by itself, never writes on its load.
     repair_load: bool = False
     reason: str = ""
-    expires: str = ""
-    # A deliberate tolerance's own end, in words (not a subphase).
-    # `expires` is required for an `unguarded` route and for any non-helper route
-    # that loads with the repair save; forbidden otherwise.
+    # A deliberate tolerance's own end, in words.
     expiry_condition: str = ""
 
 
@@ -103,8 +98,7 @@ class Writer:
     sites: int
     reason: str
     kind: str = "machinery"
-    expires: str = ""
-    # For a bare writer no subphase retires: the condition that does, in words.
+    # For a bare writer: the condition that retires it, in words.
     expiry_condition: str = ""
     # Route keys allowed to reach this writer. `()` for a writer no route
     # reaches directly: node and generated-commit writers, and the machinery
@@ -138,9 +132,8 @@ def _queue(**values) -> WriteRoute:
                       expiry_condition=_QUEUE_EXPIRY, **values)
 
 
-def _unguarded(reason: str, **values) -> WriteRoute:
-    return WriteRoute(commit="unguarded", repair_load=True, expires="1c",
-                      reason=reason, **values)
+def _versioned(addressing: str = "identity", **values) -> WriteRoute:
+    return WriteRoute(commit="versioned", addressing=addressing, repair_load=True, **values)
 
 
 def _none(reason: str, **values) -> WriteRoute:
@@ -172,22 +165,20 @@ ROUTES: dict[str, WriteRoute] = {
         commit="create_or_configure", run_reads=True,
         reason="Creates a project (`create_project`, expected absent) or opens an existing "
                "one and saves its configuration against the version it opened."),
-    f"PUT {P}": _unguarded(
-        "Bare save of project fields; 1c converts it with derived addressing and "
-        "template guards on the heal saves.",
-        run_reads=True, history="client_snapshot"),
+    # Positional for whole-list, channel-template and unguarded-constraint bodies;
+    # identity otherwise, the heals re-checking their template guard on every attempt.
+    f"PUT {P}": _versioned("derived:project_update", run_reads=True, history="client_snapshot"),
     f"POST {P}/storage/repair": WriteRoute(
         commit="repair_digest", run_reads=True,
         reason="`project_repair.repair_storage` writes the repaired root under the commit "
                "lock, only if the plan's digest still matches what the user confirmed."),
     f"POST {P}/reveal": _none(
-        "Opens the project folder in the OS file manager.",
-        repair_load=True, expires="1c"),
+        "Opens the project folder in the OS file manager; resolves it without a model."),
     f"POST {P}/render_timeline": WriteRoute(
-        commit="deferred_job", run_reads=True, repair_load=True, expires="1c",
+        commit="deferred_job", run_reads=True,
         reason="Submits a timeline export; the job commits its result through "
-               "`save_generated_project`. Its submission load runs the repair save, "
-               "which 1c replaces with an in-memory back-fill."),
+               "`save_generated_project`. Its submission load is version-checked and "
+               "writes nothing."),
     f"POST {P}/render_timeline/{{job_id}}/cancel": _none("Export job state only."),
     f"POST {P}/cache/renders/sweep": _none("Render-cache files only."),
     f"DELETE {P}/cache/renders/{{filename}}": _none("Render-cache files only."),
@@ -203,30 +194,31 @@ ROUTES: dict[str, WriteRoute] = {
         commit="self_reload",
         reason="Multipart upload: `_streamed_import_commit` reloads and commits against "
                "fresh state; the bytes are not derived from a client version."),
-    f"POST {P}/assets/folders": _unguarded("Bare save of a new folder."),
-    f"PUT {P}/assets/folders": _unguarded("Bare save of a folder rename."),
+    # The gallery's writes name assets and folders by id or name, checked on every
+    # attempt's document; a no-op is verified.
+    f"POST {P}/assets/folders": _versioned(),
+    f"PUT {P}/assets/folders": _versioned(),
     # Acts on the asset ids the dialog showed, checked on every attempt.
     f"DELETE {P}/assets/folders": WriteRoute(
         commit="versioned", addressing="identity", repair_load=True),
-    f"POST {P}/assets/viewport_snapshot": _unguarded(
-        "Bare save of a new asset; 1c converts it with streamed-import ownership."),
-    f"POST {P}/assets/extract_frame": _unguarded(
-        "Bare save of a new asset; 1c converts it with streamed-import ownership."),
-    f"PUT {P}/assets/bulk-move": _unguarded("Bare save of folder moves."),
+    # Add Frame to Guides: `_commit_derived_image` owns the staged and published image
+    # and commits a fresh load through the helper (`first_project`).
+    f"POST {P}/assets/viewport_snapshot": _versioned(),
+    f"POST {P}/assets/extract_frame": _versioned(),
+    f"PUT {P}/assets/bulk-move": _versioned(),
     f"POST {P}/assets/bulk-usages": _none(
-        "Read-shaped POST: aggregates usages.", repair_load=True, expires="1c"),
-    f"POST {P}/assets/bulk-delete": _unguarded("Bare save of trash flags."),
-    f"POST {P}/assets/restore": _unguarded("Bare save of a restore from Trash."),
-    f"POST {P}/assets/bulk-restore": _unguarded("Bare save of restores from Trash."),
+        "Read-shaped POST: aggregates usages from a load that writes nothing."),
+    f"POST {P}/assets/bulk-delete": _versioned(),
+    f"POST {P}/assets/restore": _versioned(),
+    f"POST {P}/assets/bulk-restore": _versioned(),
     f"POST {P}/assets/permanent": WriteRoute(
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
     f"POST {P}/assets/bulk-permanent-delete": WriteRoute(
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
     f"POST {P}/assets/empty-trash": WriteRoute(
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
-    f"PUT {P}/assets/{{asset_id}}": _unguarded(
-        "Bare save of an asset's name, folder or favorite, none of which a render reads."),
-    f"DELETE {P}/assets/{{asset_id}}": _unguarded("Bare save of a trash flag."),
+    f"PUT {P}/assets/{{asset_id}}": _versioned(),
+    f"DELETE {P}/assets/{{asset_id}}": _versioned(),
     f"POST {P}/assets/{{asset_id}}/replace": WriteRoute(
         commit="self_reload", run_reads=True,
         reason="Multipart upload: `_streamed_replace_commit` reloads and commits, checking "
@@ -240,7 +232,7 @@ ROUTES: dict[str, WriteRoute] = {
     f"POST {P}/proxies/runtime-undecodable": _none(_PROXY),
     f"POST {P}/proxies/reconcile": _none(_PROXY),
     # -- scenes -------------------------------------------------------------------
-    f"POST {P}/scenes": _unguarded("Bare save of a new scene.", run_reads=True),
+    f"POST {P}/scenes": _versioned(run_reads=True),
     f"POST {SCENE}/duplicate": WriteRoute(
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
     f"POST {SCENE}/mutations": WriteRoute(
@@ -256,7 +248,7 @@ ROUTES: dict[str, WriteRoute] = {
         commit="self_reload", run_reads=True, history="scene_delta",
         reason="Scene restore runs its own compare-and-swap loop over the merged scene "
                "and records a durable receipt."),
-    f"POST {SCENE}/saved_selections": _unguarded("Bare save of a new saved selection."),
+    f"POST {SCENE}/saved_selections": _versioned(),
     f"PUT {SCENE}/saved_selections/{{index}}": WriteRoute(
         commit="versioned", addressing="derived:saved_selection_snapshot",
         repair_load=True),
@@ -276,23 +268,6 @@ ROUTES: dict[str, WriteRoute] = {
     f"POST {P}/runs/requests/claim": _none(_RUNS),
     f"POST {P}/runs/requests/{{request_id}}/report": _none(_RUNS),
     f"POST {P}/runs/{{prompt_id}}/cancel": _none(_RUNS),
-}
-
-# The transitional bare route saves, each of which 1c converts.
-_BARE_HANDLERS = {
-    "api_update_project": f"PUT {P}",
-    "api_create_asset_folder": f"POST {P}/assets/folders",
-    "api_rename_asset_folder": f"PUT {P}/assets/folders",
-    "api_viewport_snapshot_asset": f"POST {P}/assets/viewport_snapshot",
-    "api_extract_frame": f"POST {P}/assets/extract_frame",
-    "api_bulk_move_assets": f"PUT {P}/assets/bulk-move",
-    "api_bulk_delete_assets": f"POST {P}/assets/bulk-delete",
-    "api_restore_asset": f"POST {P}/assets/restore",
-    "api_bulk_restore_assets": f"POST {P}/assets/bulk-restore",
-    "api_update_asset": f"PUT {P}/assets/{{asset_id}}",
-    "api_delete_asset": f"DELETE {P}/assets/{{asset_id}}",
-    "api_create_scene": f"POST {P}/scenes",
-    "api_add_saved_selection": f"POST {SCENE}/saved_selections",
 }
 
 _EMPTY_VERSION = (
@@ -319,8 +294,9 @@ WRITERS: dict[str, Writer] = {
         routes=(f"POST {P}/storage/repair",)),
     "server.project_commit:save_generated_project": Writer(
         sites=3, kind="bare",
-        reason="The generated-output commit. Its base-less branch saves bare.",
-        expiry_condition="A generated commit always carries its run's base.",
+        reason="The generated-output commit, against the run's base (`\"\"` included); "
+               "only a `None` base saves bare, and no caller passes one.",
+        expiry_condition="Nothing outside the pack can call it without a base.",
         routes=(f"POST {P}/render_timeline",)),
     # -- self-reloading commits ---------------------------------------------------
     "server.routes:_save_versioned_sync_phase": Writer(
@@ -344,33 +320,19 @@ WRITERS: dict[str, Writer] = {
         reason="The loader's repair save: a non-bumping back-fill against the version it "
                "loaded, reached by every load that keeps `repair_missing_frames` on."
                + _EMPTY_VERSION),
-    # -- bare, transitional (1c) --------------------------------------------------
-    **{f"server.routes:{name}": Writer(
-        sites=1, kind="bare", expires="1c", reason="A bare route save; 1c converts it.",
-        routes=(key,))
-       for name, key in _BARE_HANDLERS.items()},
     # -- node writers -------------------------------------------------------------
     "nodes.editor_node:SonderEditor._consume_queue_job": Writer(
-        sites=2, kind="bare", expires="1c",
-        reason="Flips a job to running against the version it loaded; its fallback "
-               "saves bare, and 1c makes it refuse loudly."),
+        sites=1,
+        reason="Flips a job to running against the version it loaded; a removed project "
+               "settles the lease and refuses." + _EMPTY_VERSION),
     "nodes.editor_node:SonderEditor._mark_queue_job_failed": Writer(
-        sites=2, kind="bare", expires="1c",
-        reason="Marks a job failed against the version it loaded; its fallback saves "
-               "bare, and 1c makes it refuse loudly."),
+        sites=1,
+        reason="Marks a job failed against the version it loaded; a removed project "
+               "settles the lease and refuses." + _EMPTY_VERSION),
     "nodes.io_nodes:_return_leased_job_to_pending": Writer(
         sites=1, reason="Returns a leased job to pending against the version it loaded."
                         + _EMPTY_VERSION),
-    "nodes.io_nodes:_save_generated_project": Writer(
-        sites=1, kind="bare",
-        reason="Save Bridge's generated commit with no base.",
-        expiry_condition="A generated commit always carries its run's base."),
 }
-
-# The routes still allowed to be `unguarded`. The set can only shrink: 1b moved folder
-# delete, the saved-selection edit and the Reference batch onto the helper, and 1c
-# empties it and deletes the kind.
-UNGUARDED_AT_1A = frozenset(_BARE_HANDLERS.values())
 
 
 def route_record(route_key: str) -> WriteRoute:

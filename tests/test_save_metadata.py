@@ -64,6 +64,9 @@ def _patch_save_deps(io_nodes, monkeypatch, calls):
     thumbnail_service = importlib.import_module(f"{TEST_PACKAGE}.server.thumbnail_service")
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode(io_nodes, calls))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
 
 

@@ -295,6 +295,8 @@ def test_valid_project_write_patches_only_the_authored_field_and_persists(monkey
     module = _load_route_module(monkeypatch)
     project = patterned_project(tmp_path)
     project.metadata.update(reference_fit_mode="cover", reference_crop_position="right", unrelated={"kept": True})
+    # On disk first: the write is a compare-and-swap against the version it loaded.
+    project_manager.save_project(project, expected_absent=True, notify=False)
     monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
     response = asyncio.run(_route_handler(module, "PUT", "/sonder-editor/project/{project_id}")(
         DummyRequest(method="PUT", match_info={"project_id": "project"},

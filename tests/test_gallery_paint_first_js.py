@@ -348,6 +348,24 @@ def test_bulk_trash_and_bulk_restore_paint_every_asset():
     """)
 
 
+def test_a_bulk_restore_adopts_what_the_server_found_already_restored():
+    """Another window restored, then moved, one of the assets: the server leaves it
+    and answers it in `unchanged`, whose folder replaces the painted one."""
+    _run("""
+        data.assets = [asset('a', { trashed_at: 't', trash_previous_folder: 'Shots' }),
+                       asset('b', { trashed_at: 't', trash_previous_folder: 'Shots' })];
+        const restored = handleBulkRestore(['a', 'b']);
+        await settleTurns();
+        assert.deepEqual(['a', 'b'].map((id) => shown(id).folder), ['Shots', 'Shots']);
+        await answer({ status: 'restored', restored: ['b'],
+                       unchanged: [{ asset_id: 'a', folder: 'Elsewhere' }] });
+        assert.equal(await restored, true);
+        assert.equal(shown('a').folder, 'Elsewhere');
+        assert.equal(shown('a').trashed_at, '');
+        assert.equal(shown('b').folder, 'Shots');
+    """)
+
+
 def test_a_write_without_an_answer_says_so_and_reloads_the_list():
     _run("""
         data.assets = [asset('a')];
@@ -548,6 +566,19 @@ def test_the_host_acknowledges_without_reloading_the_asset_list():
         await w._restoreAsset('a');
         assert.equal(w.assets.image[0].folder, 'Shots');
         assert.equal(w.assets.image[0].trashed_at, '');
+        assert.equal(fetchedAssets, 0);
+    """)
+
+
+def test_the_host_acknowledges_a_bulk_restores_unchanged_assets_where_the_server_holds_them():
+    _run_gesture_node(_HOST + """
+        w.assets.image.push({ asset_id: 'b', path: 'media/b.png', asset_type: 'image', favorite: false,
+            folder: '', trashed_at: 'T', trash_previous_folder: 'Shots' });
+        w.assets.image[0] = { ...w.assets.image[0], folder: '', trashed_at: 'T', trash_previous_folder: 'Shots' };
+        replies.push([200, { restored: ['b'], unchanged: [{ asset_id: 'a', folder: 'Elsewhere' }] }]);
+        await w._bulkRestoreAssets(['a', 'b']);
+        assert.deepEqual(w.assets.image.map((x) => [x.asset_id, x.folder, x.trashed_at]),
+            [['a', 'Elsewhere', ''], ['b', 'Shots', '']]);
         assert.equal(fetchedAssets, 0);
     """)
 

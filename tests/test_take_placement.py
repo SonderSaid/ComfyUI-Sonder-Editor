@@ -133,6 +133,9 @@ def test_real_editor_context_and_save_video_share_authored_av_geometry(tmp_path,
     real._execution_context = dict(ctx, base_modified_at="")
     monkeypatch.setattr(io, "encode_video", _fake_encode_video_success(io))
     monkeypatch.setattr(io, "save_project", lambda _:None)
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io, "save_generated_project", lambda project, *a, **k: (io.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     monkeypatch.setattr(io, "_build_take_proxy", lambda *a:None)
     thumbs = importlib.import_module(f"{TEST_PACKAGE}.server.thumbnail_service")
     monkeypatch.setattr(thumbs, "ensure_thumbnail", lambda *a, **k:None)
@@ -249,6 +252,8 @@ def test_save_video_without_selected_source_frames_warns_without_creating_lanes(
     project._execution_context={"scene_id":"s","selection_start":20,"selection_end":33,"actual_pre_context_frames":20}
     monkeypatch.setattr(io,"encode_video",_fake_encode_video_success(io))
     monkeypatch.setattr(io,"save_project",lambda _:None)
+    # A run without a base commits through the generated commit (write pipeline 1c).
+    monkeypatch.setattr(io, "save_generated_project", lambda project, *a, **k: (io.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     monkeypatch.setattr(io,"_build_take_proxy",lambda *a:None)
     thumbs=importlib.import_module(f"{TEST_PACKAGE}.server.thumbnail_service")
     monkeypatch.setattr(thumbs,"ensure_thumbnail",lambda *a,**k:None)
@@ -330,6 +335,9 @@ def test_save_video_alerts_when_kept_padding_runs_past_the_scene_end(tmp_path, m
                                       take_keep_padding=True)
     monkeypatch.setattr(io, "encode_video", _fake_encode_video_success(io))
     monkeypatch.setattr(io, "save_project", lambda _: None)
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io, "save_generated_project", lambda project, *a, **k: (io.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     monkeypatch.setattr(io, "_build_take_proxy", lambda *a: None)
     thumbs = importlib.import_module(f"{TEST_PACKAGE}.server.thumbnail_service")
     monkeypatch.setattr(thumbs, "ensure_thumbnail", lambda *a, **k: None)
@@ -400,6 +408,9 @@ def test_save_video_places_video_and_audio_through_the_padding(tmp_path, monkeyp
     project._execution_context = dict(PADDED, scene_id="s", take_keep_padding=keep, placement_fps=24.0)
     monkeypatch.setattr(io, "encode_video", _fake_encode_video_success(io))
     monkeypatch.setattr(io, "save_project", lambda _: None)
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io, "save_generated_project", lambda project, *a, **k: (io.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     monkeypatch.setattr(io, "_build_take_proxy", lambda *a: None)
     thumbs = importlib.import_module(f"{TEST_PACKAGE}.server.thumbnail_service")
     monkeypatch.setattr(thumbs, "ensure_thumbnail", lambda *a, **k: None)

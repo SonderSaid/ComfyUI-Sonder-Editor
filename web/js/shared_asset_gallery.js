@@ -3886,7 +3886,18 @@ export function mountSharedAssetGallery(container, options = {}) {
         if (!ids.length || !options.onBulkRestoreAssets) return false;
         return await restoreAssetsWithGesture(ids, "asset_bulk_restore", {
             send: (diagnostics) => options.onBulkRestoreAssets(ids, diagnostics),
-            acceptedFor: () => null,
+            // An asset the server found already out of Trash (another window restored,
+            // and perhaps moved, it) comes back in `unchanged` with its folder: that,
+            // not the painted previous folder, is what the server holds.
+            acceptedFor: (result) => {
+                const unchanged = new Map((Array.isArray(result?.unchanged) ? result.unchanged : [])
+                    .map((entry) => [entry?.asset_id, entry]));
+                return (assetId) => (unchanged.has(assetId) ? {
+                    folder: normalizeFolderName(unchanged.get(assetId)?.folder || ""),
+                    trashed_at: "",
+                    trash_previous_folder: "",
+                } : {});
+            },
             failureMessage: "Failed to restore selected assets.",
         });
     }

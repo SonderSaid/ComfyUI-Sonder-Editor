@@ -397,7 +397,7 @@ def retry_while_busy(save, deadline: float) -> None:
                 raise
 
 
-def save_generated_project(project: TimelineProject, base_modified_at: str = "", created_ids=None, auto_placement_ids=None) -> TimelineProject:
+def save_generated_project(project: TimelineProject, base_modified_at: str | None = None, created_ids=None, auto_placement_ids=None) -> TimelineProject:
     """Save generated outputs without overwriting unrelated live editor changes.
 
     `created_ids` (optional {"clips","assets","audio"} → id sets, from
@@ -411,12 +411,19 @@ def save_generated_project(project: TimelineProject, base_modified_at: str = "",
 
     The returned project may carry transient `_asset_id_remap` data when a
     conflict merge reconciles a generated asset onto an existing same-path
-    auto-sync placeholder while preserving the placeholder's observed ID."""
+    auto-sync placeholder while preserving the placeholder's observed ID.
+
+    ``base_modified_at`` is the version the run started from. ``""`` is a precondition
+    like any other ("the project had no version yet"): it commits a versionless project
+    and merges onto one that has gained a version since. Only ``None`` saves bare. Expiry
+    of that branch: no caller passes ``None`` (both callers pass their run's base, ``""``
+    included), so it goes once nothing outside the pack can call this without one."""
     busy_deadline = time.monotonic() + GENERATED_SAVE_BUSY_SECONDS
-    if not base_modified_at:
+    if base_modified_at is None:
         retry_while_busy(lambda: save_project(project), busy_deadline)
         setattr(project, "_asset_id_remap", {})
         return project
+    base_modified_at = str(base_modified_at)
 
     try:
         retry_while_busy(lambda: save_project(project, expected_modified_at=base_modified_at), busy_deadline)

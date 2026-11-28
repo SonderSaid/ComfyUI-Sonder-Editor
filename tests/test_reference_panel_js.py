@@ -1697,7 +1697,9 @@ def test_dimension_constraint_is_frozen_and_old_projects_self_heal():
     assert "dimension_constraint: getDimensionConstraint(this._getActiveTemplate())" in widget
     assert "await this._maybeHealDimensionConstraint(" in widget
     heal = widget.split("async _maybeHealDimensionConstraint", 1)[1].split("_ensureViewportSurface", 1)[0]
-    assert "JSON.stringify({ dimension_constraint: expected })" in heal
+    assert "JSON.stringify({ dimension_constraint: expected, dimension_constraint_template_id: templateId ?? null })" in heal
+    # It names the stored template it computed for, and skips one this browser cannot resolve.
+    assert heal.index("templateIdResolves(templateId, this._settings)") < heal.index("_runVersionedProjectMutation")
 
 
 def test_bridge_shape_preserves_homogeneous_output_positions_and_labels():

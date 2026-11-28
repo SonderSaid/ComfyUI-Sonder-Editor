@@ -66,6 +66,9 @@ def test_save_video_take_publishes_its_scene_map_and_notes_the_commit(tmp_path, 
                                   "mask_start_frame": 2, "mask_end_frame": 8}
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
     prompt = _prompt_graph({"1": _prompt_node("SonderEditor"), "7": _prompt_node("SonderSaveVideo", {"project": ["1", 0]})})
     prompt["1"]["_meta"] = {"sonder_receipt": RECEIPT}
@@ -94,6 +97,9 @@ def test_save_video_in_video_mode_has_no_scene_map(tmp_path, monkeypatch):
     project = timeline_state.TimelineProject(project_dir=str(project_dir), name="Plain", scenes=[])
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
     frames = torch.zeros(4, 2, 2, 3, dtype=torch.float32)
     result = io_nodes.SonderSaveVideo().save_video(project, frames, filename_prefix="plain", mode="Video")

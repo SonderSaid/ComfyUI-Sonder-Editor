@@ -2850,6 +2850,26 @@ class TimelineProject:
         """Return scenes sorted by their order field."""
         return sorted(self.scenes, key=lambda s: s.order)
 
+    def backfill_total_source_frames(self) -> bool:
+        """Fill `total_source_frames` on clips and audio tracks saved before the field
+        existed (Phase 3), from what each already holds. Returns whether anything changed.
+
+        A deterministic back-fill, not an edit: only the request loader's repair save
+        calls it (`routes._load_project_from_request`)."""
+        changed = False
+        for scene in self.scenes:
+            for clip in scene.clips:
+                if clip.total_source_frames == 0 and clip.source_out_frame > 0:
+                    clip.total_source_frames = clip.source_out_frame
+                    changed = True
+            for track in scene.audio_tracks:
+                if track.total_source_frames == 0:
+                    duration = track.timeline_end_frame - track.timeline_start_frame + (track.source_in_frame or 0)
+                    if duration > 0:
+                        track.total_source_frames = duration
+                        changed = True
+        return changed
+
     # --- Asset helpers ---
 
     def get_asset(self, asset_id: str) -> "Asset | None":

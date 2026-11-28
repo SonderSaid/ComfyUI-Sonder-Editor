@@ -202,11 +202,10 @@ def _build_take_proxy(committed_project, asset_id: str) -> None:
 
 
 def _save_generated_project(project, base_modified_at: str = "", created_ids=None, auto_placement_ids=None):
-    if base_modified_at:
-        committed = save_generated_project(project, str(base_modified_at), created_ids, auto_placement_ids=auto_placement_ids)
-    else:
-        retry_while_busy(lambda: save_project(project), time.monotonic() + GENERATED_SAVE_BUSY_SECONDS)
-        committed = project
+    # The run's base, `""` included: a versionless base is a precondition, never a bare
+    # save (a recovered orphan bridge carries `""` and merges onto the current version).
+    committed = save_generated_project(
+        project, str(base_modified_at or ""), created_ids, auto_placement_ids=auto_placement_ids)
     for job_id in getattr(project, "_sonder_settle_after_save", None) or []:
         sdk_runs.settle_lease(getattr(project, "project_dir", ""), job_id)
     project._sonder_settle_after_save = []

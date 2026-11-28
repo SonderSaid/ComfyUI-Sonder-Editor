@@ -35,8 +35,11 @@ What counts as a reference:
 Two functions are opaque, because the registry checks them another way:
 
 * ``_load_project_from_request``: a call (or a callable handed on with its
-  arguments) without ``repair_missing_frames=False`` reaches the loader's repair
-  save, reported as `LOADER_REPAIR`; one with it reaches nothing.
+  arguments) without ``repair_missing_frames=False`` or ``version_checked=False``
+  reaches the loader's repair save, reported as `LOADER_REPAIR` (the loader refuses
+  a version-unchecked load that repairs, so ``version_checked=False`` turns the repair
+  off too). One without ``version_checked=False`` is a version-checked load, reported
+  as `LOADER_CHECKED`: a read-shaped POST must not have one.
 * ``_commit_registered_write``: reported as `HELPER`; the registry record decides
   how it commits.
 
@@ -61,6 +64,7 @@ SINKS = frozenset({
 LOADER = "server.routes:_load_project_from_request"
 HELPER = "server.routes:_commit_registered_write"
 LOADER_REPAIR = "<loader repair save>"
+LOADER_CHECKED = "<version-checked load>"
 MODULE_SCOPE = "<module>"
 
 # Method names too generic to over-approximate: an unresolved ``x.start()`` is far
@@ -284,10 +288,11 @@ class Scan:
         return {qual: count for qual, count in self.sink_sites.items() if count}
 
     def reach(self, start: str) -> dict:
-        """What ``start`` can reach: writer functions, the loader repair, the helper."""
+        """What ``start`` can reach: writer functions, the loader repair, a
+        version-checked load, the helper."""
         seen = {start}
         queue = deque([start])
-        writers, repair, helper = set(), False, False
+        writers, repair, checked, helper = set(), False, False, False
         while queue:
             qual = queue.popleft()
             if self.sink_sites.get(qual):
@@ -296,6 +301,9 @@ class Scan:
                 if target == LOADER_REPAIR:
                     repair = True
                     continue
+                if target == LOADER_CHECKED:
+                    checked = True
+                    continue
                 if target == self.helper:
                     helper = True
                     continue
@@ -303,7 +311,7 @@ class Scan:
                     continue
                 seen.add(target)
                 queue.append(target)
-        return {"writers": writers, "repair": repair, "helper": helper}
+        return {"writers": writers, "repair": repair, "checked_load": checked, "helper": helper}
 
     def function_at(self, path: str, line: int) -> str | None:
         """The function defined at ``line`` of ``path`` (its first decorator or ``def``)."""
@@ -466,8 +474,10 @@ class _BodyScan(ast.NodeVisitor):
             self.scan.sink_sites[self.qual] += 1
         if target == self.scan.loader:
             if id(node) not in self.handled_loader_refs:
-                # Handed on with no arguments the scan can read: assume repair on.
+                # Handed on with no arguments the scan can read: assume the defaults,
+                # repair on and version-checked.
                 self.scan.edges[self.qual].add(LOADER_REPAIR)
+                self.scan.edges[self.qual].add(LOADER_CHECKED)
             return
         self.scan.edges[self.qual].add(target)
 
@@ -483,14 +493,18 @@ class _BodyScan(ast.NodeVisitor):
         loader_refs = [ref for ref in [node.func, *node.args]
                        if self._target(ref) == self.scan.loader]
         if loader_refs:
-            repair_off = any(
-                keyword.arg == "repair_missing_frames"
-                and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
-                for keyword in node.keywords)
+            def off(name):
+                return any(
+                    keyword.arg == name
+                    and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
+                    for keyword in node.keywords)
+            unchecked = off("version_checked")
             for ref in loader_refs:
                 self.handled_loader_refs.add(id(ref))
-            if not repair_off:
+            if not (off("repair_missing_frames") or unchecked):
                 self.scan.edges[self.qual].add(LOADER_REPAIR)
+            if not unchecked:
+                self.scan.edges[self.qual].add(LOADER_CHECKED)
         self.generic_visit(node)
 
     def visit_Name(self, node):

@@ -78,6 +78,7 @@ from .upload_streaming import (
     UploadRequestError,
     active_upload_count,
     ensure_upload_disk_space,
+    owned_staging_file,
     receive_project_upload,
 )
 from .project_manager import (
@@ -6706,8 +6707,39 @@ def _apply_scene_mutation_batch(project: TimelineProject, scene_id: str,
     return committed, payload
 
 
-# `audio_constraint_template_id` absent from a project PUT (a template switch, not a heal).
-_AUDIO_GUARD_ABSENT = object()
+# A heal names the template it computed its grid for: each constraint a project PUT can
+# carry, and its guard. A guard is absent from a template switch, which sets the template
+# and its grids in the same save.
+_PROJECT_CONSTRAINT_GUARDS = {
+    "frame_constraint": "frame_constraint_template_id",
+    "dimension_constraint": "dimension_constraint_template_id",
+    "audio_constraint": "audio_constraint_template_id",
+}
+_HEAL_KEYS = frozenset(_PROJECT_CONSTRAINT_GUARDS) | frozenset(_PROJECT_CONSTRAINT_GUARDS.values())
+_HEAL_GUARD_ABSENT = object()
+
+
+def _apply_guarded_constraints(project: TimelineProject, body: dict) -> bool:
+    """Write the constraints ``body`` carries; returns whether any value changed.
+
+    A guarded constraint applies only while the project still uses the template its guard
+    names (checked on every attempt, against that attempt's document), so a retried or
+    cross-tab heal never pairs one template's grid with another. An unguarded one (a
+    template switch, or an older page's heal, which `derived:project_update` makes
+    positional) applies as sent."""
+    changed = False
+    for field, guard_key in _PROJECT_CONSTRAINT_GUARDS.items():
+        if field not in body:
+            continue
+        guard = body.get(guard_key, _HEAL_GUARD_ABSENT)
+        if guard is not _HEAL_GUARD_ABSENT and str(guard or "free") != str(project.template_id or "free"):
+            continue
+        raw = body.get(field)
+        value = raw if isinstance(raw, dict) and raw else None
+        if getattr(project, field) != value:
+            setattr(project, field, value)
+            changed = True
+    return changed
 
 
 def _queue_job_from_body(body: dict) -> GenerationJob:
@@ -7412,6 +7444,7 @@ def _apply_project_versioned_sync(
     rebase_stale_precondition: bool = False,
     verify_unchanged: bool = False,
     change_evidence=None,
+    first_project: TimelineProject | None = None,
 ):
     """Load, apply and commit one project mutation as a compare-and-swap.
 
@@ -7458,11 +7491,17 @@ def _apply_project_versioned_sync(
     transition that actually committed, never the first load's. The certificate
     reaches `project_updated` through the saved hook and the response through
     `_remember_change_certificate`; a refused or no-op attempt publishes none.
+
+    `first_project`, when given, is attempt 1's document instead of a load through the
+    request; retries reload as usual. Its caller has already checked the request's
+    `If-Match` on a load of its own: only `_commit_derived_image` passes it, with a
+    project it loaded after publishing its file, so attempt 1 can see a sync placeholder
+    for that file.
     """
     if addressing not in ("identity", "positional"):
         raise ValueError(f"addressing must be 'identity' or 'positional', got {addressing!r}")
     max_attempts = 3 if addressing == "identity" else 1
-    project: TimelineProject | None = None
+    project: TimelineProject | None = first_project
     for attempt in range(max_attempts):
         if project is None:
             if rebase_stale_precondition:
@@ -7544,16 +7583,46 @@ def _derive_saved_selection_snapshot(_request, body: dict) -> str:
     return "identity" if body.get("expected") is not None else "positional"
 
 
+def _derive_project_update(request, body: dict) -> str:
+    """`derived:project_update`: what a project PUT may be re-applied to.
+
+    Positional (refused on a save conflict, so another writer's change is never
+    overwritten by a document the caller did not see) for a body that replaces a whole
+    list (`prompt_semantic_units`, `prompt_context_profiles`), switches the prompt channel
+    template (it rewrites every scene's sections), or carries a constraint with neither
+    its guard nor `template_id` (an older page's unguarded heal, which could write a
+    grid for a template the project no longer has); and whenever the caller declined
+    its own replay. Identity otherwise: scalar and `metadata` key writes, the model
+    template switch, a named profile create (its duplicate check runs per attempt), and
+    the guarded heals, whose guard is re-checked per attempt."""
+    headers = getattr(request, "headers", None) or {}
+    if str(headers.get(scene_mutation_addressing.REPLAY_DECLINED_HEADER, "") or "").strip().lower() \
+            == scene_mutation_addressing.REPLAY_DECLINED_VALUE:
+        return "positional"
+    if "prompt_semantic_units" in body or "prompt_context_profiles" in body:
+        return "positional"
+    metadata = body.get("metadata")
+    if isinstance(metadata, dict) and prompt_channel_templates.PROJECT_TEMPLATE_KEY in metadata:
+        return "positional"
+    if "template_id" not in body and any(
+            field in body and guard not in body
+            for field, guard in _PROJECT_CONSTRAINT_GUARDS.items()):
+        return "positional"
+    return "identity"
+
+
 # The `derived:<name>` addressings in `project_write_registry.ROUTES`. The inventory
 # test fails on a name either side lacks.
 _ADDRESSING_DERIVATIONS = {
     "scene_mutation_batch": _derive_scene_mutation_batch,
     "saved_selection_snapshot": _derive_saved_selection_snapshot,
+    "project_update": _derive_project_update,
 }
 
 
 def _commit_registered_write(request: web.Request, route_key: str, apply_fn, *,
-                             body: dict | None = None, change_evidence=None):
+                             body: dict | None = None, change_evidence=None,
+                             first_project: TimelineProject | None = None):
     """Commit one registered route's write: the only caller of
     `_apply_project_versioned_sync`.
 
@@ -7580,6 +7649,7 @@ def _commit_registered_write(request: web.Request, route_key: str, apply_fn, *,
         rebase_stale_precondition=record.commit == "queue_rebase",
         verify_unchanged=record.commit not in project_write_registry.NOOP_UNVERIFIED_COMMITS,
         change_evidence=change_evidence,
+        first_project=first_project,
     )
 
 
@@ -10028,6 +10098,22 @@ def _validate_request_project_version(request: web.Request, project: TimelinePro
     )
 
 
+def _arm_request_version_floor(request: web.Request, project: TimelineProject) -> None:
+    """The runtime floor (write pipeline 1c): a project loaded for a mutating request
+    saves against the version it was loaded at, even when the client sent no `If-Match`.
+
+    Every route save already passes an explicit version (the helper, the self-reloading
+    commits, the loader's repair); this is the backstop that turns a forgotten bare
+    `save_project(project)` into a compare-and-swap instead of a silent overwrite. A
+    versionless project arms `""`, the "no version yet" precondition. A matching
+    `If-Match` has already armed the same value (`_validate_request_project_version`).
+    """
+    if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+        return
+    if getattr(project, "_expected_modified_at", None) is None:
+        setattr(project, "_expected_modified_at", str(getattr(project, "modified_at", "") or ""))
+
+
 def _load_project_from_request(request: web.Request, *, repair_missing_frames: bool = True,
                                version_checked: bool = True) -> TimelineProject:
     """Load project from project_id path parameter.
@@ -10058,23 +10144,12 @@ def _load_project_from_request(request: web.Request, *, repair_missing_frames: b
     if not repair_missing_frames or not loaded_modified_at:
         if version_checked:
             _validate_request_project_version(request, project)
+        _arm_request_version_floor(request, project)
         _remember_request_project(request, project)
         return project
 
     # Auto-repair clips/audio missing total_source_frames (field added in Phase 3)
-    changed = False
-    for scene in project.scenes:
-        for clip in scene.clips:
-            if clip.total_source_frames == 0 and clip.source_out_frame > 0:
-                clip.total_source_frames = clip.source_out_frame
-                changed = True
-        for track in scene.audio_tracks:
-            if track.total_source_frames == 0:
-                duration = track.timeline_end_frame - track.timeline_start_frame + (track.source_in_frame or 0)
-                if duration > 0:
-                    track.total_source_frames = duration
-                    changed = True
-    if changed:
+    if project.backfill_total_source_frames():
         # Mutation-integrity F5: this is a deterministic back-fill derived from
         # existing content, not a user edit — save WITHOUT a version bump or a
         # project_updated broadcast (a bump here would spuriously 409 mutating
@@ -10094,6 +10169,7 @@ def _load_project_from_request(request: web.Request, *, repair_missing_frames: b
             logger.debug("Skipped contended total_source_frames repair save for %s: %s", project_dir, exc)
 
     _validate_request_project_version(request, project)
+    _arm_request_version_floor(request, project)
     _remember_request_project(request, project)
 
     return project
@@ -11241,13 +11317,67 @@ class _AssetDeleteRefused(Exception):
 
     These refusals have structured bodies (`usages`, `usage_count`) that predate the
     `{error, code}` mutation-error shape and that the gallery reads, so they are
-    carried verbatim rather than flattened through `_mutation_json_error`.
+    carried verbatim rather than flattened through `_mutation_json_error`. `PUT /project`
+    carries `prompt_context_profile_in_use` (its top-level `usages`) the same way.
     """
 
     def __init__(self, body: dict, status: int = 409) -> None:
         super().__init__(str(body.get("error", "Asset delete refused")))
         self.body = body
         self.status = status
+
+
+_GALLERY_ASSET_FIELDS = ("name", "folder", "favorite", "trashed_at", "trash_previous_folder")
+
+
+def _gallery_slice(project: TimelineProject, assets) -> tuple:
+    """What an asset or folder route writes: the folder list and the gallery fields of the
+    assets it touches. An attempt compares it before and after to decide `changed`, so a
+    write is skipped (and verified) only when the attempt proves it changed nothing."""
+    metadata = project.metadata if isinstance(project.metadata, dict) else {}
+    return (
+        tuple(metadata.get("asset_folders") or ()),
+        tuple((asset.asset_id, *(getattr(asset, field, None) for field in _GALLERY_ASSET_FIELDS))
+              for asset in assets),
+    )
+
+
+def _move_asset_to_folder(asset: Asset, folder: str) -> None:
+    """Put ``asset`` in ``folder``. An asset in Trash keeps no live folder: the move
+    retargets where Restore puts it (`trash_previous_folder`). The gallery can send one
+    (Manage mode: a selection with trashed rows checked, dragged onto a folder), and a
+    re-applied move can meet an asset another writer trashed between attempts."""
+    if _asset_is_trashed(asset):
+        asset.trash_previous_folder = folder
+    else:
+        asset.folder = folder
+
+
+async def _run_registered_route_write(request: web.Request, route_key: str, apply_fn, *,
+                                        body: dict | None = None):
+    """Commit a registered route through `_commit_registered_write` in one worker and
+    render its refusals: `(project, payload), None` or `None, response`.
+
+    The refusal arms are folder delete's: a structured body carried verbatim
+    (`_AssetDeleteRefused`, which `PUT /project` also uses for a profile still in use), a
+    mutation error, a missing project or asset (404) and a bad request (400). A version
+    conflict and a busy project reach the middleware (409/503).
+    """
+    try:
+        return await run_project_io(_commit_registered_write, request, route_key, apply_fn,
+                                    body=body), None
+    except _AssetDeleteRefused as exc:
+        return None, web.json_response(exc.body, status=exc.status)
+    except ProjectMutationRequestError as exc:
+        return None, _mutation_json_error(exc)
+    except FileNotFoundError as exc:
+        return None, _json_error(str(exc), 404)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # Both are `ValueError`s, raised by an unreadable `project.json`: a server
+        # fault, never the request's.
+        raise
+    except ValueError as exc:
+        return None, _json_error(str(exc), 400)
 
 
 def _parse_trashed_at(asset: Asset) -> datetime | None:
@@ -11523,6 +11653,8 @@ def _allocate_asset_id(project: TimelineProject) -> str:
 
 
 def _streamed_import_commit(project_dir: str, staged_path: str, filename: str, folder: str) -> tuple[TimelineProject, Asset]:
+    # `_commit_derived_image` publishes and registers a derived image the same way
+    # (placeholder upgrade, cleanup of an unregistered file); a fix to either belongs in both.
     asset_type, artifact_kind = _classify_asset_for_registration(staged_path)
     metadata = _extract_asset_media_metadata(
         staged_path,
@@ -11587,6 +11719,116 @@ def _streamed_import_commit(project_dir: str, staged_path: str, filename: str, f
         except Exception:
             logger.warning("Could not clean an unregistered streamed import", exc_info=True)
         raise
+
+
+def _commit_derived_image(request: web.Request, route_key: str, route_project: TimelineProject,
+                          media_dir: str, filename: str, produce, build_candidate, check_source
+                          ) -> tuple[TimelineProject, str, str, str]:
+    """Add Frame to Guides' commit: one worker owns the image file from its first byte to
+    the committed asset, so a failure or a cancelled request never leaves an unregistered
+    file in Media or a second asset.
+
+    1. ``produce(staged_path)`` writes the PNG (the frame decode, or the browser's bytes)
+       into an upload-staging file (`owned_staging_file`): invisible to media sync, left
+       alone by the stale-part sweep, and removed by this worker however it ends.
+    2. The file is published at a fresh `media/` path with `atomic_replace`; the path is
+       chosen against the route's validated load (``route_project``, read only here),
+       a random name and the disk, and any asset found at it later is checked per attempt.
+    3. The project is loaded fresh, after the publish, and committed through
+       `_commit_registered_write(first_project=...)` as an identity create. Each attempt
+       re-checks the source (``check_source`` refuses with 409 `source_changed`), then
+       upgrades a sync placeholder already registered at the path in place, keeping its
+       id, or adds ``build_candidate(produced)`` with a fresh id. Any other asset at the
+       path is a 409.
+    4. Until the commit is known, any failure reloads and unlinks the published file if no
+       asset references it (a placeholder that adopted it keeps it).
+
+    Runs on the project pool through `run_project_io`, whose task keeps running once
+    started even when the request is cancelled; that is what makes this worker the
+    file's only owner. Returns ``(project, asset_id, final_path, signature)``.
+
+    Residual: a sync discovery save, which does not bump the version, landing after the
+    fresh load is overwritten by attempt 1, as any non-bumping save can be; this route's
+    asset is then the only one at the path.
+
+    `_streamed_import_commit` publishes and registers an upload the same way (placeholder
+    upgrade, cleanup of an unregistered file); a fix to either belongs in both.
+    """
+    project_dir = route_project.project_dir
+    with owned_staging_file(media_dir, filename) as staged_path:
+        produced = produce(staged_path)
+        rel_path, final_path = _unique_import_destination(route_project, filename)
+        atomic_replace(staged_path, final_path)
+    committed = False
+    try:
+        signature = _media_probe_signature(final_path)
+        fresh = load_project(project_dir)
+
+        def apply_fn(project: TimelineProject) -> tuple[bool, str]:
+            from .project_commit import _copy_generated_asset_registration
+
+            check_source(project)
+            candidate = build_candidate(produced)
+            candidate.path = rel_path
+            candidate.media_probe_signature = signature
+            existing = project.asset_for_source_path(rel_path)
+            if existing is not None:
+                if not _same_path_import_placeholder(existing):
+                    _mutation_error("Another asset already uses this image's file.", 409,
+                                    "destination_taken")
+                _copy_generated_asset_registration(existing, candidate)
+                return True, existing.asset_id
+            candidate.asset_id = _allocate_asset_id(project)
+            project.add_asset(candidate)
+            return True, candidate.asset_id
+
+        project, asset_id = _commit_registered_write(
+            request, route_key, apply_fn, first_project=fresh)
+        committed = True
+        return project, asset_id, final_path, signature
+    finally:
+        if not committed:
+            try:
+                latest = load_project(project_dir)
+                if latest.asset_for_source_path(rel_path) is None and os.path.isfile(final_path):
+                    os.remove(final_path)
+            except Exception:
+                logger.warning("Could not clean an unregistered derived image", exc_info=True)
+
+
+def _write_derived_thumbnail(project: TimelineProject, asset_id: str, source_path: str,
+                             signature: str) -> None:
+    """The committed image's thumbnail, from the file and signature just published: a
+    temp file renamed into place, no project reloads. Best effort: the thumbnail route
+    regenerates a missing one on demand."""
+    asset = project.get_asset(asset_id)
+    thumb_path = _asset_thumbnail_path(project, asset) if asset else ""
+    if not thumb_path or os.path.isfile(thumb_path):
+        return
+    os.makedirs(os.path.dirname(thumb_path), exist_ok=True)
+    temp_path = f"{thumb_path}.{uuid.uuid4().hex}.tmp.png"
+    try:
+        if not ensure_thumbnail("image", source_path, temp_path):
+            return
+        if _media_probe_signature(source_path) != signature:
+            return
+        atomic_replace(temp_path, thumb_path)
+    finally:
+        if os.path.isfile(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+async def _write_derived_thumbnail_best_effort(project: TimelineProject, asset_id: str,
+                                               source_path: str, signature: str) -> None:
+    """After the commit: a thumbnail failure is logged, never the request's failure."""
+    try:
+        await asyncio.to_thread(_write_derived_thumbnail, project, asset_id, source_path, signature)
+    except Exception:
+        logger.warning("Could not write a new image's thumbnail; it is regenerated on demand",
+                       exc_info=True)
 
 
 def _is_reparse_entry(path: str) -> bool:
@@ -13056,17 +13298,17 @@ if routes is not None:
     @routes.put("/sonder-editor/project/{project_id}")
     async def api_update_project(request: web.Request) -> web.Response:
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
 
-        # Validate framing before changing any project field or saving.
-        incoming_metadata = body.get("metadata") if isinstance(body, dict) else None
+        # Everything that does not depend on the document is checked before the commit,
+        # so a bad body is a 400 without a load.
+        incoming_metadata = body.get("metadata")
+        if "metadata" in body and not isinstance(incoming_metadata, dict):
+            return _json_error("metadata must be an object", 400)
         if isinstance(incoming_metadata, dict):
             incoming_metadata = dict(incoming_metadata)
             try:
@@ -13084,7 +13326,6 @@ if routes is not None:
                 return _mutation_json_error(exc)
             body = {**body, "metadata": incoming_metadata}
 
-        normalized_profile_update = None
         if ("prompt_context_profiles" in body
                 and "create_prompt_context_profile" in body):
             return web.json_response({
@@ -13092,59 +13333,19 @@ if routes is not None:
                           "create_prompt_context_profile"),
                 "code": "invalid_prompt_context_profile",
             }, status=400)
-        if "prompt_context_profiles" in body:
-            try:
-                normalized_profile_update = _normalize_prompt_context_profile_update(
-                    project, body.get("prompt_context_profiles"))
-            except ProjectMutationRequestError as exc:
-                response = _mutation_json_error(exc)
-                if hasattr(exc, "usages"):
-                    payload = json.loads(response.body.decode("utf-8"))
-                    payload["usages"] = exc.usages
-                    response = web.json_response(payload, status=exc.status)
-                return response
-        elif "create_prompt_context_profile" in body:
-            try:
-                normalized_profile_update = _create_prompt_context_profile(
-                    project, body.get("create_prompt_context_profile"))
-            except ProjectMutationRequestError as exc:
-                return _mutation_json_error(exc)
-
-        if "name" in body:
-            project.name = body["name"]
+        fps = None
         if "fps" in body:
-            project.fps = float(body["fps"])
+            try:
+                fps = float(body["fps"])
+            except (TypeError, ValueError):
+                return _json_error("fps must be a number", 400)
+        resolution = None
         if "resolution" in body:
-            project.resolution = tuple(body["resolution"])
-        if "template_id" in body:
-            project.template_id = str(body.get("template_id") or "free")
-        if "frame_constraint" in body:
-            raw = body.get("frame_constraint")
-            project.frame_constraint = raw if isinstance(raw, dict) and raw else None
-        if "dimension_constraint" in body:
-            raw = body.get("dimension_constraint")
-            project.dimension_constraint = raw if isinstance(raw, dict) and raw else None
-        if "audio_constraint" in body:
-            # A heal names the template it computed the grid for; it applies only while
-            # the project still uses that template, so a retried or cross-tab heal never
-            # pairs one template's grid with another. A template switch sends no guard:
-            # it sets the template and its grid in this same save.
-            guard = body.get("audio_constraint_template_id", _AUDIO_GUARD_ABSENT)
-            heal_only = set(body) <= {"audio_constraint", "audio_constraint_template_id"}
-            raw = body.get("audio_constraint")
-            value = raw if isinstance(raw, dict) and raw else None
-            if guard is _AUDIO_GUARD_ABSENT or str(guard or "free") == str(project.template_id or "free"):
-                if heal_only and guard is not _AUDIO_GUARD_ABSENT and value == project.audio_constraint:
-                    # A heal that changes nothing (another tab or the dormant node got there
-                    # first): no save, so no version bump and no refetch elsewhere.
-                    return web.json_response(project.to_dict())
-                project.audio_constraint = value
-            elif heal_only:
-                # An ignored heal changes nothing: answer without a save, so it does not
-                # bump the version and make every other tab refetch.
-                return web.json_response(project.to_dict())
-        if normalized_profile_update is not None:
-            project.prompt_context_profiles = normalized_profile_update
+            try:
+                resolution = tuple(body["resolution"])
+            except TypeError:
+                return _json_error("resolution must be a list", 400)
+        units = None
         if "prompt_semantic_units" in body:
             raw_units = body.get("prompt_semantic_units")
             if not isinstance(raw_units, list):
@@ -13154,60 +13355,101 @@ if routes is not None:
             ids = [value["semantic_unit_id"] for value in units]
             if len(ids) != len(set(ids)):
                 return _json_error("Duplicate prompt semantic unit id", 400)
-            stored_sources = {
-                str(value.get("semantic_unit_id") or ""): value.get("sources") or []
-                for value in project.prompt_semantic_units if isinstance(value, dict)}
-            try:
-                for unit in units:
+        template_key = prompt_channel_templates.PROJECT_TEMPLATE_KEY
+        next_channel_template = None
+        if isinstance(incoming_metadata, dict) and template_key in incoming_metadata:
+            raw_next = incoming_metadata[template_key]
+            if isinstance(raw_next, dict):
+                # A project-owned fork from the template editor. Normalize before it
+                # reaches the project, so a malformed dict cannot become the template
+                # every later read resolves against.
+                next_channel_template = prompt_channel_templates.strict_normalize_channel_template(raw_next)
+                if next_channel_template is None:
+                    return _json_error("Invalid prompt channel template", 400)
+            else:
+                next_channel_template = prompt_channel_templates.get_channel_template(raw_next)
+        heal_only = set(body) <= _HEAL_KEYS
+
+        # Every document check runs here, on each attempt's document. Profile and
+        # Subject-unit validation read what is stored, and the channel-template switch
+        # recollapses the scenes it finds. A heal-only body changes the document only
+        # when a guarded value differs; any other body always saves.
+        def update_project(project: TimelineProject) -> tuple[bool, None]:
+            normalized_profile_update = None
+            if "prompt_context_profiles" in body:
+                try:
+                    normalized_profile_update = _normalize_prompt_context_profile_update(
+                        project, copy.deepcopy(body.get("prompt_context_profiles")))
+                except ProjectMutationRequestError as exc:
+                    if not hasattr(exc, "usages"):
+                        raise
+                    refusal = {"error": exc.message, "code": exc.code}
+                    if exc.details is not None:
+                        refusal["conflict"] = copy.deepcopy(exc.details)
+                    refusal["usages"] = exc.usages
+                    raise _AssetDeleteRefused(refusal, exc.status) from exc
+            elif "create_prompt_context_profile" in body:
+                normalized_profile_update = _create_prompt_context_profile(
+                    project, copy.deepcopy(body.get("create_prompt_context_profile")))
+
+            if "name" in body:
+                project.name = body["name"]
+            if fps is not None:
+                project.fps = fps
+            if resolution is not None:
+                project.resolution = resolution
+            if "template_id" in body:
+                project.template_id = str(body.get("template_id") or "free")
+            constraints_changed = _apply_guarded_constraints(project, body)
+            if normalized_profile_update is not None:
+                project.prompt_context_profiles = normalized_profile_update
+            if units is not None:
+                attempt_units = copy.deepcopy(units)
+                stored_sources = {
+                    str(value.get("semantic_unit_id") or ""): value.get("sources") or []
+                    for value in project.prompt_semantic_units if isinstance(value, dict)}
+                for unit in attempt_units:
                     handle = _validated_prompt_handle(unit.get("handle"))
                     _require_prompt_handle_available(
                         project, handle, "prompt identity",
-                        unit["semantic_unit_id"], semantic_units=units)
+                        unit["semantic_unit_id"], semantic_units=attempt_units)
                     _validated_prompt_identity_sources(
                         project, None, unit.get("sources"),
                         previous=stored_sources.get(unit["semantic_unit_id"], ()),
                         identity_name=str(unit.get("name") or ""))
-            except ProjectMutationRequestError as exc:
-                return _mutation_json_error(exc)
-            project.prompt_semantic_units = units
-        if "metadata" in body:
-            incoming = body["metadata"]
-            # A channel-template switch rewrites every section in every scene,
-            # because the template is project-level. It happens HERE, inside the
-            # one save that moves the pointer, so the metadata and the section
-            # text can never disagree — a client-side sweep would leave them
-            # split if it failed partway.
-            template_key = prompt_channel_templates.PROJECT_TEMPLATE_KEY
-            if isinstance(incoming, dict) and template_key in incoming:
-                previous = prompt_channel_templates.resolve_channel_template(project.metadata)
-                raw_next = incoming[template_key]
-                if isinstance(raw_next, dict):
-                    # A project-owned fork from the template editor. Normalize
-                    # before it reaches the project, so a malformed dict cannot
-                    # become the template every later read resolves against.
-                    nxt = prompt_channel_templates.strict_normalize_channel_template(raw_next)
-                    if nxt is None:
-                        return _json_error("Invalid prompt channel template", 400)
-                else:
-                    nxt = prompt_channel_templates.get_channel_template(raw_next)
-                incoming = dict(incoming)
-                incoming[template_key] = prompt_channel_templates.project_template_value(nxt)
-                # Compare the channel SETS, not just the ids: editing a custom
-                # template in place keeps its id while renaming or removing
-                # channels, which is exactly a template switch for the text.
-                if (prompt_channel_templates.template_channel_keys(previous)
-                        != prompt_channel_templates.template_channel_keys(nxt)):
-                    _recollapse_prompt_channels(project, previous, nxt)
-                if (prompt_channel_templates.global_channel_keys(previous)
-                        != prompt_channel_templates.global_channel_keys(nxt)):
-                    _recollapse_scene_globals(project, previous, nxt)
-                _release_incompatible_scene_profiles(project, nxt)
-            project.metadata.update(incoming)
+                project.prompt_semantic_units = attempt_units
+            if isinstance(incoming_metadata, dict):
+                incoming = copy.deepcopy(incoming_metadata)
+                # A channel-template switch rewrites every section in every scene,
+                # because the template is project-level. It happens HERE, inside the
+                # one save that moves the pointer, so the metadata and the section
+                # text can never disagree -- a client-side sweep would leave them
+                # split if it failed partway.
+                if next_channel_template is not None:
+                    previous = prompt_channel_templates.resolve_channel_template(project.metadata)
+                    nxt = copy.deepcopy(next_channel_template)
+                    incoming[template_key] = prompt_channel_templates.project_template_value(nxt)
+                    # Compare the channel SETS, not just the ids: editing a custom
+                    # template in place keeps its id while renaming or removing
+                    # channels, which is exactly a template switch for the text.
+                    if (prompt_channel_templates.template_channel_keys(previous)
+                            != prompt_channel_templates.template_channel_keys(nxt)):
+                        _recollapse_prompt_channels(project, previous, nxt)
+                    if (prompt_channel_templates.global_channel_keys(previous)
+                            != prompt_channel_templates.global_channel_keys(nxt)):
+                        _recollapse_scene_globals(project, previous, nxt)
+                    _release_incompatible_scene_profiles(project, nxt)
+                project.metadata.update(incoming)
+            return (constraints_changed if heal_only else True), None
 
-        await run_project_io(save_project, project)
+        result, refused = await _run_registered_route_write(
+            request, "PUT /sonder-editor/project/{project_id}", update_project, body=body)
+        if refused is not None:
+            return refused
+        project = result[0]
         if isinstance(incoming_metadata, dict) and proxy_media.METADATA_TIMING_KEY in incoming_metadata:
             await asyncio.to_thread(proxy_media.worker().settings_changed, project.project_dir)
-        return web.json_response(project.to_dict())
+        return web.json_response(await run_project_io(project.to_dict))
 
     def _storage_project_dir(request: web.Request) -> str:
         """By folder: these projects may not load, and a malformed document has no id."""
@@ -13267,14 +13509,14 @@ if routes is not None:
     async def api_reveal_project(request: web.Request) -> web.Response:
         # Local-only convenience: open the project folder selected in the OS file
         # manager so the user can rename/delete it on disk. Path is containment-
-        # validated by _direct_project_dir_from_request / project.project_dir.
-        project_dir = _direct_project_dir_from_request(request)
-        if not project_dir:
-            try:
-                project = await run_project_io(_load_project_from_request, request)
-                project_dir = getattr(project, "project_dir", "") or ""
-            except FileNotFoundError as e:
-                return _json_error(str(e), 404)
+        # validated by _direct_project_dir_from_request / project.project_dir. Resolving
+        # the folder never writes the project (no repair save) nor moves the browser's
+        # version map.
+        try:
+            project_dir = await run_project_io(
+                _project_dir_without_model, request, remember_project=False)
+        except FileNotFoundError as e:
+            return _json_error(str(e), 404)
         if not project_dir or not os.path.isdir(project_dir):
             return _json_error("Project folder not found", 404)
         ok, err = _reveal_in_file_manager(project_dir)
@@ -13288,8 +13530,12 @@ if routes is not None:
 
     @routes.post("/sonder-editor/project/{project_id}/render_timeline")
     async def api_start_render_timeline(request: web.Request) -> web.Response:
+        # Version-checked (a stale page's export is a 409) but no repair save: the export
+        # never reads `total_source_frames`, and its result commits through
+        # `save_generated_project`, which merges onto the stored document anyway.
         try:
-            project = await run_project_io(_load_project_from_request, request)
+            project = await run_project_io(
+                _load_project_from_request, request, repair_missing_frames=False)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
 
@@ -13674,50 +13920,62 @@ if routes is not None:
     @routes.post("/sonder-editor/project/{project_id}/assets/folders")
     async def api_create_asset_folder(request: web.Request) -> web.Response:
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
 
         folder = _normalize_asset_folder(body.get("folder", ""))
         if not folder:
             return _json_error("Folder name required", 400)
 
-        _ensure_asset_folder(project, folder)
-        await run_project_io(save_project, project)
-        return web.json_response({"folders": _collect_asset_folders(project)})
+        # A folder that already exists is a verified no-op.
+        def create_folder(project: TimelineProject) -> tuple[bool, dict]:
+            before = _gallery_slice(project, ())
+            _ensure_asset_folder(project, folder)
+            return (_gallery_slice(project, ()) != before,
+                    {"folders": _collect_asset_folders(project)})
+
+        result, refused = await _run_registered_route_write(
+            request, "POST /sonder-editor/project/{project_id}/assets/folders", create_folder)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1])
 
     @routes.put("/sonder-editor/project/{project_id}/assets/folders")
     async def api_rename_asset_folder(request: web.Request) -> web.Response:
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
 
-        try:
-            folders, assets_moved = _rename_project_asset_folder(
-                project,
-                body.get("old_folder", ""),
-                body.get("new_folder", ""),
-            )
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except FileExistsError as e:
-            return _json_error(str(e), 409)
-        except ValueError as e:
-            return _json_error(str(e), 400)
+        old_folder = _normalize_asset_folder(body.get("old_folder", ""))
+        new_folder = _normalize_asset_folder(body.get("new_folder", ""))
+        if not old_folder or not new_folder:
+            return _json_error("Both folder and new_folder are required", 400)
+        if new_folder.startswith(f"{old_folder}/"):
+            return _json_error("Cannot rename a folder into one of its own descendants", 400)
 
-        await run_project_io(save_project, project)
-        return web.json_response({"folders": folders, "assets_moved": assets_moved})
+        # Every attempt renames on its own document: a source another writer removed is
+        # 404, a target another writer created is the merge refusal.
+        def rename_folder(project: TimelineProject) -> tuple[bool, dict]:
+            before = _gallery_slice(project, project.assets)
+            try:
+                folders, assets_moved = _rename_project_asset_folder(
+                    project, old_folder, new_folder)
+            except FileExistsError as exc:
+                _mutation_error(str(exc), 409, "folder_exists")
+            return (_gallery_slice(project, project.assets) != before,
+                    {"folders": folders, "assets_moved": assets_moved})
+
+        result, refused = await _run_registered_route_write(
+            request, "PUT /sonder-editor/project/{project_id}/assets/folders", rename_folder)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1])
 
     @routes.delete("/sonder-editor/project/{project_id}/assets/folders")
     async def api_delete_asset_folder(request: web.Request) -> web.Response:
@@ -13795,6 +14053,7 @@ if routes is not None:
     @routes.post("/sonder-editor/project/{project_id}/assets/viewport_snapshot")
     async def api_viewport_snapshot_asset(request: web.Request) -> web.Response:
         """Register a browser-captured viewport source-frame snapshot as an image asset."""
+        # The validated load: a stale `If-Match` is refused before the body is read.
         try:
             project = await run_project_io(_load_project_from_request, request)
         except FileNotFoundError as e:
@@ -13814,6 +14073,8 @@ if routes is not None:
             return _json_error("Invalid metadata JSON", 400)
         except Exception as e:
             return _json_error(f"Invalid multipart body: {e}", 400)
+        if not isinstance(metadata, dict):
+            return _json_error("Invalid metadata JSON", 400)
 
         if not file_bytes:
             return _json_error("file is required", 400)
@@ -13842,62 +14103,70 @@ if routes is not None:
         except Exception as e:
             return _json_error(f"Invalid snapshot image: {e}", 400)
 
-        try:
-            media_dir = project_media_root(project)
-            if not media_dir:
-                return _json_error("Invalid project media directory", 400)
-            os.makedirs(media_dir, exist_ok=True)
-            out_filename = f"{uuid.uuid4().hex[:8]}_snapshot_f{source_frame_index}.png"
-            out_rel_path = os.path.join("media", out_filename)
-            out_path = resolve_project_path(project, out_rel_path, purpose="viewport snapshot destination")
-            if not out_path:
-                return _json_error("Invalid snapshot destination", 400)
-            with open(out_path, "wb") as handle:
-                handle.write(file_bytes)
+        media_dir = project_media_root(project)
+        if not media_dir:
+            return _json_error("Invalid project media directory", 400)
+        generation_params = {
+            **metadata,
+            "source_path": source_path,
+            "source_frame_index": source_frame_index,
+            "timeline_frame_index": timeline_frame_index,
+            "extraction_mode": "viewport_snapshot",
+            "snapshot_long_edge": snapshot_long_edge,
+            "snapshot_source_long_edge": snapshot_source_long_edge,
+        }
 
-            generation_params = {
-                **(metadata if isinstance(metadata, dict) else {}),
-                "source_path": source_path,
-                "source_frame_index": source_frame_index,
-                "timeline_frame_index": timeline_frame_index,
-                "extraction_mode": "viewport_snapshot",
-                "snapshot_long_edge": snapshot_long_edge,
-                "snapshot_source_long_edge": snapshot_source_long_edge,
-            }
-            asset = Asset(
+        def write_snapshot(staged_path: str) -> dict:
+            with open(staged_path, "wb") as handle:
+                handle.write(file_bytes)
+            return {}
+
+        def build_snapshot_asset(_produced: dict) -> Asset:
+            return Asset(
                 name=f"Viewport Snapshot {timeline_frame_index}",
                 asset_type="image",
-                path=out_rel_path,
+                path="",
                 width=w,
                 height=h,
-                generation_params=generation_params,
+                generation_params=copy.deepcopy(generation_params),
             )
-            project.add_asset(asset)
-            await run_project_io(save_project, project)
 
-            thumb_path = _asset_thumbnail_path(project, asset)
-            if thumb_path:
-                await asyncio.to_thread(ensure_thumbnail, "image", out_path, thumb_path)
-            return web.json_response(_asset_payload(project, asset), status=201)
+        def check_snapshot_source(current: TimelineProject) -> None:
+            if _project_asset_for_source_path(current, source_path) is None:
+                _mutation_error("The snapshot's source video is no longer in the project.",
+                                409, "source_changed")
+
+        try:
+            committed, asset_id, out_path, signature = await run_project_io(
+                _commit_derived_image, request,
+                "POST /sonder-editor/project/{project_id}/assets/viewport_snapshot",
+                project, media_dir, f"snapshot_f{source_frame_index}.png",
+                write_snapshot, build_snapshot_asset, check_snapshot_source)
+        except (ProjectVersionConflict, ProjectBusyError):
+            raise  # the middleware's 409/503; nothing was committed
         except ProjectStorageError:
-            # `save_project` above publishes durable components and raises this when one
-            # cannot be written or re-read. The broad catch below would render the
-            # message, which for one raise site is an absolute path; the middleware owns
-            # this class.
-            #
-            # NOT via `_asset_payload`: the asset it is given was constructed in this
-            # same `try`, so `_generation_unhydrated` — set only by
-            # `attach_asset_descriptors` at load — is absent and nothing hydrates. That
-            # matters for the expiry condition: this guard stays as long as a durable
-            # write is in the `try`, regardless of what happens to `_asset_payload`.
+            # A durable component that cannot be written or re-read during the save.
+            # The broad catch below would render the message, which for one raise site
+            # is an absolute path; the middleware owns this class.
             raise
+        except UploadRequestError as exc:
+            return _json_error(exc.message, exc.status)
+        except ProjectMutationRequestError as exc:
+            return _mutation_json_error(exc)
+        except FileNotFoundError as e:
+            return _json_error(str(e), 404)
         except Exception as e:
             logger.warning("Failed to register viewport snapshot: %s", e)
             return _json_error(str(e), 500)
 
+        await _write_derived_thumbnail_best_effort(committed, asset_id, out_path, signature)
+        return web.json_response(
+            await run_project_io(_asset_payload, committed, committed.get_asset(asset_id)), status=201)
+
     @routes.post("/sonder-editor/project/{project_id}/assets/extract_frame")
     async def api_extract_frame(request: web.Request) -> web.Response:
         """Extract a single video frame and save as an image asset."""
+        # The validated load: a stale `If-Match` is refused before the body is read.
         try:
             project = await run_project_io(_load_project_from_request, request)
         except FileNotFoundError as e:
@@ -13905,7 +14174,9 @@ if routes is not None:
 
         try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
         frame_index = _coerce_nonnegative_int(body.get("frame_index"), 0)
         target_long_edge = _coerce_nonnegative_int(body.get("target_long_edge"), 0)
@@ -13916,21 +14187,20 @@ if routes is not None:
             return _json_error(str(e), 400)
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
+        source_asset = _project_asset_for_source_path(project, source_path)
+        if source_asset is None:
+            return _json_error("source_path is not a registered project asset", 400)
+        source_asset_id = source_asset.asset_id
+        source_rel_path = _normalize_project_relpath(source_path)
+        source_signature = await asyncio.to_thread(_media_probe_signature, abs_path)
 
-        try:
-            media_dir = project_media_root(project)
-            if not media_dir:
-                return _json_error("Invalid project media directory", 400)
-            os.makedirs(media_dir, exist_ok=True)
-            out_filename = f"{uuid.uuid4().hex[:8]}_frame_{frame_index}.png"
-            out_rel_path = os.path.join("media", out_filename)
-            out_path = resolve_project_path(project, out_rel_path, purpose="frame extraction destination")
-            if not out_path:
-                return _json_error("Invalid frame extraction destination", 400)
+        media_dir = project_media_root(project)
+        if not media_dir:
+            return _json_error("Invalid project media directory", 400)
 
-            # Prefer ffmpeg for frame extraction to preserve video decode fidelity.
-            # Fall back to OpenCV if ffmpeg is unavailable or fails.
-            source_asset = _project_asset_for_source_path(project, source_path)
+        # Prefer ffmpeg for frame extraction to preserve video decode fidelity. Fall back
+        # to OpenCV if ffmpeg is unavailable or fails.
+        def decode_frame(staged_path: str) -> dict:
             interpretation = resolve_source_color_interpretation(source_asset, abs_path)
             frame_rgb = decode_video_frame(abs_path, frame_index, color_interpretation=interpretation)
             extraction_mode = "ffmpeg"
@@ -13939,89 +14209,116 @@ if routes is not None:
                 cap = cv2.VideoCapture(abs_path, cv2.CAP_FFMPEG)
                 try:
                     if not cap.isOpened():
-                        return _json_error("Could not open video file", 500)
-
+                        raise RuntimeError("Could not open video file")
                     cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
                     ret, frame_bgr = cap.read()
                 finally:
                     cap.release()
-
                 if not ret:
-                    return _json_error(f"Could not read frame {frame_index}", 500)
+                    raise RuntimeError(f"Could not read frame {frame_index}")
                 frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                 frame_rgb = apply_rgb_color_correction(
                     frame_rgb, color_correction_for_interpretation(interpretation)
                 )
                 extraction_mode = "opencv_fallback"
-
             if target_long_edge > 0:
                 frame_rgb = resize_frame_to_long_edge(frame_rgb, target_long_edge)
             h, w = frame_rgb.shape[:2]
-            write_png(out_path, frame_rgb)
+            write_png(staged_path, frame_rgb)
+            return {"width": w, "height": h, "extraction_mode": extraction_mode}
 
-            asset = Asset(
+        def build_frame_asset(produced: dict) -> Asset:
+            return Asset(
                 name=f"Frame {frame_index}",
                 asset_type="image",
-                path=out_rel_path,
-                width=w,
-                height=h,
+                path="",
+                width=produced["width"],
+                height=produced["height"],
                 generation_params={
                     "source_path": source_path,
                     "source_frame_index": frame_index,
-                    "extraction_mode": extraction_mode,
+                    "extraction_mode": produced["extraction_mode"],
                     "target_long_edge": target_long_edge,
                 },
             )
-            project.add_asset(asset)
-            await run_project_io(save_project, project)
 
-            # Generate thumbnail
-            thumb_path = _asset_thumbnail_path(project, asset)
-            if thumb_path:
-                await asyncio.to_thread(ensure_thumbnail, "image", out_path, thumb_path)
+        # The frame is the video's as it was decoded: the same asset, still a video at
+        # the same path, with the same file.
+        def check_frame_source(current: TimelineProject) -> None:
+            asset = current.get_asset(source_asset_id)
+            unchanged = (
+                asset is not None
+                and getattr(asset, "asset_type", "") == "video"
+                and _normalize_project_relpath(getattr(asset, "path", "") or "") == source_rel_path
+            )
+            if unchanged:
+                try:
+                    unchanged = _media_probe_signature(_asset_abspath(current, asset)) == source_signature
+                except ValueError:
+                    unchanged = False
+            if not unchanged:
+                _mutation_error("The video changed while its frame was extracted. Try again.",
+                                409, "source_changed")
 
-            return web.json_response(_asset_payload(project, asset), status=201)
-
+        try:
+            committed, asset_id, out_path, signature = await run_project_io(
+                _commit_derived_image, request,
+                "POST /sonder-editor/project/{project_id}/assets/extract_frame",
+                project, media_dir, f"frame_{frame_index}.png",
+                decode_frame, build_frame_asset, check_frame_source)
+        except (ProjectVersionConflict, ProjectBusyError):
+            raise  # the middleware's 409/503; nothing was committed
         except ImportError:
             return _json_error("cv2 (OpenCV) not available", 500)
         except ProjectStorageError:
-            # Same shape as the snapshot route: the reachable raise is the `save_project`
-            # inside this `try`, not `_asset_payload`, whose asset is freshly built here
-            # and therefore never hydrates. The broad catch below would render the
-            # message; the middleware owns this class.
+            # Same shape as the snapshot route: the middleware owns this class.
             raise
+        except UploadRequestError as exc:
+            return _json_error(exc.message, exc.status)
+        except ProjectMutationRequestError as exc:
+            return _mutation_json_error(exc)
+        except FileNotFoundError as e:
+            return _json_error(str(e), 404)
         except Exception as e:
             logger.warning("Failed to extract frame: %s", e)
             return _json_error(str(e), 500)
 
+        await _write_derived_thumbnail_best_effort(committed, asset_id, out_path, signature)
+        return web.json_response(
+            await run_project_io(_asset_payload, committed, committed.get_asset(asset_id)), status=201)
+
     @routes.put("/sonder-editor/project/{project_id}/assets/bulk-move")
     async def api_bulk_move_assets(request: web.Request) -> web.Response:
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return _json_error("Invalid JSON body", 400)
-
-        try:
-            assets = _resolve_assets_from_ids(project, body.get("asset_ids", []))
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ValueError as e:
-            return _json_error(str(e), 400)
-
+        if not isinstance(body, dict):
+            return _json_error("Invalid JSON body", 400)
+        asset_ids = body.get("asset_ids", [])
+        if not isinstance(asset_ids, list):
+            return _json_error("asset_ids must be a list", 400)
         folder = _normalize_asset_folder(body.get("folder", ""))
-        if folder:
-            _ensure_asset_folder(project, folder)
 
-        for asset in assets:
-            asset.folder = folder
+        # The ids resolve on each attempt's document; an asset in Trash there is not
+        # given a live folder (`_move_asset_to_folder`).
+        def move_assets(project: TimelineProject) -> tuple[bool, dict]:
+            assets = _resolve_assets_from_ids(project, asset_ids)
+            before = _gallery_slice(project, assets)
+            if folder:
+                _ensure_asset_folder(project, folder)
+            moved = 0
+            for asset in assets:
+                previous = (asset.folder, asset.trash_previous_folder)
+                _move_asset_to_folder(asset, folder)
+                moved += int((asset.folder, asset.trash_previous_folder) != previous)
+            return _gallery_slice(project, assets) != before, {"updated": moved}
 
-        await run_project_io(save_project, project)
-        return web.json_response({"updated": len(assets)})
+        result, refused = await _run_registered_route_write(
+            request, "PUT /sonder-editor/project/{project_id}/assets/bulk-move", move_assets)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1])
 
     @routes.post("/sonder-editor/project/{project_id}/assets/bulk-usages")
     async def api_bulk_asset_usages(request: web.Request) -> web.Response:
@@ -14031,8 +14328,10 @@ if routes is not None:
             return _json_error("Invalid JSON body", 400)
         asset_ids = body.get("asset_ids", [])
 
+        # A read that happens to be a POST: no repair save, and no version gate.
         def load_and_aggregate_usages() -> dict:
-            project = _load_project_from_request(request)
+            project = _load_project_from_request(
+                request, repair_missing_frames=False, version_checked=False)
             return _aggregate_asset_usages(
                 project, _resolve_assets_from_ids(project, asset_ids))
 
@@ -14048,110 +14347,114 @@ if routes is not None:
     async def api_bulk_delete_assets(request: web.Request) -> web.Response:
         try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
         asset_ids = body.get("asset_ids", [])
-
-        # The usage scan takes the per-project write lock through `hydrate_job`;
-        # keep it in the same worker as the load rather than on the event loop.
-        def load_and_aggregate_usages():
-            project = _load_project_from_request(request)
-            assets = _resolve_assets_from_ids(project, asset_ids)
-            usage = _aggregate_asset_usages(project, assets)
-            # Reuses that aggregation rather than repeating the walk on the loop.
-            return project, assets, usage, _asset_trash_protection(project, assets, usage=usage)
-
-        try:
-            project, assets, queued_usage, protection = await run_project_io(
-                load_and_aggregate_usages)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ValueError as e:
-            return _json_error(str(e), 400)
-
-        if _has_pending_frozen_input_usage(queued_usage):
-            return web.json_response({
-                "error": "One or more assets are frozen by a pending Reference generation",
-                "code": "queued_reference_input",
-                "usages": queued_usage["usages"],
-                "usage_count": queued_usage["usage_count"],
-            }, status=409)
+        if not isinstance(asset_ids, list):
+            return _json_error("asset_ids must be a list", 400)
         force = bool(body.get("force", False))
-        if not force:
-            if protection["protected"]:
-                return web.json_response(
-                    _asset_trash_conflict_payload(
-                        project, assets, "One or more assets are used or favorited",
-                        protection=protection),
-                    status=409,
-                )
 
-        trashed_ids = []
-        try:
-            _require_asset_media_sources(project, assets, operation="Asset bulk trash")
-            for asset in assets:
-                _trash_project_asset(project, asset)
-                trashed_ids.append(asset.asset_id)
-        except ValueError as e:
-            return _json_error(str(e), 400)
-        await run_project_io(save_project, project)
-        return web.json_response({
-            "trashed": trashed_ids,
-        })
+        # Every check runs on each attempt's document: an asset another writer
+        # favorited or put to use between attempts refuses a non-forced trash. An asset
+        # already in Trash keeps its `trashed_at` and `trash_previous_folder`, as folder
+        # delete leaves it. The usage scan takes the per-project write lock through
+        # `hydrate_job`, so all of it runs in the worker.
+        def trash_assets(project: TimelineProject) -> tuple[bool, dict]:
+            assets = _resolve_assets_from_ids(project, asset_ids)
+            to_trash = [asset for asset in assets if not _asset_is_trashed(asset)]
+            if to_trash:
+                usage = _aggregate_asset_usages(project, to_trash)
+                if _has_pending_frozen_input_usage(usage):
+                    raise _AssetDeleteRefused({
+                        "error": "One or more assets are frozen by a pending Reference generation",
+                        "code": "queued_reference_input",
+                        "usages": usage["usages"],
+                        "usage_count": usage["usage_count"],
+                    })
+                if not force:
+                    protection = _asset_trash_protection(project, to_trash, usage=usage)
+                    if protection["protected"]:
+                        raise _AssetDeleteRefused(_asset_trash_conflict_payload(
+                            project, to_trash, "One or more assets are used or favorited",
+                            protection=protection))
+                _require_asset_media_sources(project, to_trash, operation="Asset bulk trash")
+                for asset in to_trash:
+                    _trash_project_asset(project, asset)
+            return bool(to_trash), {"trashed": [asset.asset_id for asset in assets]}
+
+        result, refused = await _run_registered_route_write(
+            request, "POST /sonder-editor/project/{project_id}/assets/bulk-delete", trash_assets)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1])
 
     @routes.post("/sonder-editor/project/{project_id}/assets/restore")
     async def api_restore_asset(request: web.Request) -> web.Response:
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
 
         asset_id = str(body.get("asset_id", "")).strip()
         if not asset_id:
             return _json_error("asset_id is required", 400)
 
-        asset = project.get_asset(asset_id)
-        if not asset:
-            return _json_error(f"Asset not found: {asset_id}", 404)
+        # An asset no longer in Trash on the attempt's document (another window restored
+        # it, perhaps then moved it) is left where it is: re-applying would move it to
+        # the root.
+        def restore_asset(project: TimelineProject) -> tuple[bool, dict]:
+            asset = project.get_asset(asset_id)
+            if not asset:
+                _mutation_error(f"Asset not found: {asset_id}", 404, "asset_not_found")
+            if not _asset_is_trashed(asset):
+                return False, {"restored": False, "asset_id": asset.asset_id,
+                               "folder": _normalize_asset_folder(asset.folder)}
+            return True, _restore_project_asset(project, asset)
 
-        payload = _restore_project_asset(project, asset)
-        await run_project_io(save_project, project)
+        result, refused = await _run_registered_route_write(
+            request, "POST /sonder-editor/project/{project_id}/assets/restore", restore_asset)
+        if refused is not None:
+            return refused
+        project, payload = result
         return web.json_response({
             **payload,
-            "asset": await run_project_io(_asset_payload, project, asset),
+            "asset": await run_project_io(_asset_payload, project, project.get_asset(asset_id)),
         })
 
     @routes.post("/sonder-editor/project/{project_id}/assets/bulk-restore")
     async def api_bulk_restore_assets(request: web.Request) -> web.Response:
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
+            return _json_error("Invalid JSON body", 400)
+        asset_ids = body.get("asset_ids", [])
+        if not isinstance(asset_ids, list):
+            return _json_error("asset_ids must be a list", 400)
 
-        try:
-            assets = _resolve_assets_from_ids(project, body.get("asset_ids", []))
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ValueError as e:
-            return _json_error(str(e), 400)
+        # `restored` names only the assets this request restored; one already out of
+        # Trash is left where it is and answered in `unchanged` with its current folder.
+        def restore_assets(project: TimelineProject) -> tuple[bool, dict]:
+            restored, unchanged = [], []
+            for asset in _resolve_assets_from_ids(project, asset_ids):
+                if _asset_is_trashed(asset):
+                    _restore_project_asset(project, asset)
+                    restored.append(asset.asset_id)
+                else:
+                    unchanged.append({"asset_id": asset.asset_id,
+                                      "folder": _normalize_asset_folder(asset.folder)})
+            return bool(restored), {"restored": restored, "unchanged": unchanged}
 
-        restored_ids = []
-        for asset in assets:
-            _restore_project_asset(project, asset)
-            restored_ids.append(asset.asset_id)
-
-        await run_project_io(save_project, project)
-        return web.json_response({"restored": restored_ids})
+        result, refused = await _run_registered_route_write(
+            request, "POST /sonder-editor/project/{project_id}/assets/bulk-restore", restore_assets)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1])
 
     @routes.post("/sonder-editor/project/{project_id}/assets/permanent")
     async def api_permanent_delete_asset(request: web.Request) -> web.Response:
@@ -14343,31 +14646,36 @@ if routes is not None:
     @routes.put("/sonder-editor/project/{project_id}/assets/{asset_id}")
     async def api_update_asset(request: web.Request) -> web.Response:
         """Update asset properties (e.g. name)."""
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
         asset_id = request.match_info["asset_id"]
-        asset = project.get_asset(asset_id)
-        if not asset:
-            return _json_error(f"Asset not found: {asset_id}", 404)
-
         try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
 
-        if "name" in body:
-            asset.name = str(body["name"]).strip() or asset.name
-        if "folder" in body:
-            asset.folder = _normalize_asset_folder(body["folder"])
-            _ensure_asset_folder(project, asset.folder)
-        if "favorite" in body:
-            asset.favorite = bool(body["favorite"])
+        def update_asset(project: TimelineProject) -> tuple[bool, None]:
+            asset = project.get_asset(asset_id)
+            if not asset:
+                _mutation_error(f"Asset not found: {asset_id}", 404, "asset_not_found")
+            before = _gallery_slice(project, [asset])
+            if "name" in body:
+                asset.name = str(body["name"]).strip() or asset.name
+            if "folder" in body:
+                folder = _normalize_asset_folder(body["folder"])
+                _move_asset_to_folder(asset, folder)
+                _ensure_asset_folder(project, folder)
+            if "favorite" in body:
+                asset.favorite = bool(body["favorite"])
+            return _gallery_slice(project, [asset]) != before, None
 
-        await run_project_io(save_project, project)
-        return web.json_response(await run_project_io(_asset_payload, project, asset))
+        result, refused = await _run_registered_route_write(
+            request, "PUT /sonder-editor/project/{project_id}/assets/{asset_id}", update_asset)
+        if refused is not None:
+            return refused
+        project = result[0]
+        return web.json_response(
+            await run_project_io(_asset_payload, project, project.get_asset(asset_id)))
 
     @routes.get("/sonder-editor/project/{project_id}/assets/{asset_id}/workflow")
     async def api_get_asset_workflow(request: web.Request) -> web.Response:
@@ -14423,48 +14731,41 @@ if routes is not None:
             pass
         force = bool(body.get("force", False))
 
-        # `_find_asset_usages` reaches `hydrate_job`, which takes the per-project
-        # write lock; scanning on the loop stalls it for a migrating save's duration.
-        def load_and_find_usages():
-            project = _load_project_from_request(request)
+        # Every check runs on each attempt's document, in the worker: `_find_asset_usages`
+        # reaches `hydrate_job`, which takes the per-project write lock. An asset already
+        # in Trash is answered with its current `trashed_at` and `trash_previous_folder`
+        # and not re-trashed, which would restart its retention.
+        def trash_asset(project: TimelineProject) -> tuple[bool, dict]:
             asset = project.get_asset(asset_id)
             if not asset:
                 _mutation_error(f"Asset not found: {asset_id}", 404, "asset_not_found")
-            # The protection scan walks the same scenes again, so it belongs in this
-            # worker too. Only computed when it can actually refuse.
-            protection = None if force else _asset_trash_protection(project, [asset])
-            return project, asset, _find_asset_usages(project, asset), protection
+            if _asset_is_trashed(asset):
+                return False, {
+                    "trashed": True,
+                    "asset_id": asset.asset_id,
+                    "trashed_at": asset.trashed_at,
+                    "trash_previous_folder": asset.trash_previous_folder,
+                }
+            usage = _find_asset_usages(project, asset)
+            if _has_pending_frozen_input_usage(usage):
+                raise _AssetDeleteRefused({
+                    "error": "Asset is frozen by a pending Reference generation",
+                    "code": "queued_reference_input",
+                    "usages": usage["usages"],
+                    "usage_count": usage["usage_count"],
+                })
+            if not force:
+                protection = _asset_trash_protection(project, [asset])
+                if protection["protected"]:
+                    raise _AssetDeleteRefused(_asset_trash_conflict_payload(
+                        project, [asset], "Asset is used or favorited", protection=protection))
+            return True, _trash_project_asset(project, asset)
 
-        try:
-            project, asset, queued_usage, protection = await run_project_io(
-                load_and_find_usages)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ProjectMutationRequestError as e:
-            return _mutation_json_error(e)
-
-        if _has_pending_frozen_input_usage(queued_usage):
-            return web.json_response({
-                "error": "Asset is frozen by a pending Reference generation",
-                "code": "queued_reference_input",
-                "usages": queued_usage["usages"],
-                "usage_count": queued_usage["usage_count"],
-            }, status=409)
-        if not force:
-            if protection["protected"]:
-                return web.json_response(
-                    _asset_trash_conflict_payload(
-                        project, [asset], "Asset is used or favorited",
-                        protection=protection),
-                    status=409,
-                )
-
-        try:
-            payload = _trash_project_asset(project, asset)
-        except ValueError as e:
-            return _json_error(str(e), 400)
-        await run_project_io(save_project, project)
-        return web.json_response(payload)
+        result, refused = await _run_registered_route_write(
+            request, "DELETE /sonder-editor/project/{project_id}/assets/{asset_id}", trash_asset)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1])
 
     @routes.post("/sonder-editor/project/{project_id}/assets/{asset_id}/replace")
     async def api_replace_asset(request: web.Request) -> web.Response:
@@ -14907,29 +15208,35 @@ if routes is not None:
     @routes.post("/sonder-editor/project/{project_id}/scenes")
     async def api_create_scene(request: web.Request) -> web.Response:
         try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
 
+        name = body.get("name", "Untitled Scene")
+        prompt = body.get("prompt", "")
         try:
             duration = _authored_scene_duration(body.get("duration_frames", 200))
-            scene = Scene(
-                name=body.get("name", "Untitled Scene"),
-                duration_frames=duration,
-                prompt=body.get("prompt", ""),
-            )
-            _require_scene_duration_within_cap(scene, 0)
+            _require_scene_duration_within_cap(
+                Scene(name=name, duration_frames=duration, prompt=prompt), 0)
         except ProjectMutationRequestError as e:
             return _mutation_json_error(e)
-        project.add_scene(scene)
-        await run_project_io(save_project, project)
 
-        return web.json_response(scene.to_dict(), status=201)
+        # Built on each attempt, so a re-application mints a fresh scene id and takes its
+        # order from the document it commits to. Its lanes get their ids before the
+        # payload is built, as the save would give them.
+        def create_scene(project: TimelineProject) -> tuple[bool, dict]:
+            scene = Scene(name=name, duration_frames=duration, prompt=prompt)
+            project.add_scene(scene)
+            scene.identify_new_lanes()
+            return True, scene.to_dict()
+
+        result, refused = await _run_registered_route_write(
+            request, "POST /sonder-editor/project/{project_id}/scenes", create_scene)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1], status=201)
 
     @routes.post("/sonder-editor/project/{project_id}/scenes/{scene_id}/duplicate")
     async def api_duplicate_scene(request: web.Request) -> web.Response:
@@ -16056,22 +16363,15 @@ if routes is not None:
 
     @routes.post("/sonder-editor/project/{project_id}/scenes/{scene_id}/saved_selections")
     async def api_add_saved_selection(request: web.Request) -> web.Response:
-        try:
-            project = await run_project_io(_load_project_from_request, request)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-
-        scene = project.get_scene(request.match_info["scene_id"])
-        if not scene:
-            return _json_error("Scene not found", 404)
-
+        scene_id = request.match_info["scene_id"]
         try:
             body = await request.json()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict):
             return _json_error("Invalid JSON body", 400)
 
-        entry = {
-            "name": body.get("name", f"Selection {len(scene.saved_selections) + 1}"),
+        values = {
             "start": _coerce_nonnegative_int(body.get("start", 0)),
             "end": _coerce_nonnegative_int(body.get("end", 0)),
             "pre_context_frames": _coerce_nonnegative_int(body.get("pre_context_frames", 0)),
@@ -16079,9 +16379,26 @@ if routes is not None:
             "mask_pre_offset": _coerce_nonnegative_int(body.get("mask_pre_offset", 0)),
             "mask_post_offset": _coerce_nonnegative_int(body.get("mask_post_offset", 0)),
         }
-        scene.saved_selections.append(entry)
-        await run_project_io(save_project, project)
-        return web.json_response({"index": len(scene.saved_selections) - 1, "entry": entry})
+
+        # The default name and the answered index come from the document the row is
+        # appended to, on every attempt.
+        def add_saved_selection(project: TimelineProject) -> tuple[bool, dict]:
+            scene = project.get_scene(scene_id)
+            if not scene:
+                _mutation_error("Scene not found", 404, "scene_not_found")
+            entry = {
+                "name": body.get("name", f"Selection {len(scene.saved_selections) + 1}"),
+                **values,
+            }
+            scene.saved_selections.append(entry)
+            return True, {"index": len(scene.saved_selections) - 1, "entry": copy.deepcopy(entry)}
+
+        result, refused = await _run_registered_route_write(
+            request, "POST /sonder-editor/project/{project_id}/scenes/{scene_id}/saved_selections",
+            add_saved_selection)
+        if refused is not None:
+            return refused
+        return web.json_response(result[1])
 
     @routes.put("/sonder-editor/project/{project_id}/scenes/{scene_id}/saved_selections/{index}")
     async def api_update_saved_selection(request: web.Request) -> web.Response:

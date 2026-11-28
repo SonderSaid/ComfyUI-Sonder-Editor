@@ -11,7 +11,7 @@ import stat
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 
 from aiohttp.multipart import BodyPartReader
@@ -166,6 +166,29 @@ def _staging_filename(filename: str) -> str:
     if not re.fullmatch(r"\.[A-Za-z0-9_-]{1,24}", extension or ""):
         extension = ""
     return f"{uuid.uuid4().hex}.part{extension}"
+
+
+@contextmanager
+def owned_staging_file(destination_dir: str, filename: str):
+    """A staging path for a file a server worker writes itself (a derived image), with
+    the upload staging's ownership: named as an upload part, so media sync never sees it,
+    and registered as active, so the stale-part sweep leaves it alone. The file is
+    removed when the block exits unless the caller has moved it away. Synchronous: the
+    worker that writes the file owns it from creation to removal, so a cancelled request
+    cannot race its cleanup. Raises `UploadRequestError` when staging is unusable."""
+    staging_dir = os.path.join(os.path.abspath(str(destination_dir or "")), UPLOAD_STAGING_DIRNAME)
+    _prepare_staging_dir(staging_dir)
+    staged_path = os.path.abspath(os.path.join(staging_dir, _staging_filename(filename)))
+    with _ACTIVE_PATHS_LOCK:
+        _ACTIVE_PATHS.add(staged_path)
+    try:
+        yield staged_path
+    finally:
+        try:
+            _safe_remove_staging_file(staged_path, staging_dir)
+        finally:
+            with _ACTIVE_PATHS_LOCK:
+                _ACTIVE_PATHS.discard(staged_path)
 
 
 def _sanitize_upload_filename(value: str) -> str:

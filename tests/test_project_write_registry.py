@@ -93,15 +93,10 @@ def test_each_route_record_is_well_formed(key):
         assert record.commit == "versioned"
     if record.commit != "versioned":
         assert record.reason.strip(), "a non-versioned commit states its reason"
-    if record.commit in registry.HELPER_COMMITS:
-        # The helper loads through `_apply_project_versioned_sync`, repair on.
-        assert record.repair_load
-    needs_expiry = (record.commit == "unguarded"
-                    or (record.repair_load and record.commit not in registry.HELPER_COMMITS))
-    if needs_expiry:
-        assert record.expires in registry.SUBPHASES
-    else:
-        assert record.expires == ""
+    # The helper loads through `_apply_project_versioned_sync`, repair on; nothing else
+    # may load with the repair save (a read or a self-committing route never writes on
+    # its load).
+    assert record.repair_load == (record.commit in registry.HELPER_COMMITS)
     if record.expiry_condition:
         assert record.commit == "queue_rebase"
 
@@ -119,12 +114,11 @@ def test_each_writer_record_is_well_formed(qual):
     writer = registry.WRITERS[qual]
     assert writer.sites >= 1 and writer.reason.strip()
     assert writer.kind in registry.WRITER_KINDS
-    assert writer.expires in registry.SUBPHASES | {""}
     assert set(writer.routes) <= registry.ROUTES.keys()
     if writer.kind == "machinery":
-        assert not writer.expires and not writer.expiry_condition
+        assert not writer.expiry_condition
     else:
-        assert writer.expires or writer.expiry_condition.strip(), "a bare writer says what retires it"
+        assert writer.expiry_condition.strip(), "a bare writer says what retires it"
 
 
 # -- 3. write sites ------------------------------------------------------------------
@@ -178,6 +172,10 @@ def test_every_route_reaches_exactly_what_its_record_allows(scan, monkeypatch):
             problems.append((key, f"writers {sorted(allowed)} expected", reached))
         if reached["repair"] != record.repair_load:
             problems.append((key, f"repair_load {record.repair_load} declared", reached))
+        if record.commit == "none" and reached["checked_load"]:
+            # A read-shaped POST loads without the version gate: it states no
+            # precondition, and a stale page's read is not a conflict.
+            problems.append((key, "a none route loads version-checked", reached))
     assert problems == []
 
 
@@ -190,6 +188,7 @@ def test_the_export_job_commits_through_the_generated_commit(scan):
 
 PROJECT_JSON_LITERALS = {
     "nodes.editor_node:_list_project_choices": "Lists folders holding a project.",
+    "nodes.editor_node:_project_file_exists": "Tells a removed project from another missing file.",
     "server.external_links:preview_link_target": "Checks a link target is a project.",
     "server.external_links:validate_link_target": "Checks a link target is a project.",
     "server.launcher_thumbnails:ThumbnailWorker._process": "Checks a folder is a project.",
@@ -226,31 +225,12 @@ def test_every_project_json_literal_is_allowlisted(scan):
     assert found == expected, "a new, moved or stale project.json reference"
 
 
-# -- 5. the unguarded ratchet --------------------------------------------------------
+# -- 5. the commit kinds, frozen ------------------------------------------------------
 
-# 1b moved folder delete, the saved-selection edit and the Reference batch onto the
-# helper; the rest go in 1c.
-FROZEN_UNGUARDED = frozenset({
-    f"PUT {P}",
-    f"POST {P}/assets/folders",
-    f"PUT {P}/assets/folders",
-    f"POST {P}/assets/viewport_snapshot",
-    f"POST {P}/assets/extract_frame",
-    f"PUT {P}/assets/bulk-move",
-    f"POST {P}/assets/bulk-delete",
-    f"POST {P}/assets/restore",
-    f"POST {P}/assets/bulk-restore",
-    f"PUT {P}/assets/{{asset_id}}",
-    f"DELETE {P}/assets/{{asset_id}}",
-    f"POST {P}/scenes",
-    f"POST {SCENE}/saved_selections",
-})
-
-
-def test_no_route_can_join_the_unguarded_kind():
-    unguarded = {key for key, record in registry.ROUTES.items() if record.commit == "unguarded"}
-    assert unguarded <= FROZEN_UNGUARDED
-    assert registry.UNGUARDED_AT_1A == FROZEN_UNGUARDED
+def test_there_is_no_bare_route_kind():
+    """Write pipeline 1c converted the last bare route saves and deleted the kind."""
+    assert "unguarded" not in registry.COMMITS
+    assert not hasattr(registry, "UNGUARDED_AT_1A")
 
 
 # Every route that commits outside the helper, and every writer, frozen by kind: a
@@ -262,7 +242,6 @@ FROZEN_SELF_COMMITTING = {
     "create_or_configure": {"POST /sonder-editor/project"},
     "repair_digest": {f"POST {P}/storage/repair"},
     "deferred_job": {f"POST {P}/render_timeline"},
-    "unguarded": set(FROZEN_UNGUARDED),
 }
 FROZEN_WRITERS = {
     "machinery": {
@@ -278,18 +257,12 @@ FROZEN_WRITERS = {
         "server.routes:api_restore_scene",
         "server.routes:_load_project_from_request",
         "nodes.io_nodes:_return_leased_job_to_pending",
-    },
-    "bare": {
-        "server.project_commit:save_generated_project",
-        "nodes.io_nodes:_save_generated_project",
         "nodes.editor_node:SonderEditor._consume_queue_job",
         "nodes.editor_node:SonderEditor._mark_queue_job_failed",
-        *(f"server.routes:{name}" for name in (
-            "api_update_project", "api_create_asset_folder", "api_rename_asset_folder",
-            "api_viewport_snapshot_asset", "api_extract_frame",
-            "api_bulk_move_assets", "api_bulk_delete_assets", "api_restore_asset",
-            "api_bulk_restore_assets", "api_update_asset", "api_delete_asset",
-            "api_create_scene", "api_add_saved_selection")),
+    },
+    "bare": {
+        # Only its `None` base, which no caller passes.
+        "server.project_commit:save_generated_project",
     },
 }
 
@@ -517,9 +490,27 @@ def repair_off_call(request):
     return _load_project_from_request(request, repair_missing_frames=False)
 '''})
     assert scan.reach("server.routes:repair_on") == {
-        "writers": set(), "repair": True, "helper": False}
+        "writers": set(), "repair": True, "checked_load": True, "helper": False}
     assert scan.reach("server.routes:repair_off")["repair"] is False
+    assert scan.reach("server.routes:repair_off")["checked_load"] is False
     assert scan.reach("server.routes:repair_off_call")["repair"] is False
+    assert scan.reach("server.routes:repair_off_call")["checked_load"] is True
+
+
+def test_the_scan_treats_a_version_unchecked_load_as_repair_free():
+    """The loader refuses a version-unchecked load that repairs, so
+    `version_checked=False` alone turns the repair off."""
+    scan = _synthetic({"server.routes": '''
+from .project_manager import save_project
+
+def _load_project_from_request(request, repair_missing_frames=True, version_checked=True):
+    save_project(request)
+
+def unchecked(request):
+    return _load_project_from_request(request, version_checked=False)
+'''})
+    assert scan.reach("server.routes:unchecked") == {
+        "writers": set(), "repair": False, "checked_load": False, "helper": False}
 
 
 def test_an_unlisted_writer_fails_the_allowlist():
@@ -541,11 +532,11 @@ def _request(dir_name, *, match=None, body=None, method="POST", query=None):
 
 
 class _Request(dict):
-    def __init__(self, *, match_info, body=None, method="POST", query=None):
+    def __init__(self, *, match_info, body=None, method="POST", query=None, headers=None):
         super().__init__()
         self.match_info = match_info
         self.query = query or {}
-        self.headers = {}
+        self.headers = dict(headers or {})
         self.method = method
         self.path = "/sonder-editor/project/test"
         self._body = body
@@ -554,6 +545,42 @@ class _Request(dict):
         if self._body is None:
             raise json.JSONDecodeError("empty", "", 0)
         return self._body
+
+    async def multipart(self):
+        """A multipart body given as ``{"multipart": {name: bytes | str}}``."""
+        return _Multipart(self._body["multipart"])
+
+
+class _Part:
+    def __init__(self, name, value):
+        self.name = name
+        self._value = value
+
+    async def read(self, decode=False):
+        return self._value if isinstance(self._value, bytes) else self._value.encode()
+
+    async def text(self):
+        return self._value if isinstance(self._value, str) else self._value.decode()
+
+
+class _Multipart:
+    def __init__(self, fields):
+        self._parts = [_Part(name, value) for name, value in fields.items()]
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        for part in self._parts:
+            yield part
+
+
+def _png_bytes(size=(4, 3)):
+    from io import BytesIO
+    from PIL import Image
+    buffer = BytesIO()
+    Image.new("RGB", size, (10, 20, 30)).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 def _fixture(tmp_path):
@@ -569,6 +596,10 @@ def _fixture(tmp_path):
     (media / "shot-1.png").write_bytes(b"png")
     project.assets.append(Asset(asset_id="shot-1", name="shot-1.png", asset_type="image",
                                 path="media/shot-1.png", folder="Shots"))
+    # The source of Add Frame to Guides; the tests stub the decode.
+    (media / "clip-1.mp4").write_bytes(b"not really a video")
+    project.assets.append(Asset(asset_id="clip-1", name="clip-1.mp4", asset_type="video",
+                                path="media/clip-1.mp4"))
     scene = Scene(scene_id="s1", name="One", duration_frames=48)
     scene.saved_selections = [{"name": "Keep", "start": 0, "end": 10},
                               {"name": "Drop", "start": 10, "end": 20}]
@@ -690,6 +721,70 @@ _ROUTE_CASES = {
     f"DELETE {P}/queue": dict(
         method="DELETE",
         applied=lambda p: [j.job_id for j in p.generation_queue] == ["waiting"]),
+    # -- converted in write pipeline 1c. `agrees(payload, disk)`: the answer describes
+    # the document that committed, not the first attempt's.
+    f"PUT {P}": dict(
+        method="PUT", body={"name": "Renamed", "metadata": {"registry_key": "set"}},
+        applied=lambda p: p.name == "Renamed" and p.metadata["registry_key"] == "set",
+        agrees=lambda payload, disk: payload["modified_at"] == disk.modified_at
+        and payload["metadata"]["concurrent"] == ["after-first-load"]),
+    f"POST {P}/assets/folders": dict(
+        body={"folder": "New"},
+        applied=lambda p: "New" in p.metadata["asset_folders"],
+        agrees=lambda payload, disk: "New" in payload["folders"]),
+    f"PUT {P}/assets/folders": dict(
+        method="PUT", body={"old_folder": "Shots", "new_folder": "Takes"},
+        applied=lambda p: p.get_asset("shot-1").folder == "Takes",
+        agrees=lambda payload, disk: payload == {"folders": ["Takes"], "assets_moved": 1}),
+    f"PUT {P}/assets/bulk-move": dict(
+        method="PUT", body={"asset_ids": ["shot-1"], "folder": "Moved"},
+        applied=lambda p: p.get_asset("shot-1").folder == "Moved",
+        agrees=lambda payload, disk: payload == {"updated": 1}),
+    f"POST {P}/assets/bulk-delete": dict(
+        body={"asset_ids": ["shot-1"]},
+        applied=lambda p: bool(p.get_asset("shot-1").trashed_at),
+        agrees=lambda payload, disk: payload == {"trashed": ["shot-1"]}),
+    f"POST {P}/assets/restore": dict(
+        body={"asset_id": "gone-1"},
+        applied=lambda p: not p.get_asset("gone-1").trashed_at,
+        agrees=lambda payload, disk: payload["restored"] is True
+        and payload["asset"]["trashed_at"] == ""),
+    f"POST {P}/assets/bulk-restore": dict(
+        body={"asset_ids": ["gone-1", "gone-2"]},
+        applied=lambda p: not p.get_asset("gone-1").trashed_at and not p.get_asset("gone-2").trashed_at,
+        agrees=lambda payload, disk: payload == {"restored": ["gone-1", "gone-2"], "unchanged": []}),
+    f"PUT {P}/assets/{{asset_id}}": dict(
+        match={"asset_id": "shot-1"}, method="PUT", body={"favorite": True, "name": "Fav"},
+        applied=lambda p: p.get_asset("shot-1").favorite and p.get_asset("shot-1").name == "Fav",
+        agrees=lambda payload, disk: payload["favorite"] is True and payload["name"] == "Fav"),
+    f"DELETE {P}/assets/{{asset_id}}": dict(
+        match={"asset_id": "shot-1"}, method="DELETE", body={"force": False},
+        applied=lambda p: bool(p.get_asset("shot-1").trashed_at),
+        agrees=lambda payload, disk: payload["trashed_at"] == disk.get_asset("shot-1").trashed_at),
+    f"POST {P}/scenes": dict(
+        body={"name": "Three", "duration_frames": 48},
+        applied=lambda p: [s.name for s in p.scenes] == ["One", "Two", "Three"],
+        agrees=lambda payload, disk: payload == disk.get_scene(payload["scene_id"]).to_dict()),
+    f"POST {SCENE}/saved_selections": dict(
+        match={"scene_id": "s1"}, body={"start": 30, "end": 40},
+        applied=lambda p: [s["name"] for s in p.get_scene("s1").saved_selections]
+        == ["Keep", "Drop", "Selection 3"],
+        agrees=lambda payload, disk: payload["index"] == 2
+        and payload["entry"] == disk.get_scene("s1").saved_selections[2]),
+    # Add Frame to Guides commits a load taken after its file is published, so the
+    # concurrent writer lands after that load instead (`fresh`).
+    f"POST {P}/assets/viewport_snapshot": dict(
+        fresh=True,
+        body={"multipart": {"file": _png_bytes(),
+                            "metadata": json.dumps({"source_path": "media/clip-1.mp4",
+                                                    "timeline_frame_index": 7})}},
+        applied=lambda p: [a.name for a in p.assets if a.name.startswith("Viewport Snapshot")]
+        == ["Viewport Snapshot 7"],
+        agrees=lambda payload, disk: disk.get_asset(payload["asset_id"]).name == "Viewport Snapshot 7"),
+    f"POST {P}/assets/extract_frame": dict(
+        fresh=True, body={"asset_id": "clip-1", "frame_index": 3},
+        applied=lambda p: [a.name for a in p.assets if a.name.startswith("Frame ")] == ["Frame 3"],
+        agrees=lambda payload, disk: disk.get_asset(payload["asset_id"]).name == "Frame 3"),
 }
 
 HELPER_ROUTES = sorted(key for key, record in registry.ROUTES.items()
@@ -706,15 +801,38 @@ def _setup(tmp_path, monkeypatch):
     monkeypatch.setattr(routes, "_get_base_dir", lambda: str(tmp_path))
     monkeypatch.setattr(routes, "_regenerate_thumbnail_if_current", lambda *a, **k: None,
                         raising=False)
+    # Add Frame to Guides' decode: a small frame instead of ffmpeg on a fake video.
+    import numpy as np
+    monkeypatch.setattr(routes, "decode_video_frame",
+                        lambda *a, **k: np.zeros((6, 8, 3), dtype=np.uint8))
+    monkeypatch.setattr(routes, "resolve_source_color_interpretation", lambda *a, **k: None)
     return routes, project_dir, Path(project_dir).name
+
+
+def _arm_after_fresh_load(monkeypatch, routes, project_dir):
+    """Commit an unrelated change once, right after `_commit_derived_image`'s fresh
+    load: its attempt 1 then conflicts and re-applies."""
+    real = routes._commit_registered_write
+    armed = {"left": 1}
+
+    def wrapped(request, route_key, apply_fn, **kwargs):
+        if kwargs.get("first_project") is not None and armed["left"]:
+            armed["left"] -= 1
+            _write_concurrently(project_dir, "after-first-load")
+        return real(request, route_key, apply_fn, **kwargs)
+
+    monkeypatch.setattr(routes, "_commit_registered_write", wrapped)
 
 
 @pytest.mark.parametrize("key", HELPER_ROUTES)
 def test_a_header_less_identity_write_keeps_a_concurrent_writers_change(key, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
     case = _ROUTE_CASES[key]
+    if case.get("fresh"):
+        _arm_after_fresh_load(monkeypatch, routes, project_dir)
     keys = _spy_helper(monkeypatch, routes)
-    _arm(monkeypatch, routes, project_dir)
+    if not case.get("fresh"):
+        _arm(monkeypatch, routes, project_dir)
     reloads = []
     real_reload = routes._load_project_after_queue_conflict
     monkeypatch.setattr(routes, "_load_project_after_queue_conflict",
@@ -734,6 +852,11 @@ def test_a_header_less_identity_write_keeps_a_concurrent_writers_change(key, tmp
     assert len(reloads) == 1, "the concurrent write was met by one re-application"
     if "scene" in (payload := _payload(response)) and isinstance(payload["scene"], dict):
         assert payload["scene"] == disk.get_scene(payload["scene"]["scene_id"]).to_dict()
+    if "agrees" in case:
+        assert case["agrees"](payload, disk), payload
+
+
+_DECLINED = "declined"
 
 
 @pytest.mark.parametrize("key, body", [
@@ -741,14 +864,29 @@ def test_a_header_less_identity_write_keeps_a_concurrent_writers_change(key, tmp
     (f"DELETE {SCENE}/saved_selections/{{index}}", []),
     (f"POST {SCENE}/mutations",
      {"operations": [{"type": "set_lane_count", "lane_type": "video", "count": 3}]}),
+    # `derived:project_update`: each positional body class.
+    (f"PUT {P}", {"prompt_semantic_units": []}),
+    (f"PUT {P}", {"prompt_context_profiles": []}),
+    (f"PUT {P}", {"metadata": {"prompt_channel_template": "default"}}),
+    (f"PUT {P}", {"frame_constraint": {"step": 8, "offset": 1}}),
+    (f"PUT {P}", {"audio_constraint": {"step": 2}}),
+    (f"PUT {P}", {"name": "Declined", _DECLINED: True}),
 ])
 def test_a_positional_write_is_refused_and_the_concurrent_change_stands(
         key, body, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
     case = _ROUTE_CASES[key]
+    headers = {}
+    if isinstance(body, dict) and body.pop(_DECLINED, False):
+        headers[routes.scene_mutation_addressing.REPLAY_DECLINED_HEADER] = (
+            routes.scene_mutation_addressing.REPLAY_DECLINED_VALUE)
+    if key == f"PUT {P}" and "metadata" in body:
+        body["metadata"]["prompt_channel_template"] = (
+            routes.prompt_channel_templates.DEFAULT_NEW_PROJECT_CHANNEL_TEMPLATE_ID)
+    before = pm.load_project(project_dir)
     _arm(monkeypatch, routes, project_dir)
-    request = _request(dir_name, match=case.get("match"), body=body,
-                       method=case.get("method", "POST"))
+    request = _Request(match_info={"project_id": dir_name, **(case.get("match") or {})},
+                       body=body, method=case.get("method", "POST"), headers=headers)
 
     with pytest.raises(pm.ProjectVersionConflict):
         _run(routes, key, request)
@@ -757,6 +895,9 @@ def test_a_positional_write_is_refused_and_the_concurrent_change_stands(
     assert disk.metadata["concurrent"] == ["after-first-load"]
     assert [s["name"] for s in disk.get_scene("s1").saved_selections] == ["Keep", "Drop"]
     assert disk.get_scene("s1").video_lane_count != 3
+    assert disk.name == before.name
+    assert (disk.frame_constraint, disk.audio_constraint) == (before.frame_constraint,
+                                                              before.audio_constraint)
 
 
 def _spy_verify(monkeypatch, routes):
@@ -872,10 +1013,38 @@ def test_the_derivations_follow_the_evidence(monkeypatch):
         {"type": "update_scene_fields", "fields": {"name": "x"}}]}) == "positional"
 
 
+@pytest.mark.parametrize("body, addressing", [
+    ({"name": "x"}, "identity"),
+    ({"fps": 24, "resolution": [512, 512]}, "identity"),
+    ({"metadata": {"reference_fit_mode": "contain"}}, "identity"),
+    ({"template_id": "ltx", "frame_constraint": {"step": 8, "offset": 1},
+      "audio_constraint": None}, "identity"),
+    ({"create_prompt_context_profile": {"name": "x"}}, "identity"),
+    ({"frame_constraint": {"step": 8}, "frame_constraint_template_id": "free"}, "identity"),
+    ({"dimension_constraint": {"multiple": 32}, "dimension_constraint_template_id": "free"}, "identity"),
+    ({"audio_constraint": {"step": 2}, "audio_constraint_template_id": "free"}, "identity"),
+    ({"frame_constraint": {"step": 8}}, "positional"),
+    ({"dimension_constraint": {"multiple": 32}}, "positional"),
+    ({"audio_constraint": {"step": 2}, "frame_constraint": {"step": 8},
+      "frame_constraint_template_id": "free"}, "positional"),
+    ({"prompt_semantic_units": []}, "positional"),
+    ({"prompt_context_profiles": []}, "positional"),
+    ({"metadata": {"prompt_channel_template": "default"}}, "positional"),
+])
+def test_the_project_update_derivation_follows_the_body(body, addressing, monkeypatch):
+    routes = _load_route_module(monkeypatch)
+    derive = routes._ADDRESSING_DERIVATIONS["project_update"]
+    assert derive(SimpleNamespace(headers={}), body) == addressing
+    declined = SimpleNamespace(headers={
+        routes.scene_mutation_addressing.REPLAY_DECLINED_HEADER:
+            routes.scene_mutation_addressing.REPLAY_DECLINED_VALUE})
+    assert derive(declined, body) == "positional"
+
+
 def test_the_helper_refuses_a_route_that_does_not_commit_through_it(monkeypatch):
     routes = _load_route_module(monkeypatch)
     with pytest.raises(RuntimeError):
-        routes._commit_registered_write(object(), f"PUT {P}", lambda p: (False, {}))
+        routes._commit_registered_write(object(), f"POST {P}/assets/sync", lambda p: (False, {}))
     with pytest.raises(RuntimeError):
         routes._commit_registered_write(
             object(), f"POST {SCENE}/duplicate", lambda p: (False, {}),

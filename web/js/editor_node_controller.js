@@ -562,15 +562,19 @@ async function fetchProjectForHeal(projectDir) {
 }
 
 // Returns the project it read, so a following heal reuses it instead of fetching again.
+// Like the audio heal below, it names the stored template it computed the grid for and
+// skips a template this browser cannot resolve.
 async function healProjectFrameConstraint(projectDir, settings = getEditorSettings()) {
     if (!projectDir) return null;
     const project = await fetchProjectForHeal(projectDir);
-    const expected = resolveFrameConstraintForTemplate(project?.template_id, settings);
+    const templateId = project?.template_id;
+    if (!templateIdResolves(templateId, settings)) return project;
+    const expected = resolveFrameConstraintForTemplate(templateId, settings);
     if (frameConstraintsEqual(expected, project?.frame_constraint)) return project;
     const updateResp = await fetch(buildProjectUrl(projectDir), {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ frame_constraint: expected }),
+        body: JSON.stringify({ frame_constraint: expected, frame_constraint_template_id: templateId ?? null }),
     });
     if (!updateResp.ok) {
         throw new Error(`Frame-constraint self-heal failed: ${updateResp.status}`);
@@ -578,11 +582,11 @@ async function healProjectFrameConstraint(projectDir, settings = getEditorSettin
     return project;
 }
 
-// Projects the template's audio grid onto the project. Unlike the frame heal it never
-// writes from a template this browser does not know (that would store "No Model
-// Template"'s none over another browser's grid), and the server applies the value only
-// while the project still uses the template it was computed for, so a retried or
-// cross-tab heal cannot pair one template's grid with another template.
+// Projects the template's audio grid onto the project. Like every heal it never writes
+// from a template this browser does not know (that would store "No Model Template"'s
+// none over another browser's grid), and the server applies the value only while the
+// project still uses the template it was computed for (checked on every attempt), so a
+// retried or cross-tab heal cannot pair one template's grid with another template.
 async function healProjectAudioConstraint(projectDir, project = null, settings = getEditorSettings()) {
     if (!projectDir) return;
     const current = project || await fetchProjectForHeal(projectDir);

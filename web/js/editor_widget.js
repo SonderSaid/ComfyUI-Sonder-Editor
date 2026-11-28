@@ -5399,10 +5399,12 @@ export class EditorWidget {
             { asset_ids: assetIds, force: !!force }, diagnostics);
         if (payload.status === "conflict") return payload;
         if (this.projectDir === projectDir) {
-            // The bulk route answers with ids only.
+            // The bulk route answers with ids only. One this host already shows in Trash
+            // kept its trash time and Restore folder on the server: leave its copy alone.
             const trashed = Array.isArray(payload.trashed) ? payload.trashed : assetIds;
-            this._acknowledgeGalleryAssets(Object.fromEntries(trashed.map((assetId) =>
-                [assetId, this._trashedHostFields(assetId, {})])), "asset_bulk_trash_complete");
+            this._acknowledgeGalleryAssets(Object.fromEntries(trashed
+                .filter((assetId) => !this._hostAssetRecord(assetId)?.trashed_at)
+                .map((assetId) => [assetId, this._trashedHostFields(assetId, {})])), "asset_bulk_trash_complete");
             void this._fetchRenderQueue();
         }
         return { status: "trashed", ...payload };
@@ -5459,11 +5461,20 @@ export class EditorWidget {
             { asset_ids: assetIds }, diagnostics);
         if (this.projectDir === projectDir) {
             const restored = Array.isArray(payload.restored) ? payload.restored : assetIds;
-            this._acknowledgeGalleryAssets(Object.fromEntries(restored.map((assetId) => [assetId, {
-                folder: this._hostAssetRecord(assetId)?.trash_previous_folder || "",
-                trashed_at: "",
-                trash_previous_folder: "",
-            }])), "asset_bulk_restore_complete");
+            // `unchanged`: already out of Trash on the server, in the folder it names.
+            const unchanged = Array.isArray(payload.unchanged) ? payload.unchanged : [];
+            this._acknowledgeGalleryAssets(Object.fromEntries([
+                ...restored.map((assetId) => [assetId, {
+                    folder: this._hostAssetRecord(assetId)?.trash_previous_folder || "",
+                    trashed_at: "",
+                    trash_previous_folder: "",
+                }]),
+                ...unchanged.filter((entry) => entry?.asset_id).map((entry) => [entry.asset_id, {
+                    folder: String(entry.folder || ""),
+                    trashed_at: "",
+                    trash_previous_folder: "",
+                }]),
+            ]), "asset_bulk_restore_complete");
             void this._fetchRenderQueue();
         }
         return { status: "restored", ...payload };
@@ -21948,7 +21959,19 @@ export class EditorWidget {
                                 target_long_edge: snapshot.targetLongEdge || targetLongEdge,
                             });
                         } else {
-                            console.warn("[Sonder] Viewport snapshot registration failed:", await snapshotResp.text());
+                            const failure = await snapshotResp.text();
+                            console.warn("[Sonder] Viewport snapshot registration failed:", failure);
+                            // Fall back to the backend extract only when the snapshot itself
+                            // was unusable (400/413/415). A refused or failed commit (409,
+                            // 5xx) may have left a sync placeholder for its image; a second
+                            // capture would add a second asset for one gesture.
+                            if (![400, 413, 415].includes(snapshotResp.status)) {
+                                let detail = "";
+                                try { detail = JSON.parse(failure)?.error || ""; } catch { /* plain text */ }
+                                notifyWarning(detail ? `The frame was not added. ${detail}`
+                                    : "The frame was not added. Try again.");
+                                return;
+                            }
                         }
                     }
                 } catch (snapshotError) {
@@ -29847,8 +29870,8 @@ export class EditorWidget {
                     this._referenceCropPosition = framing.cropPosition;
                     this._syncSettingsPanelControls();
                 }
-                await this._maybeHealFrameConstraint(this.projectDir, dirName, data.frame_constraint);
-                await this._maybeHealDimensionConstraint(this.projectDir, dirName, data.dimension_constraint);
+                await this._maybeHealFrameConstraint(this.projectDir, dirName, data.template_id, data.frame_constraint);
+                await this._maybeHealDimensionConstraint(this.projectDir, dirName, data.template_id, data.dimension_constraint);
                 await this._maybeHealAudioConstraint(this.projectDir, dirName, data.template_id, data.audio_constraint);
                 this._syncSceneResolutionControls({ detectSelections: false });
                 this._updateViewportHeader();
@@ -29861,9 +29884,16 @@ export class EditorWidget {
         }
     }
 
-    async _maybeHealFrameConstraint(projectDir, dirName, persistedConstraint) {
+    // Every heal names the project's stored template it computed for and skips a template
+    // this browser cannot resolve; see healProjectAudioConstraint in
+    // editor_node_controller.js.
+    async _maybeHealFrameConstraint(projectDir, dirName, templateId, persistedConstraint) {
         if (!projectDir || this._frameConstraintHealedFor === projectDir) return;
-        const expected = this._resolveFrameConstraintForTemplate(this._templateId);
+        if (!templateIdResolves(templateId, this._settings)) {
+            this._frameConstraintHealedFor = projectDir;
+            return;
+        }
+        const expected = this._resolveFrameConstraintForTemplate(templateId);
         if (EditorWidget._frameConstraintsEqual(expected, persistedConstraint)) {
             this._frameConstraintHealedFor = projectDir;
             return;
@@ -29878,7 +29908,7 @@ export class EditorWidget {
                 {
                     method: "PUT",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ frame_constraint: expected }),
+                    body: JSON.stringify({ frame_constraint: expected, frame_constraint_template_id: templateId ?? null }),
                 },
                 { projectId: dirName }
             );
@@ -29888,9 +29918,13 @@ export class EditorWidget {
         }
     }
 
-    async _maybeHealDimensionConstraint(projectDir, dirName, persistedConstraint) {
+    async _maybeHealDimensionConstraint(projectDir, dirName, templateId, persistedConstraint) {
         if (!projectDir || this._dimensionConstraintHealedFor === projectDir) return;
-        const expected = getDimensionConstraint(this._getActiveTemplate());
+        if (!templateIdResolves(templateId, this._settings)) {
+            this._dimensionConstraintHealedFor = projectDir;
+            return;
+        }
+        const expected = getDimensionConstraint(getTemplateById(templateId, this._settings));
         if (EditorWidget._frameConstraintsEqual(expected, persistedConstraint)) {
             this._dimensionConstraintHealedFor = projectDir;
             return;
@@ -29905,7 +29939,7 @@ export class EditorWidget {
                 {
                     method: "PUT",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ dimension_constraint: expected }),
+                    body: JSON.stringify({ dimension_constraint: expected, dimension_constraint_template_id: templateId ?? null }),
                 },
                 { projectId: dirName }
             );

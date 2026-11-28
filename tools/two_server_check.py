@@ -12,9 +12,13 @@ Both servers have **Share Projects Between ComfyUI Servers** on (written into ea
 user folder before it starts, then confirmed over HTTP); ``--one-server`` leaves it off,
 the default a single server runs with.
 
-Both servers enqueue jobs (version-checked writes) and load the project throughout.
-``--bare`` adds favorite writes, which have no version check, and only reports their
-losses: one server loses those too (run ``--one-server`` to compare).
+Both servers enqueue jobs and load the project throughout. ``--bare`` adds the writes
+that used to save without a version check (write pipeline 1c made them compare-and-swap),
+sent without ``If-Match`` the way a tool sends them, on each server: a favorite writer that
+favorites an asset it has not written yet and names it with a unique token, and a
+``PUT /project`` writer on its own ``metadata`` key. Every acknowledged job, token and
+last value must be on disk afterwards, in every mode; a 409 is counted, never
+acknowledged.
 """
 import argparse
 import hashlib
@@ -180,9 +184,15 @@ def run(args, root):
                                  f"{'on' if args.one_server else 'off'}")
         ports = list(servers.processes)
         end = time.time() + args.seconds
-        statuses, acknowledged, favorites = {}, {port: [] for port in PORTS}, []
+        # Acknowledged writes, keyed by the port actually written and the writer's slot.
+        statuses, acknowledged = {}, {}
+        tokens, settings, sent_settings = {}, {}, {}
         latencies, first_bad = [], []
         lock = threading.Lock()
+
+        def acknowledge(store, port, slot, value):
+            with lock:
+                store.setdefault((port, slot), []).append(value)
 
         def note(kind, port, code, body, allowed):
             with lock:
@@ -205,7 +215,7 @@ def run(args, root):
                 note(f"enqueue{slot}", port, code, body, {200, 409})
                 if code == 200:
                     latencies.append(time.perf_counter() - started)
-                    acknowledged[PORTS[slot]].append(body["job_id"])
+                    acknowledge(acknowledged, port, slot, body["job_id"])
                 pause()
 
         def loader(slot):
@@ -216,14 +226,30 @@ def run(args, root):
                 note(f"details{slot}", port, *request(port, project, "GET", f"/assets/provenance?{ids}"), {200})
                 pause()
 
-        def favorite():
-            index = 0
-            while time.time() < end:
-                code, body = request(ports[-1], project, "PUT", f"/assets/a{index % args.assets}", {"favorite": True})
-                note("favorite", ports[-1], code, body, {200, 409})
+        def favorite(slot):
+            # Each writer owns every second asset and writes each once: no wrap-around,
+            # so an asset's last acknowledged token is the one that must be stored.
+            port = ports[slot % len(ports)]
+            for index in range(slot, args.assets, 2):
+                if time.time() >= end:
+                    break
+                token = f"fav-{slot}-{index}-{uuid.uuid4().hex[:6]}"
+                code, body = request(port, project, "PUT", f"/assets/a{index}", {"favorite": True, "name": token})
+                note(f"favorite{slot}", port, code, body, {200, 409})
                 if code == 200:
-                    favorites.append(f"a{index % args.assets}")
-                index += 1
+                    acknowledge(tokens, port, slot, (f"a{index}", token))
+                pause()
+
+        def project_setting(slot):
+            port = ports[slot % len(ports)]
+            value = 0
+            while time.time() < end:
+                value += 1
+                sent_settings[(port, slot)] = value  # a write can commit and lose its reply
+                code, body = request(port, project, "PUT", "", {"metadata": {f"two_server_{slot}": value}})
+                note(f"setting{slot}", port, code, body, {200, 409})
+                if code == 200:
+                    acknowledge(settings, port, slot, value)
                 pause()
 
         def guarded(target, *target_args):
@@ -236,7 +262,8 @@ def run(args, root):
         work = [threading.Thread(target=guarded, args=(target, slot))
                 for slot in (0, 1) for target in (writer, loader)]
         if args.bare:
-            work.append(threading.Thread(target=guarded, args=(favorite,)))
+            work += [threading.Thread(target=guarded, args=(target, slot))
+                     for slot in (0, 1) for target in (favorite, project_setting)]
         for thread in work:
             thread.start()
         for thread in work:
@@ -244,26 +271,50 @@ def run(args, root):
 
         document = json.loads((project_dir / "project.json").read_bytes())
         present = {job["job_id"] for job in document["generation_queue"]}
-        lost = {port: len([job for job in jobs if job not in present]) for port, jobs in acknowledged.items()}
+        lost = {key: len([job for job in jobs if job not in present]) for key, jobs in acknowledged.items()}
+        stored_assets = {asset["asset_id"]: asset for asset in document["assets"]}
+        lost_tokens = {key: [token for asset_id, token in written
+                             if stored_assets.get(asset_id, {}).get("name") != token
+                             or not stored_assets.get(asset_id, {}).get("favorite")]
+                       for key, written in tokens.items()}
+        metadata = document.get("metadata", {})
+        # Stored must be the last acknowledged value or a later one this writer sent
+        # (committed, its reply lost); anything older is a lost write.
+        lost_settings = {key: (values[-1], metadata.get(f"two_server_{key[1]}"))
+                         for key, values in settings.items()
+                         if not (isinstance(metadata.get(f"two_server_{key[1]}"), int)
+                                 and values[-1] <= metadata[f"two_server_{key[1]}"]
+                                 <= sent_settings.get(key, values[-1]))}
         broken = broken_components(project_dir, document)
         after = {port: request(port, project, "GET", "")[0] for port in ports}
         exits = {port: process.poll() for port, process in servers.processes.items()}
         logged = sum(servers.logs[port].read_text(errors="replace").count("maintenance failed") for port in ports)
 
         print("statuses", json.dumps(statuses))
-        print("acknowledged jobs", {port: len(jobs) for port, jobs in acknowledged.items()}, "lost", lost)
+        print("acknowledged jobs", {f"{port}/{slot}": len(jobs) for (port, slot), jobs in acknowledged.items()},
+              "lost", {f"{port}/{slot}": count for (port, slot), count in lost.items()})
         if latencies:
             ordered = sorted(latencies)
             print(f"enqueue seconds: median {ordered[len(ordered) // 2]:.3f}, max {ordered[-1]:.3f}")
         if args.bare:
-            stored = {asset["asset_id"] for asset in document["assets"] if asset.get("favorite")}
-            print("favorites (unguarded, reported only)", len(set(favorites)), "lost", len(set(favorites) - stored))
+            print("acknowledged favorites", {f"{port}/{slot}": len(written) for (port, slot), written in tokens.items()},
+                  "lost", sum(len(value) for value in lost_tokens.values()))
+            print("acknowledged project settings", {f"{port}/{slot}": len(values) for (port, slot), values in settings.items()},
+                  "lost (acknowledged, stored)", lost_settings)
         print("components not intact", len(broken), "| load after", after, "| server exits", exits,
               "| maintenance failures", logged, "| first unexpected", first_bad)
 
         minimum = max(5, int(args.seconds / args.gap / 8))
-        if any(len(acknowledged[port]) < minimum for port in PORTS):
-            failures.append(f"fewer than {minimum} acknowledged writes on a client")
+        for slot in (0, 1):
+            key = (ports[slot % len(ports)], slot)
+            if len(acknowledged.get(key, [])) < minimum:
+                failures.append(f"fewer than {minimum} acknowledged jobs by writer {key}")
+            if args.bare:
+                # A project PUT answers the whole project (300 assets), so it is slower.
+                slower = max(3, int(args.seconds / args.gap / 16))
+                for kind, store in (("favorites", tokens), ("project settings", settings)):
+                    if len(store.get(key, [])) < slower:
+                        failures.append(f"fewer than {slower} acknowledged {kind} by writer {key}")
         for kind in ("load", "details"):
             for slot in (0, 1):
                 key = f"{kind}{slot}@{ports[slot % len(ports)]}"
@@ -279,8 +330,12 @@ def run(args, root):
             failures.append(f"unexpected response {first_bad[0]}")
         if logged:
             failures.append("storage maintenance failed")
-        if not args.bare and any(lost.values()):
-            failures.append(f"acknowledged version-checked writes lost: {lost}")
+        if any(lost.values()):
+            failures.append(f"acknowledged jobs lost: {lost}")
+        if any(lost_tokens.values()):
+            failures.append(f"acknowledged favorites lost: {lost_tokens}")
+        if lost_settings:
+            failures.append(f"acknowledged project settings lost: {lost_settings}")
     finally:
         servers.stop()
     return failures

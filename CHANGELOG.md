@@ -18,6 +18,12 @@ a fresh `[Unreleased]` block.
 - Deleting a Reference or one of its members no longer removes member changes, placements or Subject sources added in another window after you confirmed. The delete is refused and the Library and timeline refresh, so you can delete again with what's there now.
 - Deleting or renaming one of two identical saved selections acts on the one you clicked, or is refused if the list changed in the meantime. A rename that fails now says so.
 - A project whose `project.json` has no saved version (edited by hand or by another tool) can be edited again: the first change gives it a version. Before, its edits were refused or saved without checking for changes made elsewhere.
+- Favorites, names, folders, Trash and Restore, new scenes, saved selections and project settings no longer drop a change saved at the same moment by another window, another ComfyUI server or a tool, such as a take landing. In 0.9.4 they still could.
+- Restoring an asset that another window already restored leaves it where it is now, instead of moving it out of its folder to Root.
+- Moving a selection that includes assets in Trash to a folder keeps those assets in Trash and makes **Restore** put them in that folder. Before, the move was lost when they were restored.
+- **Add Frame to Guides** no longer leaves an image in Media that the gallery doesn't list when it fails, and no longer adds the frame twice when the first attempt fails while the gallery refreshes: it says the frame was not added, so you can try again.
+- A window still open on a project's old model template no longer writes that template's frame, size or audio grid back after another window switches the template.
+- Opening a project that uses a custom model template from another browser no longer clears the project's frame and size grids.
 
 ### Removed
 - The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.

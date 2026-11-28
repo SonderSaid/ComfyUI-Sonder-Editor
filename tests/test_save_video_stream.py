@@ -37,6 +37,9 @@ def _env(tmp_path, monkeypatch, *, scene=False):
     monkeypatch.setattr(io, "_build_take_proxy", lambda *a: None)
     saves = []
     monkeypatch.setattr(io, "save_project", lambda project: saves.append(project))
+    # A run without a base commits through the generated commit (write pipeline 1c),
+    # routed here through the save fake above.
+    monkeypatch.setattr(io, "save_generated_project", lambda project, *a, **k: (io.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
     posters = []
     real_thumbnail = io._save_preview_thumbnail
 

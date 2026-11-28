@@ -632,6 +632,10 @@ def test_sonder_save_and_preview_real_ffmpeg_paths_match_diagnostic_flags(tmp_pa
     project_dir = tmp_path / "project"
     (project_dir / "media").mkdir(parents=True, exist_ok=True)
     project = timeline_state.TimelineProject(project_dir=str(project_dir), name="Fidelity Diagnostics")
+    # On disk: a run's generated commit is guarded against the version it started from,
+    # so the project must exist (an empty base is "no version yet", not "no file").
+    importlib.import_module(f"{TEST_PACKAGE}.server.project_manager").save_project(
+        project, expected_absent=True, notify=False)
     frames_rgb = _make_diagnostic_rgb_frames(frame_count=4)
     frames = _rgb_to_tensor(frames_rgb)
     captured_popen: list[list[str]] = []
@@ -1531,6 +1535,9 @@ def test_save_video_custom_png_sequence_registers_image_assets(tmp_path, monkeyp
 
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    # A run without a base commits through the generated commit; stubbed like the save.
+    monkeypatch.setattr(io_nodes, "save_generated_project",
+                        lambda project, *args, **kwargs: setattr(project, "_asset_id_remap", {}) or project)
 
     single_dir = tmp_path / "single_project"
     (single_dir / "media").mkdir(parents=True, exist_ok=True)
@@ -1680,8 +1687,10 @@ def test_guide_extraction_and_loader_paths_are_measured(tmp_path, monkeypatch):
             path=os.path.join("media", "route_source.mp4"),
         )
     ]
+    # On disk: Add Frame to Guides commits a fresh load taken after it publishes the image.
+    importlib.import_module("server.project_manager").save_project(
+        project, expected_absent=True, notify=False)
     monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
-    monkeypatch.setattr(route_module, "save_project", lambda project: None)
     monkeypatch.setattr(route_module, "ensure_thumbnail", lambda *args, **kwargs: None)
     monkeypatch.setattr(route_module, "_get_ffmpeg", lambda: ffmpeg)
 

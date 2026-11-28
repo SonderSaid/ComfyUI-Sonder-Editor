@@ -13,6 +13,17 @@ ROOT = Path(__file__).resolve().parents[1]
 TEST_PACKAGE = "video_editor_testpkg"
 
 
+
+def _generated_commit_through_save(io_nodes):
+    """The generated commit, through the test's `io_nodes.save_project` fake. These tests
+    stub the save; a run without a base now commits through `save_generated_project`
+    (an empty base is a precondition, never a bare save), so it is stubbed the same way."""
+    def commit(project, base_modified_at=None, created_ids=None, auto_placement_ids=None):
+        io_nodes.save_project(project)
+        project._asset_id_remap = {}
+        return project
+    return commit
+
 def _prompt_node(class_type, inputs=None):
     return {
         "class_type": class_type,
@@ -535,7 +546,7 @@ def test_queue_job_frame_constraint_overrides_project(tmp_path, monkeypatch):
     project.generation_queue = [queue_job]
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: None)
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: None)
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_execution_reaches_terminal_save",
@@ -866,7 +877,7 @@ def test_execute_snaps_stored_off_grid_mask_offsets_from_queue_job(tmp_path, mon
     project.generation_queue = [queue_job]
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: None)
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: None)
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_execution_reaches_terminal_save",
@@ -1971,7 +1982,7 @@ def test_execute_peeks_pending_queue_job_without_downstream_save(tmp_path, monke
     save_calls = []
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: save_calls.append("saved"))
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: save_calls.append("saved"))
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_render_scene_frames",
@@ -2088,7 +2099,7 @@ def test_execute_consumes_pending_queue_job_snapshot(tmp_path, monkeypatch):
     saved_statuses = []
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: saved_statuses.append(project.generation_queue[0].status))
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: saved_statuses.append(project.generation_queue[0].status))
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_render_scene_frames",
@@ -2214,7 +2225,7 @@ def test_consumed_queue_job_renders_snapshot_range(tmp_path, monkeypatch):
     render_ranges = []
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: None)
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: None)
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_render_scene_frames",
@@ -2309,7 +2320,7 @@ def test_unmarked_save_with_active_queue_peeks_without_completion(tmp_path, monk
     render_ranges = []
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: save_calls.append(queue_job.status))
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: save_calls.append(queue_job.status))
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_render_scene_frames",
@@ -2411,7 +2422,7 @@ def test_render_queue_inactive_ignores_terminal_save_queue(tmp_path, monkeypatch
     render_ranges = []
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: save_calls.append(queue_job.status))
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: save_calls.append(queue_job.status))
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_render_scene_frames",
@@ -2506,7 +2517,7 @@ def test_consumed_queue_job_zero_range_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(
         editor_node,
         "save_project",
-        lambda proj: save_states.append((queue_job.status, queue_job.error)),
+        lambda proj, **_kwargs: save_states.append((queue_job.status, queue_job.error)),
     )
 
     with pytest.raises(RuntimeError, match="zero or invalid range"):
@@ -2566,7 +2577,7 @@ def test_no_active_queue_runs_full_scene(tmp_path, monkeypatch):
     render_ranges = []
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda project: None)
+    monkeypatch.setattr(editor_node, "save_project", lambda project, **_kwargs: None)
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_render_scene_frames",
@@ -2657,7 +2668,7 @@ def test_bridge_terminal_consumes_queue_job(tmp_path, monkeypatch):
     save_calls = []
 
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: save_calls.append(project.generation_queue[0].status))
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: save_calls.append(project.generation_queue[0].status))
     monkeypatch.setattr(
         editor_node.SonderEditor,
         "_render_scene_frames",
@@ -2813,7 +2824,7 @@ def _execute_with_a_missing_queued_scene(editor_node, tmp_path, monkeypatch):
     monkeypatch.setattr(
         editor_node,
         "save_project",
-        lambda proj: save_states.append((queue_job.status, queue_job.error)),
+        lambda proj, **_kwargs: save_states.append((queue_job.status, queue_job.error)),
     )
 
     node = editor_node.SonderEditor()
@@ -3163,7 +3174,7 @@ def test_stale_running_job_recovered_on_second_execute(tmp_path, monkeypatch):
     monkeypatch.setattr(
         editor_node,
         "save_project",
-        lambda proj: save_states.append(
+        lambda proj, **_kwargs: save_states.append(
             [(job.job_id, job.status, job.error, job.progress) for job in proj.generation_queue]
         ),
     )
@@ -3258,6 +3269,7 @@ def test_save_video_marks_queue_job_completed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: save_calls.append(project.generation_queue[0].status))
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
 
     node = io_nodes.SonderSaveVideo()
@@ -3298,6 +3310,7 @@ def test_save_video_repeated_within_one_prompt_places_one_take(tmp_path, monkeyp
                                   "selection_start": 0, "selection_end": 8}
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
     prompt = _prompt_graph({"7": _prompt_node("SonderSaveVideo")})
     runs.open_release("44", "prompt-44", prompt)
@@ -3334,6 +3347,7 @@ def test_save_video_take_placement_mode_controls_trimmed_vs_untrimmed(tmp_path, 
 
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
 
     node = io_nodes.SonderSaveVideo()
@@ -3414,6 +3428,7 @@ def test_save_video_untrimmed_take_audio_and_video_exclude_constraint_padding(tm
 
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
 
     node = io_nodes.SonderSaveVideo()
@@ -3454,6 +3469,7 @@ def test_save_video_take_trimmed_with_mask_offsets(tmp_path, monkeypatch):
 
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
 
     node = io_nodes.SonderSaveVideo()
@@ -3513,6 +3529,7 @@ def test_save_video_take_trimmed_ignores_automatic_mask_snap(tmp_path, monkeypat
 
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
 
     project._execution_context = {
@@ -3561,6 +3578,7 @@ def test_save_video_take_trimmed_pre_context_does_not_create_tail_ghost(tmp_path
 
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
 
     project._execution_context = {
@@ -3642,6 +3660,7 @@ def test_save_video_take_mode_creates_audio_track_when_audio_present(tmp_path, m
 
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes))
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
     monkeypatch.setattr(io_nodes, "write_audio_wav", fake_write_audio_wav)
 
@@ -3702,6 +3721,7 @@ def test_save_video_passes_audio_and_computed_timeout_to_encoder(tmp_path, monke
     monkeypatch.setattr(io_nodes, "encode_video", _fake_encode_video_success(io_nodes, captured))
     monkeypatch.setattr(io_nodes, "save_video_encode_timeout_seconds", lambda *args, **kwargs: 1234)
     monkeypatch.setattr(io_nodes, "save_project", lambda project: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
     monkeypatch.setattr(io_nodes, "write_audio_wav", lambda *args, **kwargs: None)
 
@@ -4926,6 +4946,7 @@ def test_a_completed_and_saved_job_is_settled_so_release_reads_nothing(tmp_path,
     io_nodes = _import_io_nodes(tmp_path, monkeypatch)
     runs = _fresh_sdk_runs(io_nodes)
     job, loads, saves, events = _release_fixture(io_nodes, monkeypatch, "running")
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     _open_leased_run(runs)
     project = types.SimpleNamespace(project_dir="dir-a", generation_queue=[job])
     assert io_nodes._mark_queue_job_completed(project, "job-a", "asset-1")
@@ -5037,6 +5058,7 @@ def test_a_failed_completion_save_keeps_the_lease(tmp_path, monkeypatch):
         assert runs._RELEASES["5"]["leases"] == [{"project_dir": "dir-a", "job_id": "job-a"}]
 
     monkeypatch.setattr(io_nodes, "save_project", lambda proj: None)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     io_nodes._save_generated_project(project)
     with runs._LOCK:
         assert runs._RELEASES["5"]["leases"] == []
@@ -5239,7 +5261,7 @@ def _queued_guide_run(tmp_path, monkeypatch, snapshot_extra, real_feedback=False
     project = DummyProject()
     order, loads = [], []
     monkeypatch.setattr(editor_node, "load_project", lambda project_dir: project)
-    monkeypatch.setattr(editor_node, "save_project", lambda proj: None)
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **_kwargs: None)
 
     def render(self, proj, scene, start, end, **_kwargs):
         order.append("render")
@@ -5326,3 +5348,113 @@ def test_the_editor_drives_real_run_feedback_through_its_trusted_prompt(tmp_path
     assert before[-1]["stage"] == "rendering"
     after = [item[1] for item in order[render_at:] if isinstance(item, tuple)]
     assert after and after[-1]["stage"] == "preparing_inputs"
+
+
+# -- write pipeline 1c: the queue saves are always guarded -----------------------------
+
+def test_a_versionless_project_is_claimed_on_its_empty_version(tmp_path, monkeypatch):
+    """No bare fallback: `""` is "no version yet", and the claim gives it its first one."""
+    editor_node = _import_editor_node(tmp_path, monkeypatch)
+    job = types.SimpleNamespace(job_id="job-a", status="pending", error="", progress=0.0)
+    project = types.SimpleNamespace(project_dir="dir-a", modified_at="", generation_queue=[job])
+    saves = []
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **kwargs: saves.append(kwargs))
+
+    _project, claimed = editor_node.SonderEditor()._consume_queue_job(project)
+
+    assert claimed is job and saves == [{"expected_modified_at": ""}]
+
+
+def test_a_versionless_failed_job_is_marked_on_its_empty_version(tmp_path, monkeypatch):
+    editor_node = _import_editor_node(tmp_path, monkeypatch)
+    job = types.SimpleNamespace(job_id="job-a", status="running", error="", progress=0.0)
+    project = types.SimpleNamespace(project_dir="dir-a", modified_at=None, generation_queue=[job])
+    saves = []
+    monkeypatch.setattr(editor_node, "save_project", lambda proj, **kwargs: saves.append(kwargs))
+
+    editor_node.SonderEditor()._mark_queue_job_failed(project, job, "render exploded")
+
+    assert saves == [{"expected_modified_at": ""}]
+
+
+@pytest.mark.parametrize("method", ["claim", "mark_failed"])
+def test_a_removed_project_settles_the_lease_and_refuses(tmp_path, monkeypatch, method):
+    editor_node = _import_editor_node(tmp_path, monkeypatch)
+    runs = _fresh_sdk_runs(editor_node)
+    status = "pending" if method == "claim" else "running"
+    job = types.SimpleNamespace(job_id="job-a", status=status, error="", progress=0.0)
+    project = types.SimpleNamespace(project_dir=str(tmp_path / "gone"), modified_at="",
+                                    generation_queue=[job])
+
+    def removed(proj, **_kwargs):
+        raise FileNotFoundError("Project file not found")
+
+    monkeypatch.setattr(editor_node, "save_project", removed)
+    runs.open_release("5", "prompt-5")
+    node = editor_node.SonderEditor()
+    node._run_lease_key = "5"
+    if method == "mark_failed":
+        runs.take_lease("5", project.project_dir, "job-a")
+    with pytest.raises(RuntimeError, match="removed"):
+        if method == "claim":
+            node._consume_queue_job(project)
+        else:
+            node._mark_queue_job_failed(project, job, "render exploded")
+    assert runs.holds_lease(project.project_dir, "job-a") is False
+    runs.reset_for_tests()
+
+
+def test_a_missing_file_that_is_not_the_project_keeps_the_claims_lease(tmp_path, monkeypatch):
+    """Only a removed `project.json` refuses; another missing file can follow the commit."""
+    editor_node = _import_editor_node(tmp_path, monkeypatch)
+    runs = _fresh_sdk_runs(editor_node)
+    project_dir = tmp_path / "here"
+    project_dir.mkdir()
+    (project_dir / "project.json").write_text("{}", encoding="utf-8")
+    job = types.SimpleNamespace(job_id="job-a", status="pending", error="", progress=0.0)
+    project = types.SimpleNamespace(project_dir=str(project_dir), modified_at="v1", generation_queue=[job])
+    error = FileNotFoundError("a component went missing")
+
+    def save(proj, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(editor_node, "save_project", save)
+    runs.open_release("5", "prompt-5")
+    node = editor_node.SonderEditor()
+    node._run_lease_key = "5"
+    with pytest.raises(FileNotFoundError) as caught:
+        node._consume_queue_job(project)
+    assert caught.value is error
+    assert runs.holds_lease(str(project_dir), "job-a") is True
+    runs.reset_for_tests()
+
+
+@pytest.mark.parametrize("method", ["claim", "mark_failed"])
+def test_a_removed_versioned_project_refuses_clearly_with_the_real_save(tmp_path, monkeypatch, method):
+    """A project with a version, removed before the save: the guarded save conflicts
+    first ("" on disk), and the reload finds no project. Both still refuse clearly and
+    settle the lease (audit 1c, finding 3)."""
+    editor_node = _import_editor_node(tmp_path, monkeypatch)
+    pm = sys.modules[editor_node.__package__.rsplit(".", 1)[0] + ".server.project_manager"]
+    runs = _fresh_sdk_runs(editor_node)
+    project = pm.create_project("Gone", 24, 64, 64, "free", str(tmp_path / "projects"))
+    pm.save_project(project, notify=False)
+    project = pm.load_project(project.project_dir)
+    assert project.modified_at
+    status = "pending" if method == "claim" else "running"
+    job = types.SimpleNamespace(job_id="job-a", status=status, error="", progress=0.0,
+                                base_modified_at="", batch_id="", batch_index=0)
+    project.generation_queue = [job]
+    os.remove(os.path.join(project.project_dir, "project.json"))
+    runs.open_release("5", "prompt-5")
+    node = editor_node.SonderEditor()
+    node._run_lease_key = "5"
+    if method == "mark_failed":
+        runs.take_lease("5", project.project_dir, "job-a")
+    with pytest.raises(RuntimeError, match="removed"):
+        if method == "claim":
+            node._consume_queue_job(project)
+        else:
+            node._mark_queue_job_failed(project, job, "boom")
+    assert runs.holds_lease(project.project_dir, "job-a") is False
+    runs.reset_for_tests()

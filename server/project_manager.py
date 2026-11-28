@@ -398,10 +398,11 @@ def verify_project_version(project: TimelineProject,
     409 path and the client's heal-and-retry are unchanged. With no expected
     version there is no precondition to keep and this is a no-op, which is the
     same unguarded write the caller was going to make. An empty expected version is
-    a precondition, not its absence (see `_require_stored_version`).
+    a precondition, not its absence (see `_require_stored_version`): an armed `""`
+    (`routes._load_project_from_request`'s floor on a versionless project) is checked.
     """
     if expected_modified_at is None:
-        expected_modified_at = getattr(project, "_expected_modified_at", None) or None
+        expected_modified_at = getattr(project, "_expected_modified_at", None)
     if expected_modified_at is None:
         return
     project_file = os.path.join(project.project_dir, "project.json")
@@ -468,7 +469,10 @@ def save_project(
     saving: for opportunistic writes only. It does not bound the thread lock."""
     project_file = os.path.join(project.project_dir, "project.json")
     if expected_modified_at is None:
-        expected_modified_at = getattr(project, "_expected_modified_at", None) or None
+        # Armed by the request loader (its `If-Match`, else the version it loaded: the
+        # runtime floor), and re-armed below after every save. An armed `""` is the
+        # "no version yet" precondition; only an object with no attribute saves bare.
+        expected_modified_at = getattr(project, "_expected_modified_at", None)
     # Serialize the read-version-check → publish → tmp-write → atomic_replace as one
     # critical section per project, across processes (see _project_commit_lock).
     # Raising ProjectVersionConflict releases the lock via the context manager. Diag +

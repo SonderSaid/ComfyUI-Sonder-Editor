@@ -909,11 +909,25 @@ def _with_take(project_dir):
 
 
 def test_a_take_without_a_base_waits_too(tmp_path, monkeypatch):
+    """`None` is the only base-less commit; it waits for a busy project like the rest."""
     project_dir = make_project(tmp_path)
     project, created = _with_take(project_dir)
     seen = _busy_then_real(monkeypatch, 2)
-    project_commit.save_generated_project(project, "", created_ids=created)
+    project_commit.save_generated_project(project, None, created_ids=created)
     assert len(seen) == 3 and assert_whole(project_dir).assets[-1].asset_id == "take"
+
+
+def test_an_empty_base_is_a_precondition_and_merges_onto_a_newer_version(tmp_path, monkeypatch):
+    """A run that started on a versionless project carries `""`: once the project has a
+    version, its take merges onto it instead of overwriting what was saved meanwhile."""
+    project_dir = make_project(tmp_path)
+    project, created = _with_take(project_dir)
+    other = pm.load_project(project_dir)
+    other.name = "edited elsewhere"
+    pm.save_project(other, notify=False)
+    project_commit.save_generated_project(project, "", created_ids=created)
+    stored = assert_whole(project_dir)
+    assert stored.name == "edited elsewhere" and stored.assets[-1].asset_id == "take"
 
 
 def test_a_take_merged_after_a_conflict_waits_too(tmp_path, monkeypatch):

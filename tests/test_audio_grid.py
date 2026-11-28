@@ -309,6 +309,11 @@ def _routes(monkeypatch, project):
     monkeypatch.setattr(server, "PromptServer",
                         SimpleNamespace(instance=SimpleNamespace(routes=web.RouteTableDef())), raising=False)
     module = importlib.reload(routes)
+    if project is not None:
+        # On disk: a project PUT commits through the registered helper, whose no-op
+        # re-checks the stored version.
+        importlib.import_module("server.project_manager").save_project(
+            project, expected_absent=True, notify=False)
     monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
     monkeypatch.setattr(module, "save_project", lambda project, **kwargs: None)
     return module
@@ -476,6 +481,34 @@ const unknown = { ...host, writes: [], _audioConstraintHealedFor: "" };
 await heal.call(unknown, "/d/z", "z", "someone-else", { rate: 48000, block: 1920 });
 out.mountedUnknownWrites = unknown.writes.length;
 
+// Frame and dimension: the dormant frame heal and both mounted heals name the stored
+// template they computed for, and skip one this browser cannot resolve.
+out.frameStale = await openDormant({ template_id: "minimax-h3", frame_constraint: { step: 4, offset: 1 },
+    audio_constraint: mod.resolveAudioConstraintForTemplate("minimax-h3", mod.getEditorSettings()) });
+out.frameUnknown = await openDormant({ template_id: "someone-else", frame_constraint: { step: 4, offset: 1 } });
+const mountedHeal = (name) => new Function("templateIdResolves", "getDimensionConstraint", "getTemplateById", "EditorWidget",
+    `return ({${w.slice(w.indexOf(`    async ${name}(`), w.indexOf("\n    async ", w.indexOf(`    async ${name}(`) + 10))}}).${name};`)(
+    mod.templateIdResolves, mod.getDimensionConstraint, mod.getTemplateById,
+    { _frameConstraintsEqual: mod.frameConstraintsEqual });
+const gridHost = () => ({
+    _settings: mod.getEditorSettings(), _frameConstraintHealedFor: "", _dimensionConstraintHealedFor: "",
+    writes: [], _hasPendingProjectMutations: () => false, _deferProjectBackedRefresh() {},
+    _resolveFrameConstraintForTemplate(id) { return mod.resolveFrameConstraintForTemplate(id, this._settings); },
+    async _runVersionedProjectMutation(path, init) { this.writes.push(JSON.parse(init.body)); },
+});
+const frameHeal = mountedHeal("_maybeHealFrameConstraint");
+const dimensionHeal = mountedHeal("_maybeHealDimensionConstraint");
+let gh = gridHost();
+await frameHeal.call(gh, "/d/f", "f", "minimax-h3", { step: 4, offset: 1 });
+await dimensionHeal.call(gh, "/d/f", "f", "minimax-h3", { step: 3, offset: 0 });
+out.mountedGridWrites = gh.writes;
+gh = gridHost();
+await frameHeal.call(gh, "/d/u", "u", "someone-else", { step: 4, offset: 1 });
+await dimensionHeal.call(gh, "/d/u", "u", "someone-else", { step: 3, offset: 0 });
+out.mountedGridUnknown = { writes: gh.writes.length, frame: gh._frameConstraintHealedFor, dimension: gh._dimensionConstraintHealedFor };
+out.h3Frame = mod.resolveFrameConstraintForTemplate("minimax-h3", mod.getEditorSettings());
+out.h3Dimension = mod.getDimensionConstraint(mod.getTemplateById("minimax-h3", mod.getEditorSettings()));
+
 // Settings: reset brings the built-in back; an inheriting override follows a changed built-in default.
 stored = { modelTemplates: { builtinOverrides: { "minimax-h3": { name: "H3", hard: { frameStep: 17, frameOffset: 5, fps: [24], audioGrid: "off" }, soft: {} } } } };
 const mod2 = await import(__SETTINGS_URL__ + "?second");
@@ -509,6 +542,15 @@ def test_heal_and_settings_behaviour_with_a_mocked_transport():
     assert out["mountedDeferred"] == {"writes": 0, "deferred": 1, "healed": ""}
     assert out["mountedWrites"] == [{"audio_constraint": LTX, "audio_constraint_template_id": "ltx-2.3"}]
     assert out["mountedEqualWrites"] == 0 and out["mountedUnknownWrites"] == 0
+    # Frame and dimension heals name their template too, and skip an unknown one.
+    assert out["frameStale"] == [["GET", None], ["PUT", {
+        "frame_constraint": out["h3Frame"], "frame_constraint_template_id": "minimax-h3"}]]
+    assert out["frameUnknown"] == [["GET", None]]
+    assert out["mountedGridWrites"] == [
+        {"frame_constraint": out["h3Frame"], "frame_constraint_template_id": "minimax-h3"},
+        {"dimension_constraint": out["h3Dimension"], "dimension_constraint_template_id": "minimax-h3"},
+    ]
+    assert out["mountedGridUnknown"] == {"writes": 0, "frame": "/d/u", "dimension": "/d/u"}
     # Settings.
     assert out["overrideOff"] is None
     assert out["afterReset"] == H3

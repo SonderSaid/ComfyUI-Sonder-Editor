@@ -232,6 +232,12 @@ def _list_scene_choices():
     return [CREATE_NEW]
 
 
+def _project_file_exists(proj) -> bool:
+    """Whether the project a queue save named still exists: a guarded save raises
+    `FileNotFoundError` for a removed one, which then refuses instead of retrying."""
+    return os.path.isfile(os.path.join(str(getattr(proj, "project_dir", "") or ""), "project.json"))
+
+
 class SonderEditor:
     """The Sonder Editor node — project management, scene editing, and timeline
     control all in one node.
@@ -743,7 +749,9 @@ class SonderEditor:
         last_conflict = None
         for _attempt in range(3):
             queue = getattr(proj, "generation_queue", []) or []
-            base_modified_at = getattr(proj, "modified_at", "")
+            # Always a precondition: `""` is "this project has no version yet", and the
+            # claim gives it its first one (a versionless project is never refused).
+            base_modified_at = str(getattr(proj, "modified_at", "") or "")
             # A new consume pass means a fresh ComfyUI prompt execution. Any prior
             # running job therefore never completed and must be retried.
             for job in queue:
@@ -764,17 +772,19 @@ class SonderEditor:
                 if lease_key:
                     sdk_runs.take_lease(lease_key, getattr(proj, "project_dir", ""), job.job_id)
                 try:
-                    if base_modified_at:
-                        save_project(proj, expected_modified_at=base_modified_at)
-                    else:
-                        save_project(proj)
+                    save_project(proj, expected_modified_at=base_modified_at)
                 except ProjectVersionConflict as exc:
                     # The claim was not saved; a lease left on it could reset a
                     # claim someone else saved in the meantime.
                     if lease_key:
                         sdk_runs.settle_lease(getattr(proj, "project_dir", ""), job.job_id)
                     last_conflict = exc
-                    proj = load_project(proj.project_dir)
+                    try:
+                        proj = load_project(proj.project_dir)
+                    except FileNotFoundError as missing:
+                        # A versioned project that was removed conflicts first ("" on disk).
+                        raise RuntimeError(
+                            "The project was removed while its queued job was being claimed.") from missing
                     break
                 except ProjectBusyError:
                     # Another process held the project, so nothing was saved: the same
@@ -782,6 +792,15 @@ class SonderEditor:
                     if lease_key:
                         sdk_runs.settle_lease(getattr(proj, "project_dir", ""), job.job_id)
                     raise
+                except FileNotFoundError as exc:
+                    if _project_file_exists(proj):
+                        raise  # another file: it can follow the commit, so the lease stays
+                    # The project was removed, so nothing was saved and nothing is left
+                    # to return the job to.
+                    if lease_key:
+                        sdk_runs.settle_lease(getattr(proj, "project_dir", ""), job.job_id)
+                    raise RuntimeError(
+                        "The project was removed while its queued job was being claimed.") from exc
                 from ..server.project_storage import hydrate_job
                 return proj, hydrate_job(proj, job)
             else:
@@ -829,7 +848,8 @@ class SonderEditor:
         job_id = str(getattr(queue_job, "job_id", "") or "")
         last_conflict = None
         for _attempt in range(3):
-            base_modified_at = getattr(proj, "modified_at", "")
+            # Always a precondition, `""` included (see `_consume_queue_job`).
+            base_modified_at = str(getattr(proj, "modified_at", "") or "")
             target = queue_job
             if job_id:
                 target = next(
@@ -841,17 +861,27 @@ class SonderEditor:
             target.progress = 0.0
             self._mark_later_batch_jobs_failed(proj, target)
             try:
-                if base_modified_at:
-                    save_project(proj, expected_modified_at=base_modified_at)
-                else:
-                    save_project(proj)
+                save_project(proj, expected_modified_at=base_modified_at)
                 sdk_runs.settle_lease(getattr(proj, "project_dir", ""), target.job_id)
                 return
             except ProjectVersionConflict as exc:
                 last_conflict = exc
-                proj = load_project(proj.project_dir)
+                try:
+                    proj = load_project(proj.project_dir)
+                except FileNotFoundError as missing:
+                    sdk_runs.settle_lease(getattr(proj, "project_dir", ""), target.job_id)
+                    raise RuntimeError(
+                        "The project was removed before its failed job could be recorded.") from missing
             except ProjectBusyError as exc:
                 last_conflict = exc  # nothing was saved: the same save again
+            except FileNotFoundError as exc:
+                if _project_file_exists(proj):
+                    raise
+                # The project was removed: there is no job left to mark, and the lease
+                # must not outlive it.
+                sdk_runs.settle_lease(getattr(proj, "project_dir", ""), target.job_id)
+                raise RuntimeError(
+                    "The project was removed before its failed job could be recorded.") from exc
         raise RuntimeError("Failed to mark queue job failed after concurrent editor saves.") from last_conflict
 
     @staticmethod
