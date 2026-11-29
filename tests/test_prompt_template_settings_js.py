@@ -339,7 +339,6 @@ def test_writing_projection_state_survives_settings_normalization():
         ]},
         "attachments": [{"attachment_id": "ref", "kind": "reference"}],
         "blockMeta": [{"block_id": "block", "source_prompt_id": "section"}],
-        "baseModifiedAt": "project-version",
         "allocations": [{"length": 24, "dirty": True}],
         "pendingSemanticUnitCreates": [{
             "type": "create_prompt_semantic_unit", "handle_suggestion": "Narrator",
@@ -354,6 +353,16 @@ def test_writing_projection_state_survives_settings_normalization():
     assert settings["prompts"]["writingView"] == "compiled"
     restored = settings["prompts"]["writingDraftByProjectScene"]["project::scene"]
     assert restored == draft
+
+
+def test_a_stored_draft_base_version_is_dropped():
+    """`baseModifiedAt` was written and never read; Writing Apply now reports what it
+    replaced from the change detector (write pipeline Phase 3). A record stored by an
+    older page loses it on its next normalization."""
+    settings = _normalize_settings({"prompts": {"writingDraftByProjectScene": {
+        "project::scene": {"ts": 1, "draft": "text", "baseModifiedAt": "old-version"}}}})
+    record = settings["prompts"]["writingDraftByProjectScene"]["project::scene"]
+    assert record["draft"] == "text" and "baseModifiedAt" not in record
 
 
 def test_cleared_writing_drafts_never_evict_unapplied_authoring():
@@ -443,7 +452,7 @@ def test_structurally_empty_writing_documents_do_not_consume_lru_slots():
     assert restored == {"unapplied::scene": {
         "ts": 1, "draft": "real work", "document": None,
         "attachments": [], "blockMeta": [], "pendingSemanticUnitCreates": [],
-        "baseModifiedAt": "", "allocations": [],
+        "allocations": [],
     }}
 
 

@@ -187,3 +187,42 @@ console.log(JSON.stringify({{threw:!!caught, state:entry?.state, version:entry?.
     result = json.loads(_run_node(script))
 
     assert result == {"threw": True, "state": "not_adopted", "version": "v2"}
+
+
+def test_a_conflict_on_the_callers_own_if_match_is_not_retried():
+    """Write pipeline Phase 3. A retry re-sends the same init, so it would send the
+    caller's stale `If-Match` again; the caller re-derives instead. Without one, the
+    existing retry (the fetch patch restamps the healed version) still stands."""
+    module_url = (ROOT / "web/js/api_client.js").as_uri()
+    script = f"""
+const sent=[];
+globalThis.window={{fetch:async(input,init={{}})=>{{
+  sent.push(new Headers(init.headers||{{}}).get("If-Match")||"");
+  if(sent.length%2===1) return new Response(JSON.stringify({{code:"project_version_conflict",
+    actual_modified_at:"v2",expected_modified_at:"v1",project:{{project_id:"project",modified_at:"v2"}}}}),
+    {{status:409,headers:{{"Content-Type":"application/json","X-Sonder-Project-Id":"project"}}}});
+  return new Response(JSON.stringify({{ok:true}}),{{status:200,headers:{{
+    "Content-Type":"application/json","X-Sonder-Project-Id":"project","X-Sonder-Project-Modified-At":"v3"}}}});
+}}}};
+globalThis.fetch=(...a)=>window.fetch(...a);
+const mod=await import({json.dumps(module_url)});
+mod.installProjectVersionFetchPatch();
+mod.rememberProjectVersion("project","v1");
+let explicit="";
+try {{
+  await mod.postProjectJsonWithReconcile("http://x/sonder-editor/project/project",
+    {{method:"PUT",headers:{{"If-Match":"v1"}},body:"{{}}"}},{{projectId:"project",retryOnConflict:true,maxAttempts:2}});
+}} catch(error) {{ explicit=error.code; }}
+const explicitSent=sent.splice(0);
+const stamped=await mod.postProjectJsonWithReconcile("http://x/sonder-editor/project/project",
+  {{method:"PUT",body:"{{}}"}},{{projectId:"project",retryOnConflict:true,maxAttempts:2}});
+console.log(JSON.stringify({{explicit,explicitSent,stampedSent:sent,attempts:stamped.attempts}}));
+"""
+
+    result = json.loads(_run_node(script))
+
+    assert result["explicit"] == "project_version_conflict"
+    assert result["explicitSent"] == ["v1"]
+    # The first 409 moved the page to v2; the stamped write sends it, is refused, and retries.
+    assert result["stampedSent"] == ["v2", "v2"]
+    assert result["attempts"] == 2

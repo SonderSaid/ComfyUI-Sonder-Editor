@@ -100,7 +100,9 @@ EXPECTED_LITERAL_COUNTS = {
 # the lane-config save's coalescing enqueue (backlog step 1, Phase 5).
 # 56 -> 57 on 2026-10-03: the project-wide Reference framing writer.
 # 57 -> 58 on 2026-10-22: the project-wide proxy settings writer.
-EXPECTED_ENQUEUE_SITES = 58
+# 58 -> 59 on 2026-11-28: a prompt identity edit is one queued turn (write
+# pipeline Phase 3); it used to PUT outside the queue.
+EXPECTED_ENQUEUE_SITES = 59
 
 # Geometry the client computed from what it could see. Matched with a trailing
 # `[:,}]` so ES6 shorthand counts — `split_clip` passes its frame that way, and a
@@ -3623,7 +3625,8 @@ def _scope_body(item) -> str:
 # 17 -> 18 on 2026-10-03: a lane recipe patch declines coalescing (Phase 5).
 # 18 -> 19 on 2026-10-03: the Reference framing writer declines coalescing.
 # 19 -> 20 on 2026-10-22: the proxy settings writer declines coalescing.
-EXPECTED_STABLE_KEY_OPT_OUTS = 20
+# 20 -> 21 on 2026-11-28: a prompt identity turn declines coalescing (write pipeline Phase 3).
+EXPECTED_STABLE_KEY_OPT_OUTS = 21
 # 29 -> 30 on 2026-09-29: the Reference panel's field writer on the host.
 # 30 -> 28 on 2026-09-30: the panel's `writeItem` and the append's own enqueue
 # went into that writer.
@@ -3891,6 +3894,7 @@ KEY_INTERPOLATIONS = {
     "entry.sceneId": (STABLE, "the scene a history entry belongs to"),
     "scene.scene_id": (STABLE, "a scene record's durable id"),
     "projectId": (STABLE, "the project being edited"),
+    "dirName": (STABLE, "the project folder being edited"),
     "laneType": (STABLE, "a lane family name from `lane_registry.js`"),
     "laneIndex": (STABLE, "a lane's position"),
     "type": (STABLE, "an item type name"),
@@ -4345,6 +4349,12 @@ COALESCE_OPT_OUT_REVIEWED = {
         "intent is a `structuredClone` of the caller's body, so a replaced "
         "intent loses every field the newer body does not carry. The scene "
         "dispatcher's merge vocabulary does not apply to it."),
+    "editor_widget.js:_applyPromptIdentityChangeWithinGesture:prompt-identity:${}": (
+        DECLINED,
+        "not a scene mutation: each slot is one identity's read-derive-PUT turn "
+        "(write pipeline Phase 3) with its own expected value and its own Undo "
+        "step, reserved at enqueue. A replaced run would drop the earlier edit "
+        "and leave its Undo step pointing at a change never sent."),
 }
 
 

@@ -77,6 +77,9 @@ class Harness {
   }
   _projectDirName() { return "P"; }
   _hasPendingProjectMutations() { return this._pendingMutations > 0; }
+  // The prompt change detector (write pipeline Phase 3) is covered by
+  // test_prompt_change_detector_js.py; inert here.
+  _noteServerScene() { return []; }
   _shouldDeferSceneRefresh({ ignoreMutationGate = false, ignoreTimelineGate = false } = {}) {
     return !!(this.isDragging
       || (!ignoreMutationGate && !ignoreTimelineGate && this._timelineMutationDepth > 0)

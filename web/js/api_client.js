@@ -786,6 +786,11 @@ export async function postProjectJsonWithReconcile(
     init = {},
     { projectId = "", retryOnConflict = true, maxAttempts = 2, owner = null } = {},
 ) {
+    // A caller's own `If-Match` is the version its body was derived from. A
+    // retry re-sends the same init, so it would send that version again and be
+    // refused again: the caller re-derives from the conflict instead (write
+    // pipeline Phase 3). `_runSceneMutation` already turns retry off for one.
+    const callerIfMatch = new Headers(init?.headers || {}).get("If-Match") || "";
     let attempt = 0;
     while (true) {
         attempt += 1;
@@ -803,6 +808,7 @@ export async function postProjectJsonWithReconcile(
         } catch (error) {
             if (
                 retryOnConflict
+                && !callerIfMatch
                 && error?.code === "project_version_conflict"
                 && attempt < maxAttempts
             ) {

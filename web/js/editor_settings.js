@@ -855,7 +855,6 @@ function normalizeWritingDraftRecord(value, { withStash = true } = {}) {
         blockMeta: cloneRecordArray(value.blockMeta),
         pendingSemanticUnitCreates: cloneRecordArray(
             value.pendingSemanticUnitCreates).slice(0, WRITING_PENDING_IDENTITY_CAP),
-        baseModifiedAt: String(value.baseModifiedAt || ""),
         allocations: Array.isArray(value.allocations)
             ? value.allocations.map((a) => ({
                 length: Math.max(0, parseInt(a?.length, 10) || 0),

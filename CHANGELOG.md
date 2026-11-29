@@ -11,7 +11,12 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+### Added
+- A notice when another editor changes the prompts of the scene you have open, naming the sections and what changed (text, chips, mute, exceptions, timing).
+- Writing **Apply**, and applying a prompt template or history entry, now names the changes made in another window that it replaced, so you can find them and Undo. Apply still replaces the sections as before.
+
 ### Fixed
+- Editing, renaming or deleting a prompt identity, or undoing that, no longer drops changes another window made to other identities in the meantime.
 - **Empty Trash** deletes only the assets you confirmed. If another window trashed something after you confirmed, it asks again instead of deleting that too. The confirmation now counts assets the gallery filter hides, and Empty Trash no longer refuses to run while a filter hides some of Trash.
 - Deleting a folder moves only the assets the dialog showed to Trash, and asks again if the folder gained assets in the meantime. A folder delete that crossed a save from another window no longer silently does nothing: it tries again, and says so if it still can't.
 - The automatic Trash cleanup that runs when the gallery refreshes deletes an asset's file only after the project has saved its removal. An asset restored at the same moment keeps its file, instead of coming back with its media gone.

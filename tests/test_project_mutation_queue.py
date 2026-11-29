@@ -732,6 +732,7 @@ def test_widget_gesture_scope_coalescing_unscoped_and_nested_contracts():
 
 def test_project_dependency_history_writes_keep_one_gesture_and_fresh_request_ids():
     widget_url = (ROOT / "web" / "js" / "editor_widget.js").as_uri()
+    queue_url = (ROOT / "web" / "js" / "project_mutation_queue.js").as_uri()
     _run_node(f"""
         import assert from 'node:assert/strict';
 
@@ -745,6 +746,7 @@ def test_project_dependency_history_writes_keep_one_gesture_and_fresh_request_id
         globalThis.requestAnimationFrame = () => 0;
 
         const {{ EditorWidget }} = await import({widget_url!r});
+        const {{ ProjectMutationQueue }} = await import({queue_url!r});
         const widget = Object.create(EditorWidget.prototype);
         widget.projectDir = 'project';
         widget._activeMutationGesture = null;
@@ -752,10 +754,20 @@ def test_project_dependency_history_writes_keep_one_gesture_and_fresh_request_id
         widget._captureProjectDependencies = () => ({{}});
         widget._fetchReferences = async () => true;
         widget._renderTimeline = () => {{}};
+        // An identity write is one queued turn (write pipeline Phase 3).
+        widget._projectMutationQueue = new ProjectMutationQueue();
+        widget._sceneMutationInvalidationSeq = 0;
+        widget._deferProjectBackedRefresh = () => {{}};
 
         const requests = [];
         globalThis.fetch = async (_url, init = {{}}) => {{
             const headers = new Headers(init.headers || {{}});
+            // The identity turn's own `/references` read is a read, not one of the writes.
+            if (String(init.method || 'GET').toUpperCase() === 'GET') {{
+                return new Response(JSON.stringify({{
+                    prompt_context_profiles: [], prompt_semantic_units: [],
+                }}), {{ status: 200 }});
+            }}
             requests.push({{
                 gestureId: headers.get('X-Sonder-Gesture-Id'),
                 gestureKind: headers.get('X-Sonder-Gesture-Kind'),
@@ -770,7 +782,8 @@ def test_project_dependency_history_writes_keep_one_gesture_and_fresh_request_id
 
         await widget._withMutationGesture('undo', async (diagnostics) => {{
             await widget._restoreProjectDependencies({{}}, diagnostics);
-            await widget._savePromptSemanticUnits([], 'history identity', {{
+            await widget._applyPromptIdentityChange({{ type: 'upsert', expected: null,
+                value: {{ semantic_unit_id: 'u', name: 'U' }} }}, 'history identity', {{
                 recordUndo: false,
                 diagnostics,
             }});

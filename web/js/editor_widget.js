@@ -79,6 +79,8 @@ import { addPromptDraftListener, addPromptSaveProgressListener, createPromptDraf
     pendingPromptDraftSaves, promptDraftNeedsSend, promptEditBody, promptEditFields, promptEditPaint, promptDraftKey,
     promptSavesSent, savePromptDraft, rebasePromptDraft } from "./prompt_edit_intent.js";
 import { isEmptySceneDelta, sceneBeforeFromDelta } from "./scene_history_delta.js";
+import { describePromptSectionChanges, mergePromptChangeKinds, promptSectionDiff,
+    promptSectionIndex } from "./prompt_section_changes.js";
 
 const { api } = window.comfyAPI.api;
 
@@ -96,6 +98,9 @@ const SESSION_DIAG_RING_MAX = 2048;
 // normal typing never flashes through an intermediate visual state.
 const PROMPT_STALE_VISUAL_DELAY_MS = 300;
 const PROMPT_TIMELINE_COMPILE_DELAY_MS = 180;
+// The live "another editor changed this scene's prompts" notice: at most one per
+// scene in this window; changes inside it join the next one.
+const REMOTE_PROMPT_NOTICE_WINDOW_MS = 10000;
 // An Undo or Redo younger than this, or whose result is already painted, raises
 // no notice: a quick one would only flash it.
 const QUEUED_HISTORY_NOTICE_DELAY_MS = 300;
@@ -1515,7 +1520,12 @@ export class EditorWidget {
     }
 
     _hasPendingHistoryCommit() {
-        return !!this._undoStack?.some((entry) => entry?.pending);
+        // A prompt identity step reserved while its turn waits in the queue is
+        // project-scoped: it holds no scene state, so it must not hold the scene
+        // either (a scene switch drops the stack, and its commit then finds no
+        // entry and records none). Undo still refuses it while it is pending.
+        return !!this._undoStack?.some((entry) => entry?.pending
+            && entry.kind !== "prompt_identity");
     }
 
     /** The one answer to "may the scene change now": Undo/Redo, a scene
@@ -2184,6 +2194,16 @@ export class EditorWidget {
                 this._markStaleReplayApplied("scenes", dirName);
                 this._pendingScenesRefresh = false;
                 this.scenes = data.scenes || [];
+                // Taken silently (`reseed`) when it cannot be told apart from this
+                // editor's own work: an older version the stale breaker let through
+                // (the copies restart from it, or every later copy below the version
+                // seen would be ignored), or a read applied while own writes are in
+                // the queue (only reads that skip the mutation gate get here), which
+                // may already hold a commit whose answer has not arrived.
+                const reseed = staleAccepted || this._hasPendingProjectMutations();
+                for (const scene of this.scenes) {
+                    this._noteServerScene(dirName, scene, { version: headerVersion, reseed });
+                }
                 if (this.scenes.length > 0) {
                     const widgetSceneId = String(this._getWidgetValue("scene_id", "") || "");
                     const desiredSceneIds = [this.activeSceneId, widgetSceneId].filter((id, idx, arr) => id && arr.indexOf(id) === idx);
@@ -3321,50 +3341,23 @@ export class EditorWidget {
         });
     }
 
-    async _savePromptSemanticUnits(units, label = "edit prompt identities", options = {}) {
-        if (options.diagnostics) return this._savePromptSemanticUnitsWithinGesture(
-            options.diagnostics, units, label, options);
-        return this._withMutationGesture("promptSemanticUnits", (diagnostics) =>
-            this._savePromptSemanticUnitsWithinGesture(diagnostics, units, label, options));
-    }
-
-    async _savePromptSemanticUnitsWithinGesture(diagnostics, units, label = "edit prompt identities", {
-        recordUndo = true,
-        attempt = 1,
-    } = {}) {
-        if (!this.projectDir) return null;
-        const before = this._captureProjectDependencies();
-        const dirName = this._projectDirName();
-        const init = { method: "PUT", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ prompt_semantic_units: units }) };
-        const gestureInit = typeof this._withMutationDiagnosticHeaders === "function"
-            ? this._withMutationDiagnosticHeaders(init, diagnostics)
-            : init;
-        const requestInit = typeof this._withMutationRequestDiagnostics === "function"
-            ? this._withMutationRequestDiagnostics(gestureInit, attempt)
-            : gestureInit;
-        const { payload, requestId } = await fetchProjectJson(
-            api.apiURL(`/sonder-editor/project/${encodeURIComponent(dirName)}`),
-            requestInit,
-            { projectId: dirName },
-        );
-        this._promptSemanticUnits = Array.isArray(payload?.prompt_semantic_units)
-            ? payload.prompt_semantic_units : [];
-        // The reply's units are applied (write pipeline Phase 2).
-        if (this._projectDirName() === dirName) this._adoptOwnWrite(requestId);
-        if (recordUndo) this._pushProjectDependencyUndo(label, before);
-        await this._fetchReferences({ ignoreMutationGate: true,
-            reason: "prompt_semantic_units", force: true });
-        return this._promptSemanticUnits;
-    }
-
     /**
-     * Apply one identity-owned change against fresh project state.
+     * Apply one identity-owned change as one queued turn (write pipeline Phase 3).
      *
-     * The project endpoint replaces the semantic-unit array wholesale, so a
-     * history/compensation write must rebase its expected-state operation onto
-     * the latest array before PUT. Otherwise an unrelated edit from another
-     * window could be deleted by a stale rollback snapshot.
+     * The project PUT replaces the whole semantic-unit list, so the list it sends
+     * carries every identity the author did not touch. The turn reads the list and
+     * the version it was read at from ONE payload, derives the change from it, and
+     * PUTs at that version: another window's change to any identity in between is
+     * refused, and the turn re-derives once from the refusal's own units and
+     * version (one read under the commit lock). The list is built from the
+     * server's read, never from the page's overlay, so an identity still being
+     * created is never published by an unrelated edit.
+     *
+     * History callers (Undo, Redo, their compensations, history recovery) run
+     * inside a queue slot of their own and pass its `ownerToken`, so the turn runs
+     * inline there instead of queueing behind itself. Failure messages stay the
+     * callers'. `onCommitted({ before, after })` reports the identity as the server
+     * held it before and after this turn's write, for history entries.
      */
     async _applyPromptIdentityChange(change, label = "edit prompt identity", options = {}) {
         if (options.diagnostics) return this._applyPromptIdentityChangeWithinGesture(
@@ -3375,16 +3368,23 @@ export class EditorWidget {
 
     async _applyPromptIdentityChangeWithinGesture(diagnostics, change, label = "edit prompt identity", {
         recordUndo = true,
+        ownerToken = null,
+        historyOrderContext = undefined,
+        onCommitted = null,
     } = {}) {
         if (!this.projectDir) return null;
-        const refreshed = await this._fetchReferences({
-            ignoreMutationGate: true, reason: "prompt_identity_change", force: true,
-        });
-        if (!refreshed) {
-            throw new Error("Current prompt identities could not be loaded safely.");
-        }
         const identityId = String(change?.value?.semantic_unit_id
             || change?.semantic_unit_id || "");
+        // Its create is still in flight with a chip's save: the server may not hold
+        // it yet, and an edit derived from the read would be refused as "changed
+        // elsewhere", which is not what happened.
+        if (identityId && this._pendingPromptIdentityCreateIntents?.has?.(identityId)) {
+            const pending = new Error("This identity is still being created.");
+            pending.code = "prompt_identity_pending";
+            throw pending;
+        }
+        const projectDir = this.projectDir;
+        const dirName = this._projectDirName();
         const currentIdentity = (units) => (units || []).find((unit) =>
             String(unit?.semantic_unit_id || "") === identityId) || null;
         const alreadyApplied = (units) => change?.type === "delete"
@@ -3392,21 +3392,55 @@ export class EditorWidget {
             : sameIdentitySnapshot(currentIdentity(units), change?.value);
         const targetChanged = (units) => Object.hasOwn(change || {}, "expected")
             && !sameIdentitySnapshot(currentIdentity(units), change.expected);
-        if (alreadyApplied(this._promptSemanticUnits)) {
-            return this._promptSemanticUnits;
-        }
-        const saveAgainst = async (units, attempt = 1) => this._savePromptSemanticUnits(
-            applyPromptIdentityChange(units || [], change), label,
-            { recordUndo, diagnostics, attempt });
-        const reconcileUnknownOutcome = async (error) => {
-            const reconciled = await this._fetchReferences({
-                ignoreMutationGate: true,
-                reason: "prompt_identity_change_reconcile", force: true,
-            });
-            if (reconciled && alreadyApplied(this._promptSemanticUnits)) {
-                return this._promptSemanticUnits;
+        // Reserved at enqueue, so Undo keeps authoring order while the turn waits.
+        const undoEntry = recordUndo ? this._reservePromptIdentityUndo(label) : null;
+        let outcome = null;
+        // The turn's own read, not `_fetchReferences`: that one applies a payload
+        // only while it is the newest Library read, so any later read (the previous
+        // turn's trailing refresh, the sidebar) would make this one return nothing
+        // and refuse the edit. The derivation needs the units and their version
+        // from one answer, not the Library painted.
+        const readUnits = async () => {
+            let payload = null;
+            try {
+                ({ payload } = await fetchProjectJson(
+                    api.apiURL(`/sonder-editor/project/${encodeURIComponent(dirName)}/references`),
+                    {}, { projectId: dirName }));
+            } catch (_error) {
+                return null;
             }
-            if (reconciled && targetChanged(this._promptSemanticUnits)) {
+            if (this.projectDir !== projectDir || !payload || typeof payload !== "object") return null;
+            const version = String(payload.modified_at || "");
+            // A versionless answer while the page knows a version: the explicit
+            // `If-Match` would be missing, the fetch patch would stamp the newest
+            // version seen, and the list could overwrite a change it never read.
+            if (!version && getProjectVersion(dirName)) return null;
+            return {
+                units: Array.isArray(payload.prompt_semantic_units) ? payload.prompt_semantic_units : [],
+                version,
+            };
+        };
+        const send = (units, version, queuedDiagnostics) => {
+            const headers = { "Content-Type": "application/json",
+                ...this._mutationDiagnosticHeaders(queuedDiagnostics) };
+            // No version yet: a project gets its first on its first save, and the
+            // server skips the precondition until then (the creation window only).
+            if (version) headers["If-Match"] = version;
+            return this._runVersionedProjectMutation(
+                `/sonder-editor/project/${encodeURIComponent(dirName)}`,
+                { method: "PUT", headers, body: JSON.stringify({ prompt_semantic_units: units }) },
+                { projectId: dirName, retryOnConflict: false, maxAttempts: 1 });
+        };
+        const reconcileUnknownOutcome = async (error, before) => {
+            // A dropped response can hide a successful PUT. Re-read before
+            // deciding whether history advances or remains retryable.
+            const reconciled = await readUnits();
+            if (reconciled && alreadyApplied(reconciled.units)) {
+                outcome = { before, after: structuredClone(currentIdentity(reconciled.units)),
+                    applied: true };
+                return null;
+            }
+            if (reconciled && targetChanged(reconciled.units)) {
                 const changed = new Error(
                     "Prompt identity changed elsewhere. Reopen it before saving.");
                 changed.code = "prompt_identity_changed_elsewhere";
@@ -3414,33 +3448,301 @@ export class EditorWidget {
             }
             throw error;
         };
-        try {
-            return await saveAgainst(this._promptSemanticUnits || [], 1);
-        } catch (error) {
-            if (error?.code === "project_version_conflict"
-                    && Array.isArray(error?.project?.prompt_semantic_units)) {
-                // `fetchProjectJson` adopted the 409 response version. Rebase
-                // once; expected state protects the target while preserving
-                // unrelated identities and formats.
-                this._promptSemanticUnits = structuredClone(
-                    error.project.prompt_semantic_units);
-                if (Array.isArray(error.project.prompt_context_profiles)) {
-                    this._promptContextProfiles = structuredClone(
-                        error.project.prompt_context_profiles);
+        const turn = async (queuedDiagnostics) => {
+            if (this._destroyed || this.projectDir !== projectDir) {
+                throw new Error("The active project changed before the prompt identity save.");
+            }
+            const read = await readUnits();
+            if (!read) throw new Error("Current prompt identities could not be loaded safely.");
+            let { units, version } = read;
+            for (let attempt = 1; ; attempt += 1) {
+                const before = structuredClone(currentIdentity(units));
+                if (alreadyApplied(units)) {
+                    outcome = { before, after: before, applied: false };
+                    return null;
                 }
-                if (alreadyApplied(this._promptSemanticUnits)) {
-                    return this._promptSemanticUnits;
-                }
+                // Refuses a target changed elsewhere (its `expected`).
+                const next = applyPromptIdentityChange(units, change);
                 try {
-                    return await saveAgainst(this._promptSemanticUnits, 2);
-                } catch (retryError) {
-                    return reconcileUnknownOutcome(retryError);
+                    const result = await send(next, version, queuedDiagnostics);
+                    const saved = Array.isArray(result?.payload?.prompt_semantic_units)
+                        ? result.payload.prompt_semantic_units : null;
+                    if (this.projectDir === projectDir) {
+                        if (saved) this._promptSemanticUnits = saved;
+                        // The reply's units are applied (write pipeline Phase 2).
+                        this._adoptOwnWrite(result);
+                    }
+                    outcome = { before,
+                        after: structuredClone(currentIdentity(saved || next)), applied: true };
+                    return result;
+                } catch (error) {
+                    if (attempt === 1 && error?.code === "project_version_conflict"
+                            && Array.isArray(error?.project?.prompt_semantic_units)) {
+                        // The refusal carries the units and their version from one
+                        // read; the expected state still protects the target.
+                        units = error.project.prompt_semantic_units;
+                        version = String(error.project.modified_at || "");
+                        continue;
+                    }
+                    return reconcileUnknownOutcome(error, before);
                 }
             }
-            // A dropped response can hide a successful PUT. Re-read before
-            // deciding whether history advances or remains retryable.
-            return reconcileUnknownOutcome(error);
+        };
+        try {
+            await this._queueProjectMutation({
+                key: `prompt-identity:${dirName}`,
+                label,
+                coalesce: false,
+                diagnostics,
+                ownerToken,
+                historyOrderContext,
+                refreshScenes: false,
+                stampHistory: false,
+                refreshKeysOnError: ["references"],
+                // Undo's "undo-refused", a rollback's message and the panel's own
+                // errors are the only notices.
+                failureMessage: () => null,
+                run: (_intent, queuedDiagnostics) => turn(queuedDiagnostics),
+            });
+        } catch (error) {
+            if (undoEntry) this._discardUndoEntry(undoEntry);
+            throw error;
         }
+        if (this.projectDir !== projectDir) {
+            if (undoEntry) this._discardUndoEntry(undoEntry);
+            return null;
+        }
+        if (!outcome?.applied) {
+            if (undoEntry) this._discardUndoEntry(undoEntry);
+            return this._promptSemanticUnits;
+        }
+        if (undoEntry) {
+            Object.assign(undoEntry, this._promptIdentityHistoryPair(
+                identityId, outcome.before, outcome.after));
+            this._commitUndoEntry(undoEntry);
+        }
+        onCommitted?.({ before: outcome.before, after: outcome.after });
+        await this._fetchReferences({ ignoreMutationGate: true,
+            reason: "prompt_semantic_units", force: true });
+        return this._promptSemanticUnits;
+    }
+
+    /** The Undo step for one committed identity write: `change` puts back what the
+     *  server held before it, `inverseChange` (Redo) what it held after; each
+     *  expects the other's value, so it is refused if the identity changed since. */
+    _promptIdentityHistoryPair(identityId, before, after) {
+        const restore = (target, expected) => (target
+            ? { type: "upsert", value: structuredClone(target),
+                expected: expected ? structuredClone(expected) : null }
+            : { type: "delete", semantic_unit_id: identityId,
+                expected: structuredClone(expected) });
+        return { change: restore(before, after), inverseChange: restore(after, before) };
+    }
+
+    _promptIdentityChangeId(change) {
+        return String(change?.value?.semantic_unit_id || change?.semantic_unit_id || "");
+    }
+
+    // ── Prompt changes made elsewhere (write pipeline Phase 3) ───────────────
+    // Ephemeral editor state, never stored. Per `projectId::sceneId`: the prompt
+    // sections of the last server copy of that scene this editor saw, and a log of
+    // the changes between copies that this editor did not make. Both sides of every
+    // comparison are the server's own `Scene.to_dict()` (`prompt_section_changes.js`).
+    //   - a scenes read: what changed since the last copy is remote;
+    //   - the answer to an own write: its `history_before` rebuilds the scene the
+    //     server held just before this editor's commit, so what changed between the
+    //     last copy and THAT is remote (the own edit never counts, and a change
+    //     another editor made that the own write merged over is still seen);
+    //   - an own answer without `history_before` (the channel-template switch,
+    //     a receipt after a lost restore answer): taken as the new copy, silently.
+    // Every server scene this editor applies passes `_noteServerScene`
+    // (`test_prompt_change_detector_js.py` lists the paths). The log feeds the
+    // live notice and Writing Apply's report. Cost, stated in the plan: a change
+    // made before this editor loaded is never in the log.
+    _promptChangeSeq() {
+        return this._promptChangeDetector?.seq || 0;
+    }
+
+    /** Forget what was seen; the change counter keeps counting, so a Writing
+     *  draft's fork position recorded before (`_writingForkSeqs`) never reads
+     *  as later than a change made after. */
+    _resetPromptChangeDetector() {
+        for (const notice of this._promptChangeDetector?.notices?.values?.() || []) {
+            if (notice.timer) clearTimeout(notice.timer);
+        }
+        this._promptChangeDetector = this._promptChangeDetector
+            ? { seq: this._promptChangeDetector.seq, scenes: new Map(), log: new Map(),
+                notices: new Map(), hold: null }
+            : null;
+    }
+
+    /** Never throws: it runs on the commit path, after the write has landed. */
+    _noteServerScene(projectId, scene, options = {}) {
+        try {
+            return this._notePromptSceneCopy(projectId, scene, options);
+        } catch (error) {
+            console.warn("[Sonder] Prompt change detector failed:", error);
+            return [];
+        }
+    }
+
+    _notePromptSceneCopy(projectId, scene, {
+        own = false, historyBefore = undefined, version = "", reseed = false,
+    } = {}) {
+        const sceneId = String(scene?.scene_id || "");
+        // A reply for a project that is no longer open is dropped.
+        if (!sceneId || !projectId || projectId !== this._projectDirName()) return [];
+        const state = this._promptChangeDetector ||= {
+            seq: 0, scenes: new Map(), log: new Map(), notices: new Map(), hold: null };
+        const key = `${projectId}::${sceneId}`;
+        const seen = state.scenes.get(key);
+        const answered = String(version || "");
+        const index = promptSectionIndex(scene.prompt_sections);
+        // A copy older than the one already seen (a read that raced a commit) is
+        // not news: comparing it would report the newer change undone. An own
+        // answer at the version already seen was read before its answer arrived,
+        // and its own edit is in that copy. `reseed` (the stale breaker accepted
+        // an older version) takes the copy as it is, so later copies compare.
+        if (reseed) {
+            state.scenes.set(key, { index, version: answered });
+            return [];
+        }
+        if (seen?.version && answered
+                && (answered < seen.version || (own && answered === seen.version))) return [];
+        let remote = [];
+        if (seen && !own) {
+            remote = promptSectionDiff(seen.index, index);
+        } else if (seen && historyBefore) {
+            const before = sceneBeforeFromDelta(scene, historyBefore);
+            if (before) remote = promptSectionDiff(seen.index, promptSectionIndex(before.prompt_sections));
+        }
+        state.scenes.set(key, { index, version: answered || seen?.version || "" });
+        if (!remote.length) return [];
+        const log = state.log.get(key) || [];
+        for (const change of remote) {
+            state.seq += 1;
+            log.push({ seq: state.seq, prompt_id: change.prompt_id,
+                position: change.position, kinds: [...change.kinds] });
+        }
+        // Bounded: a long session on a busy scene keeps the newest.
+        state.log.set(key, log.slice(-200));
+        if (sceneId === String(this.activeSceneId || "")) {
+            this._queueRemotePromptNotice(projectId, sceneId, remote);
+        }
+        return remote;
+    }
+
+    /** One notice per scene per 10 s; changes inside the window join the next one.
+     *  While an Apply on the scene is in flight they wait for it (`_holdRemotePromptNotices`). */
+    _queueRemotePromptNotice(projectId, sceneId, changes) {
+        const state = this._promptChangeDetector;
+        if (!state) return;
+        const key = `${projectId}::${sceneId}`;
+        const notice = state.notices.get(key) || { at: 0, pending: new Map(), timer: null };
+        state.notices.set(key, notice);
+        for (const change of changes) {
+            const held = notice.pending.get(change.prompt_id);
+            notice.pending.set(change.prompt_id, { ...change,
+                kinds: mergePromptChangeKinds(held?.kinds || [], change.kinds) });
+        }
+        if (state.hold?.key !== key) this._scheduleRemotePromptNotice(projectId, sceneId);
+    }
+
+    _scheduleRemotePromptNotice(projectId, sceneId) {
+        const key = `${projectId}::${sceneId}`;
+        const notice = this._promptChangeDetector?.notices?.get(key);
+        if (!notice || !notice.pending.size || notice.timer) return;
+        const flush = () => {
+            notice.timer = null;
+            if (this._promptChangeDetector?.hold?.key === key) return;
+            const list = [...notice.pending.values()].sort((a, b) => a.position - b.position);
+            notice.pending.clear();
+            if (!list.length || this._destroyed || this._projectDirName() !== projectId
+                    || String(this.activeSceneId || "") !== sceneId) return;
+            notice.at = Date.now();
+            notifyWarning(`Another editor changed this scene's prompts: ${
+                describePromptSectionChanges(list)}.`, { source: "prompt-remote-change" });
+        };
+        const waited = Date.now() - notice.at;
+        if (waited >= REMOTE_PROMPT_NOTICE_WINDOW_MS) flush();
+        else notice.timer = setTimeout(flush, REMOTE_PROMPT_NOTICE_WINDOW_MS - waited);
+    }
+
+    /** Hold this scene's live notices while an Apply runs, so a change first seen
+     *  in Apply's own answer is reported once, by Apply. The release drops what
+     *  Apply named and shows the rest. */
+    _holdRemotePromptNotices(sceneId) {
+        const projectId = this._projectDirName();
+        const state = this._promptChangeDetector ||= {
+            seq: 0, scenes: new Map(), log: new Map(), notices: new Map(), hold: null };
+        const key = `${projectId}::${sceneId}`;
+        const hold = { key };
+        state.hold = hold;
+        return (named = []) => {
+            if (this._promptChangeDetector !== state || state.hold !== hold) return;
+            state.hold = null;
+            const notice = state.notices.get(key);
+            for (const promptId of named) notice?.pending?.delete(promptId);
+            this._scheduleRemotePromptNotice(projectId, sceneId);
+        };
+    }
+
+    /** Remote changes to this scene's sections noted after `seq`, by section. */
+    _promptChangesSince(sceneId, seq) {
+        const key = `${this._projectDirName()}::${sceneId}`;
+        const merged = new Map();
+        for (const entry of this._promptChangeDetector?.log?.get(key) || []) {
+            if (entry.seq <= seq) continue;
+            const held = merged.get(entry.prompt_id);
+            merged.set(entry.prompt_id, { prompt_id: entry.prompt_id,
+                kinds: mergePromptChangeKinds(held?.kinds || [], entry.kinds) });
+        }
+        return merged;
+    }
+
+    /** After a committed prompt Apply: name the changes made elsewhere since `fromSeq`
+     *  that this Apply replaced, by section and kind. Only sections the Apply itself
+     *  changed (its `history_before`) are named, and only in the aspects it changed,
+     *  so a change the draft already matched is not. */
+    _reportPromptApplyReplaced(result, sceneId, fromSeq) {
+        const scene = result?.payload?.scene;
+        if (!scene || String(scene.scene_id || "") !== String(sceneId)) return [];
+        const before = result?.payload?.history_before
+            ? sceneBeforeFromDelta(scene, result.payload.history_before) : null;
+        if (!before) {
+            notifyInfo("Apply could not check for changes made elsewhere.",
+                { source: "prompt-apply-unchecked" });
+            return [];
+        }
+        const remote = this._promptChangesSince(sceneId, fromSeq);
+        if (!remote.size) return [];
+        const replaced = [];
+        // One commit on both sides: nothing was re-minted, so an Apply that gives
+        // every section a new id is still compared (it replaced them all).
+        for (const change of promptSectionDiff(before.prompt_sections, scene.prompt_sections,
+            { sameCommit: true })) {
+            const elsewhere = remote.get(change.prompt_id);
+            if (!elsewhere) continue;
+            // An added or removed section on either side is replaced whatever its kinds.
+            const whole = (kinds) => kinds.includes("added") || kinds.includes("removed");
+            const kinds = whole(change.kinds) || whole(elsewhere.kinds)
+                ? elsewhere.kinds
+                : elsewhere.kinds.filter((kind) => change.kinds.includes(kind));
+            if (kinds.length) replaced.push({ ...change, kinds });
+        }
+        if (!replaced.length) return [];
+        notifyWarning(`Apply replaced changes made elsewhere: ${
+            describePromptSectionChanges(replaced)}. Undo can restore them now.`,
+        { source: "prompt-apply-replaced" });
+        return replaced.map((change) => change.prompt_id);
+    }
+
+    _reservePromptIdentityUndo(label) {
+        const entry = { kind: "prompt_identity", sceneId: this.activeSceneId || "",
+            change: null, inverseChange: null, label, pending: true };
+        this._undoStack.push(entry);
+        this._trimUndoStack();
+        return entry;
     }
 
     async _applyReferenceHistoryOperations(
@@ -6090,7 +6392,16 @@ export class EditorWidget {
     async _runVersionedProjectMutation(path, init = {}, {
         projectId = "", retryOnConflict = true, maxAttempts = 2, owner = this._writeOwner,
     } = {}) {
-        return postProjectJsonWithReconcile(api.apiURL(path), init, { projectId, retryOnConflict, maxAttempts, owner });
+        const result = await postProjectJsonWithReconcile(
+            api.apiURL(path), init, { projectId, retryOnConflict, maxAttempts, owner });
+        // Every own scene-mutation answer, whoever sent it and whether or not its
+        // scene is applied: the change detector compares server copies only.
+        if (/\/scenes\/[^/]+\/mutations$/.test(String(path)) && result?.payload?.scene) {
+            this._noteServerScene(projectId, result.payload.scene, { own: true,
+                historyBefore: result.payload.history_before,
+                version: result.response?.headers?.get?.("X-Sonder-Project-Modified-At") || "" });
+        }
+        return result;
     }
 
     _historyExpectedProjection(expected, current) {
@@ -6934,7 +7245,8 @@ export class EditorWidget {
                 // would re-send a header that the conflict has just proved stale
                 // and 409 again, deterministically. No caller passes one today;
                 // this is here so that one appearing cannot acquire a retry that
-                // cannot work.
+                // cannot work. `postProjectJsonWithReconcile` applies the same
+                // rule to every caller that sends its own `If-Match`.
                 const retry = (retryOnConflict === false || !!expectedModifiedAt)
                     ? false : deriveRetryOnConflict(queuedIntent.operations);
                 return await this._runVersionedProjectMutation(
@@ -18441,6 +18753,14 @@ export class EditorWidget {
                     },
             });
             if (this._destroyed || this._projectDirName() !== dirName) return false;
+            // The switch rewrote every section in every scene, and its answer
+            // carries no `history_before`: its scenes become the copies the
+            // change detector compares the next read with, silently.
+            const switchedVersion = switched?.response?.headers?.get?.(
+                "X-Sonder-Project-Modified-At") || "";
+            for (const scene of Array.isArray(switched?.payload?.scenes) ? switched.payload.scenes : []) {
+                this._noteServerScene(dirName, scene, { own: true, version: switchedVersion });
+            }
             this._promptChannelTemplateRaw = frozen;
             // The backend rewrote every section in the same save, so the
             // client's scene copies are stale by definition — re-read before
@@ -20104,8 +20424,13 @@ export class EditorWidget {
                               prompt_context_profiles: promptContextProfiles = null,
                               prompt_semantic_units: promptSemanticUnits = null,
                               prompt_semantic_unit_creates:
-                                  promptSemanticUnitCreates = [] } = {}) {
+                                  promptSemanticUnitCreates = [],
+                              // Where the change detector's log stood when the
+                              // Writing draft was forked; template and history
+                              // applies name only what their own answer reveals.
+                              fork_seq: forkSeq = null } = {}) {
         if (!this.activeScene || !this.projectDir) return;
+        const changesFromSeq = Number.isFinite(forkSeq) ? forkSeq : this._promptChangeSeq();
         if (this._isPromptTrackLocked() || this._isGlobalPromptTrackLocked()) {
             notifyWarning("Prompt track is locked.", { source: "prompt-apply-refused" });
             return;
@@ -20273,6 +20598,8 @@ export class EditorWidget {
         if (undoEntry && identityCreateIntents.length) {
             undoEntry.promptIdentityExpectedSections = structuredClone(nextSections);
         }
+        // Live notices for this scene wait for the Apply, which names what it replaced.
+        let releaseNotices = () => {};
         try {
             if (sceneFields.global_channels) {
                 sceneRef.global_channels = normalizeChannels(sceneFields.global_channels);
@@ -20305,6 +20632,7 @@ export class EditorWidget {
                 this._updateToolbar();
                 this._updateTransportUI();
             }
+            releaseNotices = this._holdRemotePromptNotices(sceneRef.scene_id);
             const result = await this._runSceneMutation(operations, {
                 diagnostics,
                 key: `prompt:${this.activeSceneId}:apply:${Date.now()}`,
@@ -20325,14 +20653,15 @@ export class EditorWidget {
                 // lifecycle. A rejected transport is not terminal until that
                 // caller proves refusal or commitment; do not erase its gate.
                 historyFailureOwnedByCaller: identityCreateIntents.length > 0,
-                // Deliberately NOT the draft's base version. The queue is FIFO
-                // and every completed mutation bumps `modified_at`, so a version
-                // captured when the draft was built — or even at click time — is
-                // stale by construction whenever anything is queued ahead of it,
-                // manufacturing a 409 rather than preventing one. Omitting it
-                // lets `withProjectVersionHeader` stamp the freshest known
-                // version at send time, which is the real "current". The write
-                // stays version-gated server-side either way.
+                // No explicit `If-Match`: Apply is last-writer-wins by decision
+                // (write pipeline Phase 3). The queue is FIFO and every completed
+                // mutation bumps `modified_at`, so a version captured when the
+                // draft was built — or even at click time — is stale by
+                // construction whenever anything is queued ahead of it, and would
+                // refuse every Apply that follows an edit. `withProjectVersionHeader`
+                // stamps the freshest known version at send time instead. What the
+                // Apply replaced that changed elsewhere is reported after it
+                // commits (`_reportPromptApplyReplaced`), not refused.
             });
             if (Array.isArray(result?.payload?.prompt_context_profiles)) {
                 this._promptContextProfiles = result.payload.prompt_context_profiles;
@@ -20344,8 +20673,14 @@ export class EditorWidget {
                 this._finalizePromptIdentityCreationHistory(undoEntry, result);
                 this._commitUndoEntry(undoEntry);
             }
+            // Last-writer-wins, never silent (write pipeline Phase 3): name what it
+            // replaced that changed elsewhere. The answer has already passed the
+            // change detector, so a change merged into this very commit is named too.
+            releaseNotices(this._reportPromptApplyReplaced(
+                result, sceneRef.scene_id, changesFromSeq));
             return true;
         } catch (e) {
+            releaseNotices();
             if (identityCreateIntents.length) {
                 const knownRefusal = Number(e?.status) >= 400 && Number(e?.status) < 500;
                 const reconciled = await this._refreshAndReconcilePromptSetupIdentityCreates(
@@ -27574,7 +27909,7 @@ export class EditorWidget {
             try {
                 await this._applyPromptIdentityChange(entry.inversePromptIdentityChange,
                     `refused ${ambiguity.operation} ${entry.label || "prompt attachment"}`,
-                    { recordUndo: false, diagnostics });
+                    { recordUndo: false, diagnostics, ownerToken, historyOrderContext });
                 state.promptIdentityApplied = false;
             } catch (error) {
                 errors.push(error);
@@ -27764,6 +28099,9 @@ export class EditorWidget {
                 throw new Error(
                     "Scene history confirmation returned an invalid scene before the next edit.");
             }
+            // A committed receipt is this editor's own restore (taken silently);
+            // otherwise the scene is just the server's current copy.
+            this._noteServerScene(projectId, scene, { own: committed });
             if (committed) {
                 this._recordHistoryOrderedScene(owner, scene);
                 await this._finalizeCommittedHistoryAmbiguity?.(
@@ -27919,12 +28257,16 @@ export class EditorWidget {
     async _restoreProjectDependencies(snapshot, diagnostics = null) {
         if (!this.projectDir) return;
         const dirName = this._projectDirName();
+        // Profiles only. Identity edits record their own per-identity steps
+        // (`prompt_identity`, write pipeline Phase 3): putting back the whole units
+        // list here would revert every identity another window changed since, so
+        // the snapshot's `prompt_semantic_units` is not sent. The profile list is
+        // still put back whole (umbrella part 2).
         const init = {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 prompt_context_profiles: snapshot?.prompt_context_profiles || [],
-                prompt_semantic_units: snapshot?.prompt_semantic_units || [],
             }),
         };
         const gestureInit = typeof this._withMutationDiagnosticHeaders === "function"
@@ -28257,7 +28599,12 @@ export class EditorWidget {
             try {
                 await this._applyPromptIdentityChange(entry.change,
                     `undo ${entry.label || "prompt identity"}`,
-                    { recordUndo: false, diagnostics });
+                    { recordUndo: false, diagnostics, ownerToken, historyOrderContext,
+                        // Redo expects what the server stored, which can differ
+                        // from the value sent (a re-created identity's order).
+                        onCommitted: ({ before, after }) => Object.assign(opposite,
+                            this._promptIdentityHistoryPair(
+                                this._promptIdentityChangeId(entry.change), before, after)) });
             } catch (error) {
                 restoreEntryAfterFailure();
                 this._recordHistoryRefusal?.("undo", "prompt_identity_restore_failed",
@@ -28355,7 +28702,7 @@ export class EditorWidget {
             if (entry.promptIdentityChange && !promptIdentityApplied) {
                 await this._applyPromptIdentityChange(entry.promptIdentityChange,
                     `undo ${entry.label || "prompt attachment"}`,
-                    { recordUndo: false, diagnostics });
+                    { recordUndo: false, diagnostics, ownerToken, historyOrderContext });
                 promptIdentityApplied = true;
             }
             const restoredScene = await this._restoreScene(
@@ -28459,7 +28806,7 @@ export class EditorWidget {
                 try {
                     await this._applyPromptIdentityChange(entry.inversePromptIdentityChange,
                         `restore failed undo ${entry.label || "prompt attachment"}`,
-                        { recordUndo: false, diagnostics });
+                        { recordUndo: false, diagnostics, ownerToken, historyOrderContext });
                     promptIdentityApplied = false;
                 } catch (compensationError) {
                     compensationErrors.push(compensationError);
@@ -28872,7 +29219,10 @@ export class EditorWidget {
             try {
                 await this._applyPromptIdentityChange(entry.change,
                     `redo ${entry.label || "prompt identity"}`,
-                    { recordUndo: false, diagnostics });
+                    { recordUndo: false, diagnostics, ownerToken, historyOrderContext,
+                        onCommitted: ({ before, after }) => Object.assign(opposite,
+                            this._promptIdentityHistoryPair(
+                                this._promptIdentityChangeId(entry.change), before, after)) });
             } catch (error) {
                 restoreEntryAfterFailure();
                 this._recordHistoryRefusal?.("redo", "prompt_identity_restore_failed",
@@ -28974,7 +29324,7 @@ export class EditorWidget {
             if (entry.promptIdentityChange && !promptIdentityApplied) {
                 await this._applyPromptIdentityChange(entry.promptIdentityChange,
                     `redo ${entry.label || "prompt attachment"}`,
-                    { recordUndo: false, diagnostics });
+                    { recordUndo: false, diagnostics, ownerToken, historyOrderContext });
                 promptIdentityApplied = true;
             }
             if (entry.promptIdentityCreateIntents?.length && !promptIdentityCreatesResolved) {
@@ -29075,7 +29425,7 @@ export class EditorWidget {
                 try {
                     await this._applyPromptIdentityChange(entry.inversePromptIdentityChange,
                         `restore failed redo ${entry.label || "prompt attachment"}`,
-                        { recordUndo: false, diagnostics });
+                        { recordUndo: false, diagnostics, ownerToken, historyOrderContext });
                     promptIdentityApplied = false;
                 } catch (compensationError) {
                     compensationErrors.push(compensationError);
@@ -29402,10 +29752,13 @@ export class EditorWidget {
         // and its event judged remote; a receipt-poll adoption that flips the
         // entry afterwards changes no decision.
         let restoreRequestId = "";
-        const adopt = (scene) => {
+        const adopt = (scene, { historyBefore = undefined, version = "" } = {}) => {
             if (!scene || String(scene.scene_id || "") !== String(sceneId || "")) {
                 throw new Error("Scene restore returned an invalid scene.");
             }
+            // An own restore: its `history_before` comes only with the answer of
+            // the request that committed; a receipt after a lost answer has none.
+            this._noteServerScene(dirName, scene, { own: true, historyBefore, version });
             if (this.isDragging || this._timelineMutationDepth) {
                 // Canonical settlement also replaces the object graph. Keep
                 // the dragged objects alive until mouse-up/queue drain.
@@ -29650,7 +30003,8 @@ export class EditorWidget {
             // `history_before` only with the answer of the request that committed,
             // and that answer is exact: its pair then takes precedence.
             const post = payload?.history_before ? structuredClone(payload.scene) : null;
-            const scene = adopt(payload?.scene);
+            const scene = adopt(payload?.scene, { historyBefore: payload?.history_before,
+                version: restoreResponse.headers?.get?.("X-Sonder-Project-Modified-At") || "" });
             this._rememberReconciledHistoryBase?.(scene, targetSnapshot);
             this._rememberRestoredHistoryPair(scene, post, payload?.history_before);
             this._notifyDroppedReferenceMembers(payload);
@@ -29896,6 +30250,8 @@ export class EditorWidget {
         this._promptSemanticUnits = [];
         this._pendingPromptIdentityCreateIntents?.clear?.();
         this._parkedPromptIdentityCreateIntents?.clear?.();
+        // Another project: what this editor saw of the last one is no news here.
+        this._resetPromptChangeDetector?.();
         this._referenceRecipeFieldSchema = [];
         this._promptContextCatalog = {};
         this._referencesLoaded = false;
@@ -31530,6 +31886,7 @@ export class EditorWidget {
     destroy() {
         if (this._destroyed) return;
         this._destroyed = true;
+        this._resetPromptChangeDetector();
         this._unsubscribeProxyStore?.();
         this._proxyMaintenanceDialog?.close();
         this._proxyMaintenanceDialog = null;

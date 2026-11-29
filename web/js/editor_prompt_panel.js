@@ -83,14 +83,12 @@ import {
     openAttachmentChipOnField,
     INLINE_ONLY_KINDS,
 } from "./prompt_context_chips.js";
-import { getProjectVersion } from "./api_client.js";
 import { notifyInfo, notifySuccess, notifyWarning } from "./editor_notifications.js";
 import { openContextMenu } from "./editor_context_menu.js";
 import { resolvedPromptProfile } from "./prompt_profile_declarations.js";
 import { mountPromptFormatDeclarationEditor } from "./prompt_format_editor.js";
 import { createModalDraftGuard } from "./modal_draft_guard.js";
 import {
-    applyPromptIdentityChange,
     createModalRefreshGate,
     mountPromptIdentityPanel,
     promptReferenceAttachment,
@@ -1501,8 +1499,16 @@ export function mountPromptManagementPanel(host) {
     // updates cannot delete map keys, so clearing stores an empty entry).
     const writingState = {
         key: "", draft: "", document: null, attachments: [],
-        allocations: [], blockMeta: [], baseModifiedAt: "",
+        allocations: [], blockMeta: [],
         pendingSemanticUnitCreates: [],
+        // Where the editor's prompt change detector stood when this draft was
+        // forked, and when its stash was (`host._promptChangeSeq`): Apply names
+        // the changes made elsewhere since then that it replaced (write pipeline
+        // Phase 3). In memory only, kept on the host per draft key so a remount
+        // within the session keeps it; a draft loaded in a new session starts at
+        // that session's first change.
+        forkSeq: 0,
+        stashForkSeq: 0,
         // Creates no chip reaches right now, kept so the chip's return (box
         // Undo/Redo, a cut chip pasted back) brings its create back
         // (`partitionWritingSemanticUnitCreates`). In memory only: it is not
@@ -1526,13 +1532,20 @@ export function mountPromptManagementPanel(host) {
         draft: writingState.draft,
         document: structuredClone(writingState.document),
         attachments: structuredClone(writingState.attachments),
-        baseModifiedAt: writingState.baseModifiedAt,
         blockMeta: structuredClone(writingState.blockMeta),
         allocations: writingState.allocations.map((a) => ({ length: a.length, dirty: !!a.dirty })),
         defaultDraftChannel: writingState.defaultDraftChannel,
         pendingSemanticUnitCreates:
             structuredClone(writingState.pendingSemanticUnitCreates),
     });
+    const writingForkSeqs = () => (host._writingForkSeqs ||= new Map());
+    const changeSeqNow = () => Number(host._promptChangeSeq?.() || 0);
+    const rememberForkSeqs = () => {
+        if (writingState.key) {
+            writingForkSeqs().set(writingState.key,
+                { draft: writingState.forkSeq, stash: writingState.stashForkSeq });
+        }
+    };
     const pruneWritingSemanticUnitCreates = () => {
         const { pending, parked } = partitionWritingSemanticUnitCreates({
             pending: writingState.pendingSemanticUnitCreates,
@@ -1646,13 +1659,17 @@ export function mountPromptManagementPanel(host) {
                     .filter((value) => !anchors.has(value.attachment_id)),
             };
         });
-        writingState.baseModifiedAt = getProjectVersion(host._projectDirName?.() || "");
+        writingState.forkSeq = changeSeqNow();
+        rememberForkSeqs();
         writingState.defaultDraftChannel = defaultDraftChannel(template);
     };
     const loadWritingState = () => {
         const key = writingDraftKey();
         if (writingState.key === key) return;
         writingState.key = key;
+        // Read before a reconstruct below records its own fork.
+        const knownForkSeqs = writingForkSeqs().get(key);
+        writingState.stashForkSeq = knownForkSeqs?.stash ?? 0;
         // Another draft (key change, or the reload Apply forces): nothing
         // parked for the previous one may come back here.
         writingState.parkedSemanticUnitCreates = [];
@@ -1697,13 +1714,14 @@ export function mountPromptManagementPanel(host) {
                         .map(String))],
                 attachments: normalizePromptAttachments(value?.attachments),
             }));
-            writingState.baseModifiedAt = String(saved.baseModifiedAt || "");
+            writingState.forkSeq = knownForkSeqs?.draft ?? 0;
             // No stamp means a pre-declaration draft: keep channel 1.
             writingState.defaultDraftChannel = String(saved.defaultDraftChannel || "");
         } else {
             reconstructDraftFromSections();
         }
         writingState.stash = loadState.stash;
+        rememberForkSeqs();
     };
     const saveWritingState = () => {
         if (!writingState.key) return;
@@ -1736,11 +1754,14 @@ export function mountPromptManagementPanel(host) {
         // be stale, so it is replaced, not kept.
         host._updateSettings({ prompts: { writingDraftByProjectScene: {
             [writingState.key]: { ts: Date.now(), draft: "", document: null,
-                attachments: [], allocations: [], blockMeta: [], baseModifiedAt: "",
+                attachments: [], allocations: [], blockMeta: [],
                 stash: applied, defaultDraftChannel: "",
                 pendingSemanticUnitCreates: [] },
         } } });
         writingState.stash = applied;
+        // The applied draft, as a stash, matches the scene as of now.
+        writingState.stashForkSeq = changeSeqNow();
+        rememberForkSeqs();
         writingState.pendingSemanticUnitCreates = [];
         writingState.parkedSemanticUnitCreates = [];
         writingState.key = ""; // force reload (reconstruct) on next render
@@ -3192,8 +3213,11 @@ Server value: ${serverValue}` : ""}`;
             // when Apply is staleness-blocked, so it must not also be the thing
             // that destroys the draft the author cannot apply yet.
             const previous = writingDraftSnapshot();
+            const previousForkSeq = writingState.forkSeq;
             reconstructDraftFromSections();
             writingState.stash = writingDraftHasContent(previous) ? previous : null;
+            writingState.stashForkSeq = writingState.stash ? previousForkSeq : 0;
+            rememberForkSeqs();
             saveWritingState();
             render();
         });
@@ -3217,7 +3241,9 @@ Server value: ${serverValue}` : ""}`;
                 stash.pendingSemanticUnitCreates)
                 ? structuredClone(stash.pendingSemanticUnitCreates) : [];
             writingState.parkedSemanticUnitCreates = [];
-            writingState.baseModifiedAt = String(stash.baseModifiedAt || "");
+            writingState.forkSeq = writingState.stashForkSeq;
+            writingState.stashForkSeq = 0;
+            rememberForkSeqs();
             // The stamp travels with the draft. Without it a restored
             // pre-declaration draft picks up the CURRENT default and its
             // leading unheadered text silently relocates on the next Apply —
@@ -3279,7 +3305,10 @@ Server value: ${serverValue}` : ""}`;
             // only offered escape (Reset) applies the rebuilt draft rather than
             // the authored one, so authored work had no path in at all.
             // Apply states intent plainly: make the lane match this draft.
-            // Replacing whatever the lane holds now is the feature.
+            // Replacing whatever the lane holds now is the feature. It is not
+            // silent: after a committed Apply the editor names the changes
+            // made elsewhere since the draft's fork that it replaced
+            // (`fork_seq`, write pipeline Phase 3).
             readout.style.color = COLORS.textDim;
             // Over-budget no longer blocks — Apply extends the scene instead
             // (which also satisfies the per-section minimum). Only a locked
@@ -3660,6 +3689,7 @@ Server value: ${serverValue}` : ""}`;
                     sections,
                     extendDurationTo,
                     prompt_semantic_unit_creates: promptSemanticUnitCreates,
+                    fork_seq: writingState.forkSeq,
                 });
             } catch (error) {
                 notifyWarning(error?.message || "Writing draft Apply was refused.",
@@ -4288,13 +4318,10 @@ Server value: ${serverValue}` : ""}`;
             return sourceKey && (attachment.source?.[sourceKey] || []).map(String)
                 .includes(String(owner?.memberId || ""));
         };
-        const saveSemanticUnitChange = (change, label, options = {}) => {
-            if (typeof host._applyPromptIdentityChange === "function") {
-                return host._applyPromptIdentityChange(change, label, options);
-            }
-            return host._savePromptSemanticUnits?.(applyPromptIdentityChange(
-                host._promptSemanticUnits || [], change), label, options);
-        };
+        // One identity, written against the version it was read at, with its own
+        // Undo step (`_applyPromptIdentityChange`, write pipeline Phase 3).
+        const saveSemanticUnitChange = (change, label, options = {}) =>
+            host._applyPromptIdentityChange(change, label, options);
         const attachReference = async (owner, target, overrides = null) => {
             // The handles as they are when the author acts, not as the row was
             // drawn: the render after a handle edit can be deferred behind the

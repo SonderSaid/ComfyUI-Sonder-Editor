@@ -67,6 +67,12 @@ def _run_node(script: str):
         script = "globalThis.mutationRequestIdOf = () => \"\";\n" + script
         for host in ("Harness", "Host"):
             script = script.replace("class " + host + " {", "class " + host + " {" + stubs, 1)
+    if "this._noteServerScene(" in script:
+        # Write pipeline Phase 3: the prompt change detector's seam. The detector is
+        # covered by test_prompt_change_detector_js.py; inert here, first in the class.
+        for host in ("Harness", "Host"):
+            script = script.replace("class " + host + " {",
+                                    "class " + host + " {\n  _noteServerScene(){return [];}\n", 1)
     if "this._stampHistoryOpposite(" in script or "this._rememberRestoredHistoryPair(" in script:
         # A harness that lifts an Undo, a Redo or the restore lifts what they give the
         # reverse action. First in the class, so a harness's own stub still wins.
@@ -3559,33 +3565,6 @@ console.log(JSON.stringify({{calls:h.calls,undo:h._undoStack,active:h.activeScen
     assert result["undo"][0]["snapshot"]["items"] == ["concurrent"]
     assert result["undo"][0]["postSnapshot"]["items"] == [
         "owned", "concurrent"]
-
-
-def test_semantic_unit_save_can_defer_undo_to_composite_scene_history():
-    widget = _source("web/js/editor_widget.js")
-    save = _method(widget, "_savePromptSemanticUnits", "_applyReferencePayload")
-    result = _run_node(f"""
-globalThis.api={{apiURL:(value)=>value}};
-globalThis.fetchProjectJson=async()=>({{payload:{{prompt_semantic_units:[{{handle:"Stored"}}]}}}});
-class Harness {{
-{save}
-  constructor() {{ this.projectDir="project"; this.undo=[]; this.fetches=0; }}
-  _captureProjectDependencies() {{ return {{prompt_semantic_units:[]}}; }}
-  _projectDirName() {{ return "project"; }}
-  _pushProjectDependencyUndo(...args) {{ this.undo.push(args); }}
-  async _fetchReferences() {{ this.fetches += 1; }}
-}}
-const deferred=new Harness();
-await deferred._savePromptSemanticUnits([{{handle:"Stored"}}],"materialize",{{recordUndo:false}});
-const normal=new Harness();
-await normal._savePromptSemanticUnits([{{handle:"Stored"}}],"materialize");
-console.log(JSON.stringify({{deferredUndo:deferred.undo.length,normalUndo:normal.undo.length,
-  deferredFetches:deferred.fetches,normalFetches:normal.fetches}}));
-""")
-    assert result == {
-        "deferredUndo": 0, "normalUndo": 1,
-        "deferredFetches": 1, "normalFetches": 1,
-    }
 
 
 def test_failed_scene_commit_can_discard_its_exact_interleaved_undo_entry():
@@ -7302,6 +7281,7 @@ class Harness {{
     this._sceneMutationInvalidationSeq=0;this._sceneHistoryLifecycleOwner={{label:"prompt"}};
     this._pendingScenesRefresh=false;}}
   _shouldDeferSceneRefresh(){{return false;}}
+  _hasPendingProjectMutations(){{return false;}}
   _deferSceneRefresh(){{this._pendingScenesRefresh=true;}}
   _clearProjectNotFound(){{}}
   _showProjectNotFound(){{}}
@@ -7797,98 +7777,6 @@ console.log(JSON.stringify({{undo:await run("undo"),redo:await run("redo")}}));
         assert row["identityCalls"] == ["identity", "identity-back", "identity"]
         assert row["restoreCalls"] == ["", f"{mode}-token", ""]
         assert {"undo": row["undo"], "redo": row["redo"]} == expected_stacks
-
-
-def test_prompt_identity_history_rebases_without_erasing_unrelated_units():
-    widget = _source("web/js/editor_widget.js")
-    apply_change = _method(
-        widget, "_applyPromptIdentityChange", "_applyReferencePayload")
-    identity_url = (ROOT / "web/js/prompt_identity_panel.js").as_uri()
-    result = _run_node(f"""
-const identity=await import({json.dumps(identity_url)});
-globalThis.applyPromptIdentityChange=identity.applyPromptIdentityChange;
-globalThis.sameIdentitySnapshot=identity.sameIdentitySnapshot;
-class Harness {{
-{apply_change}
-  constructor(units) {{ this.projectDir="project"; this._promptSemanticUnits=units;
-    this.serverUnits=structuredClone(units); this.saved=[]; this.refreshes=0;
-    this.conflictProject=null; this.loseNext=false; }}
-  async _fetchReferences() {{ this.refreshes += 1;
-    this._promptSemanticUnits=structuredClone(this.serverUnits); return {{ok:true}}; }}
-  async _savePromptSemanticUnits(units,_label,options) {{
-    if (this.conflictProject) {{
-      const project=this.conflictProject; this.conflictProject=null;
-      const error=new Error("conflict"); error.code="project_version_conflict";
-      error.project=project; throw error;
-    }}
-    if (this.loseNext) {{ this.loseNext=false;
-      this.serverUnits=structuredClone(units); throw new Error("lost response"); }}
-    this.saved.push(structuredClone(units)); this.options=options;
-    this.serverUnits=structuredClone(units);
-    this._promptSemanticUnits=structuredClone(units); return units;
-  }}
-}}
-const previous={{semantic_unit_id:"u",name:"Person"}};
-const next={{...previous,handle:"Person"}};
-const unrelated={{semantic_unit_id:"other",name:"Concurrent"}};
-const safe=new Harness([next,unrelated]);
-await safe._applyPromptIdentityChange({{type:"upsert",value:previous,expected:next}},
-  "rollback",{{recordUndo:false}});
-const changed=new Harness([{{...next,name:"Changed elsewhere"}},unrelated]);
-let changedError="";
-try {{
-  await changed._applyPromptIdentityChange(
-    {{type:"upsert",value:previous,expected:next}},"rollback",{{recordUndo:false}});
-}} catch(error) {{ changedError=error.message; }}
-const rebased=new Harness([next]);
-rebased.conflictProject={{prompt_semantic_units:[next,unrelated],
-  prompt_context_profiles:[{{profile_id:"concurrent"}}]}};
-rebased.serverUnits=[next,unrelated];
-await rebased._applyPromptIdentityChange(
-  {{type:"upsert",value:previous,expected:next}},"rollback",{{recordUndo:false}});
-const lost=new Harness([next,unrelated]); lost.loseNext=true;
-const lostResult=await lost._applyPromptIdentityChange(
-  {{type:"upsert",value:previous,expected:next}},"undo",{{recordUndo:false}});
-const rebasedLost=new Harness([next]);
-rebasedLost.serverUnits=[next,unrelated];
-rebasedLost.conflictProject={{prompt_semantic_units:[next,unrelated],
-  prompt_context_profiles:[{{profile_id:"concurrent"}}]}};
-rebasedLost.loseNext=true;
-const rebasedLostResult=await rebasedLost._applyPromptIdentityChange(
-  {{type:"upsert",value:previous,expected:next}},"undo",{{recordUndo:false}});
-console.log(JSON.stringify({{safe:safe.saved[0],options:safe.options,
-  refreshes:safe.refreshes,changedSaves:changed.saved.length,changedError,
-  rebased:rebased.saved[0],profiles:rebased._promptContextProfiles,
-  lost:lostResult,lostRefreshes:lost.refreshes,
-  rebasedLost:rebasedLostResult,rebasedLostRefreshes:rebasedLost.refreshes}}));
-""")
-    assert result["safe"] == [
-        {"semantic_unit_id": "u", "name": "Person"},
-        {"semantic_unit_id": "other", "name": "Concurrent"},
-    ]
-    assert result["options"] == {
-        "recordUndo": False,
-        "diagnostics": {"gestureId": "", "gestureKind": "promptIdentityChange", "coalescedCount": 1},
-        "attempt": 1,
-    }
-    assert result["refreshes"] == 1
-    assert result["changedSaves"] == 0
-    assert "changed elsewhere" in result["changedError"]
-    assert result["rebased"] == [
-        {"semantic_unit_id": "u", "name": "Person"},
-        {"semantic_unit_id": "other", "name": "Concurrent"},
-    ]
-    assert result["profiles"] == [{"profile_id": "concurrent"}]
-    assert result["lost"] == [
-        {"semantic_unit_id": "u", "name": "Person"},
-        {"semantic_unit_id": "other", "name": "Concurrent"},
-    ]
-    assert result["lostRefreshes"] == 2
-    assert result["rebasedLost"] == [
-        {"semantic_unit_id": "u", "name": "Person"},
-        {"semantic_unit_id": "other", "name": "Concurrent"},
-    ]
-    assert result["rebasedLostRefreshes"] == 2
 
 
 def test_reference_history_reconciles_an_apply_then_lost_response():

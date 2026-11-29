@@ -128,6 +128,7 @@ REFRESH_SCENES_FALSE_SITES = {
                                                        "policy, delimiter and threshold adopt; the channel template "
                                                        "switch defers to the scenes read it makes"),
     ("editor_widget.js", "_mutateReferences"): ("adopt", "applied in slot adopts, discarded defers to references"),
+    ("editor_widget.js", "_applyPromptIdentityChangeWithinGesture"): ("adopt", "the reply's units, in the turn"),
     ("editor_widget.js", "_runQueueMutation"): ("adopt", "the reply's queue is shown"),
     ("editor_widget.js", "_deleteReferenceItemFromPanelWithinGesture"): ("reconcile", ""),
     ("editor_widget.js", "_writeReferenceItemFromPanelWithinGesture"): ("reconcile", ""),
