@@ -175,6 +175,7 @@ from . import prompt_payload
 from . import scene_history_delta
 from . import scene_mutation_addressing
 from . import change_certificates
+from . import write_request
 from . import project_write_registry
 from . import project_repair
 from . import proxy_media
@@ -475,12 +476,17 @@ def _project_saved_event(project: TimelineProject) -> None:
     # Ephemeral: present only for the one guarded save it was armed around, and
     # identical on both alias emissions and on the mutation response header.
     certificate = change_certificates.certificate_for_saved(project)
+    # The request whose own armed commit this save is, or "" for every save nobody
+    # armed (`write_request`): an open editor skips the refresh only for an id it
+    # sent and adopted, so "" refreshes every editor.
+    request_id = write_request.request_id_for_saved(project)
     for alias in aliases:
         event = {
             "type": "project_updated",
             "project_id": alias,
             "canonical_project_id": canonical_project_id,
             "modified_at": getattr(project, "modified_at", ""),
+            write_request.EVENT_KEY: request_id,
         }
         if certificate is not None:
             event[change_certificates.EVENT_KEY] = dict(certificate)
@@ -731,8 +737,11 @@ async def _route_timing_middleware(request: web.Request, handler):
     method = str(request.method or "").upper()
     if _is_mutation_diagnostic_request(method, path):
         try:
-            # Diagnostic correlation only, never request authority. Retain while
-            # roadmap work still cites physical write-request counts.
+            # The gesture headers are diagnostic correlation only. The request id is
+            # also bound below for the commit it causes (`write_request`), which lets
+            # the sending page skip refreshing for its own adopted save; it is never
+            # authority for anything the server decides. Retain the diagnostic
+            # fields while roadmap work still cites physical write-request counts.
             record_diag_event(
                 "mutation_route_entry",
                 project_id=_middleware_project_id(request),
@@ -750,12 +759,20 @@ async def _route_timing_middleware(request: web.Request, handler):
             )
         except Exception:
             logger.debug("route timing middleware failed to emit mutation entry", exc_info=True)
+    # Bound for the handler (and, through `run_project_io`'s context copy, for its
+    # pool tasks); a non-UUID binds nothing. Reset however the handler ends.
+    request_id_token = None
+    if method not in {"GET", "HEAD", "OPTIONS"} \
+            and _sonder_route_path(path).startswith("/sonder-editor/project/"):
+        request_id_token = write_request.bind_request_id(
+            _diagnostic_header(request, write_request.HEADER))
     started = time.monotonic()
     response = None
     try:
         response = await handler(request)
         return response
     finally:
+        write_request.reset_request_id(request_id_token)
         elapsed = time.monotonic() - started
         if elapsed >= _ROUTE_TIMING_THRESHOLD_S:
             try:
@@ -7528,18 +7545,22 @@ def _apply_project_versioned_sync(
                 _remember_request_project(request, project)
                 return project, payload
             flags = change_evidence() if change_evidence is not None else None
-            if flags:
-                with change_certificates.pending_certificate(
-                        project_dir=str(getattr(project, "project_dir", "") or ""),
-                        project_id=str(getattr(project, "project_id", "") or ""),
-                        scene_id=flags["scene_id"],
-                        base_modified_at=base_modified_at,
-                        prompt=flags["prompt"], bridge=flags["bridge"]):
+            # Armed per attempt, like the certificate: only the attempt that commits
+            # publishes this request's id on its `project_updated` events.
+            with write_request.commit_of_request(
+                    getattr(project, "project_dir", ""), base_modified_at):
+                if flags:
+                    with change_certificates.pending_certificate(
+                            project_dir=str(getattr(project, "project_dir", "") or ""),
+                            project_id=str(getattr(project, "project_id", "") or ""),
+                            scene_id=flags["scene_id"],
+                            base_modified_at=base_modified_at,
+                            prompt=flags["prompt"], bridge=flags["bridge"]):
+                        save_project(project, expected_modified_at=base_modified_at)
+                        _remember_change_certificate(
+                            request, change_certificates.published_certificate())
+                else:
                     save_project(project, expected_modified_at=base_modified_at)
-                    _remember_change_certificate(
-                        request, change_certificates.published_certificate())
-            else:
-                save_project(project, expected_modified_at=base_modified_at)
             # A CAS retry replaces the object the request first remembered. The
             # version-header middleware must stamp the one that actually committed,
             # or the client immediately regresses to a stale version.
@@ -9287,6 +9308,31 @@ def _proxy_states(project: TimelineProject, assets) -> dict[str, dict]:
     except Exception:
         logger.warning("Proxy states unavailable", exc_info=True)
         return {}
+
+
+def _committed_asset_records(project: TimelineProject, asset_ids) -> list[dict]:
+    """What Trash and Restore committed for ``asset_ids``, as the committed project holds it.
+
+    Trash and Restore answer with these (write pipeline Phase 2), so the gallery folds
+    the server's own values in and the editor adopts its write instead of re-reading:
+    a bulk answer used to carry ids only and the host made the fields up. Only the
+    fields those writes change, and the asset's name, read from the document: no file
+    stat or proxy listing, because a bulk answer can name the whole gallery.
+    """
+    by_id = {asset.asset_id: asset for asset in project.assets}
+    records = []
+    for asset_id in dict.fromkeys(str(value) for value in asset_ids or []):
+        asset = by_id.get(asset_id)
+        if asset is not None:
+            records.append({
+                "asset_id": asset.asset_id,
+                "name": asset.name,
+                "folder": _normalize_asset_folder(asset.folder),
+                "favorite": bool(asset.favorite),
+                "trashed_at": asset.trashed_at or "",
+                "trash_previous_folder": asset.trash_previous_folder or "",
+            })
+    return records
 
 
 def _asset_payloads(project: TimelineProject, assets) -> list[dict]:
@@ -11704,7 +11750,9 @@ def _streamed_import_commit(project_dir: str, staged_path: str, filename: str, f
             if candidate.folder:
                 _ensure_asset_folder(current, candidate.folder)
             try:
-                save_project(current, expected_modified_at=base_modified_at)
+                # This request's own commit, armed per attempt (`write_request`).
+                with write_request.commit_of_request(current.project_dir, base_modified_at):
+                    save_project(current, expected_modified_at=base_modified_at)
                 return current, committed_asset
             except ProjectVersionConflict as exc:
                 last_conflict = exc
@@ -11936,7 +11984,9 @@ def _streamed_replace_commit(
                 asset.name = os.path.basename(asset.path)
 
             try:
-                save_project(current, expected_modified_at=base_modified_at)
+                # This request's own commit, armed per attempt (`write_request`).
+                with write_request.commit_of_request(current.project_dir, base_modified_at):
+                    save_project(current, expected_modified_at=base_modified_at)
                 # Durable metadata now owns the published bytes. No later failure
                 # (including cleanup) may restore the old media beneath it.
                 committed = True
@@ -14388,7 +14438,11 @@ if routes is not None:
             request, "POST /sonder-editor/project/{project_id}/assets/bulk-delete", trash_assets)
         if refused is not None:
             return refused
-        return web.json_response(result[1])
+        project, payload = result
+        return web.json_response({
+            **payload,
+            "assets": _committed_asset_records(project, payload["trashed"]),
+        })
 
     @routes.post("/sonder-editor/project/{project_id}/assets/restore")
     async def api_restore_asset(request: web.Request) -> web.Response:
@@ -14423,6 +14477,7 @@ if routes is not None:
         return web.json_response({
             **payload,
             "asset": await run_project_io(_asset_payload, project, project.get_asset(asset_id)),
+            "assets": _committed_asset_records(project, [asset_id]),
         })
 
     @routes.post("/sonder-editor/project/{project_id}/assets/bulk-restore")
@@ -14454,7 +14509,12 @@ if routes is not None:
             request, "POST /sonder-editor/project/{project_id}/assets/bulk-restore", restore_assets)
         if refused is not None:
             return refused
-        return web.json_response(result[1])
+        project, payload = result
+        named = payload["restored"] + [entry["asset_id"] for entry in payload["unchanged"]]
+        return web.json_response({
+            **payload,
+            "assets": _committed_asset_records(project, named),
+        })
 
     @routes.post("/sonder-editor/project/{project_id}/assets/permanent")
     async def api_permanent_delete_asset(request: web.Request) -> web.Response:
@@ -14765,7 +14825,11 @@ if routes is not None:
             request, "DELETE /sonder-editor/project/{project_id}/assets/{asset_id}", trash_asset)
         if refused is not None:
             return refused
-        return web.json_response(result[1])
+        project, payload = result
+        return web.json_response({
+            **payload,
+            "assets": _committed_asset_records(project, [asset_id]),
+        })
 
     @routes.post("/sonder-editor/project/{project_id}/assets/{asset_id}/replace")
     async def api_replace_asset(request: web.Request) -> web.Response:
@@ -15642,7 +15706,9 @@ if routes is not None:
                 project, token, project_id, scene_id)
             base_modified_at = str(getattr(project, "modified_at", "") or "")
             try:
-                await run_project_io(save_project, project, expected_modified_at=base_modified_at)
+                # Armed inside the pool task, for this attempt only (`write_request`).
+                await run_project_io(write_request.run_as_request_commit, save_project, project,
+                                     expected_modified_at=base_modified_at)
             except ProjectVersionConflict as exc:
                 if attempt >= 2:
                     payload = {

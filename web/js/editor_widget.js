@@ -606,15 +606,22 @@ import {
     templateResolutionTiers,
 } from "./project_format_controls.js";
 import {
+    adoptWrite,
     certifiedUnchanged,
     createStaleReplayGovernor,
+    createWriteOwner,
+    deferWrite,
     fetchProjectJson,
     getProjectVersion,
+    mutationRequestIdOf,
     postProjectJsonWithReconcile,
+    readApplied,
+    readEnded,
     rememberProjectVersion,
     rememberProjectVersionFromPayload,
     rememberProjectVersionFromResponse,
     resetProjectVersion,
+    retireWriteOwner,
     withMutationRequestDiagnostics,
 } from "./api_client.js";
 import {
@@ -746,44 +753,65 @@ function withMutationDiagnosticHeaders(init = {}, diagnostics = {}) {
 
 // Compose at each physical fetch, so fan-out/retries share a gesture but never
 // a request id. Module upload helpers do not mint gestures; their host does.
-function withEditorMutationDiagnostics(init, diagnostics, attempt = 1) {
+// The write's owner (write pipeline Phase 2) travels in the diagnostics captured
+// at enqueue, so a retry or a late send keeps the editor that authored it.
+function withEditorMutationDiagnostics(init, diagnostics, attempt = 1, owner = diagnostics?.owner || null) {
     return withMutationRequestDiagnostics(
-        withMutationDiagnosticHeaders(init, diagnostics), attempt);
+        withMutationDiagnosticHeaders(init, diagnostics), attempt, owner);
 }
 
-export async function importFileIntoProject(projectDir, file, folder = "", diagnostics = null) {
+// The request id that answered a write whose helper returns only its body, keyed
+// by that body: the consumer adopts or defers the write by this id
+// (`ownWriteRequestId`). Weak, so an answer nobody keeps leaves nothing behind.
+const WRITE_REQUEST_IDS = new WeakMap();
+
+function rememberWriteRequestId(payload, requestId) {
+    if (payload && typeof payload === "object" && requestId) WRITE_REQUEST_IDS.set(payload, requestId);
+    return payload;
+}
+
+export function ownWriteRequestId(payload) {
+    return payload && typeof payload === "object" ? (WRITE_REQUEST_IDS.get(payload) || "") : "";
+}
+
+/** Returns the request id of the import (truthy) once it committed. */
+export async function importFileIntoProject(projectDir, file, folder = "", diagnostics = null,
+    owner = diagnostics?.owner || null) {
     if (!projectDir || !file) return false;
     const dirName = projectDir.split(/[/\\]/).pop();
     markProjectAssetMutation(dirName, "asset_import");
     const formData = new FormData();
     formData.append("file", file, file.name);
     if (folder) formData.append("folder", folder);
-    const importResp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/import`), withEditorMutationDiagnostics({
+    const init = withEditorMutationDiagnostics({
         method: "POST",
         body: formData,
-    }, diagnostics));
+    }, diagnostics, 1, owner);
+    const importResp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/import`), init);
 
     if (!importResp.ok) {
         throw await readResponseError(importResp, `Import failed: ${importResp.status}`);
     }
 
-    return true;
+    return mutationRequestIdOf(init) || true;
 }
 
-export async function replaceAssetInProject(projectDir, assetId, file, diagnostics = null) {
+export async function replaceAssetInProject(projectDir, assetId, file, diagnostics = null,
+    owner = diagnostics?.owner || null) {
     if (!projectDir || !assetId || !file) return null;
     const dirName = projectDir.split(/[/\\]/).pop();
     markProjectAssetMutation(dirName, "asset_replace");
     const formData = new FormData();
     formData.append("file", file, file.name);
-    const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/${assetId}/replace`), withEditorMutationDiagnostics({
+    const init = withEditorMutationDiagnostics({
         method: "POST",
         body: formData,
-    }, diagnostics));
+    }, diagnostics, 1, owner);
+    const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/${assetId}/replace`), init);
     if (!resp.ok) {
         throw await readResponseError(resp, `Asset replace failed: ${resp.status}`);
     }
-    return await resp.json();
+    return rememberWriteRequestId(await resp.json(), mutationRequestIdOf(init));
 }
 
 // ── Constants ──────────────────────────────────────────────────────────
@@ -1029,6 +1057,11 @@ export class EditorWidget {
     constructor(node, options = {}) {
         this.node = node;
         this.options = options;
+        // This editor's identity for its own writes (write pipeline Phase 2):
+        // every write it mints names it, the project update gate skips a refresh
+        // only for a commit it adopted, and `destroy()` retires it, so a write
+        // landing after Exit is someone else's change for the next editor.
+        this._writeOwner = createWriteOwner(`editor:${options.hostMode || "node"}`);
         this.onFullscreenExit = options.onFullscreenExit || null;
         this.onMountInTab = options.onMountInTab || null;
         // Opt-in: the mounted tab titles its page after the project. The canvas
@@ -1691,7 +1724,7 @@ export class EditorWidget {
         const gestureId = sessionDiagBeginLoad(
             "gesture", { gesture_kind: gestureKind }, preferredMarkerId);
         const gesture = { gestureId: String(gestureId || ""), gestureKind,
-            coalescedCount: 1 };
+            coalescedCount: 1, owner: this._writeOwner };
         const endPayload = () => ({
             gesture_kind: gestureKind,
             ...(Number.isFinite(gesture.queueWaitMs)
@@ -1727,6 +1760,7 @@ export class EditorWidget {
             gestureId: String(this._activeMutationGesture?.gestureId || ""),
             gestureKind: String(this._activeMutationGesture?.gestureKind || "unscoped"),
             coalescedCount: 1,
+            owner: this._writeOwner,
         };
     }
 
@@ -1739,7 +1773,52 @@ export class EditorWidget {
     }
 
     _withMutationRequestDiagnostics(init = {}, attempt = 1) {
-        return withMutationRequestDiagnostics(init, attempt);
+        return withMutationRequestDiagnostics(init, attempt, this._writeOwner);
+    }
+
+    /** A raw write's headers, owned by the editor that authored it: the one the
+     *  captured diagnostics name, else this one. */
+    _withOwnedMutationDiagnostics(init, diagnostics, attempt = 1) {
+        return withEditorMutationDiagnostics(init, diagnostics, attempt,
+            diagnostics?.owner || this._writeOwner);
+    }
+
+    /** `fetch` for a raw owned write: the answer and the id it was sent under. */
+    async _ownedWriteFetch(url, init) {
+        const response = await fetch(url, init);
+        return { response, requestId: mutationRequestIdOf(init) };
+    }
+
+    // -- Own writes (write pipeline Phase 2, G7-F01) ----------------------------
+    // The project update gate skips a `project_updated` refresh only for a commit
+    // this editor ADOPTED: the consumer that applied the answer says so, by the
+    // request id that answered. A write nobody adopts or defers settles through
+    // the gate's bound and converges once: refresh is always the safe failure.
+
+    /** The answer of `result` (a mutation result or a helper's body) was applied. */
+    _adoptOwnWrite(result) {
+        const requestId = typeof result === "string" ? result
+            : (result?.requestId || ownWriteRequestId(result) || ownWriteRequestId(result?.payload));
+        if (requestId) adoptWrite(requestId);
+        return requestId || "";
+    }
+
+    /** The answer was not applied; these reads (scenes, assets, references, queue) will. */
+    _deferOwnWrite(result, reads) {
+        const requestId = typeof result === "string" ? result
+            : (result?.requestId || ownWriteRequestId(result) || ownWriteRequestId(result?.payload));
+        if (requestId) deferWrite(requestId, reads);
+        return requestId || "";
+    }
+
+    /** A read this editor applied, at the version it answered with. */
+    _ownReadApplied(read, version) {
+        readApplied(this._writeOwner, this._projectDirName(), read, version);
+    }
+
+    /** A read that ended without applying: writes waiting on it converge. */
+    _ownReadEnded(read) {
+        readEnded(this._writeOwner, this._projectDirName(), read);
     }
 
     async _withTimelineMutationCommit(kind, callback) {
@@ -2073,6 +2152,9 @@ export class EditorWidget {
                 const compareVersion = headerProjectId && headerProjectId !== dirName
                     ? (getProjectVersion(headerProjectId) || knownVersion)
                     : knownVersion;
+                // The stale breaker applying an older version cannot show the
+                // writes this read was deferred to (write pipeline Phase 2).
+                let staleAccepted = false;
                 if (headerVersion && compareVersion && headerVersion < compareVersion) {
                     sessionDiagRecord("scene_refresh_stale_version", {
                         reason,
@@ -2087,6 +2169,7 @@ export class EditorWidget {
                         "scene_refresh_stale_version_replay",
                     );
                     if (!accepted) return false;
+                    staleAccepted = true;
                 }
                 if (this._shouldDeferSceneRefresh({ ignoreMutationGate })) {
                     this._deferSceneRefresh(reason, { stage: "apply" });
@@ -2111,21 +2194,31 @@ export class EditorWidget {
                         const applied = this._setActiveScene(scene, {
                             lifecycleToken: sceneHistoryLifecycleToken,
                         });
-                        if (applied === false) return false;
+                        if (applied === false) {
+                            this._ownReadEnded("scenes");
+                            return false;
+                        }
                     } else {
                         const applied = this._setActiveScene(this.scenes[0], {
                             lifecycleToken: sceneHistoryLifecycleToken,
                         });
-                        if (applied === false) return false;
+                        if (applied === false) {
+                            this._ownReadEnded("scenes");
+                            return false;
+                        }
                     }
                 }
+                if (staleAccepted) this._ownReadEnded("scenes");
+                else this._ownReadApplied("scenes", headerVersion);
                 return true;
             } else if (resp.status === 404) {
                 this._showProjectNotFound();
             }
+            this._ownReadEnded("scenes");
             return false;
         } catch (e) {
             console.warn("[Sonder] Failed to fetch scenes:", e);
+            this._ownReadEnded("scenes");
             return false;
         }
     }
@@ -2142,7 +2235,7 @@ export class EditorWidget {
         if (!lifecycleToken) return;
         const dirName = this.projectDir.split(/[/\\]/).pop();
         try {
-            const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes`), withEditorMutationDiagnostics({
+            const { response: resp, requestId: createId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes`), this._withOwnedMutationDiagnostics({
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -2153,6 +2246,8 @@ export class EditorWidget {
             if (resp.ok) {
                 const scene = await resp.json();
                 this.scenes.push(scene);
+                // The answer is the new scene, now in the list (write pipeline Phase 2).
+                this._adoptOwnWrite(createId);
                 // The lifecycle owns this switch, so the guard lets it through.
                 await this._promptSavesSentBeforeLeaving?.();
                 if (!this._destroyed && this.projectDir?.split(/[/\\]/).pop() === dirName) {
@@ -2393,7 +2488,7 @@ export class EditorWidget {
             this._renderViewportFrame();
         }
         try {
-            await this._runSceneMutation(
+            const result = await this._runSceneMutation(
                 [{ type: "update_scene_fields", fields: { width: w, height: h } }],
                 {
                     diagnostics,
@@ -2412,6 +2507,8 @@ export class EditorWidget {
                     onSupersededByCoalescing: () => { superseded = true; },
                 }
             );
+            // The paint is the committed field (write pipeline Phase 2).
+            this._adoptOwnWrite(result);
         } catch (e) {
             if (!superseded) {
                 sceneRef.width = prevWidth;
@@ -2581,7 +2678,7 @@ export class EditorWidget {
         if (isActive) this._pushUndo("rename scene");
 
         try {
-            await this._runSceneMutation(
+            const result = await this._runSceneMutation(
                 [{ type: "update_scene_fields", fields: { name } }],
                 {
                     key: `scene:${scene.scene_id}:name`,
@@ -2593,6 +2690,7 @@ export class EditorWidget {
             );
             scene.name = name;
             if (isActive) this._updateSceneIdentity(name);
+            this._adoptOwnWrite(result);
         } catch (e) {
             console.warn("[Sonder] Failed to rename scene:", e);
         }
@@ -2664,7 +2762,7 @@ export class EditorWidget {
             this._updateTransportUI();
         }
         try {
-            await this._runSceneMutation(
+            const result = await this._runSceneMutation(
                 [{ type: "update_scene_fields", fields: { duration_frames: frames } }],
                 {
                     key: `scene:${sceneId}:duration`,
@@ -2691,6 +2789,7 @@ export class EditorWidget {
                     onSupersededByCoalescing: () => { superseded = true; },
                 }
             );
+            this._adoptOwnWrite(result);
         } catch (e) {
             if (!superseded) {
                 sceneRef.duration_frames = prevDuration;
@@ -2735,10 +2834,12 @@ export class EditorWidget {
             // Versioned rather than a bare fetch: the server now refuses a delete
             // whose document moved under it, and a bare fetch would discard that 409
             // and repaint the row as if the delete had worked.
-            await this._runVersionedProjectMutation(
+            const deleted = await this._runVersionedProjectMutation(
                 `/sonder-editor/project/${dirName}/scenes/${scene.scene_id}`,
-                withEditorMutationDiagnostics({ method: "DELETE" }, diagnostics),
+                this._withMutationDiagnosticHeaders({ method: "DELETE" }, diagnostics),
                 { projectId: dirName });
+            // The scenes read below adopts it (write pipeline Phase 2).
+            this._deferOwnWrite(deleted, ["scenes"]);
         } catch (e) {
             console.warn("[Sonder] Failed to delete scene:", e);
             this._notifyMutationRefusal(e, `Deleting "${scene.name}"`);
@@ -2786,13 +2887,14 @@ export class EditorWidget {
         const dirName = this.projectDir.split(/[/\\]/).pop();
 
         let newScene = null;
+        let result = null;
         try {
             // `if (!resp.ok) return` used to swallow every refusal silently, so a
             // duplicate that never happened was indistinguishable from one the user
             // simply did not see. The versioned client raises instead.
-            const result = await this._runVersionedProjectMutation(
+            result = await this._runVersionedProjectMutation(
                 `/sonder-editor/project/${dirName}/scenes/${scene.scene_id}/duplicate`,
-                withEditorMutationDiagnostics({ method: "POST" }, diagnostics),
+                this._withMutationDiagnosticHeaders({ method: "POST" }, diagnostics),
                 { projectId: dirName });
             newScene = result?.payload;
             // `parseResponsePayload` yields null for an empty body and the raw text for
@@ -2812,6 +2914,7 @@ export class EditorWidget {
             // Outside the mutation's own try: a render failure here must not be
             // reported as a refusal, because the duplicate has already committed.
             this.scenes.push(newScene);
+            this._adoptOwnWrite(result);
             // Duplicating the active scene jumps to the copy (existing flow); duplicating a
             // non-active scene from the switcher leaves the user on their current scene.
             if (isActive) {
@@ -2879,6 +2982,9 @@ export class EditorWidget {
             mutation_epoch: epoch,
             asset_count: Array.isArray(data?.assets) ? data.assets.length : 0,
         });
+        // Asset writes deferred to this read are adopted once it applies at their
+        // committed version (write pipeline Phase 2).
+        this._ownReadApplied("assets", String(data?.modified_at || ""));
         return true;
     }
 
@@ -2922,6 +3028,7 @@ export class EditorWidget {
             });
         } catch (e) {
             console.warn("[Sonder] Failed to fetch assets:", e);
+            if (projectDir === this.projectDir) this._ownReadEnded("assets");
             if (rethrow && !this._destroyed && projectDir === this.projectDir) throw e;
             return null;
         }
@@ -3156,10 +3263,10 @@ export class EditorWidget {
         if (!this.projectDir) return null;
         let before;
         const dirName = this._projectDirName();
-        let payload, recovered = false;
+        let payload, recovered = false, written = null;
         const attempted = structuredClone(profile);
         try {
-            ({ payload } = await this._queuePromptProjectWrite(
+            ({ payload } = written = await this._queuePromptProjectWrite(
                 { create_prompt_context_profile: attempted }, { projectId: dirName,
                     label: "create prompt format", retryOnConflict: false,
                     beforeRun: () => { before = this._captureProjectDependencies(); } }));
@@ -3181,6 +3288,8 @@ export class EditorWidget {
         if (this._projectDirName() !== dirName || this._destroyed) return null;
         this._promptContextProfiles = Array.isArray(payload?.prompt_context_profiles)
             ? payload.prompt_context_profiles : [];
+        // The reply's profiles are applied (write pipeline Phase 2).
+        if (written) this._adoptOwnWrite(written);
         // An uncertain acknowledgment must not enroll another writer's
         // identical immutable definition into this client's deletion undo.
         if (!recovered) this._pushProjectDependencyUndo("create prompt format", before);
@@ -3234,13 +3343,15 @@ export class EditorWidget {
         const requestInit = typeof this._withMutationRequestDiagnostics === "function"
             ? this._withMutationRequestDiagnostics(gestureInit, attempt)
             : gestureInit;
-        const { payload } = await fetchProjectJson(
+        const { payload, requestId } = await fetchProjectJson(
             api.apiURL(`/sonder-editor/project/${encodeURIComponent(dirName)}`),
             requestInit,
             { projectId: dirName },
         );
         this._promptSemanticUnits = Array.isArray(payload?.prompt_semantic_units)
             ? payload.prompt_semantic_units : [];
+        // The reply's units are applied (write pipeline Phase 2).
+        if (this._projectDirName() === dirName) this._adoptOwnWrite(requestId);
         if (recordUndo) this._pushProjectDependencyUndo(label, before);
         await this._fetchReferences({ ignoreMutationGate: true,
             reason: "prompt_semantic_units", force: true });
@@ -3502,8 +3613,12 @@ export class EditorWidget {
             const payload = result?.payload || {};
             if (!this._applyReferencePayload(payload, { projectDir, requestSeq })) return null;
             this._markStaleReplayApplied("references", dirName);
+            // Library writes deferred to a Library read (write pipeline Phase 2).
+            this._ownReadApplied("references",
+                result?.response?.headers?.get?.("X-Sonder-Project-Modified-At") || "");
             return payload;
         } catch (error) {
+            if (projectDir === this.projectDir) this._ownReadEnded("references");
             if (projectDir === this.projectDir && requestSeq === this._referenceFetchSeq) {
                 this._referencesLoading = false;
                 this._referencesError = error?.message || "Failed to load references.";
@@ -3586,6 +3701,16 @@ export class EditorWidget {
                 // Settled inside `run`, before the queue can send the next write,
                 // so that write's payload finds these overlays acknowledged.
                 if (!applied) this._acknowledgeReferenceOverlays(ownOverlays, result?.payload);
+                // Applied in slot: adopted, and it shows every earlier Library write
+                // too. Discarded: the forced read below (or a later write's payload,
+                // which carries this commit) adopts it (write pipeline Phase 2).
+                if (applied) {
+                    this._adoptOwnWrite(result);
+                    this._ownReadApplied("references",
+                        result?.response?.headers?.get?.("X-Sonder-Project-Modified-At") || "");
+                } else {
+                    this._deferOwnWrite(result, ["references"]);
+                }
                 if (!applied && this._referenceSeqSource !== "mutation") {
                     // Finding L: a fetch took the generation after this write was
                     // queued and may carry pre-commit state, so this canonical
@@ -5244,7 +5369,8 @@ export class EditorWidget {
             for (const key of Object.keys(updates || {})) {
                 if (updatedAsset?.[key] !== undefined) fields[key] = updatedAsset[key];
             }
-            this._acknowledgeGalleryAssets({ [assetId]: fields }, "asset_metadata_complete");
+            this._acknowledgeGalleryAssets({ [assetId]: fields }, "asset_metadata_complete",
+                { requestId: ownWriteRequestId(updatedAsset) });
         }
         return updatedAsset;
     }
@@ -5258,17 +5384,18 @@ export class EditorWidget {
      * `{ status: "conflict", ...payload }` for the gallery to confirm and force.
      * Anything else throws, including `queued_reference_input`: an asset frozen
      * by a pending generation cannot be forced, so it must not reach the
-     * confirm-then-force path. Resolves to the response body.
+     * confirm-then-force path. Resolves to the response body, whose answering
+     * request id `ownWriteRequestId(body)` gives (write pipeline Phase 2).
      */
     async _runGalleryAssetWrite(dirName, path, method, body, diagnostics) {
         try {
-            const { payload } = await this._runVersionedProjectMutation(
+            const { payload, requestId } = await this._runVersionedProjectMutation(
                 `/sonder-editor/project/${encodeURIComponent(dirName)}${path}`,
                 { method, headers: { "Content-Type": "application/json",
                     ...this._mutationDiagnosticHeaders(diagnostics) },
                     body: JSON.stringify(body) },
                 { projectId: dirName, retryOnConflict: true, maxAttempts: 2 });
-            return payload && typeof payload === "object" ? payload : {};
+            return rememberWriteRequestId(payload && typeof payload === "object" ? payload : {}, requestId);
         } catch (error) {
             const payload = error?.payload;
             if (error?.status === 409 && payload && typeof payload === "object" && !payload.code) {
@@ -5285,8 +5412,11 @@ export class EditorWidget {
      * edit. Marking the mutation epoch again makes a list read that was already
      * in flight re-read rather than land data older than this write.
      */
-    _acknowledgeGalleryAssets(fieldsById, reason) {
+    _acknowledgeGalleryAssets(fieldsById, reason, { requestId = "" } = {}) {
         const ids = new Set(Object.keys(fieldsById || {}));
+        // The write's answer is what this folds in, so its commit is adopted
+        // (write pipeline Phase 2), including an answer that changed nothing.
+        if (requestId) adoptWrite(requestId);
         if (!ids.size) return;
         for (const list of Object.values(this.assets || {})) {
             if (!Array.isArray(list)) continue;
@@ -5349,7 +5479,7 @@ export class EditorWidget {
         if (!this.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { updated: 0 };
         const dirName = this.projectDir.split(/[/\\]/).pop();
         markProjectAssetMutation(dirName, "asset_folder_move");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/bulk-move`), withEditorMutationDiagnostics({
+        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/bulk-move`), this._withOwnedMutationDiagnostics({
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_ids: assetIds, folder }),
@@ -5358,6 +5488,8 @@ export class EditorWidget {
             throw new Error(`Bulk asset move failed: ${resp.status}`);
         }
         const payload = await resp.json();
+        // Adopted when the read below applies this commit (write pipeline Phase 2).
+        this._deferOwnWrite(writeRequestId, ["assets"]);
         await this._fetchAssets({ reason: "asset_folder_move_complete" });
         return payload;
     }
@@ -5377,11 +5509,29 @@ export class EditorWidget {
             `/assets/${encodeURIComponent(assetId)}`, "DELETE", { force: !!force }, diagnostics);
         if (payload.status === "conflict") return payload;
         if (this.projectDir === projectDir) {
-            this._acknowledgeGalleryAssets({ [assetId]: this._trashedHostFields(assetId, payload) },
-                "asset_trash_complete");
+            this._acknowledgeGalleryAssets(this._committedAssetFields(payload)
+                || { [assetId]: this._trashedHostFields(assetId, payload) },
+                "asset_trash_complete", { requestId: ownWriteRequestId(payload) });
             void this._fetchRenderQueue();
         }
         return { status: "trashed", ...payload };
+    }
+
+    /**
+     * The fields Trash and Restore answers commit, from the answer's own records
+     * (`assets`, write pipeline Phase 2), so the host folds in the server's values
+     * instead of making them up. Null for an answer without them (a server older
+     * than the page, until it restarts): the caller keeps its derived fields.
+     */
+    _committedAssetFields(payload) {
+        if (!Array.isArray(payload?.assets)) return null;
+        return Object.fromEntries(payload.assets.filter((record) => record?.asset_id).map((record) => [
+            record.asset_id, {
+                folder: String(record.folder || ""),
+                trashed_at: String(record.trashed_at || ""),
+                trash_previous_folder: String(record.trash_previous_folder || ""),
+            },
+        ]));
     }
 
     async _bulkDeleteAssets(assetIds, force = false, diagnostics = null) {
@@ -5402,9 +5552,10 @@ export class EditorWidget {
             // The bulk route answers with ids only. One this host already shows in Trash
             // kept its trash time and Restore folder on the server: leave its copy alone.
             const trashed = Array.isArray(payload.trashed) ? payload.trashed : assetIds;
-            this._acknowledgeGalleryAssets(Object.fromEntries(trashed
+            this._acknowledgeGalleryAssets(this._committedAssetFields(payload) || Object.fromEntries(trashed
                 .filter((assetId) => !this._hostAssetRecord(assetId)?.trashed_at)
-                .map((assetId) => [assetId, this._trashedHostFields(assetId, {})])), "asset_bulk_trash_complete");
+                .map((assetId) => [assetId, this._trashedHostFields(assetId, {})])), "asset_bulk_trash_complete",
+                { requestId: ownWriteRequestId(payload) });
             void this._fetchRenderQueue();
         }
         return { status: "trashed", ...payload };
@@ -5436,11 +5587,11 @@ export class EditorWidget {
         const payload = await this._runGalleryAssetWrite(dirName, "/assets/restore", "POST",
             { asset_id: assetId }, diagnostics);
         if (this.projectDir === projectDir) {
-            this._acknowledgeGalleryAssets({ [assetId]: {
+            this._acknowledgeGalleryAssets(this._committedAssetFields(payload) || { [assetId]: {
                 folder: payload.asset?.folder ?? payload.folder ?? "",
                 trashed_at: "",
                 trash_previous_folder: "",
-            } }, "asset_restore_complete");
+            } }, "asset_restore_complete", { requestId: ownWriteRequestId(payload) });
             void this._fetchRenderQueue();
         }
         return { status: "restored", ...payload };
@@ -5463,7 +5614,7 @@ export class EditorWidget {
             const restored = Array.isArray(payload.restored) ? payload.restored : assetIds;
             // `unchanged`: already out of Trash on the server, in the folder it names.
             const unchanged = Array.isArray(payload.unchanged) ? payload.unchanged : [];
-            this._acknowledgeGalleryAssets(Object.fromEntries([
+            this._acknowledgeGalleryAssets(this._committedAssetFields(payload) || Object.fromEntries([
                 ...restored.map((assetId) => [assetId, {
                     folder: this._hostAssetRecord(assetId)?.trash_previous_folder || "",
                     trashed_at: "",
@@ -5474,7 +5625,7 @@ export class EditorWidget {
                     trashed_at: "",
                     trash_previous_folder: "",
                 }]),
-            ]), "asset_bulk_restore_complete");
+            ]), "asset_bulk_restore_complete", { requestId: ownWriteRequestId(payload) });
             void this._fetchRenderQueue();
         }
         return { status: "restored", ...payload };
@@ -5490,7 +5641,7 @@ export class EditorWidget {
         const dirName = this.projectDir.split(/[/\\]/).pop();
         const projectDir = this.projectDir;
         markProjectAssetMutation(dirName, "asset_permanent_delete");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/permanent`), withEditorMutationDiagnostics({
+        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/permanent`), this._withOwnedMutationDiagnostics({
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_id: assetId, force: !!force }),
@@ -5504,6 +5655,7 @@ export class EditorWidget {
         }
         const payload = await resp.json();
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
+        this._deferOwnWrite(writeRequestId, ["assets"]);
         await Promise.all([
             this._fetchAssets(),
             this._fetchRenderQueue(),
@@ -5522,7 +5674,7 @@ export class EditorWidget {
         const dirName = this.projectDir.split(/[/\\]/).pop();
         const projectDir = this.projectDir;
         markProjectAssetMutation(dirName, "asset_bulk_permanent_delete");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/bulk-permanent-delete`), withEditorMutationDiagnostics({
+        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/bulk-permanent-delete`), this._withOwnedMutationDiagnostics({
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_ids: assetIds, force: !!force }),
@@ -5536,6 +5688,7 @@ export class EditorWidget {
         }
         const payload = await resp.json();
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
+        this._deferOwnWrite(writeRequestId, ["assets"]);
         await Promise.all([
             this._fetchAssets(),
             this._fetchRenderQueue(),
@@ -5561,6 +5714,7 @@ export class EditorWidget {
             dirName, "/assets/empty-trash", "POST",
             { asset_ids: Array.isArray(assetIds) ? assetIds : [] }, diagnostics);
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
+        this._deferOwnWrite(payload, ["assets"]);
         await Promise.all([
             this._fetchAssets(),
             this._fetchRenderQueue(),
@@ -5578,7 +5732,7 @@ export class EditorWidget {
         if (!this.projectDir || !folderName) return [];
         const dirName = this.projectDir.split(/[/\\]/).pop();
         markProjectAssetMutation(dirName, "asset_folder_create");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/folders`), withEditorMutationDiagnostics({
+        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/folders`), this._withOwnedMutationDiagnostics({
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ folder: folderName }),
@@ -5587,6 +5741,7 @@ export class EditorWidget {
             throw new Error(`Folder create failed: ${resp.status}`);
         }
         const payload = await resp.json();
+        this._deferOwnWrite(writeRequestId, ["assets"]);
         await this._fetchAssets();
         return payload.folders || [];
     }
@@ -5600,7 +5755,7 @@ export class EditorWidget {
         if (!this.projectDir || !folderName || !newFolderName) return [];
         const dirName = this.projectDir.split(/[/\\]/).pop();
         markProjectAssetMutation(dirName, "asset_folder_rename");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/folders`), withEditorMutationDiagnostics({
+        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/folders`), this._withOwnedMutationDiagnostics({
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ old_folder: folderName, new_folder: newFolderName }),
@@ -5609,6 +5764,7 @@ export class EditorWidget {
             throw new Error(`Folder rename failed: ${resp.status}`);
         }
         const payload = await resp.json();
+        this._deferOwnWrite(writeRequestId, ["assets"]);
         await this._fetchAssets();
         return payload || { folders: [] };
     }
@@ -5631,6 +5787,7 @@ export class EditorWidget {
             { folder: folderName, force: !!force, asset_ids: Array.isArray(assetIds) ? assetIds : [] },
             diagnostics);
         if (result?.status === "conflict") return result;
+        this._deferOwnWrite(result, ["assets"]);
         await this._fetchAssets();
         return { status: "deleted", ...(result || {}) };
     }
@@ -5643,7 +5800,11 @@ export class EditorWidget {
 
     async _replaceAssetWithinGesture(diagnostics, assetId, file) {
         if (!this.projectDir || !assetId || !file) return null;
-        const payload = await replaceAssetInProject(this.projectDir, assetId, file, diagnostics);
+        const payload = await replaceAssetInProject(this.projectDir, assetId, file, diagnostics,
+            diagnostics?.owner || this._writeOwner);
+        // A replace rewrites clip paths across scenes (`routes.py`), so it is
+        // adopted only once all three reads below show it.
+        this._deferOwnWrite(payload, ["assets", "scenes", "queue"]);
         await Promise.all([
             this._fetchAssets(),
             this._fetchScenes(),
@@ -5924,8 +6085,12 @@ export class EditorWidget {
         this._replayDeferredProjectBackedRefresh();
     }
 
-    async _runVersionedProjectMutation(path, init = {}, { projectId = "", retryOnConflict = true, maxAttempts = 2 } = {}) {
-        return postProjectJsonWithReconcile(api.apiURL(path), init, { projectId, retryOnConflict, maxAttempts });
+    // Every attempt names this editor as its owner: an old editor's retry after
+    // re-entry runs on the old editor and stays its write.
+    async _runVersionedProjectMutation(path, init = {}, {
+        projectId = "", retryOnConflict = true, maxAttempts = 2, owner = this._writeOwner,
+    } = {}) {
+        return postProjectJsonWithReconcile(api.apiURL(path), init, { projectId, retryOnConflict, maxAttempts, owner });
     }
 
     _historyExpectedProjection(expected, current) {
@@ -7066,6 +7231,8 @@ export class EditorWidget {
                 this._renderQueueKnown = true;
                 this._applyStoredQueueBatchCollapseState();
                 this._renderQueuePanel();
+                // The reply's queue is shown (write pipeline Phase 2).
+                if (this._projectDirName() === queuedIntent.projectId) this._adoptOwnWrite(result);
                 return result;
             },
         });
@@ -7086,19 +7253,28 @@ export class EditorWidget {
         ignoreMutationGate = false,
         ignoreTimelineGate = false,
     } = {}) {
+        // Adoption is recorded here, where the result is applied or not, so it does
+        // not depend on the order callers reconcile in (write pipeline Phase 2).
+        // The returns stay boolean: `true` still means "handled" for callers.
         const scene = result?.payload?.scene;
         if (!scene || scene.scene_id !== this.activeSceneId) {
+            // The caller schedules the scenes read that will show this commit.
+            this._deferOwnWrite(result, ["scenes"]);
             return false;
         }
         if (this._shouldDeferSceneRefresh({ ignoreMutationGate, ignoreTimelineGate })) {
             this._deferProjectBackedRefresh(["scenes"], reason);
+            // Deferred is not adopted: the replayed `_fetchScenes` decides.
+            this._deferOwnWrite(result, ["scenes"]);
             return true;
         }
         this._pendingScenesRefresh = false;
         this._replaceSceneInList(scene);
-        this._setActiveScene(scene);
+        const applied = this._setActiveScene(scene);
         this._renderTimeline();
         this._renderViewportFrame();
+        if (applied === false) this._deferOwnWrite(result, ["scenes"]);
+        else this._adoptOwnWrite(result);
         return true;
     }
 
@@ -9178,11 +9354,13 @@ export class EditorWidget {
     async _renameAssetWithinGesture(diagnostics, asset, newName) {
         const dirName = this.projectDir.split(/[/\\]/).pop();
         try {
-            await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/${asset.asset_id}`), withEditorMutationDiagnostics({
+            const { requestId: renameId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/${asset.asset_id}`), this._withOwnedMutationDiagnostics({
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ name: newName }),
             }, diagnostics));
+            // Adopted once the read below shows it (write pipeline Phase 2).
+            this._deferOwnWrite(renameId, ["assets"]);
             await this._fetchAssets();
         } catch (e) {
             console.warn("[Sonder] Failed to rename asset:", e);
@@ -14615,7 +14793,8 @@ export class EditorWidget {
                         }, queuedDiagnostics),
                         { projectId: dropContext.projectId,
                             retryOnConflict: retry, maxAttempts: retry ? 2 : 1 });
-                    return { ok: true, payload: result?.payload };
+                    // `requestId`: the drop's reconcile adopts this commit (write pipeline Phase 2).
+                    return { ok: true, payload: result?.payload, requestId: result?.requestId || "" };
                 } catch (error) {
                     // This handler owns drop failure presentation and rollback,
                     // so resolve a sentinel to avoid the queue's generic toast.
@@ -14954,6 +15133,8 @@ export class EditorWidget {
                     this._applyLocalCreateGuide(guidePayload);
                     this._renderSceneAfterLocalMutation();
                 }
+                // The guide from the reply is painted (write pipeline Phase 2).
+                this._adoptOwnWrite(guideResult);
                 console.log("[Sonder] Guide frame created at frame", frame);
             } else if (asset.asset_type === "video" && !audioFromVideo) {
                 // Drop video = create clip on target video lane (+ paired audio
@@ -18254,7 +18435,7 @@ export class EditorWidget {
         const frozen = projectTemplateValue(next);
         this._promptTemplateChanging = true;
         try {
-            await this._queuePromptProjectWrite({ metadata: { [PROJECT_TEMPLATE_KEY]: frozen } }, {
+            const switched = await this._queuePromptProjectWrite({ metadata: { [PROJECT_TEMPLATE_KEY]: frozen } }, {
                 diagnostics, projectId: dirName, label: "switch prompt channels", retryOnConflict: false, beforeRun: () => {
                         if (this._hasPromptToolDrafts(dirName)) throw new Error("Save or discard Prompt drafts before switching channels.");
                     },
@@ -18263,7 +18444,8 @@ export class EditorWidget {
             this._promptChannelTemplateRaw = frozen;
             // The backend rewrote every section in the same save, so the
             // client's scene copies are stale by definition — re-read before
-            // the panel and timeline draw from them.
+            // the panel and timeline draw from them. That read adopts it.
+            this._deferOwnWrite(switched, ["scenes"]);
             await this._fetchScenes({ ignoreMutationGate: true, reason: "channel_template_switch" });
             refreshChannelTemplateControl(this);
             this._promptPanelHandle?.refresh?.();
@@ -18409,11 +18591,12 @@ export class EditorWidget {
         if (!dirName) return;
         const delimiter = String(value ?? "").trim().slice(0, 8);
         try {
-            await this._queuePromptProjectWrite({ metadata: { prompt_section_delimiter: delimiter } }, {
+            const written = await this._queuePromptProjectWrite({ metadata: { prompt_section_delimiter: delimiter } }, {
                 projectId: dirName, label: "prompt delimiter",
             });
             if (this._destroyed || this._projectDirName() !== dirName) return false;
             this._promptSectionDelimiter = delimiter;
+            this._adoptOwnWrite(written);
         } catch (e) {
             notifyWarning(e?.message || "Failed to update section delimiter.", { source: "prompt-delimiter-refused" });
             throw e;
@@ -18436,11 +18619,12 @@ export class EditorWidget {
         if (!Number.isFinite(pct)) pct = 0;
         pct = Math.max(0, Math.min(100, pct));
         try {
-            await this._queuePromptProjectWrite({ metadata: { prompt_frame_threshold: pct } }, {
+            const written = await this._queuePromptProjectWrite({ metadata: { prompt_frame_threshold: pct } }, {
                 projectId: dirName, label: "prompt threshold",
             });
             if (this._destroyed || this._projectDirName() !== dirName) return false;
             this._promptFrameThreshold = pct;
+            this._adoptOwnWrite(written);
             // The threshold changes which sections survive the live selection
             // window — refresh the timeline "used/ignored" highlight.
             this._refreshPromptUsageHighlight();
@@ -18582,6 +18766,7 @@ export class EditorWidget {
                 if (this._destroyed || this.projectDir !== projectDir) return;
                 // Serialized acknowledgements are monotonic, so each carries the
                 // stored framing for both fields.
+                this._adoptOwnWrite(result);
                 const metadata = result?.payload?.metadata;
                 if (metadata && typeof metadata === "object") {
                     const framing = normalizeReferenceFraming(metadata);
@@ -18608,11 +18793,12 @@ export class EditorWidget {
             if (!dirName) return;
             const policy = value === "keep" ? "keep" : "drop";
             try {
-                await this._queuePromptProjectWrite(
+                const written = await this._queuePromptProjectWrite(
                     { metadata: { reference_prose_policy: policy } },
                     { projectId: dirName, label: "Reference text policy", diagnostics });
                 if (this._destroyed || this._projectDirName() !== dirName) return;
                 this._referenceProsePolicy = policy;
+                this._adoptOwnWrite(written);
                 // Only compiled prose changes; invalidate the candidate through
                 // its existing token/draft-aware owner, including inline projections.
                 this._previewPromptContextCandidate({}, 0);
@@ -18636,7 +18822,7 @@ export class EditorWidget {
         if (!Number.isFinite(pct)) pct = 0;
         pct = Math.max(0, Math.min(100, pct));
         try {
-            await this._runVersionedProjectMutation(
+            const written = await this._runVersionedProjectMutation(
                 `/sonder-editor/project/${encodeURIComponent(dirName)}`,
                 {
                     method: "PUT",
@@ -18647,6 +18833,7 @@ export class EditorWidget {
                 { projectId: dirName }
             );
             this._referenceFrameThreshold = pct;
+            if (this._projectDirName() === dirName) this._adoptOwnWrite(written);
             // Changes which staged item wins the live window, and whether a lane
             // resolves at all — both are visible in the lane panel.
             this._referencePanelHandle?.refresh?.();
@@ -19769,6 +19956,8 @@ export class EditorWidget {
                 const tempIndex = tempJobs.findIndex((temp) => temp.job_id === job.job_id);
                 return createdJobs[tempIndex] || job;
             });
+            // The created jobs from the reply are shown (write pipeline Phase 2).
+            if (this._projectDirName() === projectId) this._adoptOwnWrite(result);
             this._flashQueueButton(this._batchQueueBtn || this._queueBtn);
             this._applyStoredQueueBatchCollapseState();
             this._renderQueuePanel();
@@ -21947,12 +22136,14 @@ export class EditorWidget {
                             snapshot_long_edge: snapshot.targetLongEdge || targetLongEdge,
                             snapshot_source_long_edge: snapshot.sourceLongEdge || Math.max(snapshot.sourceWidth || 0, snapshot.sourceHeight || 0),
                         }));
-                        const snapshotResp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/viewport_snapshot`), withEditorMutationDiagnostics({
+                        const { response: snapshotResp, requestId: snapshotId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/viewport_snapshot`), this._withOwnedMutationDiagnostics({
                             method: "POST",
                             body: formData,
                         }, diagnostics));
                         if (snapshotResp.ok) {
                             asset = await snapshotResp.json();
+                            // The deferred asset read below adopts it (write pipeline Phase 2).
+                            this._deferOwnWrite(snapshotId, ["assets"]);
                             console.debug?.("[Sonder] Guide captured via viewport snapshot", {
                                 source_path: clip.source_path,
                                 source_frame: sourceFrame,
@@ -21980,7 +22171,7 @@ export class EditorWidget {
             }
 
             if (!asset) {
-                const extractResp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/extract_frame`), withEditorMutationDiagnostics({
+                const { response: extractResp, requestId: extractId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/extract_frame`), this._withOwnedMutationDiagnostics({
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
@@ -21994,6 +22185,7 @@ export class EditorWidget {
                     return;
                 }
                 asset = await extractResp.json();
+                this._deferOwnWrite(extractId, ["assets"]);
                 console.debug?.("[Sonder] Guide captured via backend fallback", {
                     source_path: clip.source_path,
                     source_frame: backendSourceFrame,
@@ -23569,12 +23761,14 @@ export class EditorWidget {
                         this._renderSceneAfterLocalMutation();
                         this._rebuildGuideManagementPopup();
                     }
-                    await this._runSceneMutation([operation], {
+                    const swapped = await this._runSceneMutation([operation], {
                         key: `guide:${sceneId}:swap`, label: "swap guides",
                         coalesce: false, sceneId, historyEntry, diagnostics,
                         refreshScenes: false,
                         failureMessage: (error) => error?.message || "Swap guides failed — timeline restored.",
                     });
+                    // The paint is the committed swap (write pipeline Phase 2).
+                    this._adoptOwnWrite(swapped);
                     if (historyEntry?.postSnapshot) this._commitUndoEntry(historyEntry);
                     else this._discardUnstampableUndoEntry(historyEntry);
                 } catch (error) {
@@ -23606,7 +23800,7 @@ export class EditorWidget {
                 this._renderSceneAfterLocalMutation();
                 this._rebuildGuideManagementPopup();
                 try {
-                    await this._runSceneMutation(
+                    const deleted = await this._runSceneMutation(
                         [{
                             type: "delete_guide",
                             frame_index: target.frame_index,
@@ -23619,6 +23813,7 @@ export class EditorWidget {
                             refreshScenes: false,
                         }
                     );
+                    this._adoptOwnWrite(deleted);
                 } catch (e) {
                     await refreshPanel();
                     console.warn("[Sonder] Failed to delete guide:", e);
@@ -25747,7 +25942,7 @@ export class EditorWidget {
         try {
             const dirName = encodeURIComponent(this._projectDirName());
             const sceneId = this.activeScene.scene_id;
-            const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections`), withEditorMutationDiagnostics({
+            const { response: resp, requestId: savedId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections`), this._withOwnedMutationDiagnostics({
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -25761,6 +25956,7 @@ export class EditorWidget {
                 }),
             }, diagnostics));
             if (resp.ok) {
+                this._deferOwnWrite(savedId, ["scenes"]);
                 await this._fetchScenes();
                 notifySuccess(`Saved selection "${name.trim()}"`);
             } else {
@@ -25811,14 +26007,15 @@ export class EditorWidget {
             // `expected_list` is the whole list the user saw. While the server's list
             // still equals it, the index is proven and names the clicked row even
             // between two identical ones; once it differs, only a unique match counts.
-            await this._runVersionedProjectMutation(
+            const deleted = await this._runVersionedProjectMutation(
                 `/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections/${idx}`,
-                withEditorMutationDiagnostics({
+                this._withMutationDiagnosticHeaders({
                     method: "DELETE",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ expected, expected_list: expectedList }),
                 }, diagnostics),
                 { projectId: this._projectDirName() });
+            this._deferOwnWrite(deleted, ["scenes"]);
         } catch (e) {
             console.error("Delete saved selection failed:", e);
             this._notifyMutationRefusal(e, "Deleting the saved selection");
@@ -25855,14 +26052,15 @@ export class EditorWidget {
             const dirName = encodeURIComponent(this._projectDirName());
             // Named and proven like the delete above, and its answer is checked: a
             // refused rename says so instead of silently leaving the old name.
-            await this._runVersionedProjectMutation(
+            const renamed = await this._runVersionedProjectMutation(
                 `/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections/${idx}`,
-                withEditorMutationDiagnostics({
+                this._withMutationDiagnosticHeaders({
                     method: "PUT",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ name: newName, expected, expected_list: expectedList }),
                 }, diagnostics),
                 { projectId: this._projectDirName() });
+            this._deferOwnWrite(renamed, ["scenes"]);
         } catch (e) {
             console.error("Rename saved selection failed:", e);
             this._notifyMutationRefusal(e, "Renaming the saved selection");
@@ -25943,7 +26141,7 @@ export class EditorWidget {
     _postExportCancelWithinGesture(diagnostics, jobId) {
         if (!jobId || !this._projectDirName()) return;
         const dirName = encodeURIComponent(this._projectDirName());
-        fetch(api.apiURL(`/sonder-editor/project/${dirName}/render_timeline/${jobId}/cancel`), withEditorMutationDiagnostics({
+        fetch(api.apiURL(`/sonder-editor/project/${dirName}/render_timeline/${jobId}/cancel`), this._withOwnedMutationDiagnostics({
             method: "POST",
         }, diagnostics)).catch((error) => console.warn("[Sonder] Export cancel failed:", error));
     }
@@ -26064,7 +26262,7 @@ export class EditorWidget {
         this._exportCancelRequested = false;
         try {
             const dirName = encodeURIComponent(this._projectDirName());
-            const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/render_timeline`), withEditorMutationDiagnostics({
+            const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/render_timeline`), this._withOwnedMutationDiagnostics({
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
@@ -26217,7 +26415,7 @@ export class EditorWidget {
         }
         try {
             const dirName = encodeURIComponent(this._projectDirName());
-            const response = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/render_timeline/${this._exportJobId}/cancel`), withEditorMutationDiagnostics({
+            const response = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/render_timeline/${this._exportJobId}/cancel`), this._withOwnedMutationDiagnostics({
                 method: "POST",
             }, diagnostics));
             if (!response.ok) throw new Error(`Export cancel failed: ${response.status}`);
@@ -26600,6 +26798,7 @@ export class EditorWidget {
                 this._warnForGuideCollisionPredictions(createdJob);
                 this._warnForRemovedReferenceSources(createdJob);
                 this._renderQueue = (this._renderQueue || []).map((job) => job.job_id === tempId ? createdJob : job);
+                if (this._projectDirName() === projectId) this._adoptOwnWrite(result);
                 this._flashQueueButton(this._queueBtn);
                 this._applyStoredQueueBatchCollapseState();
                 this._renderQueuePanel();
@@ -26720,6 +26919,8 @@ export class EditorWidget {
                 const tempIndex = tempJobs.findIndex((temp) => temp.job_id === job.job_id);
                 return createdJobs[tempIndex] || job;
             });
+            // The created jobs from the reply are shown (write pipeline Phase 2).
+            if (this._projectDirName() === projectId) this._adoptOwnWrite(result);
             this._flashQueueButton(this._batchQueueBtn);
             this._applyStoredQueueBatchCollapseState();
             this._renderQueuePanel();
@@ -26767,6 +26968,7 @@ export class EditorWidget {
                 const compareVersion = headerProjectId && headerProjectId !== projectId
                     ? (getProjectVersion(headerProjectId) || knownVersion)
                     : knownVersion;
+                let staleQueue = false;
                 if (headerVersion && compareVersion && headerVersion < compareVersion) {
                     sessionDiagRecord("queue_refresh_stale_version", {
                         reason,
@@ -26781,6 +26983,7 @@ export class EditorWidget {
                         "queue_refresh_stale_version_replay",
                     );
                     if (!accepted) return;
+                    staleQueue = true;
                 }
                 if (!ignoreMutationGate && this._hasPendingProjectMutations()) {
                     this._deferProjectBackedRefresh(["queue"], `${reason}_apply_deferred`);
@@ -26791,8 +26994,16 @@ export class EditorWidget {
                 this._renderQueueKnown = true;
                 this._applyStoredQueueBatchCollapseState();
                 this._renderQueuePanel();
+                // Writes deferred to the queue read (write pipeline Phase 2).
+                if (staleQueue) this._ownReadEnded("queue");
+                else this._ownReadApplied("queue", headerVersion);
+                return;
             }
-        } catch (e) { console.error("Fetch queue failed:", e); }
+            this._ownReadEnded("queue");
+        } catch (e) {
+            console.error("Fetch queue failed:", e);
+            this._ownReadEnded("queue");
+        }
     }
 
     async _clearCompletedRenderQueue(...args) {
@@ -27302,7 +27513,7 @@ export class EditorWidget {
                         ownerToken,
                         historyOrderContext,
                     }) : null;
-                if (cleanupResult) this._adoptPromptIdentitiesFromMutation(cleanupResult);
+                if (cleanupResult) { this._adoptPromptIdentitiesFromMutation(cleanupResult); this._adoptOwnWrite(cleanupResult); }
             } catch (_cleanupError) {
                 notifyInfo("The scene was undone, but created Prompt Identity cleanup could not be confirmed. Retained identities remain safe to reuse.",
                     { source: "undo-prompt-identity-cleanup-unknown" });
@@ -27386,7 +27597,7 @@ export class EditorWidget {
                         ownerToken,
                         historyOrderContext,
                     }) : null;
-                if (cleanupResult) this._adoptPromptIdentitiesFromMutation(cleanupResult);
+                if (cleanupResult) { this._adoptPromptIdentitiesFromMutation(cleanupResult); this._adoptOwnWrite(cleanupResult); }
                 state.promptIdentityCreatesApplied = [];
                 state.promptIdentityCreatesResolved = false;
             } catch (error) {
@@ -27722,7 +27933,7 @@ export class EditorWidget {
         const requestInit = typeof this._withMutationRequestDiagnostics === "function"
             ? this._withMutationRequestDiagnostics(gestureInit)
             : gestureInit;
-        const { payload } = await fetchProjectJson(
+        const { payload, requestId } = await fetchProjectJson(
             api.apiURL(`/sonder-editor/project/${encodeURIComponent(dirName)}`),
             requestInit,
             { projectId: dirName },
@@ -27731,6 +27942,8 @@ export class EditorWidget {
             ? payload.prompt_context_profiles : [];
         this._promptSemanticUnits = Array.isArray(payload?.prompt_semantic_units)
             ? payload.prompt_semantic_units : [];
+        // The reply's profiles and units are applied (write pipeline Phase 2).
+        if (this._projectDirName() === dirName) this._adoptOwnWrite(requestId);
         await this._fetchReferences({ ignoreMutationGate: true,
             reason: "prompt_dependencies_history", force: true });
         this._renderTimeline();
@@ -28180,7 +28393,7 @@ export class EditorWidget {
                         ownerToken,
                         historyOrderContext,
                     }) : null;
-                    if (cleanupResult) this._adoptPromptIdentitiesFromMutation(cleanupResult);
+                    if (cleanupResult) { this._adoptPromptIdentitiesFromMutation(cleanupResult); this._adoptOwnWrite(cleanupResult); }
                     const retained = (cleanupResult?.payload?.results || []).filter(
                         (value) => value?.type
                             === "delete_prompt_semantic_unit_if_unreferenced"
@@ -28792,6 +29005,7 @@ export class EditorWidget {
                     }) : null;
                 if (createResult) {
                     this._adoptPromptIdentitiesFromMutation(createResult);
+                    this._adoptOwnWrite(createResult);
                     const createdIds = this._finalizePromptIdentityCreationHistory(
                         entry, createResult);
                     promptIdentityCreatesApplied = createIntents.filter((intent) =>
@@ -28881,6 +29095,7 @@ export class EditorWidget {
                             historyOrderContext,
                         });
                     this._adoptPromptIdentitiesFromMutation(cleanupResult);
+                    this._adoptOwnWrite(cleanupResult);
                     promptIdentityCreatesApplied = [];
                     promptIdentityCreatesResolved = false;
                 } catch (compensationError) {
@@ -29181,6 +29396,12 @@ export class EditorWidget {
             error.message = projectErrorMessage(error, fallback, "history");
             return error;
         };
+        // The restore PUT's request id: the restore is adopted where its scene is
+        // applied, or deferred to the scenes read a drag defers it to (write
+        // pipeline Phase 2). After a lost reply the write is already not adopted
+        // and its event judged remote; a receipt-poll adoption that flips the
+        // entry afterwards changes no decision.
+        let restoreRequestId = "";
         const adopt = (scene) => {
             if (!scene || String(scene.scene_id || "") !== String(sceneId || "")) {
                 throw new Error("Scene restore returned an invalid scene.");
@@ -29189,6 +29410,7 @@ export class EditorWidget {
                 // Canonical settlement also replaces the object graph. Keep
                 // the dragged objects alive until mouse-up/queue drain.
                 this._pendingScenesRefresh = true;
+                this._deferOwnWrite(restoreRequestId, ["scenes"]);
                 return scene;
             }
             if (this.activeSceneId !== sceneId) this.activeSceneId = sceneId;
@@ -29196,6 +29418,7 @@ export class EditorWidget {
             this._setActiveScene(scene);
             this._renderTimeline();
             this._renderViewportFrame();
+            this._adoptOwnWrite(restoreRequestId);
             // The timeline shows the result: whatever the step still does after
             // this (its reverse entry, a Prompt Identity cleanup) needs no notice.
             this._markQueuedHistoryPainted?.(historyPaint?.waitToken, true);
@@ -29357,9 +29580,7 @@ export class EditorWidget {
             // Do not use postProjectJsonWithReconcile here. Re-sending the same
             // body with a healed If-Match would repeat a stale write; only the
             // backend may retry after reloading and re-merging against stored.
-            restoreResponse = await fetch(api.apiURL(
-                `/sonder-editor/project/${encodedProject}/scenes/${encodedScene}/restore`),
-                diagnosticInit({
+            const restoreInit = diagnosticInit({
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -29367,7 +29588,11 @@ export class EditorWidget {
                     target_scene: targetSnapshot,
                     restore_token: restoreToken,
                 }),
-            }));
+            });
+            restoreRequestId = mutationRequestIdOf(restoreInit);
+            restoreResponse = await fetch(api.apiURL(
+                `/sonder-editor/project/${encodedProject}/scenes/${encodedScene}/restore`),
+                restoreInit);
         } catch (networkError) {
             this._keyboardDebug("restore response lost", {
                 sceneId, error: networkError?.message || String(networkError),
@@ -30316,6 +30541,7 @@ export class EditorWidget {
                     },
                 });
                 // The saved value, from the save itself, even if the read after fails.
+                if (!this._destroyed && this.projectDir === projectDir) this._adoptOwnWrite(result);
                 const metadata = result?.payload?.metadata;
                 if (!this._destroyed && this.projectDir === projectDir && this._proxyOverview?.settings
                     && metadata && typeof metadata[field] === "string") {
@@ -31206,11 +31432,17 @@ export class EditorWidget {
         });
         let done = 0;
         let imported = 0;
+        const importIds = [];
         try {
             const failures = [];
             for (const file of list) {
                 try {
-                    if (await importFileIntoProject(this.projectDir, file, folder, diagnostics)) imported += 1;
+                    const importId = await importFileIntoProject(this.projectDir, file, folder, diagnostics,
+                        diagnostics?.owner || this._writeOwner);
+                    if (importId) {
+                        imported += 1;
+                        if (typeof importId === "string") importIds.push(importId);
+                    }
                 } catch (error) {
                     failures.push({ file, error });
                     console.warn("[Sonder] Import failed:", file?.name, error);
@@ -31221,6 +31453,8 @@ export class EditorWidget {
                     progress: total > 1 ? { current: done, total, unit: "" } : null,
                 });
             }
+            // Each import is adopted once the read below shows it (write pipeline Phase 2).
+            for (const importId of importIds) this._deferOwnWrite(importId, ["assets"]);
             if (imported) await this._fetchAssets();
             if (!failures.length && imported === total) {
                 handle.resolve({ message: `Imported ${imported} file${imported === 1 ? "" : "s"}` });
@@ -31246,8 +31480,11 @@ export class EditorWidget {
     async _importFileWithinGesture(diagnostics, file, folder = "") {
         if (!this.projectDir) return;
         try {
-            if (await importFileIntoProject(this.projectDir, file, folder, diagnostics)) {
+            const importId = await importFileIntoProject(this.projectDir, file, folder, diagnostics,
+                diagnostics?.owner || this._writeOwner);
+            if (importId) {
                 console.log("[Sonder] Imported:", file.name);
+                if (typeof importId === "string") this._deferOwnWrite(importId, ["assets"]);
                 await this._fetchAssets();
             }
         } catch (e) {
@@ -31298,6 +31535,10 @@ export class EditorWidget {
         this._proxyMaintenanceDialog = null;
         clearTimeout(this._proxyOverviewTimer);
         TimelineCanvas._releaseTimelineLayerCache(this);
+        // Undecided own writes settle as not adopted at once, so a write that
+        // lands after Exit is someone else's change to the next editor and the
+        // dormant card (write pipeline Phase 2, baseline case C).
+        retireWriteOwner(this._writeOwner);
         for (const token of this._queuedHistoryWaits || []) {
             clearTimeout(token.timer);
             clearTimeout(token.applyingTimer);

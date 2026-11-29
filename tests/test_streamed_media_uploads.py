@@ -540,6 +540,10 @@ const assert = (await import("node:assert/strict")).default;
 const api = {apiURL: (url) => url};
 const markProjectAssetMutation = () => {};
 const withEditorMutationDiagnostics = (init) => init;
+// Write pipeline Phase 2: the request id an upload was sent under (none here).
+const mutationRequestIdOf = () => "";
+const rememberWriteRequestId = (payload) => payload;
+const deferWrite = () => {};
 let requests = 0;
 globalThis.fetch = async () => {
     requests++;

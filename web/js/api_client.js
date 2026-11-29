@@ -2,17 +2,9 @@ const projectVersions = new Map();
 const projectAliases = new Map();
 const projectVersionListeners = new Set();
 let fetchPatchInstalled = false;
-let mutationRequestSequence = 0;
-const mutationRequestNamespace = (() => {
-    try {
-        if (typeof globalThis.crypto?.randomUUID === "function") {
-            return globalThis.crypto.randomUUID();
-        }
-    } catch (_) {}
-    return `${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
-})();
 
 const STALE_REPLAY_DELAYS_MS = [250, 1000, 4000];
+export const REQUEST_ID_HEADER = "X-Sonder-Request-Id";
 
 function normalizeProjectId(projectId) {
     return String(projectId || "").trim();
@@ -22,12 +14,305 @@ function methodIsMutating(method) {
     return !["GET", "HEAD", "OPTIONS"].includes(String(method || "GET").toUpperCase());
 }
 
-function nextMutationRequestId() {
-    mutationRequestSequence += 1;
-    return `mutation-${mutationRequestNamespace}-${mutationRequestSequence.toString(36)}`;
+// ---------------------------------------------------------------------------
+// The write ledger (write pipeline Phase 2, G7-F01)
+//
+// An open editor must re-read the project when someone else changed it, and must
+// not when the change is its own save that it already shows. The server tags each
+// `project_updated` with the request id of the commit that caused it
+// (`server/write_request.py`); the ledger is the page's half: which ids an editor
+// sent, and whether that editor applied the answer.
+//
+// * An OWNER is one editor surface (a fullscreen `EditorWidget`, the dormant
+//   controller, a mounted tab or Sonder App page editor). A write captures its owner
+//   when it is enqueued, so retries keep it, and an old editor's write that lands
+//   after re-entry stays the old (retired) owner's: the new editor treats it as
+//   someone else's change and refreshes.
+// * Each physical attempt is one ENTRY, keyed by the UUID it sent. States move one
+//   way:
+//
+//     pending  --reply 2xx with a version--> replied
+//     pending  --network error / non-2xx---> not_adopted
+//     replied  --adoptWrite---------------> adopted
+//     replied  --deferWrite(reads)--------> deferred
+//     deferred --every read applied >= v--> adopted
+//     deferred --a read ended unapplied---> not_adopted
+//     any undecided --owner retired / evicted--> not_adopted
+//
+//   `adopted` is terminal. `not_adopted` gives way only to `adopted` from a consumer
+//   that did apply the answer (adoption wins), which covers coalesced siblings
+//   settling in any order.
+// * Adoption is recorded BY REQUEST ID at the consumer that applied the answer,
+//   never by owner + version: a no-op reply carries the version it loaded, which
+//   must not adopt another write's commit.
+//
+// The page has one ledger (`getWriteLedger`); `createWriteLedger` is exported for
+// tests. The project update gate (`project_update_gate.js`) reads it.
+// ---------------------------------------------------------------------------
+
+export const LEDGER_STATES = Object.freeze({
+    PENDING: "pending",
+    REPLIED: "replied",
+    DEFERRED: "deferred",
+    ADOPTED: "adopted",
+    NOT_ADOPTED: "not_adopted",
+});
+
+const UNDECIDED = new Set([LEDGER_STATES.PENDING, LEDGER_STATES.REPLIED, LEDGER_STATES.DEFERRED]);
+
+export function isUndecided(entry) {
+    return !!entry && UNDECIDED.has(entry.state);
 }
 
-export function withMutationRequestDiagnostics(init = {}, attempt = 1) {
+function defaultSameProject(first, second) {
+    return !!first && !!second && String(first) === String(second);
+}
+
+export function createWriteLedger({
+    cap = 512,
+    sameProject = defaultSameProject,
+    mintOwnerId = () => `owner-${Math.random().toString(16).slice(2)}-${Date.now().toString(36)}`,
+} = {}) {
+    const entries = new Map();
+    const owners = new Map();
+    const listeners = new Set();
+
+    const notify = (requestId, entry) => {
+        for (const listener of [...listeners]) {
+            try {
+                listener(requestId, entry);
+            } catch (error) {
+                console.warn("[Sonder] write ledger listener failed:", error);
+            }
+        }
+    };
+    const settle = (requestId, entry, state, extra = {}) => {
+        if (!entry || entry.state === state) return false;
+        if (entry.state === LEDGER_STATES.ADOPTED) return false;
+        if (entry.state === LEDGER_STATES.NOT_ADOPTED && state !== LEDGER_STATES.ADOPTED) return false;
+        entry.state = state;
+        Object.assign(entry, extra);
+        notify(requestId, entry);
+        return true;
+    };
+    const evict = () => {
+        while (entries.size > cap) {
+            const [requestId, entry] = entries.entries().next().value;
+            entries.delete(requestId);
+            // Fail safe: an entry nobody can decide any more means "refresh".
+            if (isUndecided(entry)) {
+                entry.state = LEDGER_STATES.NOT_ADOPTED;
+                notify(requestId, entry);
+            }
+        }
+    };
+
+    const ledger = {
+        createOwner(label = "") {
+            const owner = Object.freeze({ id: String(mintOwnerId()), label: String(label || "") });
+            owners.set(owner.id, { owner, retired: false });
+            return owner;
+        },
+        /** Settles every undecided write of the owner as not adopted, at once. */
+        retireOwner(owner) {
+            const record = owner && owners.get(owner.id);
+            if (!record || record.retired) return;
+            record.retired = true;
+            for (const [requestId, entry] of entries) {
+                if (entry.ownerId === owner.id && isUndecided(entry)) {
+                    settle(requestId, entry, LEDGER_STATES.NOT_ADOPTED, { reason: "owner_retired" });
+                }
+            }
+        },
+        isLiveOwner(owner) {
+            const record = owner && owners.get(owner.id);
+            return !!record && !record.retired;
+        },
+        /** A physical attempt with an owner; an attempt without one is not recorded. */
+        mint(requestId, owner, projectId = "") {
+            const id = String(requestId || "");
+            if (!id || !owner?.id) return null;
+            const record = owners.get(owner.id);
+            const entry = {
+                requestId: id,
+                ownerId: owner.id,
+                projectId: String(projectId || ""),
+                sentAt: Date.now(),
+                state: LEDGER_STATES.PENDING,
+                version: "",
+                reads: null,
+            };
+            entries.set(id, entry);
+            // A retired owner's write is undecidable from the start.
+            if (!record || record.retired) entry.state = LEDGER_STATES.NOT_ADOPTED;
+            evict();
+            return entry;
+        },
+        get(requestId) {
+            return entries.get(String(requestId || "")) || null;
+        },
+        /** The reply's headers arrived: 2xx with a version, or a failure. */
+        replied(requestId, { ok, version = "" } = {}) {
+            const entry = entries.get(String(requestId || ""));
+            if (!entry) return;
+            if (!ok || !version) {
+                if (entry.state === LEDGER_STATES.PENDING || entry.state === LEDGER_STATES.REPLIED) {
+                    settle(entry.requestId, entry, LEDGER_STATES.NOT_ADOPTED,
+                        { reason: ok ? "no_version" : "failed" });
+                }
+                return;
+            }
+            if (!entry.version) entry.version = String(version);
+            if (entry.state === LEDGER_STATES.PENDING) {
+                settle(entry.requestId, entry, LEDGER_STATES.REPLIED);
+            }
+        },
+        /** The request never answered (network error, abort). */
+        failed(requestId) {
+            const entry = entries.get(String(requestId || ""));
+            if (entry && (entry.state === LEDGER_STATES.PENDING || entry.state === LEDGER_STATES.REPLIED)) {
+                settle(entry.requestId, entry, LEDGER_STATES.NOT_ADOPTED, { reason: "failed" });
+            }
+        },
+        /** The consumer applied this write's answer. Idempotent; wins over a rejection. */
+        adopt(requestId) {
+            const entry = entries.get(String(requestId || ""));
+            if (!entry) return false;
+            return settle(entry.requestId, entry, LEDGER_STATES.ADOPTED);
+        },
+        /**
+         * The consumer did not apply the answer but scheduled reads that will. The
+         * write is adopted once every named read applies at or after its committed
+         * version, and not adopted when one ends without applying.
+         */
+        defer(requestId, reads = []) {
+            const entry = entries.get(String(requestId || ""));
+            if (!entry || !isUndecided(entry)) return false;
+            const names = [...new Set((reads || []).map(String).filter(Boolean))];
+            if (!names.length) return false;
+            const pending = new Set(entry.reads ? [...entry.reads] : []);
+            for (const name of names) pending.add(name);
+            entry.reads = pending;
+            if (entry.state !== LEDGER_STATES.DEFERRED) {
+                settle(entry.requestId, entry, LEDGER_STATES.DEFERRED);
+            } else {
+                notify(entry.requestId, entry);
+            }
+            return true;
+        },
+        /** A read of `read` applied at `version` for this owner's project. */
+        readApplied(owner, projectId, read, version = "") {
+            if (!owner?.id || !read) return;
+            const applied = String(version || "");
+            for (const [requestId, entry] of entries) {
+                if (entry.state !== LEDGER_STATES.DEFERRED || entry.ownerId !== owner.id) continue;
+                if (!entry.reads?.has(read) || !sameProject(entry.projectId, projectId)) continue;
+                // An older read cannot show this commit; the newer one it waits for will.
+                if (entry.version && applied && applied < entry.version) continue;
+                if (entry.version && !applied) continue;
+                entry.reads.delete(read);
+                if (!entry.reads.size) settle(requestId, entry, LEDGER_STATES.ADOPTED);
+            }
+        },
+        /** A read of `read` ended without applying: its waiters are not adopted. */
+        readEnded(owner, projectId, read) {
+            if (!owner?.id || !read) return;
+            for (const [requestId, entry] of entries) {
+                if (entry.state !== LEDGER_STATES.DEFERRED || entry.ownerId !== owner.id) continue;
+                if (!entry.reads?.has(read) || !sameProject(entry.projectId, projectId)) continue;
+                settle(requestId, entry, LEDGER_STATES.NOT_ADOPTED, { reason: `read_ended:${read}` });
+            }
+        },
+        subscribe(listener) {
+            if (typeof listener !== "function") return () => {};
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        },
+        size() {
+            return entries.size;
+        },
+    };
+    return ledger;
+}
+
+
+// A version 4 UUID. The same as `session_ids.js::randomUuid` (getRandomValues on an
+// insecure origin, where `crypto.randomUUID` is missing). Kept local because this
+// module has no imports: tests and the tab pages load it on its own.
+function randomUuid() {
+    if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+    const values = new Uint8Array(16);
+    if (typeof globalThis.crypto?.getRandomValues === "function") {
+        globalThis.crypto.getRandomValues(values);
+    } else {
+        // No Web Crypto at all (no supported browser): still a well-formed id, so a
+        // write is never refused for it; the server only uses it to tag a commit.
+        for (let index = 0; index < values.length; index += 1) values[index] = Math.floor(Math.random() * 256);
+    }
+    values[6] = (values[6] & 0x0f) | 0x40;
+    values[8] = (values[8] & 0x3f) | 0x80;
+    const text = Array.from(values, (value) => value.toString(16).padStart(2, "0")).join("");
+    return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`;
+}
+
+// The page's ledger. Every physical write attempt sends a fresh UUID; an attempt
+// minted with an owner is recorded here, its reply by the fetch patch, and the
+// consumer that applies the answer adopts it by id.
+
+const writeLedger = createWriteLedger({
+    sameProject: (first, second) => sameProject(first, second),
+    mintOwnerId: () => randomUuid(),
+});
+
+export function getWriteLedger() {
+    return writeLedger;
+}
+
+/** One editor surface's identity for its writes. Retire it when the surface goes. */
+export function createWriteOwner(label = "") {
+    return writeLedger.createOwner(label);
+}
+
+export function retireWriteOwner(owner) {
+    writeLedger.retireOwner(owner);
+}
+
+/** The consumer applied this write's answer (by the request id that answered). */
+export function adoptWrite(requestId) {
+    return writeLedger.adopt(requestId);
+}
+
+/** The consumer did not apply the answer but scheduled these reads, which will. */
+export function deferWrite(requestId, reads) {
+    return writeLedger.defer(requestId, reads);
+}
+
+/** A read of `read` applied at `version` for `owner`'s project. */
+export function readApplied(owner, projectId, read, version = "") {
+    writeLedger.readApplied(owner, normalizeProjectId(projectId), read, String(version || ""));
+}
+
+/** A read of `read` ended without applying: its deferred writes are not adopted. */
+export function readEnded(owner, projectId, read) {
+    writeLedger.readEnded(owner, normalizeProjectId(projectId), read);
+}
+
+function requestIdOf(input, init) {
+    try {
+        const own = new Headers(init?.headers || {}).get(REQUEST_ID_HEADER);
+        if (own) return own;
+        return input instanceof Request ? (input.headers.get(REQUEST_ID_HEADER) || "") : "";
+    } catch (_) {
+        return "";
+    }
+}
+
+/**
+ * The headers every physical write attempt carries: the gesture correlation the
+ * enqueue site supplied, and a fresh request id. With an `owner`, the attempt is
+ * recorded in the ledger so that editor can recognise its own commit.
+ */
+export function withMutationRequestDiagnostics(init = {}, attempt = 1, owner = null) {
     const headers = new Headers(init?.headers || {});
     if (!headers.has("X-Sonder-Gesture-Id")) {
         headers.set("X-Sonder-Gesture-Id", "");
@@ -38,9 +323,28 @@ export function withMutationRequestDiagnostics(init = {}, attempt = 1) {
     if (!headers.has("X-Sonder-Mutation-Coalesced-Count")) {
         headers.set("X-Sonder-Mutation-Coalesced-Count", "1");
     }
-    headers.set("X-Sonder-Request-Id", nextMutationRequestId());
+    const requestId = randomUuid();
+    headers.set(REQUEST_ID_HEADER, requestId);
     headers.set("X-Sonder-Gesture-Attempt", String(Math.max(1, Number(attempt) || 1)));
+    if (owner) writeLedger.mint(requestId, owner);
     return { ...init, headers };
+}
+
+/** The request id an init built by `withMutationRequestDiagnostics` sends, or "". */
+export function mutationRequestIdOf(init) {
+    return requestIdOf(null, init);
+}
+
+// Record the reply of an owned attempt. Idempotent: the fetch patch and
+// `fetchProjectJson` may both see the same response.
+function recordWriteReply(requestId, response, projectId) {
+    const entry = requestId ? writeLedger.get(requestId) : null;
+    if (!entry) return;
+    if (!entry.projectId && projectId) entry.projectId = normalizeProjectId(projectId);
+    writeLedger.replied(requestId, {
+        ok: !!response?.ok,
+        version: response?.headers?.get?.("X-Sonder-Project-Modified-At") || "",
+    });
 }
 
 function associateProjectIds(firstProjectId, secondProjectId) {
@@ -423,9 +727,27 @@ async function parseResponsePayload(response) {
 
 export async function fetchProjectJson(input, init = {}, { projectId: fallbackProjectId = "" } = {}) {
     const { init: nextInit, projectId } = withProjectVersionHeader(input, init, fallbackProjectId);
-    const response = await fetch(input, nextInit);
+    const requestId = requestIdOf(input, nextInit);
+    let response;
+    try {
+        response = await fetch(input, nextInit);
+    } catch (error) {
+        if (requestId) writeLedger.failed(requestId);
+        if (error && typeof error === "object") error.requestId = requestId;
+        throw error;
+    }
+    recordWriteReply(requestId, response, projectId);
     rememberProjectVersionFromResponse(response, projectId);
-    const payload = await parseResponsePayload(response);
+    let payload;
+    try {
+        payload = await parseResponsePayload(response);
+    } catch (error) {
+        // Headers, then a body that broke: the editor cannot apply an answer it
+        // never read, so the commit (if any) is not adopted.
+        if (requestId) writeLedger.failed(requestId);
+        if (error && typeof error === "object") error.requestId = requestId;
+        throw error;
+    }
     if (payload && typeof payload === "object") {
         rememberProjectVersionFromPayload(payload, projectId);
     }
@@ -437,6 +759,7 @@ export async function fetchProjectJson(input, init = {}, { projectId: fallbackPr
         const error = new Error(message);
         error.status = response.status;
         error.payload = payload;
+        error.requestId = requestId;
         if (response.status === 409 && payload?.code === "project_version_conflict") {
             error.code = "project_version_conflict";
             error.expectedModifiedAt = payload.expected_modified_at || "";
@@ -446,7 +769,7 @@ export async function fetchProjectJson(input, init = {}, { projectId: fallbackPr
         throw error;
     }
 
-    return { response, payload };
+    return { response, payload, requestId };
 }
 
 // Versioned project write with immediate heal-and-retry from the 409 body.
@@ -454,11 +777,14 @@ export async function fetchProjectJson(input, init = {}, { projectId: fallbackPr
 // staleness from a header), a versioned POST receives a 409 whose body already
 // carries `actual_modified_at` plus the four-key project healing projection,
 // so it can adopt the correct version and retry at once. Returns fetchProjectJson's `{ response, payload }`
-// plus an `attempts` count so callers can emit reconcile diagnostics.
+// plus an `attempts` count so callers can emit reconcile diagnostics, and the
+// `requestId` of the attempt that answered: the id its consumer adopts.
+// `owner` (one editor surface, `createWriteOwner`) records every attempt in the
+// write ledger; a retry keeps it.
 export async function postProjectJsonWithReconcile(
     url,
     init = {},
-    { projectId = "", retryOnConflict = true, maxAttempts = 2 } = {},
+    { projectId = "", retryOnConflict = true, maxAttempts = 2, owner = null } = {},
 ) {
     let attempt = 0;
     while (true) {
@@ -466,7 +792,7 @@ export async function postProjectJsonWithReconcile(
         // A retry is another physical request, not another user gesture. Keep
         // the gesture headers supplied by the enqueue site, but mint request
         // identity and attempt ordinal here for every actual send.
-        const attemptInit = withMutationRequestDiagnostics(init, attempt);
+        const attemptInit = withMutationRequestDiagnostics(init, attempt, owner);
         const explicitIfMatch = new Headers(attemptInit.headers || {}).get("If-Match") || "";
         const sentVersion = String(explicitIfMatch || getProjectVersion(projectId) || "")
             .replace(/^W\//, "")
@@ -507,8 +833,19 @@ export function installProjectVersionFetchPatch() {
         const requestUrl = typeof input === "string" ? input : input?.url;
         const method = String(init?.method || input?.method || "GET").toUpperCase();
         const { init: nextInit, projectId } = withProjectVersionHeader(input, init);
+        // An owned write attempt learns its reply here, whichever helper sent it.
+        const requestId = methodIsMutating(method) ? requestIdOf(input, nextInit) : "";
+        const entry = requestId ? writeLedger.get(requestId) : null;
+        if (entry && !entry.projectId && projectId) entry.projectId = projectId;
 
-        const response = await nativeFetch(input, nextInit);
+        let response;
+        try {
+            response = await nativeFetch(input, nextInit);
+        } catch (error) {
+            if (entry) writeLedger.failed(requestId);
+            throw error;
+        }
+        if (entry) recordWriteReply(requestId, response, projectId);
         if (projectId) {
             rememberProjectVersionFromResponse(response, projectId);
             response.clone().json()

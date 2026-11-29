@@ -262,39 +262,24 @@ class TabWidgetHost {
     }
 }
 
-// Debounced self-echo guard (mutation-integrity F4): mirrors
-// editor_node_controller._handleProjectUpdatedFromSync — the WS echo of an
-// own save beats the response that records the new version, so re-check
-// 250 ms later with the latest stashed event (re-armed per event). Shared by
-// the mounted tab and the Sonder App, whose takes arrive this way.
-function createProjectUpdatedHandler(editor, getProjectVersion) {
-    let projectUpdatedDebounceTimer = null;
-    let pendingProjectUpdatedEvent = null;
-    const handler = (event) => {
-        pendingProjectUpdatedEvent = event;
-        clearTimeout(projectUpdatedDebounceTimer);
-        projectUpdatedDebounceTimer = setTimeout(() => {
-            projectUpdatedDebounceTimer = null;
-            const pending = pendingProjectUpdatedEvent;
-            pendingProjectUpdatedEvent = null;
-            if (!pending) return;
-            const currentVersion = getProjectVersion(projectId);
-            const shouldRefresh = !!(pending.modified_at && pending.modified_at !== currentVersion);
-            tabDiagRecord("project_updated_recv", {
-                event_modified_at: pending.modified_at || "",
-                current_version: currentVersion || "",
-                refresh: shouldRefresh,
-            });
-            if (shouldRefresh) {
-                editor.refresh(["project", "assets", "scenes", "queue", "references"]);
-            }
-        }, 250);
-    };
-    handler.cancel = () => {
-        clearTimeout(projectUpdatedDebounceTimer);
-        projectUpdatedDebounceTimer = null;
-        pendingProjectUpdatedEvent = null;
-    };
+// The page's `project_updated` decision: the same gate the canvas controller uses
+// (`project_update_gate.js`, write pipeline Phase 2, G7-F01), owned by this page's
+// editor. It converges unless the event names a commit this editor sent and
+// adopted, so another window's change is never hidden by a read this page made
+// meanwhile, and a slow reply to its own save no longer reloads the page. Shared by
+// the mounted tab and the Sonder App, whose takes arrive this way (node saves carry
+// no request id, so they always converge).
+function createPageProjectUpdateGate(editor, { createProjectUpdateGate, getWriteLedger, sameProject }) {
+    const gate = createProjectUpdateGate({
+        projectId: () => projectId,
+        sameProject,
+        owners: () => [editor._writeOwner],
+        ledger: getWriteLedger(),
+        converge: () => editor.refresh(["project", "assets", "scenes", "queue", "references"]),
+        onDecision: (decision) => tabDiagRecord("project_updated_recv", decision),
+    });
+    const handler = (event) => gate.receive(event);
+    handler.cancel = () => gate.cancel();
     return handler;
 }
 
@@ -389,10 +374,11 @@ async function runSdkTab() {
     const [
         { connectProjectSync },
         { EditorWidget },
-        { installProjectVersionFetchPatch, rememberProjectVersionFromPayload, getProjectVersion },
+        { installProjectVersionFetchPatch, rememberProjectVersionFromPayload, getWriteLedger, sameProject },
         { claimEditorSession, heartbeatEditorSession, releaseEditorSession },
         sdk,
         { register: registerKeyboardConsumer, PRIORITY: KEYBOARD_PRIORITY },
+        { createProjectUpdateGate },
     ] = await Promise.all([
         import("./cross_tab_sync.js"),
         import("./editor_widget.js"),
@@ -400,6 +386,7 @@ async function runSdkTab() {
         import("./editor_session_client.js"),
         import("./sdk_host.js"),
         import("./keyboard_ownership.js"),
+        import("./project_update_gate.js"),
     ]);
 
     const launcherHref = api.apiURL("/sonder-editor/app");
@@ -590,7 +577,8 @@ async function runSdkTab() {
         }
     };
 
-    const onProjectUpdated = createProjectUpdatedHandler(editor, getProjectVersion);
+    const onProjectUpdated = createPageProjectUpdateGate(editor,
+        { createProjectUpdateGate, getWriteLedger, sameProject });
     const runReads = createRunReadDriver({
         refresh: (keys) => {
             tabDiagRecord("run_read", { keys });
@@ -746,15 +734,17 @@ async function main() {
     const [
         { connectProjectSync },
         { EditorWidget },
-        { installProjectVersionFetchPatch, rememberProjectVersionFromPayload, getProjectVersion },
+        { installProjectVersionFetchPatch, rememberProjectVersionFromPayload, getWriteLedger, sameProject },
         { claimEditorSession, heartbeatEditorSession, releaseEditorSession, getEditorWidgetState },
         { register: registerKeyboardConsumer, PRIORITY: KEYBOARD_PRIORITY },
+        { createProjectUpdateGate },
     ] = await Promise.all([
         import("./cross_tab_sync.js"),
         import("./editor_widget.js"),
         import("./api_client.js"),
         import("./editor_session_client.js"),
         import("./keyboard_ownership.js"),
+        import("./project_update_gate.js"),
     ]);
 
     installProjectVersionFetchPatch();
@@ -1117,7 +1107,8 @@ async function main() {
         return result?.ok ? result.payload : null;
     }, { project: projectId });
 
-    const onProjectUpdated = createProjectUpdatedHandler(editor, getProjectVersion);
+    const onProjectUpdated = createPageProjectUpdateGate(editor,
+        { createProjectUpdateGate, getWriteLedger, sameProject });
     const runReads = createRunReadDriver({
         refresh: (keys) => {
             tabDiagRecord("run_read", { keys });

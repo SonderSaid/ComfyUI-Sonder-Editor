@@ -126,6 +126,7 @@ const h={projectDir:'test',_referenceFramingAckSeq:0,_syncSettingsPanelControls(
  _projectDirName:()=> 'test',_currentSceneAssetIdsForGallery:()=>[],
  _clearPlaybackWarmOverlay(reason,opts){assert.equal(opts.render,false);},
  _renderTimeline(){this._timelineLayerCache.valid=false;},
+ _ownReadApplied(){},_ownReadEnded(){},
  _hasPendingProjectMutations:()=>false,_maybeHealFrameConstraint:async()=>{},_maybeHealDimensionConstraint:async()=>{},_maybeHealAudioConstraint:async()=>{},
  _syncSceneResolutionControls(){},_updateViewportHeader(){},_resizeViewportCanvas(){}};
 assert.equal(asset.call(h,{assets:[{path:'a.mp4',asset_type:'video',name:'renamed'}]}),true);

@@ -152,24 +152,32 @@ out.keys = {
     missing: session.runFinishedRefreshKeys(undefined),
 };
 
-// The guard race, on the real handler from tab_entry.js: a read that returns the
-// newest version inside the debounce makes it skip, so only run_finished can read.
+// The G7-F01 race, on the real page gate from tab_entry.js (write pipeline Phase 2):
+// a read that already returned the new version no longer hides another writer's
+// change, and this page's own adopted write does not reload it.
 {
-    const source = HANDLER_SOURCE;
-    const timers = [];
-    const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+    const api = await import(API_URL);
+    const { createProjectUpdateGate } = await import(GATE_URL);
     const refreshes = [];
-    const editor = { refresh: keys => refreshes.push(keys) };
-    let version = "v1";
-    const make = new Function("projectId", "tabDiagRecord", "setTimeout", "clearTimeout", source + "\nreturn createProjectUpdatedHandler;");
-    const handler = make("P", () => {}, (fn) => { timers.push(fn); return timers.length; }, () => {})(editor, () => version);
-    handler({ modified_at: "v2" });
-    version = "v2";  // a scene or assets read came back with the new version
-    timers.at(-1)();
-    const afterGuard = refreshes.length;
-    handler({ modified_at: "v3" });
-    timers.at(-1)();  // a genuinely newer version still refreshes
-    out.guard = { afterGuard, afterNewer: refreshes.length };
+    const owner = api.createWriteOwner("page");
+    const editor = { refresh: keys => refreshes.push(keys), _writeOwner: owner };
+    const make = new Function("projectId", "tabDiagRecord", HANDLER_SOURCE + "\nreturn createPageProjectUpdateGate;");
+    const handler = make("P", () => {})(editor,
+        { createProjectUpdateGate, getWriteLedger: api.getWriteLedger, sameProject: api.sameProject });
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    api.rememberProjectVersion("P", "v2");  // a scene or assets read came back with it
+    handler({ project_id: "P", modified_at: "v2" });  // another window's save: no request id
+    await sleep(320);
+    const afterRemote = refreshes.length;
+    const ledger = api.getWriteLedger();
+    const id = "00000000-0000-4000-8000-000000000001";
+    ledger.mint(id, owner, "P");
+    ledger.replied(id, { ok: true, version: "v3" });
+    api.adoptWrite(id);
+    handler({ project_id: "P", modified_at: "v3", request_id: id });  // this page's own
+    await sleep(320);
+    out.guard = { afterRemote, afterOwn: refreshes.length, keys: refreshes[0] };
+    handler.cancel();
 }
 
 // A refresh while a project mutation is pending defers, so it isn't lost.
@@ -195,11 +203,13 @@ def results():
     if not node:
         pytest.skip("node is not available")
     tab = (JS / "tab_entry.js").read_text(encoding="utf-8").replace("\r\n", "\n")
-    handler = tab[tab.index("function createProjectUpdatedHandler("):tab.index("function mountToastsOnce(")]
+    handler = tab[tab.index("function createPageProjectUpdateGate("):tab.index("function mountToastsOnce(")]
     widget = (JS / "editor_widget.js").read_text(encoding="utf-8").replace("\r\n", "\n")
     refresh = widget[widget.index("    refresh(keys = [], options = {}) {"):widget.index("    /** A staged member's Library record")]
     header = (f"const MOUNTED_URL={json.dumps((JS / 'mounted_session.js').as_uri())};"
               f"const IDS_URL={json.dumps((JS / 'session_ids.js').as_uri())};"
+              f"const API_URL={json.dumps((JS / 'api_client.js').as_uri())};"
+              f"const GATE_URL={json.dumps((JS / 'project_update_gate.js').as_uri())};"
               f"const HANDLER_SOURCE={json.dumps(handler)};"
               f"const REFRESH_SOURCE={json.dumps(refresh)};")
     run = subprocess.run([node, "--input-type=module", "-e", header + SCRIPT], capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -254,9 +264,10 @@ def test_a_run_end_reads_the_queue_and_more_only_when_it_saved_or_held_a_job(res
     assert results["keys"]["queued"] == ["queue", "scenes", "assets"] == results["keys"]["saved"]
 
 
-def test_the_version_guard_skips_a_version_another_read_already_saw(results):
-    # Why run_finished has to read: this skip is the G7-F01 stale panel.
-    assert results["guard"] == {"afterGuard": 0, "afterNewer": 1}
+def test_the_page_gate_refreshes_a_change_another_read_already_saw(results):
+    # G7-F01, inverted by write pipeline Phase 2: the old version guard skipped here.
+    assert results["guard"] == {"afterRemote": 1, "afterOwn": 1,
+                                "keys": ["project", "assets", "scenes", "queue", "references"]}
 
 
 def test_a_run_end_refresh_during_a_mutation_defers_instead_of_dropping(results):

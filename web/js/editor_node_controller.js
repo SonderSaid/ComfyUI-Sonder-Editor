@@ -9,7 +9,12 @@ import {
     templateIdResolves,
     updateEditorSettings,
 } from "./editor_settings.js";
-import { installProjectVersionFetchPatch, getProjectVersion, postProjectJsonWithReconcile } from "./api_client.js";
+import {
+    createWriteOwner, deferWrite, getWriteLedger, installProjectVersionFetchPatch, mutationRequestIdOf,
+    postProjectJsonWithReconcile, readApplied, readEnded, retireWriteOwner, sameProject,
+    withMutationRequestDiagnostics,
+} from "./api_client.js";
+import { createProjectUpdateGate } from "./project_update_gate.js";
 import {
     emitEditorRenderWindowChanged,
     isEditorRenderWindowField,
@@ -44,7 +49,7 @@ import { createRunOutputsClient } from "./run_outputs_client.js";
 import { BRANCH_WAIT_MS, runBranch } from "./run_registration.js";
 import { createCanvasViewsHost } from "./views_hosts.js";
 import { viewPathState } from "./control_bindings.js";
-import { EditorWidget, buildProjectAssetViewURL, importFileIntoProject, replaceAssetInProject, importFailureMessage } from "./editor_widget.js";
+import { EditorWidget, buildProjectAssetViewURL, importFileIntoProject, replaceAssetInProject, importFailureMessage, ownWriteRequestId } from "./editor_widget.js";
 import { loadMediaAsBlob, mountSharedAssetGallery } from "./shared_asset_gallery.js";
 import { deriveCurrentSceneAssetIds } from "./current_scene_assets.js";
 import {
@@ -896,20 +901,31 @@ class FullscreenEditorSession {
 
         const editor = this.editor;
         this.editor = null;
+        // Its Exit drain's writes stay its own until `editor.destroy()` retires
+        // it (write pipeline Phase 2); the gate re-judges once it is gone.
+        const closingOwner = editor?._writeOwner || null;
+        if (closingOwner) this.controller._closingWriteOwners?.add(closingOwner);
 
         this._destroyPromise = (async () => {
-            if (editor) {
-                if (!fromEditor && editor.isFullscreen) {
-                    const exitCallback = editor.onFullscreenExit;
-                    editor.onFullscreenExit = null;
-                    if (typeof editor._requestExitFullscreen === "function") {
-                        await editor._requestExitFullscreen({ reason: "controller_destroy" });
-                    } else {
-                        editor._exitFullscreen();
+            try {
+                if (editor) {
+                    if (!fromEditor && editor.isFullscreen) {
+                        const exitCallback = editor.onFullscreenExit;
+                        editor.onFullscreenExit = null;
+                        if (typeof editor._requestExitFullscreen === "function") {
+                            await editor._requestExitFullscreen({ reason: "controller_destroy" });
+                        } else {
+                            editor._exitFullscreen();
+                        }
+                        editor.onFullscreenExit = exitCallback;
                     }
-                    editor.onFullscreenExit = exitCallback;
+                    editor.destroy();
                 }
-                editor.destroy();
+            } finally {
+                if (closingOwner) {
+                    this.controller._closingWriteOwners?.delete(closingOwner);
+                    this.controller._projectUpdateGate?.reclassify();
+                }
             }
 
             this.controller.onFullscreenSessionDestroyed(this);
@@ -1373,12 +1389,14 @@ function assetWriteError(message, response) {
 // healed and resent once (the body names the confirmed ids, which the server
 // re-validates), only a code-less 409 is a usage/favorite conflict to confirm, and
 // every other refusal throws with its status, code and payload.
-async function confirmedSetAssetWrite(projectId, path, method, body) {
+async function confirmedSetAssetWrite(projectId, path, method, body, owner = null) {
     try {
-        const { payload } = await postProjectJsonWithReconcile(
+        const { payload, requestId } = await postProjectJsonWithReconcile(
             api.apiURL(`/sonder-editor/project/${projectId}${path}`),
             { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
-            { projectId, retryOnConflict: true, maxAttempts: 2 });
+            { projectId, retryOnConflict: true, maxAttempts: 2, owner });
+        // Adopted by the card's asset read after it (write pipeline Phase 2).
+        if (owner && requestId) deferWrite(requestId, ["assets"]);
         return payload && typeof payload === "object" ? payload : {};
     } catch (error) {
         const payload = error?.payload;
@@ -1395,6 +1413,12 @@ export class EditorNodeController {
         this._controlsApp = app;
         this._controlsHost = null;
         installProjectVersionFetchPatch();
+        // The dormant card's identity for its own writes, and the owners of
+        // editors still closing (write pipeline Phase 2): the project update gate
+        // skips a refresh only for a commit one of these adopted.
+        this._writeOwner = createWriteOwner("controller");
+        this._closingWriteOwners = new Set();
+        this._projectUpdateGate = null;
         this.node = node;
         this.projectWidget = projectWidget;
         this.projectName = projectWidget?.value || "";
@@ -1615,6 +1639,7 @@ export class EditorNodeController {
     destroy() {
         if (this._destroyed) return;
         this._destroyed = true;
+        retireWriteOwner(this._writeOwner);
         this._controlsHost?.destroy();
         this._controlsHost = null;
         this._controlsApp = null;
@@ -1943,9 +1968,8 @@ export class EditorNodeController {
         clearInterval(this._widgetStatePollTimer);
         this._widgetStatePollTimer = null;
         this._widgetStatePollInFlight = false;
-        clearTimeout(this._projectUpdatedDebounceTimer);
-        this._projectUpdatedDebounceTimer = null;
-        this._pendingProjectUpdatedEvent = null;
+        this._projectUpdateGate?.cancel();
+        this._projectUpdateGate = null;
         this._syncSubscribed = false;
         this._stopOwnerPolling();
         const closed = !!this._syncConnection;
@@ -2058,6 +2082,17 @@ export class EditorNodeController {
                                workflowId: this._workflowId() }),
         });
         this._startCanvasHostHeartbeat(projectId, hostId, sourceNodeId);
+        this._projectUpdateGate = createProjectUpdateGate({
+            projectId: () => this._projectId(),
+            sameProject,
+            // This card, the open fullscreen editor, and any editor still closing
+            // (its Exit drain's writes are its own until `destroy()` returns).
+            owners: () => [this._writeOwner, this.fullscreenSession?.editor?._writeOwner,
+                ...this._closingWriteOwners],
+            ledger: getWriteLedger(),
+            converge: ({ modifiedAt }) => this._convergeOnProjectUpdated(modifiedAt),
+            onDecision: (decision) => this._recordDiagEvent("project_updated_recv", decision),
+        });
         // Opening a project has the server decide new and changed videos for proxies.
         requestProxyReconcile(projectId);
         this._syncConnection = connectProjectSync(projectId, {
@@ -2222,46 +2257,33 @@ export class EditorNodeController {
     }
 
     _handleProjectUpdatedFromSync(event) {
-        if (!event || event.project_id !== this._projectId()) return;
-        // Debounced self-echo guard (mutation-integrity F4): the WS broadcast of
-        // our own save always arrives BEFORE the mutation response that records
-        // the new version in the client map, so an immediate version compare
-        // misfires every time. Stash the latest event and re-check after 250 ms
-        // (timer re-armed per event, fires once) — by then own-save responses
-        // have landed and the guard filters correctly; event bursts coalesce to
-        // one fanout; genuinely-remote updates (take arrival, queue completion)
-        // refresh with an imperceptible +250 ms. 250 ms is a conscious
-        // hard-code (transport tuning, not a user preference).
-        this._pendingProjectUpdatedEvent = event;
-        clearTimeout(this._projectUpdatedDebounceTimer);
-        this._projectUpdatedDebounceTimer = setTimeout(() => {
-            this._projectUpdatedDebounceTimer = null;
-            const pending = this._pendingProjectUpdatedEvent;
-            this._pendingProjectUpdatedEvent = null;
-            if (!pending || pending.project_id !== this._projectId()) return;
-            const currentVersion = getProjectVersion(pending.project_id);
-            const shouldRefresh = !!(pending.modified_at && pending.modified_at !== currentVersion);
-            this._recordDiagEvent("project_updated_recv", {
-                event_modified_at: pending.modified_at || "",
-                current_version: currentVersion || "",
-                refresh: shouldRefresh,
-            });
-            if (!shouldRefresh) return;
-            const assetRefresh = {
-                mode: "read",
-                waveId: `project_updated:${pending.modified_at}`,
-                requiredVersion: pending.modified_at || "",
-                reason: "project_updated",
-            };
-            this._refreshSummaryThenReloadModules(
-                ["project", "assets", "scene", "queue", "preview"],
-                { assetRefresh },
-            );
-            this.fullscreenSession?.refresh(
-                ["project", "assets", "scenes", "queue", "references"],
-                { assetRefresh },
-            );
-        }, 250);
+        // One decision for every handler (`project_update_gate.js`, write
+        // pipeline Phase 2, G7-F01): the gate converges unless the event names a
+        // commit this card or its editor sent and adopted. It replaced a check of
+        // the page-wide version map, which every read refreshes, so a read inside
+        // the debounce hid another writer's change, and a slow reply made an own
+        // save look remote.
+        if (!event || !this._projectUpdateGate) return;
+        this._projectUpdateGate.receive(event);
+    }
+
+    /** The refresh a remote commit owes: the card's modules and the open editor. */
+    _convergeOnProjectUpdated(modifiedAt = "") {
+        if (this._destroyed) return;
+        const assetRefresh = {
+            mode: "read",
+            waveId: `project_updated:${modifiedAt}`,
+            requiredVersion: modifiedAt || "",
+            reason: "project_updated",
+        };
+        this._refreshSummaryThenReloadModules(
+            ["project", "assets", "scene", "queue", "preview"],
+            { assetRefresh },
+        );
+        this.fullscreenSession?.refresh(
+            ["project", "assets", "scenes", "queue", "references"],
+            { assetRefresh },
+        );
     }
 
     _handleWidgetStateChanged(event) {
@@ -2716,6 +2738,7 @@ export class EditorNodeController {
             });
         } catch (error) {
             console.warn("[Sonder] Failed to refresh assets:", error);
+            readEnded(this._writeOwner, projectId, "assets");
             if (rethrow && !this._destroyed && this.state.projectDir === projectDir) throw error;
             return null;
         }
@@ -2732,8 +2755,11 @@ export class EditorNodeController {
         } catch (error) {
             // A frontend fault, not a failed refresh: never reported as one.
             console.warn("[Sonder] Failed to apply refreshed assets:", error);
+            readEnded(this._writeOwner, projectId, "assets");
             return null;
         }
+        readApplied(this._writeOwner, projectId, "assets",
+            String((Array.isArray(result.payload) ? "" : result.payload?.modified_at) || ""));
         return result;
     }
 
@@ -3477,9 +3503,13 @@ export class EditorNodeController {
             const failures = [];
             for (const file of list) {
                 try {
-                    if (await importFileIntoProject(this.state.projectDir, file, folder)) {
+                    const importId = await importFileIntoProject(this.state.projectDir, file, folder,
+                        null, this._writeOwner);
+                    if (importId) {
                         importedAny = true;
                         imported += 1;
+                        // The card's asset read after the imports adopts it.
+                        if (typeof importId === "string") deferWrite(importId, ["assets"]);
                     }
                 } catch (error) {
                     failures.push({ file, error });
@@ -3520,11 +3550,21 @@ export class EditorNodeController {
     // these move to the shared versioned helper under the roadmap's "Converge
     // remaining raw-fetch project writes", acknowledge like the fullscreen host
     // (`_acknowledgeGalleryAssets`) and drop the awaited refreshes.
+    // Each dormant asset write is this card's own (write pipeline Phase 2): it is
+    // minted with the card's owner and deferred to the asset read every one of
+    // them makes (`_refreshAfterAssetMutation`), which adopts it once it applies.
+    async _ownedAssetFetch(url, init = {}) {
+        const owned = withMutationRequestDiagnostics(init, 1, this._writeOwner);
+        const response = await fetch(url, owned);
+        if (response.ok) deferWrite(mutationRequestIdOf(owned), ["assets"]);
+        return response;
+    }
+
     async _updateAssetMetadata(assetId, updates) {
         if (!this.state.projectDir || !assetId) return null;
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_metadata");
 
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/${assetId}`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/${assetId}`), {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(updates),
@@ -3578,7 +3618,7 @@ export class EditorNodeController {
     async _bulkMoveAssets(assetIds, folder = "") {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { updated: 0 };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_move");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-move`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-move`), {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_ids: assetIds, folder }),
@@ -3595,7 +3635,7 @@ export class EditorNodeController {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_trash");
 
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/${assetId}`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/${assetId}`), {
             method: "DELETE",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ force: !!force }),
@@ -3624,7 +3664,7 @@ export class EditorNodeController {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_restore");
 
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/restore`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/restore`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_id: assetId }),
@@ -3643,7 +3683,7 @@ export class EditorNodeController {
     async _bulkRestoreAssets(assetIds) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_restore");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-restore`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-restore`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_ids: assetIds }),
@@ -3662,7 +3702,7 @@ export class EditorNodeController {
     async _bulkDeleteAssets(assetIds, force = false) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_trash");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-delete`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-delete`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_ids: assetIds, force: !!force }),
@@ -3689,7 +3729,7 @@ export class EditorNodeController {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_permanent_delete");
 
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/permanent`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/permanent`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_id: assetId, force: !!force }),
@@ -3712,7 +3752,7 @@ export class EditorNodeController {
     async _bulkPermanentDeleteAssets(assetIds, force = false) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_permanent_delete");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-permanent-delete`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-permanent-delete`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ asset_ids: assetIds, force: !!force }),
@@ -3737,7 +3777,7 @@ export class EditorNodeController {
         const projectId = projectIdFromDir(this.state.projectDir);
         markProjectAssetMutation(projectId, "asset_empty_trash");
         const payload = await confirmedSetAssetWrite(projectId, "/assets/empty-trash", "POST",
-            { asset_ids: Array.isArray(assetIds) ? assetIds : [] });
+            { asset_ids: Array.isArray(assetIds) ? assetIds : [] }, this._writeOwner);
         this._invalidateModules(["assets", "scene", "queue"]);
         this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
         await this._refreshAfterAssetMutation("asset_empty_trash_complete");
@@ -3747,7 +3787,7 @@ export class EditorNodeController {
     async _createAssetFolder(folderName) {
         if (!this.state.projectDir || !folderName) return [];
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_create");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/folders`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/folders`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ folder: folderName }),
@@ -3769,7 +3809,7 @@ export class EditorNodeController {
     async _renameAssetFolder(folderName, newFolderName) {
         if (!this.state.projectDir || !folderName || !newFolderName) return [];
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_rename");
-        const resp = await fetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/folders`), {
+        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/folders`), {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ old_folder: folderName, new_folder: newFolderName }),
@@ -3789,7 +3829,8 @@ export class EditorNodeController {
         const projectId = projectIdFromDir(this.state.projectDir);
         markProjectAssetMutation(projectId, "asset_folder_delete");
         const payload = await confirmedSetAssetWrite(projectId, "/assets/folders", "DELETE",
-            { folder: folderName, force: !!force, asset_ids: Array.isArray(assetIds) ? assetIds : [] });
+            { folder: folderName, force: !!force, asset_ids: Array.isArray(assetIds) ? assetIds : [] },
+            this._writeOwner);
         if (payload?.status === "conflict") return payload;
         this._invalidateModules(["assets", "scene", "queue"]);
         this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
@@ -3799,7 +3840,9 @@ export class EditorNodeController {
 
     async _replaceAsset(assetId, file) {
         if (!this.state.projectDir || !assetId || !file) return null;
-        const payload = await replaceAssetInProject(this.state.projectDir, assetId, file);
+        const payload = await replaceAssetInProject(this.state.projectDir, assetId, file, null, this._writeOwner);
+        const replaceId = ownWriteRequestId(payload);
+        if (replaceId) deferWrite(replaceId, ["assets"]);
         this._invalidateModules(["assets", "scene", "queue"]);
         this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
         await this._refreshAfterAssetMutation("asset_replace_complete");

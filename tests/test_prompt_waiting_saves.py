@@ -349,7 +349,11 @@ globalThis.api = { apiURL: (value) => value };
 let answer; globalThis.fetch = () => new Promise((resolve) => { answer = () => resolve({ ok: true, json: async () => ({ scene_id: "NEW" }) }); });
 globalThis.withEditorMutationDiagnostics = (init) => init;
 """ + _guard_class().replace("class Host {", "class Host {\n" + _method(widget, "_createSceneWithinGesture", "_setActiveScene")
-                             + "\n  _defaultNewSceneDuration() { return 10; }") + """
+                             + "\n  _defaultNewSceneDuration() { return 10; }"
+                             # Write pipeline Phase 2: the create is owned and adopted.
+                             + "\n  _withOwnedMutationDiagnostics(init) { return init; }"
+                             + "\n  async _ownedWriteFetch(url, init) { return { response: await fetch(url, init), requestId: '' }; }"
+                             + "\n  _adoptOwnWrite() {}") + """
 const sentOn = [];
 const record = async (edit) => { sentOn.push(host.activeSceneId); return await save(edit); };
 const create = host._createSceneWithinGesture();

@@ -4225,13 +4225,15 @@ Server value: ${serverValue}` : ""}`;
             try {
                 const undoEntry = host._pushUndo?.(label, { ...history, pending: true });
                 try {
-                    await host._runSceneMutation(operations, {
+                    const written = await host._runSceneMutation(operations, {
                         key: `scene:${host.activeSceneId}:prompt-context:${Date.now()}`,
                         label, coalesce: false, refreshScenes: false,
                         // These operations may carry complete setup/recipe arrays.
                         // Replan after a conflict instead of replaying stale arrays.
                         retryOnConflict: false,
                     });
+                    // Adopted by the scenes read below (write pipeline Phase 2).
+                    host._deferOwnWrite?.(written, ["scenes"]);
                 } catch (error) {
                     if (typeof host._discardUndoEntry === "function") {
                         host._discardUndoEntry(undoEntry);

@@ -58,8 +58,12 @@ export function heartbeatAction(result) {
 
 /**
  * What a page with no canvas of its own reads when a run ends, after its jobs have
- * settled. The `project_updated` guard can't be the only trigger: any project read
- * that returns the newest version inside its debounce makes it skip the refresh.
+ * settled. Run saves are node saves, which carry no request id, so the project
+ * update gate converges on every one (`project_update_gate.js`); this read also
+ * covers events lost while the socket was down. Expiry: drop the take-save keys
+ * (`scenes`, `assets`) once a live run shows the gate converging on every take
+ * save on the tab and App pages (write pipeline Phase 2's after-run); `queue`
+ * stays for reconnects.
  */
 export function runFinishedRefreshKeys(event) {
     return event?.take_saved || event?.leased_job_ids?.length ? ["queue", "scenes", "assets"] : ["queue"];

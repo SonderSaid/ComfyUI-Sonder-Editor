@@ -228,6 +228,7 @@ def test_the_dormant_refresh_rethrows_only_for_an_explicit_click_in_the_open_pro
         const allocateAssetRefreshWave = () => 'w', buildAssetRefreshPolicy = () => ({});
         const getEditorSettings = () => ({}), getProjectAssetMutationEpoch = () => 0;
         const projectIdFromDir = (dir) => dir;
+        const readApplied = () => {}, readEnded = () => {};
         const console = { warn: () => {} };
         const c = {""" + method.strip() + """,
             state: { projectDir: 'project' }, _destroyed: false, _recordDiagEvent: () => {},

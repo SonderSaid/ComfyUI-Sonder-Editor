@@ -51,6 +51,22 @@ def _run_node(script: str):
         script = ("import { deriveRetryOnConflict, REPLAY_DECLINED_HEADER, "
                   "REPLAY_DECLINED_VALUE } from "
                   + json.dumps(addressing) + ";" + chr(10)) + script
+    own_writes = ("this._adoptOwnWrite(", "this._deferOwnWrite(", "this._ownReadApplied(",
+                  "this._ownReadEnded(", "this._withOwnedMutationDiagnostics(", "this._ownedWriteFetch(",
+                  "mutationRequestIdOf(", "this._withMutationDiagnosticHeaders(")
+    if any(marker in script for marker in own_writes):
+        # Write pipeline Phase 2: the own-write bookkeeping the lifted methods call.
+        # Adoption is covered by test_own_write_adoption_js.py; these harnesses test
+        # other behavior, so the bookkeeping is inert here. First in the class, so a
+        # harness's own stub still wins.
+        stubs = ("\n  _adoptOwnWrite(){return \"\";}\n  _deferOwnWrite(){return \"\";}\n"
+                 "  _ownReadApplied(){}\n  _ownReadEnded(){}\n"
+                 "  _withOwnedMutationDiagnostics(init){return init;}\n"
+                 "  _withMutationDiagnosticHeaders(init){return init;}\n"
+                 "  async _ownedWriteFetch(url, init){return {response: await fetch(url, init), requestId: \"\"};}\n")
+        script = "globalThis.mutationRequestIdOf = () => \"\";\n" + script
+        for host in ("Harness", "Host"):
+            script = script.replace("class " + host + " {", "class " + host + " {" + stubs, 1)
     if "this._stampHistoryOpposite(" in script or "this._rememberRestoredHistoryPair(" in script:
         # A harness that lifts an Undo, a Redo or the restore lifts what they give the
         # reverse action. First in the class, so a harness's own stub still wins.

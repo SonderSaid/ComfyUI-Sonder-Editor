@@ -90,8 +90,11 @@ def test_a_bulk_restore_answers_what_another_window_already_restored(tmp_path, m
     response = _run(routes, f"POST {P}/assets/bulk-restore",
                     _put_request(dir_name, {"asset_ids": ["gone-1", "gone-2"]}, method="POST"))
 
-    assert _payload(response) == {"restored": ["gone-2"],
-                                  "unchanged": [{"asset_id": "gone-1", "folder": "Elsewhere"}]}
+    payload = _payload(response)
+    assert {k: v for k, v in payload.items() if k != "assets"} == {
+        "restored": ["gone-2"], "unchanged": [{"asset_id": "gone-1", "folder": "Elsewhere"}]}
+    # The committed records name both, as the project now holds them.
+    assert {r["asset_id"]: r["folder"] for r in payload["assets"]} == {"gone-2": "", "gone-1": "Elsewhere"}
     disk = pm.load_project(project_dir)
     assert disk.get_asset("gone-1").folder == "Elsewhere" and not disk.get_asset("gone-2").trashed_at
 

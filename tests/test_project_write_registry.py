@@ -653,6 +653,13 @@ def _spy_helper(monkeypatch, routes):
     return keys
 
 
+def _records_agree(payload, disk):
+    """Trash and Restore answer with the committed records (write pipeline Phase 2)."""
+    return all(record["trashed_at"] == (disk.get_asset(record["asset_id"]).trashed_at or "")
+               and record["folder"] == (disk.get_asset(record["asset_id"]).folder or "")
+               for record in payload["assets"]) and bool(payload["assets"])
+
+
 def _run(routes, key, request):
     method, path = key.split(" ", 1)
     handler = next(route.handler for route in routes.routes
@@ -743,7 +750,8 @@ _ROUTE_CASES = {
     f"POST {P}/assets/bulk-delete": dict(
         body={"asset_ids": ["shot-1"]},
         applied=lambda p: bool(p.get_asset("shot-1").trashed_at),
-        agrees=lambda payload, disk: payload == {"trashed": ["shot-1"]}),
+        agrees=lambda payload, disk: {k: v for k, v in payload.items() if k != "assets"} == {"trashed": ["shot-1"]}
+            and _records_agree(payload, disk)),
     f"POST {P}/assets/restore": dict(
         body={"asset_id": "gone-1"},
         applied=lambda p: not p.get_asset("gone-1").trashed_at,
@@ -752,7 +760,8 @@ _ROUTE_CASES = {
     f"POST {P}/assets/bulk-restore": dict(
         body={"asset_ids": ["gone-1", "gone-2"]},
         applied=lambda p: not p.get_asset("gone-1").trashed_at and not p.get_asset("gone-2").trashed_at,
-        agrees=lambda payload, disk: payload == {"restored": ["gone-1", "gone-2"], "unchanged": []}),
+        agrees=lambda payload, disk: {k: v for k, v in payload.items() if k != "assets"}
+            == {"restored": ["gone-1", "gone-2"], "unchanged": []} and _records_agree(payload, disk)),
     f"PUT {P}/assets/{{asset_id}}": dict(
         match={"asset_id": "shot-1"}, method="PUT", body={"favorite": True, "name": "Fav"},
         applied=lambda p: p.get_asset("shot-1").favorite and p.get_asset("shot-1").name == "Fav",

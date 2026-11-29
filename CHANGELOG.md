@@ -24,6 +24,8 @@ a fresh `[Unreleased]` block.
 - **Add Frame to Guides** no longer leaves an image in Media that the gallery doesn't list when it fails, and no longer adds the frame twice when the first attempt fails while the gallery refreshes: it says the frame was not added, so you can try again.
 - A window still open on a project's old model template no longer writes that template's frame, size or audio grid back after another window switches the template.
 - Opening a project that uses a custom model template from another browser no longer clears the project's frame and size grids.
+- The editor now shows a change made in another window, in the Mount in Tab page or by another Editor node for the same project, even when it had just read the project itself. Before, such a change could stay hidden until you reloaded.
+- A slow save of your own no longer reloads the whole editor when it finishes. A favorite set just before Exit now shows when you open the editor again.
 
 ### Removed
 - The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.
