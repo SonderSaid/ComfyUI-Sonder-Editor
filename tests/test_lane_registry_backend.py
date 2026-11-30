@@ -182,6 +182,9 @@ def _scene_for_lane_removal(lane_type, state):
                     timeline_end_frame=4,
                 )
             )
+    # Ids for the lanes a save would give them (`identify_new_lanes`): every removal
+    # names its lane by id since write pipeline Phase 4.
+    scene.identify_new_lanes()
     return scene, descriptor, lane_index
 
 
@@ -189,9 +192,10 @@ def _removal_guard(scene, lane_type, lane_index):
     """The `expected` a real caller sends with `remove_lane`.
 
     Built from the scene the caller can see, exactly as the client builds it:
-    the family's current lane count, plus the durable `lane_id` for the one
-    family that has one. Tests construct it here rather than inline so a change
-    to the guard's shape is one edit, not thirty.
+    the family's current lane count, the lane's settings, its durable `lane_id`
+    (mandatory for every family since write pipeline Phase 4) and the ids of the
+    items on it, which a Delete Lane and Items confirm counted. Tests construct it
+    here rather than inline so a change to the guard's shape is one edit, not thirty.
     """
     descriptor = lane_registry.descriptor_for_lane_type(lane_type)
     configs = routes._scene_lane_configs(scene, lane_type)
@@ -199,14 +203,27 @@ def _removal_guard(scene, lane_type, lane_index):
     guard = {
         "lane_count": routes._scene_lane_count(scene, lane_type),
         "config": routes._normalized_lane_config(config if config is not None else {}),
+        "item_ids": [str(getattr(item, descriptor.item_id_attr))
+                     for item in lane_registry.lane_items(scene, lane_type, lane_index)],
     }
-    if descriptor is not None and descriptor.recipe_attr:
-        recipes = getattr(scene, descriptor.recipe_attr, None) or []
-        if 0 <= lane_index < len(recipes):
-            lane_id = str(getattr(recipes[lane_index], "lane_id", "") or "")
-            if lane_id:
-                guard["lane_id"] = lane_id
+    lane_id = routes._lane_id_at(scene, descriptor, lane_index)
+    if lane_id:
+        guard["lane_id"] = lane_id
     return guard
+
+
+def _remove(scene, lane_type, lane_index, item_policy, target_lane=None):
+    """`_remove_media_lane` as the dispatcher calls it for a real editor's batch: a
+    Move Items names its target lane and that lane's id."""
+    descriptor = lane_registry.descriptor_for_lane_type(lane_type)
+    expected_lanes = None
+    if item_policy == "move_items":
+        if target_lane is None:
+            target_lane = lane_index - 1 if lane_index > 0 else 1
+        expected_lanes = {"target_lane": routes._lane_id_at(scene, descriptor, target_lane)}
+    return routes._remove_media_lane(
+        scene, lane_type, lane_index, item_policy, target_lane,
+        expected=_removal_guard(scene, lane_type, lane_index), expected_lanes=expected_lanes)
 
 @pytest.mark.parametrize("item_policy", ["require_empty", "move_items", "delete_items"])
 @pytest.mark.parametrize("lane_type", lane_registry.VARIABLE_LANE_TYPES)
@@ -220,21 +237,18 @@ def test_remove_media_lane_policy_family_state_matrix(item_policy, lane_type, st
     elif state == "only_lane":
         expected_error = ("Cannot remove the only lane", 409, "invalid_lane_operation")
     elif state == "out_of_range":
-        expected_error = (f"Lane index out of range: {lane_index}", 404, "item_not_found")
+        # No lane there has an id to name: the identity check refuses it as moved.
+        expected_error = (routes._LANES_MOVED_MESSAGE, 409, "identity_mismatch")
     elif state == "locked":
         expected_error = ("Lane is locked", 409, "track_locked")
 
     if expected_error is not None:
         with pytest.raises(routes.ProjectMutationRequestError) as raised:
-            routes._remove_media_lane(
-                scene, lane_type, lane_index, item_policy,
-                expected=_removal_guard(scene, lane_type, lane_index))
+            _remove(scene, lane_type, lane_index, item_policy)
         assert (raised.value.message, raised.value.status, raised.value.code) == expected_error
         return
 
-    routes._remove_media_lane(
-        scene, lane_type, lane_index, item_policy,
-        expected=_removal_guard(scene, lane_type, lane_index))
+    _remove(scene, lane_type, lane_index, item_policy)
     assert getattr(scene, descriptor.count_attr) == 2
     assert [config.name for config in getattr(scene, descriptor.configs_attr)] == [
         f"{lane_type}-0",
@@ -259,9 +273,7 @@ def test_remove_driver_lane_move_revalidates_single_item_limit():
         )
     )
     with pytest.raises(routes.ProjectMutationRequestError) as raised:
-        routes._remove_media_lane(
-            scene, "motion_driver", lane_index, "move_items", target_lane=0,
-            expected=_removal_guard(scene, "motion_driver", lane_index))
+        _remove(scene, "motion_driver", lane_index, "move_items", target_lane=0)
     assert (raised.value.status, raised.value.code) == (409, "driver_lane_occupied")
     assert raised.value.message.startswith("Only one driver clip is allowed per driver lane")
     assert {raised.value.details["item_id"], raised.value.details["other_item_id"]} == {"destination", "occupied"}

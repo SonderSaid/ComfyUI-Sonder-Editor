@@ -1,5 +1,6 @@
 """Route-level coverage for Phase 4.3 clip role fields."""
 
+from _lane_evidence import with_evidence
 import asyncio
 import copy
 import importlib
@@ -18,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import server
 import server.routes as routes
 from server import minimax_h3, prompt_context
+from _lane_evidence import with_evidence
 from server.timeline_state import (
     Asset,
     AudioTrack,
@@ -33,6 +35,15 @@ from server.timeline_state import (
     TimelineProject,
 )
 
+
+
+def _evidenced_batch(project, scene_id, operations, **kwargs):
+    """A batch as the editor sends it: with the Phase 4 evidence of the scene it is
+    applied to, where the test set none (`_lane_evidence.with_evidence`)."""
+    scene = project.get_scene(scene_id)
+    if scene is not None:
+        operations = with_evidence(scene, list(operations))
+    return routes._apply_scene_mutation_batch(project, scene_id, operations, **kwargs)
 
 class DummyRequest:
     def __init__(self, *, match_info=None, query=None, body=None, headers=None,
@@ -53,6 +64,21 @@ def _load_route_module(monkeypatch):
     fake_prompt_server = SimpleNamespace(instance=SimpleNamespace(routes=web.RouteTableDef()))
     monkeypatch.setattr(server, "PromptServer", fake_prompt_server, raising=False)
     return importlib.reload(routes)
+
+
+def _editor_evidence(monkeypatch, route_module):
+    """Batches through this route carry the Phase 4 evidence an editor that read the
+    scene would send, filled where the test set none (`_lane_evidence.with_evidence`).
+    For route tests whose subject is something else; a guard test sends its own."""
+    real = route_module._apply_scene_mutation_batch
+
+    def evidenced(project, scene_id, operations, **kwargs):
+        scene = project.get_scene(scene_id)
+        if scene is not None:
+            operations = with_evidence(scene, list(operations))
+        return real(project, scene_id, operations, **kwargs)
+    monkeypatch.setattr(route_module, "_apply_scene_mutation_batch", evidenced)
+    return route_module
 
 
 def _route_handler(route_module, method, path):
@@ -84,7 +110,7 @@ def _first_mutation_result(response):
 
 def _batch(project, *operations, scene_id="scene-1"):
     """One in-memory scene batch, as the mutations route applies it."""
-    return routes._apply_scene_mutation_batch(project, scene_id, list(operations))
+    return _evidenced_batch(project, scene_id, list(operations))
 
 
 def _batch_refused(project, *operations, scene_id="scene-1"):
@@ -236,7 +262,7 @@ def test_workflow_video_extraction_falls_back_to_ffmpeg_ffmetadata(monkeypatch):
 
 
 def test_clip_create_and_update_role_validation_and_defaults(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+    route_module = _editor_evidence(monkeypatch, _load_route_module(monkeypatch))
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     scene = Scene(scene_id="scene-1", name="Scene", motion_driver_lane_count=2)
@@ -447,7 +473,7 @@ def test_clip_right_trim_extends_when_split_ceiling_allows():
 
 
 def test_dual_drop_skips_audio_when_video_asset_has_no_audio(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+    route_module = _editor_evidence(monkeypatch, _load_route_module(monkeypatch))
     project_dir = tmp_path / "project"
     (project_dir / "media").mkdir(parents=True)
     scene = Scene(scene_id="scene-1", name="Scene")
@@ -490,7 +516,7 @@ def test_dual_drop_skips_audio_when_video_asset_has_no_audio(tmp_path, monkeypat
 
 
 def test_clip_post_rejects_video_asset_with_invalid_duration_metadata(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+    route_module = _editor_evidence(monkeypatch, _load_route_module(monkeypatch))
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     scene = Scene(scene_id="scene-1", name="Scene")
@@ -530,7 +556,7 @@ def test_clip_post_rejects_video_asset_with_invalid_duration_metadata(tmp_path, 
 
 
 def test_audio_track_post_rejects_audio_asset_with_invalid_duration(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+    route_module = _editor_evidence(monkeypatch, _load_route_module(monkeypatch))
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     scene = Scene(scene_id="scene-1", name="Scene")
@@ -610,7 +636,7 @@ def test_prepare_video_audio_asset_dedupes_existing_asset_with_mixed_slashes(tmp
 
 
 def test_dual_drop_uses_target_audio_lane_lock_only(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+    route_module = _editor_evidence(monkeypatch, _load_route_module(monkeypatch))
     project_dir = tmp_path / "project"
     (project_dir / "media").mkdir(parents=True)
     (project_dir / "media" / "with-audio.mp4").write_bytes(b"video")
@@ -669,7 +695,7 @@ def test_dual_drop_uses_target_audio_lane_lock_only(tmp_path, monkeypatch):
 
 
 def test_dual_drop_rejects_locked_target_audio_lane_before_clip_creation(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+    route_module = _editor_evidence(monkeypatch, _load_route_module(monkeypatch))
     project_dir = tmp_path / "project"
     (project_dir / "media").mkdir(parents=True)
     (project_dir / "media" / "with-audio.mp4").write_bytes(b"video")
@@ -725,7 +751,7 @@ def test_dual_drop_rejects_locked_target_audio_lane_before_clip_creation(tmp_pat
 
 
 def test_dual_drop_rejects_partial_audio_extraction(tmp_path, monkeypatch):
-    route_module = _load_route_module(monkeypatch)
+    route_module = _editor_evidence(monkeypatch, _load_route_module(monkeypatch))
     project_dir = tmp_path / "project"
     (project_dir / "media").mkdir(parents=True)
     (project_dir / "media" / "with-audio.mp4").write_bytes(b"video")
@@ -780,17 +806,15 @@ def test_lane_operations_accept_motion_driver_lane_config():
     scene = Scene(scene_id="scene-1", name="Scene")
     project = TimelineProject(name="Project", scenes=[scene])
 
-    _changed, response = _batch(
-        project,
+    _changed, response = _batch(project, *with_evidence(scene, [
         {"type": "set_lane_count", "lane_type": "motion_driver", "count": 2},
-        {"type": "update_lane_configs", "fields": {
-            "motion_driver_lane_configs": [
-                {"name": "Driver", "color": "#2a9b9e", "locked": True, "hidden": True},
-            ],
-            "guide_track_config": {"locked": True, "hidden": True},
-            "prompt_track_config": {"locked": True, "hidden": False},
-        }},
-    )
+        {"type": "update_lane_config", "lane_type": "motion_driver", "lane_index": 0,
+         "fields": {"name": "Driver", "color": "#2a9b9e", "locked": True, "hidden": True}},
+        {"type": "update_lane_config", "lane_type": "guide",
+         "fields": {"locked": True, "hidden": True}},
+        {"type": "update_lane_config", "lane_type": "prompt",
+         "fields": {"locked": True, "hidden": False}},
+    ]))
     payload = response["scene"]
 
     assert payload["motion_driver_lane_count"] == 2
@@ -1063,11 +1087,13 @@ def test_lane_configs_preserve_omitted_reference_lane_id_and_setup_binding():
             "audio_lane_ids": [],
         }], 'active_minimax_h3_setup_id': "setup"})
     project = TimelineProject(name="Project", scenes=[scene])
-    _changed, response = _batch(project, {"type": "update_lane_configs", "fields": {
-        "reference_lane_recipes": [{
-            "media_kind": "image", "recipe_id": "edited",
-            "recipe": {"soft": {"physical_population": "pictures"}},
-        }]}})
+    project.reference_recipes = [{"id": "edited"}]
+    _changed, response = _batch(project, *with_evidence(scene, [{
+        "type": "update_lane_config", "lane_type": "reference", "lane_index": 0, "fields": {
+            "reference_recipe": {
+                "media_kind": "image", "recipe_id": "edited",
+                "recipe": {"soft": {"physical_population": "pictures"}},
+            }}}]))
     payload = response["scene"]
     assert payload["reference_lane_recipes"][0]["lane_id"] == "stable"
     assert payload["minimax_h3_conditioning_setups"][0]["picture_lane_ids"] == [

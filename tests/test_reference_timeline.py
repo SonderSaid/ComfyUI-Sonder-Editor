@@ -44,6 +44,30 @@ def _project_with_reference(media_kind="image"):
     return project, scene
 
 
+def _ref_lane(scene, index=0):
+    """`expected_lanes.lane_index` for a Reference write aimed at lane `index`, read
+    from the scene as its author saw it (write pipeline Phase 4)."""
+    return {"lane_index": scene.reference_lane_recipes[index].lane_id}
+
+
+def _create_ref(project, scene, fields):
+    """A direct `create_reference_item` carrying what its author measured: the lane
+    it saw (Phase 4) and the next item start on it (`_validate_reference_creation_
+    identity`), both read from `scene` now. The subject of these tests is what the
+    create does with its fields, not the guards."""
+    index = int(fields.get("lane_index", 0))
+    start = int(fields.get("start_frame", 0))
+    return routes._apply_create_reference_item(
+        project, scene, fields,
+        expected={"next_start_frame": routes._next_reference_start_after(scene, index, start)},
+        expected_lanes=_ref_lane(scene, index))
+
+
+def _ref_lane_id(scene, index=0):
+    """`expected.lane_id` for a Reference lane config write aimed at lane `index`."""
+    return {"lane_id": scene.reference_lane_recipes[index].lane_id}
+
+
 def test_reference_scene_and_queue_round_trip_preserves_sentinel_and_recipe():
     scene = Scene(
         scene_id="scene",
@@ -116,7 +140,7 @@ def test_generic_queue_freezes_reference_entity_member_and_asset_catalog():
 
 def test_reference_item_crud_enforces_exact_expected_overlap_and_media_kind():
     project, scene = _project_with_reference("image")
-    first = routes._apply_create_reference_item(project, scene, {
+    first = _create_ref(project, scene, {
         "lane_index": 0,
         "start_frame": 10,
         "end_frame": 30,
@@ -140,7 +164,7 @@ def test_reference_item_crud_enforces_exact_expected_overlap_and_media_kind():
     assert nonfinite.value.status == 400
 
     with pytest.raises(routes.ProjectMutationRequestError) as overlap:
-        routes._apply_create_reference_item(project, scene, {
+        _create_ref(project, scene, {
             "lane_index": 0,
             "start_frame": 20,
             "end_frame": 40,
@@ -159,7 +183,7 @@ def test_reference_item_crud_enforces_exact_expected_overlap_and_media_kind():
     audio_project, audio_scene = _project_with_reference("audio")
     audio_project.assets[0].asset_type = "image"
     with pytest.raises(routes.ProjectMutationRequestError) as mismatch:
-        routes._apply_create_reference_item(audio_project, audio_scene, {
+        _create_ref(audio_project, audio_scene, {
             "lane_index": 0,
             "members": [{"member_id": "member-1"}],
         })
@@ -170,6 +194,7 @@ def test_reference_item_crud_enforces_exact_expected_overlap_and_media_kind():
         routes._apply_update_reference_item(project, scene, {
             "reference_item_id": first.reference_item_id,
             "expected": {"lane_index": 0},
+            "expected_lanes": _ref_lane(scene, 1),
             "fields": {"lane_index": 1},
         })
     assert lane_mismatch.value.code == "reference_media_kind_mismatch"
@@ -184,7 +209,7 @@ def test_reference_item_preserves_and_validates_staged_role_overrides():
                      "physical_population": "pictures",
                      "role_fields": ["role", "visual_intent"]},
         })
-    item = routes._apply_create_reference_item(project, scene, {
+    item = _create_ref(project, scene, {
         "lane_index": 0, "members": [{
             "member_id": "member-1", "role": "identity",
             "visual_intent": "partial",
@@ -216,7 +241,7 @@ def test_reference_item_preserves_and_validates_staged_role_overrides():
 def test_h3_picture_population_rejects_video_while_generic_image_lane_keeps_compatibility():
     project, scene = _project_with_reference("image")
     project.assets[0].asset_type = "video"
-    generic = routes._apply_create_reference_item(project, scene, {
+    generic = _create_ref(project, scene, {
         "lane_index": 0, "members": [{"member_id": "member-1"}],
     })
     assert generic.members[0]["member_id"] == "member-1"
@@ -229,7 +254,7 @@ def test_h3_picture_population_rejects_video_while_generic_image_lane_keeps_comp
             "role_fields": [],
         }})
     with pytest.raises(routes.ProjectMutationRequestError) as mismatch:
-        routes._apply_create_reference_item(project, scene, {
+        _create_ref(project, scene, {
             "lane_index": 1, "members": [{"member_id": "member-1"}],
         })
     assert mismatch.value.code == "reference_media_kind_mismatch"
@@ -266,7 +291,8 @@ def test_reference_lane_removal_refuses_media_kind_change_and_overlap():
             expected={"lane_count": routes._scene_lane_count(scene, "reference"),
                       "config": routes._normalized_lane_config(
                           scene.reference_lane_configs[0]),
-                      "lane_id": scene.reference_lane_recipes[0].lane_id})
+                      "lane_id": scene.reference_lane_recipes[0].lane_id},
+            expected_lanes={"target_lane": scene.reference_lane_recipes[1].lane_id})
     assert media_mismatch.value.code == "reference_media_kind_mismatch"
 
     scene.reference_lane_recipes[1] = ReferenceLaneRecipe(media_kind="image")
@@ -280,7 +306,8 @@ def test_reference_lane_removal_refuses_media_kind_change_and_overlap():
             expected={"lane_count": routes._scene_lane_count(scene, "reference"),
                       "config": routes._normalized_lane_config(
                           scene.reference_lane_configs[0]),
-                      "lane_id": scene.reference_lane_recipes[0].lane_id})
+                      "lane_id": scene.reference_lane_recipes[0].lane_id},
+            expected_lanes={"target_lane": scene.reference_lane_recipes[1].lane_id})
     assert collision.value.code == "lane_collision"
 
 
@@ -294,6 +321,7 @@ def test_populated_reference_lane_refuses_media_kind_change():
         routes._apply_lane_config(TimelineProject(project_id="lanes"), scene, {
             "lane_type": "reference",
             "lane_index": 0,
+            "expected": _ref_lane_id(scene, 0),
             "fields": {"reference_recipe": ReferenceLaneRecipe(media_kind="audio").to_dict()},
         })
     assert mismatch.value.code == "reference_media_kind_mismatch"
@@ -510,7 +538,7 @@ def test_reference_lane_config_save_preserves_lane_id_and_population():
     incoming.pop("lane_id")
     incoming["recipe"]["name"] = "Edited"
     routes._apply_lane_config(TimelineProject(project_id="lanes"), scene, {
-        "lane_type": "reference", "lane_index": 0,
+        "lane_type": "reference", "lane_index": 0, "expected": {"lane_id": "pictures"},
         "fields": {"reference_recipe": incoming},
     })
 
@@ -1676,7 +1704,7 @@ def test_split_reference_item_copies_staging_verbatim_and_keeps_the_sentinel():
     })
     assert tolerated.members[0]["role"] == "retired_alias"
     with pytest.raises(routes.ProjectMutationRequestError) as refused:
-        routes._apply_create_reference_item(project, scene, {
+        _create_ref(project, scene, {
             "lane_index": 0, "start_frame": 0, "end_frame": 5, "members": staged})
     assert refused.value.code == "unsupported_reference_role"
 
@@ -1955,15 +1983,12 @@ def test_lane_config_identity_refusal_precedes_field_writes(expected):
     assert scene.to_dict() == before
 
 
-@pytest.mark.parametrize("with_expected", [True, False])
-def test_lane_config_stored_id_wins_over_client_minted_recipe(with_expected):
+def test_lane_config_stored_id_wins_over_client_minted_recipe():
     scene = _movable_scene()
     lane_id = scene.reference_lane_recipes[0].lane_id
-    op = {"lane_type": "reference", "lane_index": 0,
+    op = {"lane_type": "reference", "lane_index": 0, "expected": {"lane_id": lane_id},
           "fields": {"name": "Renamed", "locked": True, "hidden": True,
                      "reference_recipe": {"lane_id": "client-minted", "media_kind": "image"}}}
-    if with_expected:
-        op["expected"] = {"lane_id": lane_id}
     routes._apply_lane_config(TimelineProject(project_id="lanes"), scene, op)
     assert scene.reference_lane_recipes[0].lane_id == lane_id
     assert scene.reference_lane_configs[0].name == "Renamed"
@@ -1971,35 +1996,69 @@ def test_lane_config_stored_id_wins_over_client_minted_recipe(with_expected):
     assert scene.reference_lane_configs[0].hidden
 
 
-def test_lane_config_bootstraps_recipe_less_default_and_same_batch_appended_lane():
+def test_lane_config_names_a_loaded_default_and_a_same_batch_lane_by_their_ids():
+    """Write pipeline Phase 4: a lane config write always names its lane. A recipe-less
+    default gets its id at load (see `test_loaded_bootstrap_lane_identity_survives_get_
+    then_mutation`); a lane appended in the batch has the id the editor offered, so a
+    rename queued behind the append names it and a client-minted recipe id never wins.
+    A write with no id, or for a lane with none yet, is refused and writes nothing."""
     scene = Scene(scene_id="bootstrap", reference_lane_count=1, reference_lane_recipes=[])
     project = TimelineProject(project_id="project", scenes=[scene])
-    routes._apply_scene_mutation_operation(project, scene, {
-        "type": "update_lane_config", "lane_type": "reference", "lane_index": 0,
-        "fields": {"name": "Default rename"},
-    })
+    before = scene.to_dict()
+    with pytest.raises(routes.ProjectMutationRequestError) as unnamed:
+        routes._apply_scene_mutation_operation(project, scene, {
+            "type": "update_lane_config", "lane_type": "reference", "lane_index": 0,
+            "fields": {"name": "Default rename"},
+        })
+    assert (unnamed.value.status, unnamed.value.code) == (400, "evidence_required")
+    with pytest.raises(routes.ProjectMutationRequestError) as idless:
+        routes._apply_scene_mutation_operation(project, scene, {
+            "type": "update_lane_config", "lane_type": "reference", "lane_index": 0,
+            "expected": {"lane_id": "guessed"}, "fields": {"name": "Default rename"},
+        })
+    assert (idless.value.status, idless.value.code) == (409, "identity_mismatch")
+    assert scene.to_dict() == before
+
+    scene.identify_new_lanes()
     first_id = scene.reference_lane_recipes[0].lane_id
     assert first_id
+    routes._apply_scene_mutation_operation(project, scene, {
+        "type": "update_lane_config", "lane_type": "reference", "lane_index": 0,
+        "expected": {"lane_id": first_id}, "fields": {"name": "Default rename"},
+    })
     assert scene.reference_lane_configs[0].name == "Default rename"
     routes._apply_scene_mutation_operation(project, scene, {
         "type": "set_lane_count", "lane_type": "reference", "count": 2,
+        "lane_ids": ["editor-offered"], "expected": {"lane_count": 1},
     })
-    second_id = scene.reference_lane_recipes[1].lane_id
+    assert scene.reference_lane_recipes[1].lane_id == "editor-offered"
     routes._apply_scene_mutation_operation(project, scene, {
         "type": "update_lane_config", "lane_type": "reference", "lane_index": 1,
+        "expected": {"lane_id": "editor-offered"},
         "fields": {"name": "Appended", "reference_recipe": {"lane_id": "client-minted"}},
     })
     assert scene.reference_lane_configs[1].name == "Appended"
-    assert scene.reference_lane_recipes[1].lane_id == second_id != first_id
+    assert scene.reference_lane_recipes[1].lane_id == "editor-offered" != first_id
 
 
-def test_lane_config_positional_family_keeps_writing_without_recipe_identity():
+def test_lane_config_media_family_names_its_lane_by_the_config_id():
+    """A video lane's id is its config's; a write naming it lands, one naming no id
+    (the pre-Phase-4 positional write) is refused."""
     scene = Scene(scene_id="scene", video_lane_count=1)
+    with pytest.raises(routes.ProjectMutationRequestError) as positional:
+        routes._apply_lane_config(TimelineProject(project_id="lanes"), scene, {
+            "lane_type": "video", "lane_index": 0, "fields": {"name": "Video", "locked": True},
+        })
+    assert (positional.value.status, positional.value.code) == (409, "identity_mismatch")
+    scene.identify_new_lanes()
+    lane_id = scene.video_lane_configs[0].lane_id
     routes._apply_lane_config(TimelineProject(project_id="lanes"), scene, {
-        "lane_type": "video", "lane_index": 0, "fields": {"name": "Video", "locked": True},
+        "lane_type": "video", "lane_index": 0, "expected": {"lane_id": lane_id},
+        "fields": {"name": "Video", "locked": True},
     })
     assert scene.video_lane_configs[0].name == "Video"
     assert scene.video_lane_configs[0].locked
+    assert scene.video_lane_configs[0].lane_id == lane_id
 
 
 @pytest.mark.parametrize("raw_recipes", [[], [{"media_kind": "image"}], [{"lane_id": "", "media_kind": "image"}]])

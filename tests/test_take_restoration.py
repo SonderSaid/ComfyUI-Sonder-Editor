@@ -5,6 +5,7 @@ tests drive `_apply_scene_mutation_batch`, the in-memory half of the scene
 mutations route, so batch-level behavior (the lane a batch adds and removes
 again) is exercised as one batch.
 """
+from _lane_evidence import with_evidence
 import copy
 import json
 from pathlib import Path
@@ -22,6 +23,13 @@ CASES = json.loads((Path(__file__).parent / "fixtures" / "take_restoration_cases
 GEOMETRY_KEYS = ("source_in_frame", "source_out_frame", "total_source_frames",
                  "timeline_start_frame", "timeline_end_frame")
 
+
+
+def _evidenced_batch(project, scene_id, operations):
+    """A batch as the editor sends it: with the Phase 4 lane evidence of the scene it
+    is applied to, where the test set none (`_lane_evidence.with_evidence`)."""
+    return routes._apply_scene_mutation_batch(
+        project, scene_id, with_evidence(project.get_scene(scene_id), operations))
 
 def _params(case):
     base = case["params"]
@@ -144,7 +152,7 @@ def _ruler_restore(project, scene, asset, geometry, *, dual=True, expected=None)
                    "dual_drop": dual, "link_video_audio": True, "restore_take": True},
         "expected": expected or _expected(project, scene, asset, geometry),
     })
-    return routes._apply_scene_mutation_batch(project, scene.scene_id, ops)
+    return _evidenced_batch(project, scene.scene_id, ops)
 
 
 def _refusal(callable_):
@@ -230,7 +238,7 @@ def test_a_missing_expected_is_a_bad_request(take_project):
     scene = project.get_scene("s1")
     op = {"type": "create_clip", "fields": {"asset_id": "v1", "timeline_start_frame": 20,
                                              "restore_take": True}}
-    error = _refusal(lambda: routes._apply_scene_mutation_batch(project, "s1", [op]))
+    error = _refusal(lambda: _evidenced_batch(project, "s1", [op]))
     assert (error.status, error.code) == (400, "missing_expected")
 
 
@@ -279,7 +287,7 @@ def test_an_occupied_range_refuses_the_whole_create(take_project, family):
                      "audio_lane_index": 1, "dual_drop": True, "restore_take": True},
           "expected": _expected(project, scene, project.get_asset("v1"), geometry,
                                 video_lane=1, audio_lane=1)}
-    error = _refusal(lambda: routes._apply_scene_mutation_batch(project, "s1", [op]))
+    error = _refusal(lambda: _evidenced_batch(project, "s1", [op]))
     assert (error.status, error.code) == (409, "lane_collision")
     assert calls["extract"] == 0
 
@@ -293,7 +301,7 @@ def test_a_locked_lane_refuses(take_project):
           "fields": {"asset_id": "v1", "timeline_start_frame": 20, "track_index": 0,
                      "restore_take": True},
           "expected": _expected(project, scene, project.get_asset("v1"), geometry)}
-    error = _refusal(lambda: routes._apply_scene_mutation_batch(project, "s1", [op]))
+    error = _refusal(lambda: _evidenced_batch(project, "s1", [op]))
     assert error.status == 409
 
 
@@ -332,7 +340,7 @@ def test_lost_audio_never_removes_a_lane_that_was_already_there(take_project, mo
           "fields": {"asset_id": "v1", "timeline_start_frame": 20, "track_index": 0,
                      "audio_lane_index": 1, "dual_drop": True, "restore_take": True},
           "expected": _expected(project, scene, project.get_asset("v1"), geometry, audio_lane=1)}
-    _committed, payload = routes._apply_scene_mutation_batch(project, "s1", [op])
+    _committed, payload = _evidenced_batch(project, "s1", [op])
     assert payload["results"][0]["take_restoration"]["removed_audio_lane"] is False
     assert scene.audio_lane_count == 2
 
@@ -345,7 +353,7 @@ def test_an_audio_only_restore_that_cannot_recover_audio_fails_visibly(take_proj
     op = {"type": "create_audio_track",
           "fields": {"asset_id": "v1", "timeline_start_frame": 20, "lane_index": 0, "restore_take": True},
           "expected": _expected(project, scene, project.get_asset("v1"), geometry)}
-    error = _refusal(lambda: routes._apply_scene_mutation_batch(project, "s1", [op]))
+    error = _refusal(lambda: _evidenced_batch(project, "s1", [op]))
     assert (error.status, error.code) == (409, "take_audio_unavailable")
     assert error.details == {"reason": "no_audio"}
     assert scene.audio_tracks == []
@@ -359,7 +367,7 @@ def test_the_take_audio_asset_restores_its_own_trim(take_project):
     op = {"type": "create_audio_track",
           "fields": {"asset_id": "a1", "timeline_start_frame": 64, "lane_index": 0, "restore_take": True},
           "expected": _expected(project, scene, audio, geometry)}
-    _committed, payload = routes._apply_scene_mutation_batch(project, "s2", [op])
+    _committed, payload = _evidenced_batch(project, "s2", [op])
     track = scene.audio_tracks[0]
     assert (track.source_path, track.source_in_frame, track.total_source_frames,
             track.timeline_start_frame, track.timeline_end_frame) == (
@@ -377,7 +385,7 @@ def test_audio_shorter_than_the_range_is_refused(take_project):
     op = {"type": "create_audio_track",
           "fields": {"asset_id": "a1", "timeline_start_frame": 20, "lane_index": 0, "restore_take": True},
           "expected": _expected(project, scene, audio, geometry)}
-    error = _refusal(lambda: routes._apply_scene_mutation_batch(project, "s1", [op]))
+    error = _refusal(lambda: _evidenced_batch(project, "s1", [op]))
     assert error.details["reason"] == "audio_short"
 
 
@@ -616,7 +624,7 @@ def test_an_ordinary_drop_is_unchanged_by_a_takes_record(take_project):
     project, _calls = take_project
     scene = project.get_scene("s1")
     op = {"type": "create_clip", "fields": {"asset_id": "v1", "timeline_start_frame": 5, "track_index": 0}}
-    _committed, payload = routes._apply_scene_mutation_batch(project, "s1", [op])
+    _committed, payload = _evidenced_batch(project, "s1", [op])
     clip = scene.clips[0]
     assert (clip.timeline_start_frame, clip.source_in_frame, clip.source_out_frame) == (5, 0, 40)
     assert "take_restoration" not in payload["results"][0]
@@ -649,7 +657,7 @@ def test_a_target_lane_that_changed_refuses(take_project):
           "fields": {"asset_id": "v1", "timeline_start_frame": 20, "track_index": 0, "restore_take": True},
           "expected": _expected(project, scene, project.get_asset("v1"), geometry)}
     scene.video_lane_configs[0] = LaneConfig(name="renamed elsewhere")
-    error = _refusal(lambda: routes._apply_scene_mutation_batch(project, "s1", [op]))
+    error = _refusal(lambda: _evidenced_batch(project, "s1", [op]))
     assert error.details["fields"] == ["video_lane_config"]
     assert scene.clips == []
 
@@ -663,3 +671,22 @@ def test_a_restoring_create_needs_its_lane_baseline(take_project):
     error = _refusal(lambda: _ruler_restore(project, scene, project.get_asset("v1"), geometry,
                                             expected=expected))
     assert (error.status, error.code) == (400, "missing_expected")
+
+
+def test_a_moved_lane_is_reported_before_a_stale_take(take_project):
+    """Audit #7 (2026-11-30, write pipeline Phase 4): the lanes are compared before the
+    take's identity and geometry, so a restore aimed at a lane that moved is answered
+    as a moved lane, not as a stale take."""
+    project, _calls = take_project
+    scene = project.get_scene("s1")
+    scene.identify_new_lanes()
+    geometry = _geometry([17, 30, 40, 20, 33])
+    stale = {**_expected(project, scene, project.get_asset("v1"), geometry), "asset_id": "someone-else"}
+    op = {"type": "create_clip", "expected": stale,
+          "expected_lanes": {"track_index": "a-lane-that-moved",
+                             "audio_lane_index": scene.audio_lane_configs[0].lane_id},
+          "fields": {"asset_id": "v1", "timeline_start_frame": 20, "track_index": 0,
+                     "audio_lane_index": 0, "dual_drop": True, "link_video_audio": True,
+                     "restore_take": True}}
+    error = _refusal(lambda: routes._apply_scene_mutation_batch(project, "s1", [op]))
+    assert (error.status, error.code) == (409, "identity_mismatch")

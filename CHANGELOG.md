@@ -31,9 +31,16 @@ a fresh `[Unreleased]` block.
 - Opening a project that uses a custom model template from another browser no longer clears the project's frame and size grids.
 - The editor now shows a change made in another window, in the Mount in Tab page or by another Editor node for the same project, even when it had just read the project itself. Before, such a change could stay hidden until you reloaded.
 - A slow save of your own no longer reloads the whole editor when it finishes. A favorite set just before Exit now shows when you open the editor again.
+- Lane edits made while another window, or a take that just landed, had changed the lanes no longer act on the wrong lane. A drop, a drag to another lane, **Add Lane**, a lane delete, **Consolidate** or **Move to New Lane** aimed at a lane that has changed is refused with a notice, and the timeline shows the lanes as they are now. Before, it landed on, moved items to, or deleted whichever lane had taken that number.
+- **Delete Lane and Items** deletes only the items its confirmation counted. If another window added an item to the lane meanwhile, nothing is deleted.
+- A ruler drop that failed while the connection was down no longer leaves extra lanes on the timeline after the connection returns, and the next drop can no longer save them.
+
+### Changed
+- An editor page left open across a pack update is told to reload before its next lane, guide or prompt-section edit, instead of sending an edit the server can no longer check.
 
 ### Removed
 - The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.
+- The scene mutations endpoint's whole-array lane settings operation (`update_lane_configs`) and lane counts in a scene update. The editor never sent them; lane settings are written one lane at a time and lanes are added with `set_lane_count`.
 
 ## [0.9.4] - 2026-11-26
 

@@ -54,28 +54,30 @@ console.log(JSON.stringify(out));
     assert len(result["audio3"]["ids"]) == 1
     # A scene without configs (never saved by this version) names its lanes too.
     assert len(result["motion_driver1"]["ids"]) == 1
-    # A Reference lane's id is its recipe's, and the server mints it.
-    assert result["reference2"]["ids"] == []
+    # A Reference lane's id is its recipe's, and since write pipeline Phase 4 the
+    # editor names it too: on the new recipe, never on the config.
+    assert len(result["reference2"]["ids"]) == 1
     assert result["reference2"]["painted"] == [None, None]
-    assert result["reference2"]["recipes"] == ["r0", ""]
+    assert result["reference2"]["recipes"] == ["r0", *result["reference2"]["ids"]]
     assert all(re.fullmatch(r"[0-9A-Za-z_-]{8,64}", value)
                for value in result["video3"]["ids"] + result["audio3"]["ids"])
 
 
 def test_every_lane_the_editor_adds_is_named():
-    """A lane painted without an id cannot be followed through an Undo, so a queued edit
-    on it is refused. Reference lanes are the server's to name."""
+    """A lane painted without an id cannot be followed through an Undo, and since write
+    pipeline Phase 4 a gesture on it cannot name it at all. Every family is named by the
+    editor, a Reference lane on its recipe."""
     widget = _source(WIDGET)
     emissions = [widget[match.start() - 4:match.start() + 220]
                  for match in re.finditer(r'type: "set_lane_count"', widget)]
     assert len(emissions) == 7
     for text in emissions:
         operation = text[:text.index("}")]
-        assert 'lane_type: "reference"' in operation or "lane_ids" in operation, operation
+        assert "lane_ids" in operation, operation
     # Each paints what it offers.
     paints = re.findall(r"this\._applyLocalSetLaneCount\(([^;]*)\);", widget, re.S)
     unnamed = [call for call in paints if "aneIds" not in call]
-    assert len(paints) == 5 and unnamed == ["TRACK_TYPE.REFERENCE, laneIndex + 1"]
+    assert len(paints) == 5 and unnamed == []
 
 
 def test_the_removal_guard_names_the_lane():
@@ -88,7 +90,9 @@ def test_the_removal_guard_names_the_lane():
 console.log(JSON.stringify([h._laneRemovalGuard("video", 0), h._laneRemovalGuard("video", 1),
   h._laneRemovalGuard("audio", 0), h._laneRemovalGuard("reference", 0)]));
 """)
-    assert [guard.get("lane_id") for guard in result] == ["v0", None, None, "r0"]
+    # A lane with no id cannot be named, so its removal refuses locally (`null`).
+    assert [guard and guard.get("lane_id") for guard in result] == ["v0", None, None, "r0"]
+    assert result[1] is None and result[2] is None
 
 
 def test_every_lane_setting_write_names_its_lane():
@@ -103,7 +107,7 @@ def test_every_lane_setting_write_names_its_lane():
             "video_lane_count": 2, "video_lane_configs": [
                 {"lane_id": "v0"}, {"lane_id": "v1", "name": "kept", "color": "#kept"}],
             "guide_track_config": {"name": "kept"},
-            "audio_lane_count": 1, "audio_lane_configs": [{}],
+            "audio_lane_count": 1, "audio_lane_configs": [{"lane_id": "a0"}],
             "motion_driver_lane_count": 1, "motion_driver_lane_configs": [{"lane_id": "d0"}],
             "reference_lane_count": 1, "reference_lane_configs": [{"lane_id": "not this"}],
             "reference_lane_recipes": [{"lane_id": "r0"}],
@@ -135,7 +139,7 @@ console.log(JSON.stringify({ sent: h.sent.map((ops) => ops.map((op) =>
   fields: h.sent.map((ops) => ops.map((op) => op.fields)), painted,
   hidden: [h.activeScene.video_lane_configs[1], h.activeScene.guide_track_config] }));
 """)
-    expected = [["video", 1, "v1"], ["audio", 0, None], ["motion_driver", 0, "d0"],
+    expected = [["video", 1, "v1"], ["audio", 0, "a0"], ["motion_driver", 0, "d0"],
                 ["reference", 0, "r0"], ["guide", 0, None]]
     assert result["sent"][:3] == [expected] * 3
     assert result["fields"][:3] == [[{"locked": True}] * 5, [{"name": "n"}] * 5, [{"hidden": True}] * 5]

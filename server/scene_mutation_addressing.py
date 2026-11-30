@@ -65,20 +65,174 @@ class Entry:
     refine: str = ""    # name of a payload-dependent refinement below
 
 
-# Lane-count fields `_apply_scene_fields` can write; see the JS mirror.
-# Expiry: delete when `_apply_scene_fields` no longer accepts count fields.
-LANE_COUNT_FIELDS = (
-    "video_lane_count", "audio_lane_count",
-    "motion_driver_lane_count", "reference_lane_count",
-)
-
-# A durable row id says WHAT moves, not WHERE it lands; see the JS mirror.
-# Expiry: delete when those branches compare a lane identity.
+# A durable row id says WHAT moves, not WHERE it lands; see the JS mirror. The
+# lane it lands on is now compared (`REQUIRED_LANE_EVIDENCE`), but that evidence
+# is refusal-only: it never makes a lane move replayable, so this degrade stays.
+# Never delete it to promote lane moves (write pipeline Phase 4).
 LANE_DESTINATION_FIELD = {
-    "update_clip": "track_index",
-    "update_audio_track": "lane_index",
-    "update_reference_item": "lane_index",
+    "update_clip": ("track_index", "role"),
+    "update_audio_track": ("lane_index",),
+    "update_reference_item": ("lane_index",),
 }
+
+
+# --- Evidence an operation must carry (write pipeline Phase 4) ----------------
+#
+# A lane, guide or prompt section named by POSITION must also name the durable id
+# of what its author saw there, read from the same scene as the index. The server
+# compares it where it resolves the index (`routes._require_lane_evidence`,
+# `routes._require_identity_evidence`): missing -> 400 `evidence_required` (an
+# editor page older than the server), different -> 409 `identity_mismatch`.
+# Refusal-only: none of it promotes an operation to replayable. The JS mirror is
+# `REQUIRED_LANE_EVIDENCE` / `REQUIRED_IDENTITY` in `scene_mutation_addressing.js`,
+# held to the same decisions by `tests/test_scene_mutation_addressing_parity.py`.
+
+@dataclass(frozen=True)
+class LaneEvidence:
+    """One lane index an operation names: `expected_lanes[key]` must name that lane.
+
+    `when` says when the index is named at all: ``always`` (the resolver reads it,
+    defaulting to 0), ``named`` (only when `fields` names the key, or `role` for
+    `update_clip`, whose role moves the clip to the other family), ``dual_drop``
+    (`fields.dual_drop` is true) or ``move_items`` (`item_policy` is ``move_items``).
+    `source` is where the index is read: ``fields`` or the operation itself.
+    """
+    key: str
+    when: str = "always"
+    source: str = "fields"
+
+
+REQUIRED_LANE_EVIDENCE: dict[str, tuple[LaneEvidence, ...]] = {
+    "create_clip": (LaneEvidence("track_index"),
+                    LaneEvidence("audio_lane_index", "dual_drop")),
+    "create_audio_track": (LaneEvidence("lane_index"),),
+    "create_reference_item": (LaneEvidence("lane_index"),),
+    "update_clip": (LaneEvidence("track_index", "named"),),
+    "update_audio_track": (LaneEvidence("lane_index", "named"),),
+    "update_reference_item": (LaneEvidence("lane_index", "named"),),
+    "consolidate_items": (LaneEvidence("target_lane", source="op"),),
+    "remove_lane": (LaneEvidence("target_lane", "move_items", source="op"),),
+}
+
+
+@dataclass(frozen=True)
+class IdentityEvidence:
+    """One `expected*` key an operation must carry, non-blank.
+
+    `bag` is the operation key that holds it (``items[].expected`` for each member
+    of a per-item operation whose `type` is `member`). `kind` is ``id`` (a non-blank
+    string), ``count`` (an integer) or ``ids`` (a list of strings). `when` narrows it:
+    ``delete_items`` (`item_policy` is ``delete_items``) or ``variable`` (the
+    `lane_type` is a variable lane family).
+    """
+    bag: str
+    key: str
+    kind: str = "id"
+    member: str = ""
+    when: str = "always"
+
+
+_GUIDE = IdentityEvidence("expected", "guide_id")
+_PROMPT = IdentityEvidence("expected", "prompt_id")
+_MEMBERS = (IdentityEvidence("items[].expected", "guide_id", member="guide"),
+            IdentityEvidence("items[].expected", "prompt_id", member="prompt"))
+
+REQUIRED_IDENTITY: dict[str, tuple[IdentityEvidence, ...]] = {
+    "update_guide": (_GUIDE,),
+    "delete_guide": (_GUIDE,),
+    "move_guide": (_GUIDE,),
+    "swap_guides": (IdentityEvidence("expected_a", "guide_id"),
+                    IdentityEvidence("expected_b", "guide_id")),
+    "update_prompt_section": (_PROMPT,),
+    "delete_prompt_section": (_PROMPT,),
+    "split_prompt_section": (_PROMPT,),
+    "swap_prompt_sections": (IdentityEvidence("expected_a", "prompt_id"),
+                             IdentityEvidence("expected_b", "prompt_id")),
+    "bulk_delete_items": _MEMBERS,
+    "create_link_group": _MEMBERS,
+    "unlink_items": _MEMBERS,
+    "remove_lane": (IdentityEvidence("expected", "lane_id"),
+                    IdentityEvidence("expected", "item_ids", "ids", when="delete_items")),
+    "update_lane_config": (IdentityEvidence("expected", "lane_id", when="variable"),),
+    "set_lane_count": (IdentityEvidence("expected", "lane_count", "count"),),
+}
+
+
+def _lane_evidence_applies(rule: LaneEvidence, operation: dict) -> bool:
+    fields = operation.get("fields")
+    fields = fields if isinstance(fields, dict) else {}
+    if rule.when == "always":
+        return True
+    if rule.when == "named":
+        named = (rule.key,) + (("role",) if operation.get("type") == "update_clip" else ())
+        return any(key in fields for key in named)
+    if rule.when == "dual_drop":
+        return bool(fields.get("dual_drop"))
+    if rule.when == "move_items":
+        return str(operation.get("item_policy") or "require_empty") == "move_items"
+    raise KeyError(rule.when)
+
+
+def required_lane_evidence(operation) -> list[str]:
+    """The `expected_lanes` keys this operation must name, in table order."""
+    if not isinstance(operation, dict):
+        return []
+    return [rule.key for rule in REQUIRED_LANE_EVIDENCE.get(str(operation.get("type") or ""), ())
+            if _lane_evidence_applies(rule, operation)]
+
+
+def _evidence_present(value, kind: str) -> bool:
+    if kind == "id":
+        return isinstance(value, str) and not _is_blank(value)
+    if kind == "count":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "ids":
+        return isinstance(value, list) and all(isinstance(one, str) for one in value)
+    raise KeyError(kind)
+
+
+def _identity_applies(rule: IdentityEvidence, operation: dict) -> bool:
+    if rule.when == "always":
+        return True
+    if rule.when == "delete_items":
+        return str(operation.get("item_policy") or "require_empty") == "delete_items"
+    if rule.when == "variable":
+        descriptor = descriptor_for_lane_type(str(operation.get("lane_type") or ""))
+        return descriptor is not None and not descriptor.fixed_config_attr and descriptor.variable
+    raise KeyError(rule.when)
+
+
+def missing_required_evidence(operation) -> list[str]:
+    """What this operation must carry and does not, as `bag.key` paths.
+
+    Empty means the operation carries every piece of evidence the server requires.
+    The server answers a non-empty list with `400 evidence_required`; the editor's
+    posters refuse to send such an operation at all.
+    """
+    if not isinstance(operation, dict):
+        return []
+    missing = []
+    lanes = operation.get("expected_lanes")
+    for key in required_lane_evidence(operation):
+        if not (isinstance(lanes, dict) and _evidence_present(lanes.get(key), "id")):
+            missing.append(f"expected_lanes.{key}")
+    for rule in REQUIRED_IDENTITY.get(str(operation.get("type") or ""), ()):
+        if not _identity_applies(rule, operation):
+            continue
+        if rule.member:
+            items = operation.get("items")
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict) or str(item.get("type") or "") != rule.member:
+                    continue
+                bag = item.get("expected")
+                if not (isinstance(bag, dict) and _evidence_present(bag.get(rule.key), rule.kind)):
+                    missing.append(f"{rule.bag}.{rule.key}")
+                    break
+            continue
+        bag = operation.get(rule.bag)
+        if not (isinstance(bag, dict) and _evidence_present(bag.get(rule.key), rule.kind)):
+            missing.append(f"{rule.bag}.{rule.key}")
+    return missing
 
 SCENE_MUTATION_ADDRESSING: dict[str, Entry] = {
     # --- named by a durable id ---------------------------------------------
@@ -101,7 +255,7 @@ SCENE_MUTATION_ADDRESSING: dict[str, Entry] = {
     "create_prompt_identity_with_sources": Entry(DURABLE, ids=("unit.semantic_unit_id",)),
 
     # --- names no row and no document-derived destination ------------------
-    "update_scene_fields": Entry(UNADDRESSED, refine="lane_count_fields"),
+    "update_scene_fields": Entry(UNADDRESSED),
     "import_prompt_context_dependencies": Entry(UNADDRESSED),
 
     # --- positional, promoted by a snapshot the server compares ------------
@@ -148,7 +302,6 @@ SCENE_MUTATION_ADDRESSING: dict[str, Entry] = {
 
     # --- positional, and nothing in the request compares the row -----------
     "set_lane_count": Entry(POSITIONAL),
-    "update_lane_configs": Entry(COLLECTION),
     "consolidate_items": Entry(POSITIONAL),
     "create_clip": Entry(POSITIONAL),
     "create_audio_track": Entry(POSITIONAL),
@@ -205,21 +358,14 @@ def _decision(op_type: str, addressing: str, retryable: bool, reason: str) -> di
 def _refine(name: str, operation: dict) -> dict | None:
     op_type = str(operation.get("type") or "")
     if name == "lane_destination":
-        lane_field = LANE_DESTINATION_FIELD.get(op_type)
+        lane_fields = LANE_DESTINATION_FIELD.get(op_type, ())
         fields = operation.get("fields")
-        if not lane_field or not isinstance(fields, dict) or lane_field not in fields:
+        named = [one for one in lane_fields if isinstance(fields, dict) and one in fields]
+        if not named:
             return None
         return _decision(op_type, POSITIONAL, False,
-                         f"fields names `{lane_field}`, a lane position nothing compares")
-    if name == "lane_count_fields":
-        fields = operation.get("fields")
-        if not isinstance(fields, dict):
-            return None
-        counts = [one for one in LANE_COUNT_FIELDS if one in fields]
-        if not counts:
-            return None
-        return _decision(op_type, POSITIONAL, False,
-                         f"fields names {', '.join(counts)}, an absolute lane count")
+                         f"fields names `{named[0]}`, a lane destination whose evidence "
+                         "is refusal-only")
     if name == "lane_family":
         lane_type = str(operation.get("lane_type") or "")
         descriptor = descriptor_for_lane_type(lane_type)

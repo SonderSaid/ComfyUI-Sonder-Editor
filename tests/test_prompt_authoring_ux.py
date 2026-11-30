@@ -112,6 +112,31 @@ console.log(JSON.stringify(REFERENCE_OVERRIDE_FIELDS));
     assert set(client) == set(prompt_context.REFERENCE_OVERRIDE_FIELDS)
 
 
+def _phase4_methods(widget: str) -> str:
+    """The settle rule and the posters' evidence check (write pipeline Phase 4), for a
+    harness that lifts the asset drop or a lane gesture out of the widget."""
+    return "\n".join([
+        _method(widget, "_capturePaintPreImage", "_schedulePostMutationSceneRefresh"),
+        _method(widget, "_refuseOperationsMissingEvidence", "_acceptPromptAttachmentConfiguration"),
+        _method(widget, "_sceneObjectCurrent", "_referenceItemRowLive"),
+    ])
+
+
+def _phase4_globals() -> str:
+    """Module-level names those methods read, for a harness script."""
+    addressing = (ROOT / "web/js/scene_mutation_addressing.js").as_uri()
+    lanes = (ROOT / "web/js/lane_registry.js").as_uri()
+    return (
+        f"const __p4a=await import({json.dumps(addressing)});"
+        f"const __p4l=await import({json.dumps(lanes)});"
+        "globalThis.withLaneEvidence=__p4a.withLaneEvidence;"
+        "globalThis.missingRequiredEvidence=__p4a.missingRequiredEvidence;"
+        "globalThis.descriptorForLaneType??=__p4l.descriptorForLaneType;"
+        "globalThis.laneItemsForType??=__p4l.laneItemsForType;"
+        "globalThis.LANE_STILL_SAVING='This lane is still being saved. Try again in a moment.';"
+        "globalThis.sessionDiagRecord??=()=>{};globalThis.notifyWarning??=()=>{};\n")
+
+
 def _method(source: str, name: str, next_name: str) -> str:
     def declaration(method_name: str, offset: int = 0) -> int:
         candidates = [source.find(prefix, offset) for prefix in (
@@ -5456,10 +5481,11 @@ def test_production_media_drops_rebase_behind_history_and_stamp_batch_scene():
         _method(widget, "_discardUndoEntry", "_compactEmptyMediaLaneLocal"),
         _method(widget, "_newLaneIds", "_applyLocalMoveLane"),
         _method(widget, "_defaultLaneConfig", "_defaultReferenceLaneRecipe"),
+        _phase4_methods(widget),
     ])
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     lanes_url = (ROOT / "web/js/lane_registry.js").as_uri()
-    result = _run_node(f"""
+    result = _run_node(_phase4_globals() + f"""
 const {{ProjectMutationQueue}}=await import({json.dumps(queue_url)});
 const {{TRACK_TYPE,descriptorFor,laneCountFor,laneAcceptsAssetType,variableLaneTypeFor}}=await import({json.dumps(lanes_url)});
 globalThis.notifyError=()=>{{}};globalThis.notifyWarning=()=>{{}};globalThis.notifyInfo=()=>{{}};
@@ -5603,6 +5629,7 @@ class Harness {{
         return {{payload:{{results:[{{type:"create_clip",clip:{{clip_id:"created"}}}}],
           scene:{{scene_id:"scene"}}}}}};}}
   _discardUnstampableUndoEntry(entry){{this.discarded=entry?.label==="drop";}}
+  _refuseOperationsMissingEvidence(){{}}
   _queueProjectMutation(options){{queuedIntent=options.intent;
     const ordered=structuredClone(options.intent);
     ordered.operations[0].fields.track_index=7;
@@ -5615,8 +5642,9 @@ class Harness {{
         return queueDropMutation({{
           keySuffix:"clip",label:"drop clip",
           historyEntry:{{label:"drop"}},
-          operation:{{type:"create_clip",fields:{{track_index:2,audio_lane_index:1,
-            dual_drop:true,asset_id:"asset"}}}},
+          operations:[{{type:"create_clip",
+            expected_lanes:{{track_index:"lane-2",audio_lane_index:"audio-1"}},
+            fields:{{track_index:2,audio_lane_index:1,dual_drop:true,asset_id:"asset"}}}}],
         }});
   }}
 }}
@@ -5629,6 +5657,10 @@ console.log(JSON.stringify({{sentBody,queuedIntent,outcome,
     fields = result["sentBody"]["operations"][0]["fields"]
     assert fields["track_index"] == 7
     assert fields["audio_lane_index"] == 5
+    # The authored lane evidence travels unchanged: it is the server's check on the
+    # lane the reorder found (write pipeline Phase 4).
+    assert result["sentBody"]["operations"][0]["expected_lanes"] == {
+        "track_index": "lane-2", "audio_lane_index": "audio-1"}
     assert result["outcome"]["ok"] is True
     assert result["failed"] is True
     assert result["discarded"] is True
@@ -5671,6 +5703,8 @@ class Harness {{
   _recordHistoryOrderedScene(context,scene){{if(scene)context?.scenes?.set(scene.scene_id,scene);}}
   _schedulePostMutationSceneRefresh(){{}}
   _withMutationDiagnosticHeaders(init){{return init;}}
+  _refuseOperationsMissingEvidence(){{}}
+  _discardUnstampableUndoEntry(){{}}
   async _runVersionedProjectMutation(path,init){{
     events.push("batch");sentBody=JSON.parse(init.body);await batchGate;
     return {{payload:{{scene:afterBatch,results:[
@@ -5684,8 +5718,10 @@ class Harness {{
 {helper}
     return queueDropMutation({{keySuffix:"clip",label:"drop clip",
       historyEntry:entry,
-      laneCountOperations:[{{type:"set_lane_count",lane_type:"video",count:2}}],
-      operation:{{type:"create_clip",fields:{{asset_id:"asset",track_index:1}}}},
+      operations:[{{type:"set_lane_count",lane_type:"video",count:2,lane_ids:["new-lane"],
+                    expected:{{lane_count:1}}}},
+                  {{type:"create_clip",expected_lanes:{{track_index:"new-lane"}},
+                    fields:{{asset_id:"asset",track_index:1}}}}],
     }});
   }}
 }}
@@ -5707,7 +5743,9 @@ console.log(JSON.stringify({{sentBody,stamps:h.stamps,events}}));
     assert result["sentBody"]["operations"][1]["fields"]["track_index"] == 1
     assert result["stamps"] == [2]
     assert result["events"] == ["batch", "interloper"]
-    assert "laneCountOperations" in drop
+    # The lane and the clip are built, with their evidence, as one list before the
+    # paint (write pipeline Phase 4).
+    assert "laneCountOperations" in drop and "[...laneCountOperations, mediaOperation]" in drop
 
 
 def test_lane_rebase_covers_all_drop_lane_fields_without_membership_identity():
@@ -6171,6 +6209,10 @@ class Harness {{
   _applyLocalConsolidateItems(){{return false;}}
   _renderSceneAfterLocalMutation(){{}}
   async _fetchScenes(){{return true;}}
+  // Collaborators too (write pipeline Phase 4): the live row the menu hit names,
+  // and the target lane's evidence, which this test is not about.
+  _findSceneItemBySelection(type,id){{return {{type,id,data:{{track_index:2}}}};}}
+  _laneEvidencedOperations(operations){{return operations;}}
   _pushUndo(label){{const entry={{label,sceneId:"scene",snapshot:this.activeScene}};
     this._undoStack.push(entry);this.candidate=entry;return entry;}}
   _claimHistoryPostSnapshotCapture(){{return this.candidate;}}
@@ -7290,6 +7332,7 @@ class Harness {{
   _stampLatestHistoryPostSnapshot(){{return false;}}
   _setActiveScene(scene){{this.activeSceneId=scene.scene_id;}}
   _governStaleVersionReplay(){{return true;}}
+  _clearSceneHealRetry(){{}}
 }}
 const h=new Harness();const token=h._sceneHistoryLifecycleOwner;
 globalThis.fetch=async()=>{{throw new Error("offline");}};
@@ -10376,6 +10419,7 @@ def test_lane_config_emitters_use_scene_identity_and_merge_by_durable_lane():
     result = _run_node(f"""
 import {{descriptorFor, laneTypeFor}} from {registry!r};
 import {{coalesceSceneMutationIntents}} from {coalescing!r};
+""" + _phase4_globals() + f"""
 class Harness {{
 {save}
   constructor() {{ this.projectDir='project'; this.activeSceneId='scene'; this.calls=[]; }}
@@ -10400,27 +10444,29 @@ const merged=merge(h.calls[0],h.calls[1]);
 // Same durable lane moved to a different index replaces its prior config.
 const sameLane=merge(h.calls[0], {{operations:[{{...h.calls[0].operations[0],lane_index:1,
   fields:{{name:'A latest'}}}}]}});
+// A lane with no id yet (a recipe-less default, a config never saved) cannot be
+// named, so its write is refused locally and nothing is sent (write pipeline Phase 4).
+const callsBefore=h.calls.length;
 h.activeScene=scene('');
 await h._saveLaneConfigWithinGesture(entry('Default'),{{settings}});
 h.activeScene={{video_lane_count:1,video_lane_configs:[{{}}]}};
 await h._saveLaneConfigWithinGesture({{type:'video',laneIndex:0,customName:'Video'}},{{settings}});
+const unnamedSent=h.calls.length-callsBefore;
 h.activeScene={{video_lane_count:1,video_lane_configs:[{{lane_id:'v0'}}]}};
 await h._saveLaneConfigWithinGesture({{type:'video',laneIndex:0,customName:'Video',color:'#fallback',
   locked:true,hidden:true}},{{settings}});
 console.log(JSON.stringify({{expected:h.calls.slice(0,2).map(c=>c.operations[0].expected),
   merged:merged.operations.map(op=>op.fields.name),
   sameLane:sameLane.operations,
-  bootstrapExpected:h.calls[2].operations[0].expected ?? null,
-  videoExpected:h.calls[3].operations[0].expected ?? null,
-  named:h.calls[4].operations[0]}}));
+  unnamedSent,
+  named:h.calls[2].operations[0]}}));
 """)
     assert result["expected"] == [{"lane_id": "lane-a"}, {"lane_id": "lane-b"}]
     assert result["merged"] == ["A", "B"]
     assert len(result["sameLane"]) == 1
     assert result["sameLane"][0]["fields"]["name"] == "A latest"
     assert result["sameLane"][0]["lane_index"] == 1
-    assert result["bootstrapExpected"] is None
-    assert result["videoExpected"] is None
+    assert result["unnamedSent"] == 0
     assert result["named"]["expected"] == {"lane_id": "v0"}
     assert result["named"]["fields"] == {"name": "Video"}, "only what the gesture changed"
 
@@ -10444,6 +10490,7 @@ import {{ProjectMutationQueue}} from {queue_url!r};
 import {{descriptorFor,laneTypeFor}} from {registry_url!r};
 import {{coalesceSceneMutationIntents}} from {coalescing_url!r};
 globalThis.notifyError=()=>{{}}; globalThis.notifyWarning=()=>{{}};
+""" + _phase4_globals() + f"""
 class Harness {{
 {methods}
   constructor(scene) {{
@@ -10472,9 +10519,11 @@ class Harness {{
     for(const op of ops) {{
       this.calls.push(structuredClone(op));
       if(op.type==='set_lane_count') scene.reference_lane_count=op.count;
+      // As `_set_scene_lane_count` does: an offered id names the new recipe.
+      const offered=[...(op.lane_ids||[])];
       while(scene.reference_lane_recipes.length<scene.reference_lane_count) {{
         const i=scene.reference_lane_recipes.length;
-        scene.reference_lane_recipes.push({{lane_id:'server-'+i,media_kind:'image'}});
+        scene.reference_lane_recipes.push({{lane_id:offered.shift()||('server-'+i),media_kind:'image'}});
         scene.reference_lane_configs[i] ||= this._defaultLaneConfig();
       }}
       if(op.type==='move_lane') {{
@@ -10493,29 +10542,37 @@ class Harness {{
   }}
 }}
 const make = () => ({{scene_id:'scene',reference_lane_count:1,
-  reference_lane_recipes:[],reference_lane_configs:[{{}}]}});
+  reference_lane_recipes:[{{lane_id:'server-0',media_kind:'image'}}],reference_lane_configs:[{{}}]}});
 const entry=(index,name) => ({{type:'reference',laneIndex:index,customName:name,
   referenceRecipe:{{lane_id:'client-draft',media_kind:'image'}}}});
-// A first panel recipe save reconciles the canonical id before the second.
+// Every save names the lane by the recipe id the scene holds; a draft id never wins.
 const sequential=new Harness(make());
 await sequential._saveLaneConfigWithinGesture(entry(0,'first'),{{settings:['name']}});
-assert.equal(sequential.activeScene.reference_lane_recipes[0].lane_id,'server-0');
+assert.equal(sequential.calls[0].expected.lane_id,'server-0');
 await sequential._saveLaneConfigWithinGesture(entry(0,'second'),{{settings:['name']}});
 assert.equal(sequential.calls[1].expected.lane_id,'server-0');
 assert.equal(sequential.server.reference_lane_configs[0].name,'second');
-// Creation is pending: local recipes must not pretend their ids are durable.
+// Creation is pending: the editor named the new lane (write pipeline Phase 4), so
+// a rename queued behind the create names the id the server will store.
 const pending=new Harness(make());let release;
 const block=pending._projectMutationQueue.enqueue({{key:'blocked',coalesce:false,
   run:async()=>await new Promise(resolve=>release=resolve)}});
 await Promise.resolve();
-pending._applyLocalSetLaneCount('reference',2);
-const create=pending._runSceneMutation([{{type:'set_lane_count',lane_type:'reference',count:2}}],
-  {{key:'create',coalesce:false}});
+pending._applyLocalSetLaneCount('reference',2,['editor-lane-1']);
+const create=pending._runSceneMutation([{{type:'set_lane_count',lane_type:'reference',count:2,
+  lane_ids:['editor-lane-1'],expected:{{lane_count:1}}}}],{{key:'create',coalesce:false}});
 const edit=pending._saveLaneConfigWithinGesture(entry(1,'queued rename'),{{settings:['name']}});
-assert.equal(pending.activeScene.reference_lane_recipes[1].lane_id,'');
+assert.equal(pending.activeScene.reference_lane_recipes[1].lane_id,'editor-lane-1');
 release();await Promise.all([block,create,edit]);
-assert.equal(pending.calls[1].expected,undefined);
+assert.equal(pending.calls[1].expected.lane_id,'editor-lane-1');
+assert.equal(pending.server.reference_lane_recipes[1].lane_id,'editor-lane-1');
 assert.equal(pending.server.reference_lane_configs[1].name,'queued rename');
+// A lane painted with no id (no editor named it) is refused locally, nothing sent.
+const unnamed=new Harness(make());
+unnamed._applyLocalSetLaneCount('reference',2);
+const sentBefore=unnamed.calls.length;
+await unnamed._saveLaneConfigWithinGesture(entry(1,'too soon'),{{settings:['name']}});
+assert.equal(unnamed.calls.length,sentBefore);
 // The real adapter seals coalescing at Move Lane; edits stay on their side.
 const scene=make();scene.reference_lane_count=2;
 scene.reference_lane_recipes=[{{lane_id:'a'}},{{lane_id:'b'}}];

@@ -15,6 +15,7 @@ key from re-committing a failed one. The merged recipe goes through the same
 validated more strictly, so the stored value equals the editor's paint.
 """
 
+from _lane_evidence import with_evidence
 import copy
 import json
 
@@ -30,6 +31,15 @@ from server.timeline_state import (
 
 ABSENT = {"$absent": True}
 
+
+
+def _evidenced_batch(project, scene_id, operations, **kwargs):
+    """A batch as the editor sends it: with the Phase 4 evidence of the scene it is
+    applied to, where the test set none (`_lane_evidence.with_evidence`)."""
+    scene = project.get_scene(scene_id)
+    if scene is not None:
+        operations = with_evidence(scene, list(operations))
+    return routes._apply_scene_mutation_batch(project, scene_id, operations, **kwargs)
 
 def _project(recipe=None, *, recipe_id="custom:mine", media_kind="image"):
     recipe = copy.deepcopy(recipe if recipe is not None else {
@@ -63,13 +73,14 @@ def _patch_op(patch, priors, *, lane_id="lane-a", lane_type="reference", extra_f
 
 
 def _batch(project, operations):
-    return routes._apply_scene_mutation_batch(project, "scene-1", operations)
+    return _evidenced_batch(project, "scene-1", operations)
 
 
 def _refusal(project, operations):
     before = copy.deepcopy(project.get_scene("scene-1").to_dict())
     with pytest.raises(routes.ProjectMutationRequestError) as caught:
-        _batch(project, operations)
+        # Raw: the lane identity under test is the evidence itself.
+        routes._apply_scene_mutation_batch(project, "scene-1", operations)
     after = project.get_scene("scene-1").to_dict()
     return caught.value, before == after
 
@@ -241,7 +252,8 @@ def test_a_patch_needs_the_lane_identity():
     project = _project()
     error, unchanged = _refusal(project, [_patch_op(
         {"hard": {"max_members": 5}}, {"hard": {"max_members": 4}}, lane_id=None)])
-    assert (error.status, error.code) == (409, "identity_mismatch")
+    # Naming no lane is a page older than the server (write pipeline Phase 4).
+    assert (error.status, error.code) == (400, "evidence_required")
     assert unchanged
 
 
@@ -249,7 +261,8 @@ def test_a_patch_on_a_lane_without_a_recipe_is_refused():
     project = _project()
     error, unchanged = _refusal(project, [_patch_op(
         {"hard": {"max_members": 5}}, {"hard": {"max_members": 4}},
-        lane_type="video", lane_id=None)])
+        lane_type="video",
+        lane_id=project.get_scene("scene-1").video_lane_configs[0].lane_id)])
     assert (error.status, error.code) == (400, "invalid_reference_recipe")
     assert unchanged
 

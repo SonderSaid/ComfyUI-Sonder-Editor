@@ -42,6 +42,8 @@ from server.project_manager import (ProjectVersionConflict, create_project,
                                     load_project, save_project)
 from server.timeline_state import LaneConfig, PromptSection, Scene
 
+from _lane_evidence import with_evidence
+
 MUTATIONS_PATH = "/sonder-editor/project/{project_id}/scenes/{scene_id}/mutations"
 
 
@@ -326,15 +328,15 @@ def test_the_allow_list_only_holds_operations_the_dispatcher_accepts(project_fix
 # through four plain scalars and `update_lane_config` through its fixed-config
 # branch only, while the design comment claims `fps`, `prompt_edit`, attachments,
 # the lane-count attrs, the variable-lane branch and the recipe branch were all
-# traced. These are those branches.
+# traced. These are those branches. Lane counts left `update_scene_fields` in write
+# pipeline Phase 4 (they change through `set_lane_count`, which is not allow-listed);
+# a variable-lane config write carries its lane's id, filled when it is applied.
 SCENE_ONLY_PROBES = {
     "update_scene_fields": [
         {"type": "update_scene_fields",
          "fields": {"width": 1024, "height": 768, "duration_frames": 250,
                     "name": "Probed"}},
         {"type": "update_scene_fields", "fields": {"fps": 30.0}},
-        {"type": "update_scene_fields", "fields": {"video_lane_count": 3,
-                                                   "reference_lane_count": 2}},
         {"type": "update_scene_fields",
          "fields": {"prompt_context_profile_id": "",
                     "prompt_context_profile_config": {"a": 1},
@@ -376,6 +378,7 @@ def test_a_scene_only_operation_leaves_the_rest_of_the_project_alone(project_fix
             project = load_project(project_fixture.project_dir)
             scene = project.scenes[0]
             before = copy.deepcopy(project.to_dict(include_internal=True))
+            [operation] = with_evidence(scene, [operation])
             routes._apply_scene_mutation_operation(project, scene, operation)
             after = project.to_dict(include_internal=True)
             for key in ("scenes", "modified_at"):
@@ -447,53 +450,26 @@ def _write_from_another_process(project_dir, name):
     save_project(other, notify=False)
 
 
-@pytest.mark.parametrize("operations,label", [
-    # `update_lane_config` on a recipe-less variable family is positional
-    # (`scene_mutation_addressing`), so the batch gets exactly one attempt.
-    ([{"type": "update_lane_config", "lane_type": "video", "lane_index": 0,
-       "fields": {"name": "", "color": "", "locked": False, "hidden": False}}],
-     "the skip path"),
-    ([{"type": "update_lane_config", "lane_type": "video", "lane_index": 0,
-       "fields": {"name": "", "color": "", "locked": False, "hidden": False}},
-      {"type": "delete_link_group", "group_id": "none"}],
-     "the save path"),
-])
-def test_a_concurrent_write_inside_the_window_refuses_a_positional_batch(
-        project_fixture, monkeypatch, operations, label):
-    """The regression this landing introduced before it was caught, pinned.
+def test_no_scene_only_operation_that_carries_its_evidence_is_positional():
+    """Why the skip path has no positional case to pin any more.
 
-    `_load_project_from_request` releases the project write lock before the
-    handler body runs, so the in-lock version re-check is the only
-    compare-and-swap this route has. Dropping the write to save a no-op also
-    dropped that check, and the probe was unambiguous: 200, `committed: false`,
-    and a response scene still named `Scene` while the document said `Writer B`.
-    `_reconcileActiveSceneFromMutation` adopts that with no version gate of its
-    own and clears any deferred refresh, so nothing would have healed it.
-
-    Both paths are parametrised deliberately: a positional batch has no retry,
-    so the skip path must refuse exactly as the save path does. The identity
-    branch re-applies instead; see the test below.
+    The skip path's version re-check refused a positional batch, pinned here with a
+    recipe-less `update_lane_config`. Since write pipeline Phase 4 a variable-lane
+    config write always names its lane's id (`REQUIRED_IDENTITY`), which makes it
+    identity-addressed, and lane counts left `update_scene_fields`; a write without
+    the id is refused before any commit. So every batch the skip path can see is
+    re-applied, and `test_a_concurrent_write_inside_the_window_re_applies_an_identity_
+    batch` covers it, lane config included. A new allow-listed operation that is
+    positional fails here, and needs a skip-path refusal test of its own.
     """
-    version = project_fixture.stored()["modified_at"]
-    original = project_fixture.routes._batch_changes_only_the_scene
-    fired = []
+    from server import scene_mutation_addressing as addressing
 
-    def hooked(ops):
-        if not fired:
-            fired.append(True)
-            _write_from_another_process(project_fixture.project_dir, "Writer B")
-        return original(ops)
-
-    monkeypatch.setattr(project_fixture.routes,
-                        "_batch_changes_only_the_scene", hooked)
-
-    with pytest.raises(ProjectVersionConflict) as raised:
-        project_fixture.post(operations, if_match=version)
-    assert raised.value.expected_modified_at == version
-    assert raised.value.actual_modified_at != version, label
-    assert load_project(
-        project_fixture.project_dir).scenes[0].name == "Writer B", (
-        "the competing write must survive")
+    scene = Scene(scene_id="s", video_lane_count=1, reference_lane_count=1)
+    for name, operations in SCENE_ONLY_PROBES.items():
+        for operation in with_evidence(scene, operations):
+            assert not addressing.missing_required_evidence(operation), operation
+            decision = addressing.scene_mutation_retry_evidence(operation)
+            assert decision["retryable"], (name, operation, decision)
 
 
 @pytest.mark.parametrize("if_match", [True, False], ids=["If-Match", "header-less"])
@@ -501,6 +477,14 @@ def test_a_concurrent_write_inside_the_window_refuses_a_positional_batch(
     ([{"type": "update_scene_fields", "fields": {"width": 640}}], "the skip path"),
     ([{"type": "update_scene_fields", "fields": {"width": 640}},
       {"type": "delete_link_group", "group_id": "none"}], "the save path"),
+    # A lane config write names its lane (write pipeline Phase 4), so it is
+    # re-applied too; the id is filled from the stored scene below.
+    ([{"type": "update_lane_config", "lane_type": "video", "lane_index": 0,
+       "fields": {"name": "", "color": "", "locked": False, "hidden": False}}],
+     "the lane config skip path"),
+    ([{"type": "update_lane_config", "lane_type": "video", "lane_index": 0,
+       "fields": {"name": "", "color": "", "locked": False, "hidden": False}},
+      {"type": "delete_link_group", "group_id": "none"}], "the lane config save path"),
 ])
 def test_a_concurrent_write_inside_the_window_re_applies_an_identity_batch(
         project_fixture, monkeypatch, operations, label, if_match):
@@ -526,6 +510,7 @@ def test_a_concurrent_write_inside_the_window_re_applies_an_identity_batch(
     monkeypatch.setattr(project_fixture.routes,
                         "_batch_changes_only_the_scene", hooked)
 
+    operations = with_evidence(project_fixture.stored()["scenes"][0], operations)
     status, payload = project_fixture.post(
         operations, if_match=version if if_match else "")
     assert status == 200, label

@@ -23,6 +23,7 @@ Every test goes through `_apply_scene_mutation_batch` on a project loaded from
 JSON, so the served rows carry the overlay exactly as the editor receives them.
 """
 
+from _lane_evidence import with_evidence
 import json
 
 import pytest
@@ -39,6 +40,15 @@ from server.timeline_state import (
     TimelineProject,
 )
 
+
+
+def _evidenced_batch(project, scene_id, operations, **kwargs):
+    """A batch as the editor sends it: with the Phase 4 evidence of the scene it is
+    applied to, where the test set none (`_lane_evidence.with_evidence`)."""
+    scene = project.get_scene(scene_id)
+    if scene is not None:
+        operations = with_evidence(scene, list(operations))
+    return routes._apply_scene_mutation_batch(project, scene_id, operations, **kwargs)
 
 def _project(rows, *, duration=100, member_extras=None, lanes=None):
     """A JSON-loaded project; `member_extras` is written into the raw file."""
@@ -88,7 +98,7 @@ def _served(project, item_id):
 
 
 def _batch(project, operations):
-    return routes._apply_scene_mutation_batch(project, "scene-1", operations)
+    return _evidenced_batch(project, "scene-1", operations)
 
 
 def _refusal(project, operations):

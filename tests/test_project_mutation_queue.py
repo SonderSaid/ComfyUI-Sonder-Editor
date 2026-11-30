@@ -836,7 +836,37 @@ def _run_gesture_node(body: str, *, debug: bool = True) -> None:
                 _pushUndo: () => {{}}, _renderSceneAfterLocalMutation: () => {{}},
                 _renderTimeline: () => {{}}, _renderViewportFrame: () => {{}},
             }});
+            // A scene read from the server names every lane (load and save mint the
+            // ids), and lane gestures now refuse a lane without one (write pipeline
+            // Phase 4). Inline fixtures here describe lanes by their settings only,
+            // so a scene assigned to the widget gets the ids a read would carry.
+            let scene = widget.activeScene;
+            Object.defineProperty(widget, 'activeScene', {{
+                configurable: true, enumerable: true,
+                get() {{ return scene; }},
+                set(value) {{ scene = nameLanes(value); }},
+            }});
+            widget.activeScene = scene;
             return widget;
+        }}
+        function nameLanes(scene) {{
+            if (!scene || typeof scene !== 'object') return scene;
+            for (const [family, prefix] of [['video', 'video'], ['audio', 'audio'],
+                    ['motion_driver', 'driver']]) {{
+                const configs = scene[`${{family}}_lane_configs`];
+                if (!Array.isArray(configs)) continue;
+                configs.forEach((config, index) => {{
+                    if (config && typeof config === 'object' && !config.lane_id) {{
+                        config.lane_id = `${{prefix}}-lane-${{index}}`;
+                    }}
+                }});
+            }}
+            for (const [index, recipe] of (scene.reference_lane_recipes || []).entries()) {{
+                if (recipe && typeof recipe === 'object' && !recipe.lane_id) {{
+                    recipe.lane_id = `reference-lane-${{index}}`;
+                }}
+            }}
+            return scene;
         }}
         const events = () => (window.__SONDER_CANVAS_DIAG?.events || [])
             .filter(e => e.kind === 'gesture_start' || e.kind === 'gesture_end');
@@ -939,6 +969,7 @@ def test_source_picker_attributes_the_pick_not_the_deferred_builder():
 def test_real_lane_config_coalescing_reports_last_gesture_and_three_intents():
     _run_gesture_node("""
         const w = makeWidget(), sent = [];
+        w.activeScene = {scene_id:'scene', video_lane_count:1, video_lane_configs:[{}]};
         w._runVersionedProjectMutation = async (path, init) => {
             sent.push({path, init}); return {payload:{}};
         };
@@ -1263,9 +1294,9 @@ def test_the_lane_removal_guard_matches_its_contract():
     scene = """
         const scene = {
             video_lane_count: 4, audio_lane_count: 2, reference_lane_count: 3,
-            video_lane_configs: [{ name: 'v0' }, { name: 'v1' },
-                                 { name: 'v2', locked: true }, {}],
-            audio_lane_configs: [{}, {}],
+            video_lane_configs: [{ name: 'v0', lane_id: 'video-0' }, { name: 'v1', lane_id: 'video-1' },
+                                 { name: 'v2', locked: true, lane_id: 'video-2' }, { lane_id: 'video-3' }],
+            audio_lane_configs: [{ lane_id: 'audio-0' }, { lane_id: 'audio-1' }],
             reference_lane_configs: [{}, {}, {}],
             reference_lane_recipes: [
                 { lane_id: 'lane-a' }, { lane_id: 'lane-b' }, { lane_id: '' },
@@ -1276,16 +1307,16 @@ def test_the_lane_removal_guard_matches_its_contract():
     keys = _builder_keys(
         guard,
         scene + """
-        collect(host._laneRemovalGuard('video', 2));
+        collect(host._laneRemovalGuard('video', 2, 0, { itemIds: ['c'] }));
         collect(host._laneRemovalGuard('audio', 0));
         collect(host._laneRemovalGuard('reference', 1));
-        collect(host._laneRemovalGuard('reference', 2));
         """,
         extra_imports=f"const {{ descriptorForLaneType }} = await import({registry_url!r});")
 
     kind, honoured, _evidence = registration.GUARD_CONTRACTS["remove_lane"]
     assert kind == registration._FIXED
-    assert keys == set(honoured), (
+    # `target_lane` is Move Items' lane evidence, in `expected_lanes`, not here.
+    assert keys == set(honoured) - {"target_lane"}, (
         "`_laneRemovalGuard` emits a different key set than the dispatch branch "
         f"compares: builder={sorted(keys)} contract={sorted(honoured)}")
 
@@ -1303,15 +1334,20 @@ def test_the_lane_removal_guard_matches_its_contract():
         assert.deepEqual(host._laneRemovalGuard('video', 2), {{
             lane_count: 4,
             config: {{ name: 'v2', color: '', locked: true, hidden: false }},
+            lane_id: 'video-2',
         }});
+        // Delete Lane and Items carries the items its confirm counted.
+        assert.deepEqual(host._laneRemovalGuard('video', 2, 0, {{ itemIds: ['c', 7] }}).item_ids,
+            ['c', '7']);
         // An absent config reads as the default, not as undefined.
         assert.deepEqual(host._laneRemovalGuard('audio', 0).config,
             {{ name: '', color: '', locked: false, hidden: false }});
         // Reference carries its durable id as well.
         assert.equal(host._laneRemovalGuard('reference', 1).lane_id, 'lane-b');
-        // A blank stored id claims no identity rather than an empty one.
-        assert.ok(!('lane_id' in host._laneRemovalGuard('reference', 2)));
-        assert.ok(!('lane_id' in host._laneRemovalGuard('reference', 9)));
+        // A lane with no id yet cannot be named: the gesture refuses locally
+        // (write pipeline Phase 4).
+        assert.equal(host._laneRemovalGuard('reference', 2), null);
+        assert.equal(host._laneRemovalGuard('reference', 9), null);
         // Each removal in a descending batch states the floor IT will see.
         assert.deepEqual(
             [0, 1, 2].map((prior) => host._laneRemovalGuard('video', 3 - prior, prior).lane_count),
@@ -2609,7 +2645,11 @@ def _clip_role_burst(fail: bool = False) -> str:
         w._applyLocalSetLaneCount = () => {};
         w._clearSelection = () => {}; w._hideItemEditor = () => {};
         const heals = [];
-        w._fetchScenes = async (options) => { heals.push(options?.reason); };
+        // Healed through the gated owner since write pipeline Phase 4; the queue's
+        // own failure path defers under the label, so only the gesture's heal counts.
+        w._deferProjectBackedRefresh = (keys, reason) => {
+            if (reason === 'convert_clip_role_error') heals.push(reason);
+        };
         w._defaultMotionDriverStrength = () => 0.5;
         w._firstEmptyUnlockedDriverLane = () => 0;
         w._getAssetForSourcePath = () => ({asset_type:'video'});
@@ -3939,7 +3979,9 @@ def test_a_refused_lane_move_repaints_and_refetches():
         const w = moveWidget(scene);
         w._clipTrackType = () => 'video';
         const refetches = [];
-        w._fetchScenes = async (options) => { refetches.push(options); return true; };
+        w._deferProjectBackedRefresh = (keys, reason) => {
+            if (reason === 'move_new_lane_error') refetches.push({ keys, reason });
+        };
         let repaints = 0;
         w._renderSceneAfterLocalMutation = () => { repaints += 1; };
 
@@ -3951,8 +3993,7 @@ def test_a_refused_lane_move_repaints_and_refetches():
         w.released[0].reject(new Error('Lane is locked'));
         await pending;
         assert.equal(refetches.length, 1, 'the optimistic lane is discarded');
-        assert.equal(refetches[0].ignoreMutationGate, true);
-        assert.equal(refetches[0].reason, 'move_new_lane_error');
+        assert.deepEqual(refetches[0].keys, ['scenes'], 'through the gated owner');
         assert.ok(repaints > paintedAt, 'and the timeline is repainted on failure');
     """)
 
@@ -3966,13 +4007,17 @@ def test_a_refused_consolidation_refetches_what_it_painted():
     _run_gesture_node(_CLASS_A_SETUP + """
         const scene = clipScene();
         scene.video_lane_count = 3;
+        // Three named lanes, as a scene read from the server holds them.
+        scene.video_lane_configs = [{}, {}, {}];
         scene.clips = [
             {clip_id: 'a', timeline_start_frame: 0, timeline_end_frame: 10, track_index: 0},
             {clip_id: 'b', timeline_start_frame: 40, timeline_end_frame: 50, track_index: 2},
         ];
         const w = moveWidget(scene);
         const refetches = [];
-        w._fetchScenes = async (options) => { refetches.push(options); return true; };
+        w._deferProjectBackedRefresh = (keys, reason) => {
+            if (reason === 'consolidate_error') refetches.push({ keys, reason });
+        };
         w._selectedConsolidationItems = () => ([
             {type: 'clip', id: 'a', data: scene.clips[0]},
             {type: 'clip', id: 'b', data: scene.clips[1]},
@@ -3990,8 +4035,7 @@ def test_a_refused_consolidation_refetches_what_it_painted():
         w.released[0].reject(new Error('Selected items overlap'));
         await pending;
         assert.equal(refetches.length, 1);
-        assert.equal(refetches[0].reason, 'consolidate_error');
-        assert.equal(refetches[0].ignoreMutationGate, true);
+        assert.deepEqual(refetches[0].keys, ['scenes'], 'through the gated owner');
     """)
 
 
@@ -4513,12 +4557,13 @@ def test_an_unpaintable_row_leaves_no_lane_or_recipe_painted_behind_it():
 
 
 def test_a_refused_ruler_stage_rolls_its_lane_back_locally_and_heals_only_what_it_cannot():
-    """The bar, the lane and its recipe were one ordered batch, so they go back
-    together -- locally, because the refetch fails exactly when the write did,
-    and a lane left behind would be COMMITTED by the next ruler drop, whose
-    `set_lane_count` is absolute. When something else has since used the new
-    lane, the local undo stands down and the refetch heal takes over: run when
-    the queue is idle, re-armed when it is not, recorded when it could not."""
+    """The bar, the lane and its recipe were one ordered batch, so a definite
+    refusal takes them back together -- locally, because a read fails exactly when
+    the write did. When something else has since used the new lane, the local undo
+    stands down. Either way the gated owner converges (write pipeline Phase 4: one
+    settle rule for every optimistic lane paint), never an ungated GET over a
+    queued paint, and a lane left behind could not be committed anyway: the next
+    drop's prior count names it."""
     _run_gesture_node(_CLASS_C_SETUP + """
         const run = async ({ busy, occupy }) => {
             const scene = referenceScene();
@@ -4548,17 +4593,17 @@ def test_a_refused_ruler_stage_rolls_its_lane_back_locally_and_heals_only_what_i
             assert.equal(local.bars, 0, 'the bar went locally');
             assert.deepEqual([local.lanes, local.recipes, local.configs], [1, 1, 1],
                 'and so did its lane and recipe');
-            assert.equal(local.refetched, 0, 'with no refetch');
-            assert.deepEqual(local.deferred, [], 'and nothing to heal');
+            assert.equal(local.refetched, 0, 'with no ungated read');
+            assert.deepEqual(local.deferred, [[['scenes'], 'reference_stage_error']],
+                'and the gated owner converges');
         }
-        const idle = await run({ busy: false, occupy: true });
-        assert.equal(idle.lanes, 2, 'a lane something else now uses is not taken away');
-        assert.equal(idle.refetched, 1, 'idle: the heal runs');
-        const busy = await run({ busy: true, occupy: true });
-        assert.equal(busy.refetched, 0, 'busy: no ungated GET over a queued paint');
-        assert.deepEqual(busy.deferred, [[['scenes'], 'reference_stage_error']], 'the heal is re-armed');
-        assert.ok(idle.diag >= 1, 'a heal that could not apply is recorded');
-        assert.equal(busy.diag, idle.diag + 1, 'and so is a re-armed one');
+        for (const busy of [false, true]) {
+            const stood = await run({ busy, occupy: true });
+            assert.equal(stood.lanes, 2, 'a lane something else now uses is not taken away');
+            assert.equal(stood.refetched, 0, 'no ungated GET over a queued paint');
+            assert.deepEqual(stood.deferred, [[['scenes'], 'reference_stage_error']],
+                'the gated heal decides');
+        }
     """)
 
 
@@ -4571,21 +4616,35 @@ def test_a_refused_stage_repaints_after_discarding_the_optimistic_bar():
     its own kind painted only the bar, so nothing is fetched at all.
     """
     _run_gesture_node(_CLASS_C_SETUP + """
-        const scene = referenceScene();
-        const w = referenceWidget(scene);
-        let refetched = 0;
-        w._fetchScenes = async () => { refetched += 1; return false; };
-        w._hasPendingProjectMutations = () => false;
-        const pending = w._placeReferencePayload({members: [drag('member-a')]}, 40);
-        await new Promise((r) => setTimeout(r, 0));
-        assert.equal(scene.reference_items.length, 1, 'painted');
-        const paintsBefore = w.paints;
-
-        w.released[0].reject(new Error('Reference placement was refused.'));
-        await pending;
-        assert.equal(refetched, 0, 'no network heal for a bar-only paint');
-        assert.equal(scene.reference_items.length, 0, 'the paint was discarded');
-        assert.ok(w.paints > paintsBefore, 'and the discard was drawn');
+        const stage = async (error) => {
+            const scene = referenceScene();
+            const w = referenceWidget(scene);
+            let refetched = 0;
+            const deferred = [];
+            w._fetchScenes = async () => { refetched += 1; return false; };
+            w._deferProjectBackedRefresh = (keys, reason) => deferred.push(reason);
+            w._hasPendingProjectMutations = () => false;
+            const pending = w._placeReferencePayload({members: [drag('member-a')]}, 40);
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(scene.reference_items.length, 1, 'painted');
+            const paintsBefore = w.paints;
+            w.released[0].reject(error);
+            await pending;
+            return { refetched, deferred, bars: scene.reference_items.length,
+                drawn: w.paints > paintsBefore };
+        };
+        // A definite refusal: the bar goes locally and the discard is drawn.
+        const refused = await stage(Object.assign(new Error('Reference placement was refused.'),
+            { status: 409 }));
+        assert.equal(refused.refetched, 0, 'no ungated read');
+        assert.equal(refused.bars, 0, 'the paint was discarded');
+        assert.ok(refused.drawn, 'and the discard was drawn');
+        assert.deepEqual(refused.deferred, ['reference_stage_error'], 'the gated owner converges');
+        // A lost answer: the stage may have committed, so nothing is retracted and
+        // the gated read decides (write pipeline Phase 4, read-first).
+        const lost = await stage(new TypeError('Failed to fetch'));
+        assert.equal(lost.bars, 1, 'kept until a read decides');
+        assert.deepEqual(lost.deferred, ['reference_stage_error']);
     """)
 def test_an_append_whose_PRIOR_member_cannot_be_resolved_paints_nothing():
     """The refusal the drop resolver structurally cannot see.

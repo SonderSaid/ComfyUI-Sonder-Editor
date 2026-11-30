@@ -705,7 +705,9 @@ def test_a_refused_add_item_removes_its_bar_locally_with_one_message(tmp_path):
     """, tmp_path)
     assert result["painted"] == 4
     assert result["after"] == ["item-1", "item-2", "item-4"]
-    assert result["gets"] == 0
+    # Rolled back locally, then one gated converge (write pipeline Phase 4: every
+    # optimistic lane paint settles by one rule); never an ungated read.
+    assert result["gets"] == 1
     assert result["undo"] == 0
     assert result["toasts"] == [["The Reference item could not be staged.", "invalid_reference_item"]]
 
@@ -822,8 +824,10 @@ def test_an_accepted_delete_stays_deleted_and_owns_its_undo_step(tmp_path):
 
 
 def test_with_the_server_stopped_add_then_delete_leaves_no_phantom_row(tmp_path):
-    """The create fails first and voids the delete's hold; the delete's failure
-    must not reinsert a row the project never accepted."""
+    """With the server unreachable a stage's outcome is unknown, so nothing is
+    retracted (write pipeline Phase 4, read-first): the row may have committed. The
+    heal read fails too, and the deferred-refresh owner retries it; once the network
+    is back the read decides, and a row the project never accepted is gone."""
     result = run_item_panel(_PANEL + """
     mount();
     w.playhead = 80;
@@ -832,14 +836,21 @@ def test_with_the_server_stopped_add_then_delete_leaves_no_phantom_row(tmp_path)
     const minted = ids().find((id) => /^ref-/.test(id));
     deleteAt(80);
     await settle(12);
-    return { rows: ids(), minted: ids().includes(minted), undo: w._undoStack.length,
-      server: ids(await serverScene()), deferred: diag('reference_delete_rollback_deferred').length };
+    const whileDown = { retry: !!w._sceneHealRetry };
+    // The owner's backoff starts at 2 s; let one retry run with the network back.
+    for (let i = 0; i < 3 && ids().includes(minted); i += 1) {
+      await new Promise((r) => setTimeout(r, 2200));
+      await settle(12);
+    }
+    return { whileDown, rows: ids(), minted: ids().includes(minted), undo: w._undoStack.length,
+      server: ids(await serverScene()), retry: !!w._sceneHealRetry };
     """, tmp_path)
+    assert result["whileDown"] == {"retry": True}
     assert result["rows"] == ["item-1", "item-2", "item-4"]
     assert result["minted"] is False
     assert result["undo"] == 0
     assert result["server"] == ["item-1", "item-2", "item-4"]
-    assert result["deferred"] == 1
+    assert result["retry"] is False
 
 
 def test_a_refused_delete_keeps_the_previous_accepted_undo_step(tmp_path):
@@ -923,7 +934,9 @@ def test_the_stage_tail_keeps_its_diagnostics():
     tail = widget.split("    async _commitReferenceStageWithinGesture({", 1)[1]
     tail = tail.split("\n    async _handleAssetDrop(", 1)[0]
     assert 'this._reportStagedReferenceIdShortfall(result, painted ? referenceItemId : "");' in tail
-    assert 'sessionDiagRecord("reference_stage_rollback_deferred", {});' in tail
+    # The settle (and its `lane_paint_settled` record) is the one rule every optimistic
+    # lane paint follows since write pipeline Phase 4.
+    assert 'this._settleOptimisticLanePaint({ error, rollBack, reason: "reference_stage_error" });' in tail
 
 
 def _two_scene_project():
@@ -959,7 +972,9 @@ def test_a_write_that_fails_after_a_scene_switch_still_rolls_back_the_scene_it_p
     assert result["painted"] == ["item-2", "item-4", result["painted"][2]]
     assert result["phantom"] is False
     assert result["rowsA"] == ["item-1", "item-2", "item-4"]
-    assert result["active"] == "scene-b" and result["listed"] is True
+    # The refusals converge through the gated owner, whose read may replace the
+    # list's scene objects with the server's; the rollback above ran first.
+    assert result["active"] == "scene-b"
 
 
 def test_a_stage_whose_answer_was_lost_converges_on_what_the_server_committed(tmp_path):
@@ -2230,7 +2245,8 @@ def test_a_lane_delete_skips_a_row_moved_off_the_lane_during_the_wait(tmp_path):
     result = run_item_panel(_LANE_DELETE_BEHIND_A_HELD_EDIT + """
     // Another writer moves item-2 to lane 2 while item-1's answer is held.
     const moved = await ask({ sceneId: 'scene', operations: [{ type: 'update_reference_item',
-      reference_item_id: 'item-2', fields: { lane_index: 2 }, expected: { lane_index: 0 } }] });
+      reference_item_id: 'item-2', fields: { lane_index: 2 }, expected: { lane_index: 0 },
+      expected_lanes: { lane_index: 'lane-image-2' } }] });
     await release();
     await deleting;
     await settle(8);
@@ -2444,3 +2460,24 @@ def test_the_timeline_pointer_handlers_ask_whether_the_item_is_saving():
         'this._pushUndo("trim")', trim), "a trim of a saving item must refuse before its Undo step"
     assert "this._referenceItemSavingRefusal(this.selectedItems)" in body
     assert "this._dragRefusal.source" in body
+
+
+def test_a_delete_queued_behind_a_stage_with_an_unknown_outcome_never_reinserts_its_bar(tmp_path):
+    """Write pipeline Phase 4 audit #3 (2026-11-30), held as not a defect: a stage whose
+    answer never came retracts nothing and keeps the delete holds, and the delete
+    queued behind it, answered `item_not_found` because the stage never landed, does
+    not reinsert the bar (`restore` excludes that code). The heal read fails too here,
+    so what shows after the delete's refusal is the hold's doing alone."""
+    result = run_item_panel(_PANEL + """
+    mount();
+    w.playhead = 80;
+    offlineNext(); offlineGetNext(); offlineGetNext();
+    addItem('C');
+    const minted = ids().find((id) => /^ref-/.test(id));
+    deleteAt(80);
+    await settle(12);
+    return { minted: !!minted, shown: ids().includes(minted), server: ids(await serverScene()) };
+    """, tmp_path)
+    assert result["minted"] is True
+    assert result["shown"] is False
+    assert result["server"] == ["item-1", "item-2", "item-4"]

@@ -20,6 +20,7 @@ from server.timeline_state import (AudioTrack, ClipReference, LaneConfig, Refere
                                    ReferenceLaneRecipe, Scene, TimelineProject)
 from test_history_validation import restore_case
 from test_phase43_routes import (DummyRequest, _load_route_module, _response_json, _route_handler)
+from _lane_evidence import with_evidence
 
 MEDIA = ("video", "motion_driver", "audio")
 media = pytest.mark.parametrize("family", MEDIA)
@@ -42,9 +43,19 @@ def _legacy_scene(family="video", count=3, configs=None, **values):
             else [dict(BLANK) for _ in range(count)], **values}
 
 
-def _batch(scene, *operations):
+def _raw_batch(scene, *operations):
+    """A batch exactly as given, for a test whose subject is the evidence itself."""
     project = TimelineProject(project_id="project", scenes=[scene])
     return routes._apply_scene_mutation_batch(project, scene.scene_id, list(operations))
+
+
+def _batch(scene, *operations):
+    """One batch as the editor sends it: with the Phase 4 evidence of the scene it is
+    applied to, filled where the test set none (`_lane_evidence.with_evidence`). A
+    test about a guard sets its own `expected`, which is kept."""
+    project = TimelineProject(project_id="project", scenes=[scene])
+    return routes._apply_scene_mutation_batch(
+        project, scene.scene_id, with_evidence(scene, list(operations)))
 
 
 # --------------------------------------------------------------------------
@@ -111,34 +122,29 @@ def test_a_repeated_reference_id_is_repaired_at_load_and_never_written():
     ids = [recipe.lane_id for recipe in Scene.from_dict(raw).reference_lane_recipes]
     assert ids[0] == "a" and len(set(ids)) == 3 and all(ids)
     assert ids == [recipe.lane_id for recipe in Scene.from_dict(raw).reference_lane_recipes]
-    scene = Scene.from_dict(raw)
-    _, payload = _batch(scene, {"type": "update_lane_configs", "fields": {
-        "reference_lane_recipes": [{"lane_id": "z"}, {"lane_id": "z"}, {"lane_id": "z"}]}})
-    ids = [row["lane_id"] for row in payload["scene"]["reference_lane_recipes"]]
-    assert ids[0] == "z" and len(set(ids)) == 3
 
 
-@pytest.mark.parametrize("fields", [
-    {"video_lane_configs": [{**BLANK, "evil": 1, "lane_id": "client-lane-1"}] * 2},
-    {"guide_track_config": {**BLANK, "name": "g", "evil": 1}},
-    {"prompt_track_config": {**BLANK, "evil": 1}},
-    {"reference_lane_configs": [{**BLANK, "evil": 1}]},
-])
-def test_a_request_cannot_store_fields_of_its_own(fields):
+@pytest.mark.parametrize("lane_type", ["video", "guide", "prompt", "reference"])
+def test_a_request_cannot_store_fields_of_its_own(lane_type):
+    """The per-lane write takes the four settings and nothing else. (The whole-array
+    `update_lane_configs` that once had to be held to this is gone: write pipeline
+    Phase 4.)"""
     raw = _legacy_scene(count=1, configs=[], guide_track_config={"name": "old", "future": 1})
     scene = Scene.from_dict(raw)
-    _, payload = _batch(scene, {"type": "update_lane_configs", "fields": fields})
+    [operation] = with_evidence(scene, [{"type": "update_lane_config", "lane_type": lane_type,
+                                          "lane_index": 0, "fields": {**BLANK, "name": "g", "evil": 1,
+                                                                      "lane_id": "client-lane-1"}}])
+    _, payload = _batch(scene, operation)
     assert "evil" not in json.dumps(payload["scene"]) and "client-lane-1" not in json.dumps(payload)
     assert payload["scene"]["guide_track_config"]["future"] == 1
     assert "evil" not in json.dumps(scene.to_dict())
 
 
-@pytest.mark.parametrize("rows", [None, {}, "x", 5, [None, 3, "x"]])
-def test_a_malformed_whole_array_keeps_the_lanes(rows):
+def test_the_whole_array_lane_write_is_gone():
     scene = Scene.from_dict(_legacy_scene())
-    ids = _ids(scene)
-    _batch(scene, {"type": "update_lane_configs", "fields": {"video_lane_configs": rows}})
-    assert _ids(scene) == ids
+    with pytest.raises(routes.ProjectMutationRequestError) as refused:
+        _batch(scene, {"type": "update_lane_configs", "fields": {"video_lane_configs": []}})
+    assert refused.value.code == "unsupported_project_mutation"
 
 
 def test_a_drop_that_takes_its_audio_lane_back_leaves_the_lanes_as_they_were():
@@ -197,11 +203,17 @@ def test_the_editor_may_name_the_lanes_it_adds(offered, kept):
 
 
 def test_a_reference_lanes_identity_stays_its_recipes():
+    """The editor names the Reference lanes it adds too (write pipeline Phase 4), and
+    the id it offers goes on the new RECIPE, never the config."""
     scene = Scene.from_dict(_legacy_scene())
     _, payload = _batch(scene, {"type": "set_lane_count", "lane_type": "reference", "count": 2,
                                 "lane_ids": ["client-lane-1"]})
     assert "lane_id" not in payload["scene"]["reference_lane_configs"][1]
-    assert payload["scene"]["reference_lane_recipes"][1]["lane_id"] not in ("", "client-lane-1")
+    assert payload["scene"]["reference_lane_recipes"][1]["lane_id"] == "client-lane-1"
+    # A malformed offer is not an id: the server mints one.
+    _, payload = _batch(scene, {"type": "set_lane_count", "lane_type": "reference", "count": 3,
+                                "lane_ids": ["x"]})
+    assert payload["scene"]["reference_lane_recipes"][2]["lane_id"] not in ("", "x")
 
 
 def test_configs_past_the_count_keep_their_ids_when_a_take_adopts_them():
@@ -212,18 +224,6 @@ def test_configs_past_the_count_keep_their_ids_when_a_take_adopts_them():
     assert allocate_take_lane(scene, "video", LaneConfig) == 1
     scene.identify_new_lanes()
     assert _ids(scene) == ids and scene.video_lane_count == 2
-
-
-def test_a_whole_array_keeps_identity_and_unknown_fields():
-    raw = _legacy_scene(configs=[{**BLANK, "lane_id": f"id{index}", "future": index}
-                                 for index in range(3)])
-    rows = [{**BLANK, "name": "new", "lane_id": "id2"}, {**BLANK, "lane_id": "id2"}]
-    scene = Scene.from_dict(raw)
-    _batch(scene, {"type": "update_lane_configs", "fields": {"video_lane_configs": rows}})
-    saved = scene.to_dict()["video_lane_configs"]
-    assert [row["lane_id"] for row in saved] == ["id0", "id1", "id2"]
-    assert [row["future"] for row in saved] == [0, 1, 2]
-    assert saved[0]["name"] == "new"
 
 
 @pytest.mark.parametrize("family", [*MEDIA, "reference"])
@@ -309,10 +309,12 @@ def test_removing_a_lane_names_it_by_id(family, sent, status):
 
 @media
 @pytest.mark.parametrize(("sent", "refused"), [
-    ("own", False), ("other", True), ("", False), (None, False), ("absent", False)])
+    ("own", None), ("other", (409, "identity_mismatch")), ("", (400, "evidence_required")),
+    (None, (400, "evidence_required")), ("absent", (400, "evidence_required"))])
 def test_a_lane_setting_names_its_lane_by_id(family, sent, refused):
     """A lock, rename, hide or colour written by position can land on the lane that took
-    the position: here another page removed lane 0 and added one."""
+    the position: here another page removed lane 0 and added one. Since write pipeline
+    Phase 4 the id is mandatory: a page that names none is told to reload."""
     scene = Scene.from_dict(_legacy_scene(family))
     stale = _ids(scene, family)[1]
     _batch(scene, {"type": "remove_lane", "lane_type": family, "lane_index": 0,
@@ -328,11 +330,11 @@ def test_a_lane_setting_names_its_lane_by_id(family, sent, refused):
     before = scene.to_dict()
     if refused:
         with pytest.raises(routes.ProjectMutationRequestError) as exc:
-            _batch(scene, write)
-        assert (exc.value.status, exc.value.code) == (409, "identity_mismatch")
+            _raw_batch(scene, write)
+        assert (exc.value.status, exc.value.code) == refused
         assert scene.to_dict() == before, "a refusal writes nothing"
     else:
-        _batch(scene, write)
+        _raw_batch(scene, write)
         saved = scene.to_dict()[f"{family}_lane_configs"][1]
         assert saved["name"] == "N" and saved["lane_id"] == _ids(before, family)[1]
 
@@ -340,12 +342,14 @@ def test_a_lane_setting_names_its_lane_by_id(family, sent, refused):
 @pytest.mark.parametrize("operation", ["remove_lane", "update_lane_config"])
 @pytest.mark.parametrize("value", [{"a": 1}, ["x"], 5, True, "x" * 10_000, 0, False, [], {}])
 def test_a_malformed_lane_id_is_refused_not_a_crash(operation, value):
+    """A string names a lane (here not this one); anything else names none."""
     scene = Scene.from_dict(_legacy_scene())
     with pytest.raises(routes.ProjectMutationRequestError) as exc:
-        _batch(scene, {"type": operation, "lane_type": "video", "lane_index": 1, "fields": {},
-                       "item_policy": "require_empty",
-                       "expected": {"lane_count": 3, "config": BLANK, "lane_id": value}})
-    assert (exc.value.status, exc.value.code) == (409, "identity_mismatch")
+        _raw_batch(scene, {"type": operation, "lane_type": "video", "lane_index": 1, "fields": {},
+                           "item_policy": "require_empty",
+                           "expected": {"lane_count": 3, "config": BLANK, "lane_id": value}})
+    assert (exc.value.status, exc.value.code) == (
+        (409, "identity_mismatch") if isinstance(value, str) else (400, "evidence_required"))
 
 
 class _Race:
@@ -408,9 +412,17 @@ def test_a_lane_setting_survives_a_save_race_only_when_it_names_its_lane(
         assert "clips" not in payload["history_before"]["members"]
         assert payload["history_before"]["fields"].keys() == {f"{family}_lane_configs"}
     else:
+        # A write naming no lane is a page older than the server (write pipeline
+        # Phase 4): refused before it is applied, so nothing races.
         del operation["expected"]
-        with pytest.raises(project_manager.ProjectVersionConflict):
+        with pytest.raises(routes.ProjectMutationRequestError) as exc:
             race.write(operation, other=_take_lands)
+        assert (exc.value.status, exc.value.code) == (400, "evidence_required")
+        assert race.raced == 0
+        stored = project_manager.load_project(race.project.project_dir).scenes[0].to_dict()
+        assert [clip["clip_id"] for clip in stored["clips"]] == ["mine"]
+        assert stored[f"{family}_lane_configs"][1]["locked"] is False
+        return
     assert [clip["clip_id"] for clip in race.scene["clips"]] == ["mine", "take"]
     assert race.scene[f"{family}_lane_configs"][1]["locked"] is named
 
@@ -446,9 +458,9 @@ def test_a_named_lane_past_the_last_one_is_refused_as_moved(family):
     scene = Scene.from_dict(_legacy_scene(family, count=1))
     write = {"type": "update_lane_config", "lane_type": family, "lane_index": 4,
              "fields": {"name": "x"}}
-    for expected, code in (({"lane_id": "gone-lane"}, "identity_mismatch"), (None, "item_not_found")):
+    for expected, code in (({"lane_id": "gone-lane"}, "identity_mismatch"), (None, "evidence_required")):
         with pytest.raises(routes.ProjectMutationRequestError) as exc:
-            _batch(scene, {**write, **({"expected": expected} if expected else {})})
+            _raw_batch(scene, {**write, **({"expected": expected} if expected else {})})
         assert exc.value.code == code
 
 
@@ -463,7 +475,10 @@ def test_a_raced_visibility_toggle_is_applied_whole(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(("wanted", "stale"), [
-    ({}, False), ({"lane_id": "ID"}, False), ({"lane_id": "gone"}, True),
+    ({}, False), ({"lane_id": "ID"}, False),
+    # Which lane is the lane evidence's (`expected_lanes`, write pipeline Phase 4);
+    # the baseline compares only the settings the geometry was measured on.
+    ({"lane_id": "gone"}, False),
     ({"name": "other"}, True), (None, False), ({"future": 1}, False)])
 def test_a_take_drop_compares_lanes_not_every_stored_field(wanted, stale):
     scene = Scene.from_dict(_legacy_scene(count=1, configs=[{**BLANK, "unknown": 1}]))

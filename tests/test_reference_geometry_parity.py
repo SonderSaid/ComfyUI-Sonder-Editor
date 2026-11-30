@@ -374,6 +374,16 @@ def _python_row(spec):
     project, scene = _project()
     scene.duration_frames = spec["durationFrames"]
     scene.reference_lane_count = 1
+    # What a real stage carries since write pipeline Phase 4: the lane it saw, and
+    # (moved into the resolver with it) the extent it measured. Both describe the
+    # scene as it is, so the comparison below is about geometry, not evidence.
+    scene.identify_new_lanes()
+    try:
+        lane, start = int(spec["laneIndex"]), int(spec["startFrame"])
+    except (TypeError, ValueError):
+        lane, start = 0, 0
+    lanes = {"lane_index": routes._lane_id_at(
+        scene, routes.variable_descriptor("reference"), lane) or "no-lane-at-this-index"}
     try:
         item = routes._apply_create_reference_item(project, scene, {
             "reference_item_id": spec["referenceItemId"],
@@ -381,7 +391,7 @@ def _python_row(spec):
             "start_frame": spec["startFrame"],
             "end_frame": spec["endFrame"],
             "members": spec["members"],
-        })
+        }, {"next_start_frame": routes._next_reference_start_after(scene, lane, start)}, lanes)
     except routes.ProjectMutationRequestError:
         return None
     return item.to_dict()
@@ -853,12 +863,22 @@ def _python_update(item_id, fields, fixture):
         fixture(project, scene)
     item = _item(scene, item_id)
     current = item.to_dict()
+    scene.identify_new_lanes()
+    operation = {
+        "reference_item_id": item_id,
+        "fields": dict(fields),
+        "expected": {key: current.get(key) for key in fields},
+    }
+    if "lane_index" in fields:
+        # The lane a move names, as the editor reads it (write pipeline Phase 4).
+        try:
+            target = int(fields["lane_index"])
+        except (TypeError, ValueError):
+            target = -1
+        operation["expected_lanes"] = {"lane_index": routes._lane_id_at(
+            scene, routes.variable_descriptor("reference"), target) or "no-lane-at-this-index"}
     try:
-        routes._apply_update_reference_item(project, scene, {
-            "reference_item_id": item_id,
-            "fields": dict(fields),
-            "expected": {key: current.get(key) for key in fields},
-        })
+        routes._apply_update_reference_item(project, scene, operation)
     except routes.ProjectMutationRequestError as exc:
         return {"refused": exc.code}
     return {"row": _item(scene, item_id).to_dict()}

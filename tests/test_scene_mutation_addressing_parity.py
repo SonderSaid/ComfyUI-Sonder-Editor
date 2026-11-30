@@ -77,10 +77,13 @@ def test_the_tables_agree_entry_by_entry():
 
 def test_the_shared_constants_agree():
     source = ADDRESSING_JS.read_text(encoding="utf-8")
-    counts = re.search(r"LANE_COUNT_FIELDS = freeze\(\[(.*?)\]\)", source, re.S)
-    assert tuple(re.findall(r'"([^"]+)"', counts.group(1))) == addressing.LANE_COUNT_FIELDS
-    dest = re.search(r"LANE_DESTINATION_FIELD = freeze\(\{(.*?)\}\)", source, re.S)
-    assert dict(re.findall(r'(\w+): "(\w+)"', dest.group(1))) == addressing.LANE_DESTINATION_FIELD
+    # Lane counts are no longer scene fields (write pipeline Phase 4), so the
+    # count-field degrade is gone from both sides.
+    assert "LANE_COUNT_FIELDS" not in source and not hasattr(addressing, "LANE_COUNT_FIELDS")
+    dest = re.search(r"LANE_DESTINATION_FIELD = freeze\(\{(.*?)\n\}\);", source, re.S)
+    parsed_dest = {name: tuple(re.findall(r'"([^"]+)"', fields)) for name, fields in
+                   re.findall(r"(\w+): freeze\(\[([^\]]*)\]\)", dest.group(1))}
+    assert parsed_dest == addressing.LANE_DESTINATION_FIELD
     per_item = re.search(r"PER_ITEM_IDENTITY = freeze\(\{(.*?)\n\}\);", source, re.S).group(1)
     parsed = {
         name: (durable == "true", tuple(re.findall(r'"([^"]+)"', ids)))
@@ -233,7 +236,8 @@ def test_the_client_sends_the_declined_header_exactly_when_it_will_not_re_send()
         await w._runSceneMutation(identity, { key: 'a', refreshScenes: false, coalesce: false });
         await w._runSceneMutation(identity, { key: 'b', refreshScenes: false, coalesce: false,
             retryOnConflict: false });
-        await w._runSceneMutation([{ type: 'set_lane_count', lane_type: 'video', count: 3 }],
+        await w._runSceneMutation([{ type: 'set_lane_count', lane_type: 'video', count: 3,
+            expected: { lane_count: 2 } }],
             { key: 'c', refreshScenes: false, coalesce: false });
         const header = (one) => one.headers['X-Sonder-Mutation-Replay'] || '';
         assert.deepEqual(sent.map(header), ['', 'declined', 'declined']);
@@ -382,7 +386,8 @@ def test_a_header_less_positional_batch_no_longer_clobbers_a_concurrent_write(
     race.arm(_rename_scene("Writer B"))
     project_id = race.folder_id if spelling == "folder" else race.canonical_id
     with pytest.raises(ProjectVersionConflict):
-        race.post([{"type": "set_lane_count", "lane_type": "video", "count": 3}],
+        race.post([{"type": "set_lane_count", "lane_type": "video", "count": 3,
+                    "expected": {"lane_count": 1}}],
                   project_id=project_id)
     assert len(race.attempts) == 1, "a positional batch must never be re-applied"
     stored = load_project(race.project_dir)
@@ -440,7 +445,8 @@ def test_a_batch_whose_caller_declined_replay_is_refused_not_re_applied(race):
 def test_no_header_value_acquires_a_replay_for_a_positional_batch(race):
     race.arm(_rename_scene("Writer B"))
     with pytest.raises(ProjectVersionConflict):
-        race.post([{"type": "set_lane_count", "lane_type": "video", "count": 3}],
+        race.post([{"type": "set_lane_count", "lane_type": "video", "count": 3,
+                    "expected": {"lane_count": 1}}],
                   headers={"X-Sonder-Mutation-Replay": "allowed"})
     assert len(race.attempts) == 1
 
@@ -475,3 +481,185 @@ def test_an_identity_no_op_that_loses_the_race_answers_from_the_reloaded_documen
     assert payload["committed"] is False
     assert len(race.attempts) == 2
     assert payload["scene"]["name"] == "Writer B"
+
+
+# ---------------------------------------------------------------------------
+# Write pipeline Phase 4: the evidence each side requires, and the builder
+# ---------------------------------------------------------------------------
+
+def _evidence_battery():
+    """The retry battery, plus every way lane and identity evidence can be present,
+    blank, mistyped or missing."""
+    cases = list(_battery())
+    lanes = ({"track_index": "L1"}, {"track_index": ""}, {"track_index": 3}, {}, None, "x",
+             {"track_index": "L1", "audio_lane_index": "L2"}, {"lane_index": "L3"},
+             {"target_lane": "L4"})
+    bodies = [
+        {"type": "create_clip", "fields": {"track_index": 1}},
+        {"type": "create_clip", "fields": {"track_index": 1, "dual_drop": True, "audio_lane_index": 0}},
+        {"type": "create_clip", "fields": {"dual_drop": 0}},
+        {"type": "create_audio_track", "fields": {"lane_index": 0}},
+        {"type": "create_reference_item", "fields": {}},
+        {"type": "update_clip", "clip_id": "c", "fields": {"muted": True}},
+        {"type": "update_clip", "clip_id": "c", "fields": {"role": "motion_driver"}},
+        {"type": "update_clip", "clip_id": "c", "fields": {"track_index": 2}},
+        {"type": "update_audio_track", "track_id": "t", "fields": {"lane_index": 2}},
+        {"type": "update_audio_track", "track_id": "t", "fields": {"volume": 1}},
+        {"type": "update_reference_item", "reference_item_id": "r", "fields": {"lane_index": 0}},
+        {"type": "consolidate_items", "lane_type": "video", "target_lane": 0},
+        {"type": "remove_lane", "lane_type": "video", "lane_index": 1, "item_policy": "move_items"},
+        {"type": "remove_lane", "lane_type": "video", "lane_index": 1, "item_policy": "delete_items"},
+        {"type": "remove_lane", "lane_type": "video", "lane_index": 1},
+    ]
+    for body in bodies:
+        for value in lanes:
+            case = copy.deepcopy(body)
+            if value is not None:
+                case["expected_lanes"] = value
+            cases.append(case)
+    for expected in ({"lane_id": "L"}, {"lane_id": ""}, {"lane_id": 5}, {"item_ids": ["a"]},
+                     {"lane_id": "L", "item_ids": ["a"]}, {"lane_id": "L", "item_ids": "a"},
+                     {"lane_id": "L", "item_ids": [1]}, {"lane_count": 3}, {"lane_count": True},
+                     {"lane_count": "3"}, {"guide_id": "g"}, {"prompt_id": " "}, None):
+        for body in ({"type": "remove_lane", "lane_type": "audio", "lane_index": 0, "item_policy": "delete_items"},
+                     {"type": "set_lane_count", "lane_type": "video", "count": 3},
+                     {"type": "update_lane_config", "lane_type": "reference", "lane_index": 0, "fields": {}},
+                     {"type": "update_lane_config", "lane_type": "guide", "fields": {}},
+                     {"type": "update_guide", "frame_index": 1, "fields": {}},
+                     {"type": "split_prompt_section", "index": 0, "frame": 3}):
+            case = dict(body)
+            if expected is not None:
+                case["expected"] = expected
+            cases.append(case)
+    for a, b in (({"guide_id": "g"}, {"guide_id": "h"}), ({"guide_id": "g"}, None), (None, {"guide_id": ""})):
+        case = {"type": "swap_guides", "frame_index_a": 1, "frame_index_b": 2}
+        if a is not None:
+            case["expected_a"] = a
+        if b is not None:
+            case["expected_b"] = b
+        cases.append(case)
+    return cases
+
+
+def _js_evidence(cases):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    url = ADDRESSING_JS.as_uri()
+    script = f"""
+        import {{ missingRequiredEvidence, requiredLaneEvidence }} from {url!r};
+        let raw = "";
+        for await (const chunk of process.stdin) raw += chunk;
+        for (const one of JSON.parse(raw)) {{
+            console.log(JSON.stringify([requiredLaneEvidence(one), missingRequiredEvidence(one)]));
+        }}
+    """
+    result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                            input=json.dumps(cases), text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
+    return [tuple(json.loads(line)) for line in result.stdout.splitlines() if line.strip()]
+
+
+def test_the_evidence_tables_agree_row_by_row():
+    source = ADDRESSING_JS.read_text(encoding="utf-8")
+    lanes = re.search(r"export const REQUIRED_LANE_EVIDENCE = freeze\(\{(.*?)\n\}\);", source, re.S).group(1)
+    parsed = {}
+    for op_type, rules in re.findall(r"(\w+): freeze\(\[(.*?)\]\),", lanes, re.S):
+        parsed[op_type] = tuple(
+            (key, when or "always", source_ or "fields")
+            for key, when, source_ in re.findall(
+                r'laneRule\("(\w+)"(?:, "(\w+)")?(?:, "(\w+)")?\)', rules))
+    assert parsed == {op: tuple((r.key, r.when, r.source) for r in rules)
+                      for op, rules in addressing.REQUIRED_LANE_EVIDENCE.items()}
+    assert set(re.findall(r"^    (\w+): ", re.search(
+        r"export const REQUIRED_IDENTITY = freeze\(\{(.*?)\n\}\);", source, re.S).group(1), re.M)) \
+        == set(addressing.REQUIRED_IDENTITY)
+
+
+def test_every_evidence_decision_agrees_across_the_battery():
+    cases = _evidence_battery()
+    js = _js_evidence(cases)
+    py = [(addressing.required_lane_evidence(case), addressing.missing_required_evidence(case))
+          for case in cases]
+    mismatches = [(case, p, j) for case, p, j in zip(cases, py, [(list(a), list(b)) for a, b in js])
+                  if (list(p[0]), list(p[1])) != j]
+    assert len(js) == len(cases)
+    assert not mismatches, mismatches[:5]
+
+
+def _js_with_lane_evidence(operations, scene):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    url = ADDRESSING_JS.as_uri()
+    script = f"""
+        import {{ withLaneEvidence }} from {url!r};
+        let raw = "";
+        for await (const chunk of process.stdin) raw += chunk;
+        const {{ operations, scene }} = JSON.parse(raw);
+        console.log(JSON.stringify(withLaneEvidence(operations, scene)));
+    """
+    result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                            input=json.dumps({"operations": operations, "scene": scene}),
+                            text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def _builder_scene():
+    """Configs kept past the count (5 stored, count 3), and Reference recipes."""
+    from server.timeline_state import Scene
+    return Scene.from_dict({
+        "scene_id": "s", "duration_frames": 300,
+        "video_lane_count": 3,
+        "video_lane_configs": [{"lane_id": f"video-stored-{i}"} for i in range(5)],
+        "audio_lane_count": 1, "audio_lane_configs": [{"lane_id": "audio-stored-0"}],
+        "reference_lane_count": 1, "reference_lane_configs": [{}],
+        "reference_lane_recipes": [{"lane_id": "reference-stored-0", "media_kind": "image"}],
+    })
+
+
+@pytest.mark.parametrize("operations", [
+    # A count that reaches into configs kept past it reuses their ids, offered ids unused.
+    [{"type": "set_lane_count", "lane_type": "video", "count": 4, "lane_ids": []},
+     {"type": "create_clip", "fields": {"asset_id": "video", "track_index": 3}}],
+    # A count past every stored config takes the offered ids for the missing slots only.
+    [{"type": "set_lane_count", "lane_type": "video", "count": 6, "lane_ids": ["offered-video-6"]},
+     {"type": "create_clip", "fields": {"asset_id": "video", "track_index": 5}}],
+    # A removal earlier in the batch shifts the lanes after it.
+    [{"type": "remove_lane", "lane_type": "video", "lane_index": 0, "item_policy": "require_empty",
+      "expected": {"lane_count": 3, "lane_id": "video-stored-0",
+                   "config": {"name": "", "color": "", "locked": False, "hidden": False}}},
+     {"type": "create_clip", "fields": {"asset_id": "video", "track_index": 1}}],
+    # A Reference lane named on its recipe.
+    [{"type": "set_lane_count", "lane_type": "reference", "count": 2, "lane_ids": ["offered-reference-1"]},
+     {"type": "create_reference_item", "expected": {"next_start_frame": -1},
+      "fields": {"lane_index": 1, "start_frame": 0, "end_frame": -1,
+                 "members": [{"entity_id": "entity", "member_id": "member"}]}}],
+])
+def test_with_lane_evidence_names_the_lanes_the_server_resolves(operations, monkeypatch):
+    """The builder's lane-id model against the server's own resolution: evidence it
+    reads from a scene is evidence the route accepts for the same batch."""
+    from server.timeline_state import (Asset, ReferenceEntity, ReferenceMember, TimelineProject)
+    scene = _builder_scene()
+    evidenced = _js_with_lane_evidence(operations, scene.to_dict())
+    assert evidenced is not None
+    assert addressing.missing_required_evidence(evidenced[-1]) == []
+    project = TimelineProject(project_id="p", scenes=[scene])
+    project.assets = [Asset(asset_id="video", asset_type="video", path="media/v.mp4", frame_count=10,
+                            duration_sec=0.5)]
+    project.references = [ReferenceEntity(reference_id="entity", name="E", members=[
+        ReferenceMember(member_id="member", asset_id="image")])]
+    project.assets.append(Asset(asset_id="image", asset_type="image", path="media/i.png"))
+    routes._apply_scene_mutation_batch(project, "s", evidenced)
+
+
+def test_with_lane_evidence_answers_null_for_a_lane_with_no_id():
+    scene = _builder_scene().to_dict()
+    scene["video_lane_configs"][1]["lane_id"] = ""
+    assert _js_with_lane_evidence(
+        [{"type": "update_clip", "clip_id": "c", "fields": {"track_index": 1}}], scene) is None
+    # A lane named later in the batch with no offered id is the same case.
+    assert _js_with_lane_evidence(
+        [{"type": "set_lane_count", "lane_type": "video", "count": 7, "lane_ids": []},
+         {"type": "create_clip", "fields": {"track_index": 6}}], scene) is None

@@ -872,7 +872,8 @@ _DECLINED = "declined"
     (f"DELETE {SCENE}/saved_selections/{{index}}", {}),
     (f"DELETE {SCENE}/saved_selections/{{index}}", []),
     (f"POST {SCENE}/mutations",
-     {"operations": [{"type": "set_lane_count", "lane_type": "video", "count": 3}]}),
+     {"operations": [{"type": "set_lane_count", "lane_type": "video", "count": 3,
+                      "lane_ids": ["new-lane-1", "new-lane-2"], "expected": {"lane_count": 1}}]}),
     # `derived:project_update`: each positional body class.
     (f"PUT {P}", {"prompt_semantic_units": []}),
     (f"PUT {P}", {"prompt_context_profiles": []}),

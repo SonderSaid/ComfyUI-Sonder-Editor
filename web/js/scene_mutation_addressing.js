@@ -1,6 +1,11 @@
 // @server-mirror server/scene_mutation_addressing.py::SCENE_MUTATION_ADDRESSING
 // @server-mirror server/scene_mutation_addressing.py::scene_mutation_retry_evidence
 // @server-mirror server/scene_mutation_addressing.py::derive_batch_addressing
+// @server-mirror server/scene_mutation_addressing.py::REQUIRED_LANE_EVIDENCE
+// @server-mirror server/scene_mutation_addressing.py::REQUIRED_IDENTITY
+// @server-mirror server/scene_mutation_addressing.py::missing_required_evidence
+// @server-mirror server/routes.py::_set_scene_lane_count
+// @server-mirror server/routes.py::_lane_id_at
 // Scope and parity disposition: tests/test_mutation_authoring_contract.py::MIRRORED_MODULES
 import { descriptorForLaneType } from "./lane_registry.js";
 
@@ -103,63 +108,45 @@ const isBlank = (value) => value === undefined || value === null
 const guard = (bag, { identifying = [], required = [], validator = "" } = {}) =>
     freeze({ bag, identifying: freeze(identifying), required: freeze(required), validator });
 
-// Lane-count fields `_apply_scene_fields` can write. `_set_scene_lane_count`
-// POPS configs and recipes to reach an absolute count the caller computed from
-// its own copy, so one of these in `fields` makes the write document-dependent
-// in exactly the way `set_lane_count` is. No emitter sends one today — the
-// client uses `set_lane_count` — and this degrade exists so that one starting to
-// cannot acquire retry by omission.
-// Expiry: delete when `_apply_scene_fields` no longer accepts count fields.
-const LANE_COUNT_FIELDS = freeze([
-    "video_lane_count", "audio_lane_count",
-    "motion_driver_lane_count", "reference_lane_count",
-]);
-
 /**
  * A durable row id says WHAT moves. It does not say WHERE it lands.
  *
  * `update_clip`, `update_audio_track` and `update_reference_item` name their row
- * by a durable id and then write a **lane index** into it, which nothing on the
- * server compares — `clip.track_index = int(fields["track_index"])`,
- * `track.lane_index = int(fields["lane_index"])`. Replayed against a document a
- * lane was removed from, that index denotes a different lane and the row lands
- * on it, 200 OK and silent.
- *
- * The repo already knows this: `_rebaseSceneMutationIntentForHistory`
- * RETARGETS `fields.track_index` through `rebaseLaneIndex` rather than passing
- * it through, and the comment there says why — *"item lane_index fields still
- * have no lane identity guard, so a pass-through index could delete or rewrite
- * the OTHER lane."* An HTTP replay is a pass-through index, against a document
- * the client never read and so cannot rebase against.
- *
- * `update_reference_item` is no better guarded for this despite comparing the
- * written fields: `expected.lane_index` compares the item's CURRENT lane number
- * against the caller's snapshot, and both are unchanged when it is the lane
- * *layout* that moved.
+ * by a durable id and then write a **lane index** into it. Since write pipeline
+ * Phase 4 the server compares the lane id the author saw at that index
+ * (`_resolve_clip_lane_destination`, `_resolve_audio_lane_destination`,
+ * `_require_lane_evidence`), so a stale index is refused rather than landing on
+ * the lane that took the number. That evidence is **refusal-only**: a replay
+ * against a document the client never read would compare the author's lane id
+ * against whatever lane holds the index there, and the honest outcome of a lost
+ * save race is still a refusal, not a re-application. A role names a lane too:
+ * `update_clip` with `fields.role` moves the clip into the other lane family at
+ * the same index.
  *
  * Reachable on the commonest gesture in the editor — the drag commit sends
  * `track_index` on every clip it touches, whether or not the lane changed. A
  * mute toggle or a trim that names no lane keeps its retry.
- * Expiry: delete when those branches compare a lane identity, which the
- * `update_clip`/`update_audio_track` guard retrofit owns.
+ * Expiry: never delete this to promote lane moves; the lane evidence is
+ * refusal-only (write pipeline Phase 4).
  */
 const LANE_DESTINATION_FIELD = freeze({
-    update_clip: "track_index",
-    update_audio_track: "lane_index",
-    update_reference_item: "lane_index",
+    update_clip: freeze(["track_index", "role"]),
+    update_audio_track: freeze(["lane_index"]),
+    update_reference_item: freeze(["lane_index"]),
 });
 
 function laneDestinationRefine(operation) {
-    const field = LANE_DESTINATION_FIELD[String(operation?.type || "")];
+    const lanes = LANE_DESTINATION_FIELD[String(operation?.type || "")] || [];
     const fields = operation?.fields;
-    if (!field || !fields || typeof fields !== "object") return null;
-    if (!Object.hasOwn(fields, field)) return null;
+    if (!fields || typeof fields !== "object") return null;
+    const named = lanes.filter((field) => Object.hasOwn(fields, field));
+    if (!named.length) return null;
     return {
         addressing: POSITIONAL,
         retryable: false,
-        reason: `fields names \`${field}\`, a lane position nothing compares; a `
-            + "replay would write the row to whatever lane that index denotes in "
-            + "the newer document",
+        reason: `fields names \`${named[0]}\`, a lane destination whose evidence is `
+            + "refusal-only; a replay would compare it against a document the caller "
+            + "never read",
     };
 }
 
@@ -257,22 +244,9 @@ export const SCENE_MUTATION_ADDRESSING = freeze({
             + "`prompt_edit` document on a content-hash mismatch, and "
             + "`_validate_global_prompt_expectations` compares the four "
             + "`_DIRECT_GLOBAL_PROMPT_FIELDS`, so the guarded fields re-validate on "
-            + "a replay rather than overwriting.",
-        refine(operation) {
-            const fields = operation?.fields;
-            if (!fields || typeof fields !== "object") return null;
-            const counts = LANE_COUNT_FIELDS.filter((name) => name in fields);
-            if (!counts.length) return null;
-            return {
-                addressing: POSITIONAL,
-                retryable: false,
-                reason: `fields names ${counts.join(", ")}; \`_set_scene_lane_count\``
-                    + " pops configs and recipes down to an absolute count read from"
-                    + " the caller's own document, so a replay would delete a lane"
-                    + " another writer added",
-            };
-        },
-    }),
+            + "a replay rather than overwriting. A lane count is not a scene field: "
+            + "the dispatch branch refuses one (`evidence_required`), and lanes change "
+            + "through `set_lane_count` with its prior count." }),
     import_prompt_context_dependencies: freeze({
         addressing: UNADDRESSED,
         evidence: "`_apply_prompt_context_dependencies` extends project-level lists "
@@ -346,16 +320,12 @@ export const SCENE_MUTATION_ADDRESSING = freeze({
         evidence: "Guarded, and deliberately NOT promoted by that guard. "
             + "`_validate_lane_removal_identity` requires `expected` and compares "
             + "the lane's normalized `config` plus a `lane_count` FLOOR, plus the "
-            + "lane's `lane_id`. For a media lane the id is compared only when "
-            + "sent, because a page older than lane ids sends none, and without it "
-            + "default lanes cannot be told apart: three default video lanes, this "
-            + "caller removes lane 1 while another writer removes lane 0 and appends "
-            + "one — floor 3 >= 3 passes, default config equals default config, and "
-            + "a replay deletes the lane that inherited the index along with the "
-            + "clip on it. Refusing costs one lane delete during a render; "
-            + "replaying costs work the user cannot see. With the id a replay would "
-            + "be refused rather than wrong, so nothing is gained by one: the index "
-            + "is never re-resolved." }),
+            + "lane's `lane_id`, mandatory since write pipeline Phase 4. "
+            + "`_remove_media_lane` also compares `expected.item_ids` for "
+            + "`delete_items` (the set the user confirmed) and `expected_lanes."
+            + "target_lane` for `move_items`. With the id a replay would be refused "
+            + "rather than wrong, so nothing is gained by one: the index is never "
+            + "re-resolved." }),
     move_lane: freeze({ addressing: POSITIONAL,
         promotedBy: freeze([guard("expected", {
             identifying: ["from_lane_id", "to_lane_id"],
@@ -373,9 +343,9 @@ export const SCENE_MUTATION_ADDRESSING = freeze({
             + "its recipe's, a media lane's its config's) and writes nothing on a "
             + "mismatch, so a replay that names its lane lands on it or is refused. A "
             + "fixed-config lane type never reads `lane_index` at all — it is "
-            + "addressed by `lane_type`. Expected stays optional by design for "
-            + "bootstrap callers and older pages (`durable_rules.md`), which is why a "
-            + "blank id degrades rather than refuses.",
+            + "addressed by `lane_type`. For a variable family `expected.lane_id` is "
+            + "mandatory since write pipeline Phase 4 (`REQUIRED_IDENTITY`); a blank "
+            + "one is refused 400 before the branch runs.",
         refine(operation) {
             const laneType = String(operation?.lane_type || "");
             const descriptor = descriptorForLaneType(laneType);
@@ -399,35 +369,34 @@ export const SCENE_MUTATION_ADDRESSING = freeze({
     // --- positional, and nothing in the request compares the row ---------------
     set_lane_count: freeze({ addressing: POSITIONAL,
         evidence: "An ABSOLUTE count the client computed from its own lane count "
-            + "(`count: nextCount`, `count: laneIndex + 1`). "
-            + "`_set_scene_lane_count` pops configs and recipes down to it, so "
-            + "replaying against a document another writer grew deletes the lane it "
-            + "added. `lane_ids` names the lanes being ADDED, never the ones the "
-            + "caller believes exist." }),
-    update_lane_configs: freeze({ addressing: COLLECTION,
-        evidence: "`_apply_lane_configs`, the legacy positional whole-array "
-            + "replacement, compares nothing. No client emits it; the entry exists so "
-            + "one that starts to cannot acquire retry by omission." }),
+            + "(`count: nextCount`, `count: laneIndex + 1`). The dispatch branch "
+            + "(`_apply_scene_mutation_operation`) compares `expected.lane_count` with "
+            + "`_scene_lane_count` for equality "
+            + "and refuses otherwise, so a stale count no longer pops another "
+            + "writer's lane — but the comparison is refusal-only: a replay against a "
+            + "grown document would be refused, never re-applied. `lane_ids` names "
+            + "the lanes being ADDED, never the ones the caller believes exist." }),
     consolidate_items: freeze({ addressing: POSITIONAL,
-        evidence: "`item_ids` are durable, but `target_lane` is a lane index and "
-            + "`_consolidate_media_items` removes the lanes it vacates — so a replay "
-            + "consolidates into whatever lane that index means in the newer "
-            + "document. The lane removal it performs internally passes "
-            + "`LANE_INDEX_FROM_SERVER_STATE` precisely because it is derived from "
-            + "state the server already holds, which a re-sent request is not." }),
+        evidence: "`item_ids` are durable, but `target_lane` is a lane index, compared "
+            + "with `expected_lanes.target_lane` in `_consolidate_media_items` (refusal-"
+            + "only), and the branch removes the lanes it vacates. The lane removal it "
+            + "performs internally passes `LANE_INDEX_FROM_SERVER_STATE` precisely "
+            + "because it is derived from state the server already holds, which a "
+            + "re-sent request is not." }),
     create_clip: freeze({ addressing: POSITIONAL,
-        evidence: "`fields.track_index` is a lane position and nothing compares it. "
-            + "`_apply_create_clip` reads fields only, so a replay lands the clip on "
-            + "whatever lane that index means in the newer document." }),
+        evidence: "`fields.track_index` is a lane position. `_apply_create_clip` "
+            + "compares `expected_lanes.track_index` (and `audio_lane_index` for a dual "
+            + "drop) where it resolves the lane, which refuses a stale index; it can "
+            + "invoke media extraction, so it is never re-applied either way." }),
     create_audio_track: freeze({ addressing: POSITIONAL,
-        evidence: "`fields.track_index`, with `_apply_create_audio_track` reading "
-            + "fields only." }),
+        evidence: "`fields.lane_index`, compared with `expected_lanes.lane_index` in "
+            + "`_apply_create_audio_track`; it can extract media, so never re-applied." }),
     create_reference_item: freeze({ addressing: POSITIONAL,
-        evidence: "`fields.lane_index` is a lane position that no guard covers. "
+        evidence: "`fields.lane_index` is a lane position, compared with "
+            + "`expected_lanes.lane_index` in `_apply_create_reference_item` before "
             + "`_validate_reference_creation_identity` compares `next_start_frame` — "
             + "a measurement of the neighbour the caller sized itself against, on the "
-            + "lane it named — so it refuses a moved neighbour but says nothing about "
-            + "whether the lane index still means the same lane." }),
+            + "lane it named. Both are refusal-only." }),
     create_prompt_section: freeze({ addressing: POSITIONAL,
         evidence: "`fields.start_frame`/`end_frame` name a destination span and "
             + "`_apply_create_prompt_section` compares nothing about a prior row. "
@@ -589,6 +558,252 @@ export function sceneMutationRetryEvidence(operation) {
     return { type, addressing: entry.addressing, retryable: true,
         reason: "positional, with a snapshot the server compares where it resolves "
             + `the row (${requirements.map((one) => one.validator).join(", ")})` };
+}
+
+// --- Evidence an operation must carry (write pipeline Phase 4) ----------------
+//
+// A lane, guide or prompt section named by POSITION must also name the durable id
+// of what its author saw there, read from the same scene as the index. The server
+// compares it where it resolves the index (`_require_lane_evidence`, the guide and
+// prompt validators): missing -> 400 `evidence_required` (an editor page older than
+// the server), different -> 409 `identity_mismatch`. **Refusal-only**: none of it
+// promotes an operation to replayable. Mirrors `REQUIRED_LANE_EVIDENCE` and
+// `REQUIRED_IDENTITY` in `server/scene_mutation_addressing.py`;
+// `tests/test_scene_mutation_addressing_parity.py` holds both to one battery.
+
+/** One lane index an operation names: `expected_lanes[key]` must name that lane.
+ *  `when`: "always" (the resolver reads it, defaulting to 0), "named" (only when
+ *  `fields` names the key, or `role` for `update_clip`), "dual_drop" or "move_items".
+ *  `source`: where the index is read, "fields" or "op". */
+const laneRule = (key, when = "always", source = "fields") => freeze({ key, when, source });
+
+export const REQUIRED_LANE_EVIDENCE = freeze({
+    create_clip: freeze([laneRule("track_index"), laneRule("audio_lane_index", "dual_drop")]),
+    create_audio_track: freeze([laneRule("lane_index")]),
+    create_reference_item: freeze([laneRule("lane_index")]),
+    update_clip: freeze([laneRule("track_index", "named")]),
+    update_audio_track: freeze([laneRule("lane_index", "named")]),
+    update_reference_item: freeze([laneRule("lane_index", "named")]),
+    consolidate_items: freeze([laneRule("target_lane", "always", "op")]),
+    remove_lane: freeze([laneRule("target_lane", "move_items", "op")]),
+});
+
+/** One `expected*` key an operation must carry. `kind`: "id" (a non-blank string),
+ *  "count" (an integer) or "ids" (a list of strings); `member` names the `items[]`
+ *  member type it applies to; `when`: "always", "delete_items" or "variable". */
+const identityRule = (bag, key, { kind = "id", member = "", when = "always" } = {}) =>
+    freeze({ bag, key, kind, member, when });
+const GUIDE_ID = identityRule("expected", "guide_id");
+const PROMPT_ID = identityRule("expected", "prompt_id");
+const MEMBER_IDS = freeze([
+    identityRule("items[].expected", "guide_id", { member: "guide" }),
+    identityRule("items[].expected", "prompt_id", { member: "prompt" }),
+]);
+
+export const REQUIRED_IDENTITY = freeze({
+    update_guide: freeze([GUIDE_ID]),
+    delete_guide: freeze([GUIDE_ID]),
+    move_guide: freeze([GUIDE_ID]),
+    swap_guides: freeze([identityRule("expected_a", "guide_id"), identityRule("expected_b", "guide_id")]),
+    update_prompt_section: freeze([PROMPT_ID]),
+    delete_prompt_section: freeze([PROMPT_ID]),
+    split_prompt_section: freeze([PROMPT_ID]),
+    swap_prompt_sections: freeze([identityRule("expected_a", "prompt_id"),
+        identityRule("expected_b", "prompt_id")]),
+    bulk_delete_items: MEMBER_IDS,
+    create_link_group: MEMBER_IDS,
+    unlink_items: MEMBER_IDS,
+    remove_lane: freeze([identityRule("expected", "lane_id"),
+        identityRule("expected", "item_ids", { kind: "ids", when: "delete_items" })]),
+    update_lane_config: freeze([identityRule("expected", "lane_id", { when: "variable" })]),
+    set_lane_count: freeze([identityRule("expected", "lane_count", { kind: "count" })]),
+});
+
+const isPlainObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+
+function laneRuleApplies(rule, operation) {
+    const fields = isPlainObject(operation?.fields) ? operation.fields : {};
+    if (rule.when === "always") return true;
+    if (rule.when === "named") {
+        const named = [rule.key, ...(operation?.type === "update_clip" ? ["role"] : [])];
+        return named.some((key) => Object.hasOwn(fields, key));
+    }
+    if (rule.when === "dual_drop") return !!fields.dual_drop;
+    if (rule.when === "move_items") return String(operation?.item_policy || "require_empty") === "move_items";
+    throw new Error(`unknown lane rule ${rule.when}`);
+}
+
+/** The `expected_lanes` keys this operation must name, in table order. */
+export function requiredLaneEvidence(operation) {
+    if (!isPlainObject(operation)) return [];
+    const type = String(operation.type || "");
+    const rules = Object.hasOwn(REQUIRED_LANE_EVIDENCE, type) ? REQUIRED_LANE_EVIDENCE[type] : [];
+    return rules.filter((rule) => laneRuleApplies(rule, operation)).map((rule) => rule.key);
+}
+
+function evidencePresent(value, kind) {
+    if (kind === "id") return typeof value === "string" && !isBlank(value);
+    if (kind === "count") return Number.isInteger(value);
+    if (kind === "ids") return Array.isArray(value) && value.every((one) => typeof one === "string");
+    throw new Error(`unknown evidence kind ${kind}`);
+}
+
+function identityRuleApplies(rule, operation) {
+    if (rule.when === "always") return true;
+    if (rule.when === "delete_items") return String(operation?.item_policy || "require_empty") === "delete_items";
+    if (rule.when === "variable") {
+        const descriptor = descriptorForLaneType(String(operation?.lane_type || ""));
+        return !!descriptor && !descriptor.fixedConfigField && descriptor.variable === true;
+    }
+    throw new Error(`unknown identity rule ${rule.when}`);
+}
+
+/** What this operation must carry and does not, as `bag.key` paths. Empty means the
+ *  operation carries every piece of evidence the server requires. The posters refuse
+ *  to send an operation this answers non-empty for. */
+export function missingRequiredEvidence(operation) {
+    if (!isPlainObject(operation)) return [];
+    const missing = [];
+    const lanes = operation.expected_lanes;
+    for (const key of requiredLaneEvidence(operation)) {
+        if (!(isPlainObject(lanes) && evidencePresent(lanes[key], "id"))) missing.push(`expected_lanes.${key}`);
+    }
+    const type = String(operation.type || "");
+    const rules = Object.hasOwn(REQUIRED_IDENTITY, type) ? REQUIRED_IDENTITY[type] : [];
+    for (const rule of rules) {
+        if (!identityRuleApplies(rule, operation)) continue;
+        if (rule.member) {
+            const items = Array.isArray(operation.items) ? operation.items : [];
+            const bad = items.some((item) => isPlainObject(item) && String(item.type || "") === rule.member
+                && !(isPlainObject(item.expected) && evidencePresent(item.expected[rule.key], rule.kind)));
+            if (bad) missing.push(`${rule.bag}.${rule.key}`);
+            continue;
+        }
+        const bag = operation[rule.bag];
+        if (!(isPlainObject(bag) && evidencePresent(bag[rule.key], rule.kind))) missing.push(`${rule.bag}.${rule.key}`);
+    }
+    return missing;
+}
+
+// --- The builder: lane evidence read from the scene the index came from ---------
+
+const LANE_FAMILIES = freeze(["video", "audio", "motion_driver", "reference"]);
+const laneCount = (scene, descriptor) => Math.max(1, parseInt(scene?.[descriptor.countField], 10) || 1);
+
+/** Per family: the lane ids the stored owners hold (configs; recipes for Reference),
+ *  and the count. Configs kept past the count stay in the list, as the server keeps
+ *  them until a count change reaches them. */
+function laneIdModel(scene) {
+    const model = {};
+    for (const family of LANE_FAMILIES) {
+        const descriptor = descriptorForLaneType(family);
+        const owners = Array.isArray(scene?.[descriptor.recipeAttr || descriptor.configsField])
+            ? scene[descriptor.recipeAttr || descriptor.configsField] : [];
+        const count = laneCount(scene, descriptor);
+        let ids = owners.map((owner) => String(owner?.lane_id || "").trim());
+        if (descriptor.recipeAttr) ids = ids.slice(0, count);
+        model[family] = { count, ids };
+    }
+    return model;
+}
+
+function laneIdAt(model, family, index) {
+    const lanes = model[family];
+    const at = Number.parseInt(index, 10);
+    if (!lanes || !Number.isInteger(at) || at < 0 || at >= lanes.count || at >= lanes.ids.length) return "";
+    return lanes.ids[at];
+}
+
+/** `set_lane_count`, as `_set_scene_lane_count` changes the ids: owners past the new
+ *  count go, missing slots take the offered ids in order (blank when none). */
+function applyCountToModel(model, family, count, offered) {
+    const lanes = model[family];
+    if (!lanes) return;
+    const next = Math.max(1, parseInt(count, 10) || 1);
+    const ids = lanes.ids.slice(0, Math.max(next, 0));
+    const queue = Array.isArray(offered) ? offered.slice() : [];
+    while (ids.length < next) ids.push(String(queue.shift() || ""));
+    lanes.ids = ids;
+    lanes.count = next;
+}
+
+const clipRole = (scene, clipId) => (scene?.clips || []).find((clip) => clip?.clip_id === clipId) || null;
+
+/**
+ * `operations` with the lane evidence each must carry, read from `scene`, the same
+ * scene object the indices were read from. The one owner of `expected_lanes` and of
+ * `set_lane_count`'s `expected.lane_count`.
+ *
+ * Walks the batch in order over a lane-id model of `scene` that mirrors
+ * `_set_scene_lane_count` (owners past the count reused with their ids, offered ids
+ * only for missing slots, popped on a shrink) and `remove_lane` (splice), so an
+ * operation behind a lane an earlier one adds names that lane's offered id. Batches
+ * never put a lane-shifting operation (a compaction-capable delete, a consolidation
+ * that removes vacated lanes, `move_lane`) before an evidence-carrying one
+ * (`tests/test_scene_mutation_registration.py`), so the model need not simulate them.
+ *
+ * Returns `null` when a lane the batch names has no id yet (one this editor painted
+ * whose write has not come back): the gesture refuses locally and paints nothing.
+ */
+export function withLaneEvidence(operations, scene) {
+    const list = Array.isArray(operations) ? operations : [];
+    const model = laneIdModel(scene);
+    const out = [];
+    for (const raw of list) {
+        const op = structuredClone(raw);
+        out.push(op);
+        if (!isPlainObject(op)) continue;
+        const type = String(op.type || "");
+        const fields = isPlainObject(op.fields) ? op.fields : {};
+        const lanes = {};
+        const name = (key, family, index) => { lanes[key] = laneIdAt(model, family, index); };
+        if (type === "set_lane_count") {
+            const family = String(op.lane_type || "");
+            if (model[family]) {
+                op.expected = { ...(isPlainObject(op.expected) ? op.expected : {}), lane_count: model[family].count };
+                applyCountToModel(model, family, op.count, op.lane_ids);
+            }
+            continue;
+        }
+        if (type === "remove_lane") {
+            const family = String(op.lane_type || "");
+            if (String(op.item_policy || "") === "move_items") name("target_lane", family, op.target_lane);
+            const index = Number.parseInt(op.lane_index, 10);
+            if (model[family] && Number.isInteger(index) && index >= 0 && index < model[family].ids.length) {
+                model[family].ids.splice(index, 1);
+                model[family].count = Math.max(1, model[family].count - 1);
+            }
+        } else if (type === "move_lane") {
+            const family = model[String(op.lane_type || "")];
+            const [a, b] = [Number.parseInt(op.from_index, 10), Number.parseInt(op.to_index, 10)];
+            if (family && family.ids[a] !== undefined && family.ids[b] !== undefined) {
+                [family.ids[a], family.ids[b]] = [family.ids[b], family.ids[a]];
+            }
+        } else if (type === "create_clip") {
+            name("track_index", fields.role === "motion_driver" ? "motion_driver" : "video", fields.track_index ?? 0);
+            if (fields.dual_drop) name("audio_lane_index", "audio", fields.audio_lane_index ?? 0);
+        } else if (type === "create_audio_track") {
+            name("lane_index", "audio", fields.lane_index ?? 0);
+        } else if (type === "create_reference_item") {
+            name("lane_index", "reference", fields.lane_index ?? 0);
+        } else if (type === "update_clip" && (Object.hasOwn(fields, "track_index") || Object.hasOwn(fields, "role"))) {
+            const clip = clipRole(scene, op.clip_id);
+            const role = Object.hasOwn(fields, "role") ? fields.role : (clip?.role || "render");
+            name("track_index", role === "motion_driver" ? "motion_driver" : "video",
+                Object.hasOwn(fields, "track_index") ? fields.track_index : (clip?.track_index || 0));
+        } else if (type === "update_audio_track" && Object.hasOwn(fields, "lane_index")) {
+            name("lane_index", "audio", fields.lane_index);
+        } else if (type === "update_reference_item" && Object.hasOwn(fields, "lane_index")) {
+            name("lane_index", "reference", fields.lane_index);
+        } else if (type === "consolidate_items") {
+            name("target_lane", String(op.lane_type || ""), op.target_lane);
+        }
+        const keys = Object.keys(lanes);
+        if (!keys.length) continue;
+        if (keys.some((key) => !lanes[key])) return null;
+        op.expected_lanes = lanes;
+    }
+    return out;
 }
 
 /**

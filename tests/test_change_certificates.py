@@ -32,6 +32,8 @@ from aiohttp import web
 import server
 from server import change_certificates, prompt_context, routes
 from server.project_manager import create_project, load_project, save_project
+
+from _lane_evidence import with_evidence
 from server.timeline_state import (
     Asset,
     AudioTrack,
@@ -86,8 +88,12 @@ def _scene(scene_id="scene"):
         width=640, height=360,
         prompt_context_profile_id=PROFILE,
         video_lane_count=2,
-        video_lane_configs=[LaneConfig(name="A"), LaneConfig(name="B")],
-        audio_lane_count=1, audio_lane_configs=[LaneConfig(name="Dialogue")],
+        # Stored lane ids, as a saved project holds them: a lane config write names
+        # its lane (write pipeline Phase 4).
+        video_lane_configs=[LaneConfig(lane_id="video-lane-a", name="A"),
+                            LaneConfig(lane_id="video-lane-b", name="B")],
+        audio_lane_count=1,
+        audio_lane_configs=[LaneConfig(lane_id="audio-lane-a", name="Dialogue")],
         reference_lane_count=2,
         reference_lane_configs=[LaneConfig(name="Pictures"), LaneConfig(name="Voice")],
         reference_lane_recipes=[
@@ -210,10 +216,6 @@ BATTERY = [
      (False, False)),
     ("guide-lane lock",
      [{"type": "update_lane_config", "lane_type": "guide", "fields": {"locked": True}}],
-     (False, False)),
-    ("legacy whole-array media configs",
-     [{"type": "update_lane_configs", "fields": {"video_lane_configs": [
-         {"name": "X", "locked": True}, {"name": "Y"}]}}],
      (False, False)),
     ("scene rename",
      [{"type": "update_scene_fields", "fields": {"name": "Cantina"}}],
@@ -392,9 +394,13 @@ def _reads(route_module, monkeypatch, project, scene_id="scene"):
 
 
 def _apply(route_module, project, operations):
+    """Apply one battery case. The lane evidence each operation must carry (write
+    pipeline Phase 4) is read from the scene as stored, never minted on the live one:
+    a certificate answers for the ids a load of this version holds."""
     evidence = {}
+    operations = with_evidence(project.get_scene("scene").to_dict(), operations)
     changed, _payload = route_module._apply_scene_mutation_batch(
-        project, "scene", copy.deepcopy(operations), evidence=evidence)
+        project, "scene", operations, evidence=evidence)
     return changed, evidence.get("flags")
 
 
@@ -673,6 +679,9 @@ def live(monkeypatch, tmp_path, route_module):
     folder_id = os.path.basename(project.project_dir)
 
     def post(operations, **headers):
+        # The evidence a caller that read the stored scene would carry (Phase 4).
+        stored = load_project(project.project_dir).get_scene("scene").to_dict()
+        operations = with_evidence(stored, operations)
         request = DummyRequest(method="POST", headers=headers,
                                match_info={"project_id": folder_id, "scene_id": "scene"},
                                body={"operations": operations})

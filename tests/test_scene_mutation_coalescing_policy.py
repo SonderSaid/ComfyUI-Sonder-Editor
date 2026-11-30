@@ -31,6 +31,7 @@ reason `mutation-surface-correctness.md` §4 gives: its predicate was wrong twic
 before it was right, and a second copy would be a third chance.
 """
 
+from _lane_evidence import with_evidence
 import copy
 import itertools
 import json
@@ -392,8 +393,11 @@ def _scene_builder():
     scene.audio_tracks = [AudioTrack(
         source_path="a.wav", timeline_start_frame=0, timeline_end_frame=48,
         total_source_frames=48, lane_index=0, track_id="t1")]
-    scene.video_lane_configs = [LaneConfig()]
-    scene.audio_lane_configs = [LaneConfig()]
+    # Named, as a stored scene's lanes are: every lane edit names its lane since
+    # write pipeline Phase 4, and seeded so two applications agree on the ids.
+    scene.video_lane_configs = [LaneConfig(lane_id="video-lane-0")]
+    scene.audio_lane_configs = [LaneConfig(lane_id="audio-lane-0")]
+    scene.motion_driver_lane_configs = [LaneConfig(lane_id="driver-lane-0")]
     # Seeded rather than left to the server's lazy bootstrap, which mints a
     # fresh `lane_id` on first write. Two applications of the same operations
     # would then differ in an id no operation asked for.
@@ -421,7 +425,12 @@ def _apply(build, operations: list) -> dict:
     outcome.
     """
     project, scene = build()
+    minted = itertools.count()
+    mint = lambda family: f"{family}-offered-lane-{next(minted)}"
     for operation in operations:
+        # With the Phase 4 evidence of the scene as this operation meets it, where
+        # the case set none: equivalence is about the fold, not about evidence.
+        [operation] = with_evidence(scene.to_dict(), [operation], mint)
         routes._apply_scene_mutation_operation(project, scene, operation)
     document = project.to_dict()
     document.pop("modified_at", None)

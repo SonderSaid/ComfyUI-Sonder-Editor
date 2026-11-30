@@ -43,11 +43,19 @@ def _run(cases):
         _method(widget, "_newLaneIds", "_applyLocalMoveLane"),
         _method(widget, "_trimLocalLaneConfigs", "_compactEmptyMediaLaneLocal"),
         _method(widget, "_defaultLaneConfig", "_defaultReferenceLaneRecipe"),
+        # Write pipeline Phase 4: the settle rule and the posters' evidence check.
+        _method(widget, "_capturePaintPreImage", "_schedulePostMutationSceneRefresh"),
+        _method(widget, "_refuseOperationsMissingEvidence", "_acceptPromptAttachmentConfiguration"),
+        _method(widget, "_sceneObjectCurrent", "_referenceItemRowLive"),
     ])
+    addressing = (ROOT / "web/js/scene_mutation_addressing.js").as_uri()
     lanes = (ROOT / "web/js/lane_registry.js").as_uri()
     restoration = (ROOT / "web/js/take_restoration.js").as_uri()
     script = f"""
-const {{TRACK_TYPE, descriptorFor, laneCountFor, laneAcceptsAssetType, variableLaneTypeFor}} = await import({json.dumps(lanes)});
+const {{TRACK_TYPE, descriptorFor, descriptorForLaneType, laneCountFor, laneAcceptsAssetType, laneItemsForType, variableLaneTypeFor}} = await import({json.dumps(lanes)});
+const {{withLaneEvidence, missingRequiredEvidence}} = await import({json.dumps(addressing)});
+globalThis.LANE_STILL_SAVING = "This lane is still being saved. Try again in a moment.";
+globalThis.sessionDiagRecord = () => {{}};
 const {{restoreTakeGeometry, takeAudioCovers, takeRestorationSource, TAKE_RESTORATION_REASONS}} =
   await import({json.dumps(restoration)});
 const notices = [];
@@ -67,8 +75,8 @@ class Harness {{
     this.c = c; this.sent = []; this.painted = null; this.refreshes = [];
     this.projectDir = "projects/project"; this.activeSceneId = "scene"; this.fps = 24;
     this.activeScene = {{scene_id: "scene", fps: c.sceneFps || 24, video_lane_count: 1, audio_lane_count: 1,
-      motion_driver_lane_count: 1, video_lane_configs: [{{name: "V"}}], audio_lane_configs: [{{name: "A"}}],
-      motion_driver_lane_configs: [{{}}], clips: [], audio_tracks: []}};
+      motion_driver_lane_count: 1, video_lane_configs: [{{name: "V", lane_id: "lane-v"}}], audio_lane_configs: [{{name: "A", lane_id: "lane-a"}}],
+      motion_driver_lane_configs: [{{lane_id: "lane-d"}}], clips: [], audio_tracks: []}};
     this._settings = {{timelineBehavior: {{restoreTakePlacement: c.setting !== false, linkedVideoAudioDrop: true}}}};
     this.assets = {{video: [], audio: []}};
     this._trackLayout = [{{type: c.lane === "audio" ? TRACK_TYPE.AUDIO : TRACK_TYPE.VIDEO, laneIndex: 0}}];
@@ -209,7 +217,7 @@ def test_an_audio_lane_drop_of_the_take_audio_restores_its_trim():
     create = _create(result)
     assert create["type"] == "create_audio_track" and create["fields"]["restore_take"] is True
     assert create["fields"]["lane_index"] == 0 and create["fields"]["timeline_start_frame"] == 20
-    assert create["expected"]["lane_baseline"]["audio_lane_config"] == {"name": "A"}
+    assert create["expected"]["lane_baseline"]["audio_lane_config"] == {"name": "A", "lane_id": "lane-a"}
     assert result["sent"][0]["operations"] == [create]  # a lane drop adds no lane
 
 
@@ -237,7 +245,7 @@ def test_the_audio_lane_the_server_removed_leaves_the_painted_timeline_too():
                if op["type"] == "set_lane_count" and op["lane_type"] == "audio"]
     assert kept["audioConfigs"][1]["lane_id"] == count["lane_ids"][0]
     # With its painted id: the next lane added must not adopt one the server has not got.
-    assert removed["audioLanes"] == 1 and removed["audioConfigs"] == [{"name": "A"}]
+    assert removed["audioLanes"] == 1 and removed["audioConfigs"] == [{"name": "A", "lane_id": "lane-a"}]
 
 
 def test_the_setting_defaults_on_and_keeps_a_stored_off():

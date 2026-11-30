@@ -364,10 +364,6 @@ export const SCENE_MUTATION_COALESCING = Object.freeze({
 
     // --- preserved: the effect is not a field assignment on a named row ------
 
-    update_lane_configs: preserved(
-        "`_apply_lane_configs` replaces whole config LISTS from `fields`, so two "
-        + "of them name no row to collapse on. No live gesture emits it."),
-
     update_prompt_section: preserved(
         "addressed by list INDEX. `_split_prompt_object` re-sorts "
         + "`prompt_sections` and `swap_prompt_sections` reorders them, so two "
@@ -469,8 +465,16 @@ export function sceneMutationCoalescingEvidence(operation) {
     return { type, collapsible: true, rowKey: `${type}|${key}`, reason: entry.evidence };
 }
 
-/** `expected` bags constrain the same keys, or neither operation has one. */
+/** `expected` bags constrain the same keys, or neither operation has one; and the
+ *  two carry the same lane evidence, or neither carries any.
+ *
+ *  `expected_lanes` (write pipeline Phase 4) names the lane each index field
+ *  meant. It is never spread: two folded operations would keep one lane id for
+ *  an index the other author may have aimed at another lane, so they fold only
+ *  when both name exactly the same lanes (absent is not present), and otherwise
+ *  both are kept. */
 function guardsAreComparable(older, newer) {
+    if (!sameLaneEvidence(older?.expected_lanes, newer?.expected_lanes)) return false;
     const a = older?.expected;
     const b = newer?.expected;
     const aHas = !!a && typeof a === "object";
@@ -481,6 +485,17 @@ function guardsAreComparable(older, newer) {
     const bKeys = Object.keys(b).sort();
     return aKeys.length === bKeys.length
         && aKeys.every((key, index) => key === bKeys[index]);
+}
+
+function sameLaneEvidence(a, b) {
+    const aHas = !!a && typeof a === "object";
+    const bHas = !!b && typeof b === "object";
+    if (!aHas && !bHas) return true;
+    if (!aHas || !bHas) return false;
+    const aKeys = Object.keys(a).sort();
+    const bKeys = Object.keys(b).sort();
+    return aKeys.length === bKeys.length
+        && aKeys.every((key, index) => key === bKeys[index] && a[key] === b[key]);
 }
 
 /**

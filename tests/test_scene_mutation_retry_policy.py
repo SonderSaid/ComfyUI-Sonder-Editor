@@ -533,15 +533,17 @@ def test_update_lane_config_is_decided_per_lane_family():
     assert flags == [True, True, True, False, False, True, False]
 
 
-def test_a_lane_count_field_degrades_update_scene_fields():
-    """`_set_scene_lane_count` pops to an absolute count from the caller's copy."""
+def test_a_lane_count_field_is_no_longer_a_scene_field():
+    """Lane counts left `update_scene_fields` in write pipeline Phase 4: the dispatch
+    branch refuses one (`400 evidence_required`, `tests/test_write_pipeline_4.py`), so
+    the addressing degrade that once held it is gone and the field reads as any other."""
     out = _evidence_for("""[
         { type: 'update_scene_fields', fields: { width: 640, height: 480 } },
         { type: 'update_scene_fields', fields: { duration_frames: 200 } },
         { type: 'update_scene_fields', fields: { video_lane_count: 3 } }
     ]""")
     flags = ['"retryable":true' in line for line in out.splitlines() if line.strip()]
-    assert flags == [True, True, False]
+    assert flags == [True, True, True]
 
 
 def test_per_item_operations_decide_member_by_member():
@@ -568,7 +570,7 @@ def test_a_batch_is_as_weak_as_its_weakest_operation():
         import assert from 'node:assert/strict';
         import {{ deriveRetryOnConflict }} from {url!r};
         const strong = {{ type: 'update_clip', clip_id: 'c1', fields: {{}} }};
-        const weak = {{ type: 'set_lane_count', lane_type: 'video', count: 3 }};
+        const weak = {{ type: 'set_lane_count', lane_type: 'video', count: 3, expected: {{ lane_count: 2 }} }};
         assert.equal(deriveRetryOnConflict([strong, strong]), true);
         assert.equal(deriveRetryOnConflict([strong, weak]), false);
         assert.equal(deriveRetryOnConflict([weak, strong]), false);
@@ -663,7 +665,7 @@ def test_the_derived_policy_reaches_the_request():
             [{ type: 'update_clip', clip_id: 'c1', fields: { muted: true } }],
             { key: 'a', refreshScenes: false, coalesce: false });
         await w._runSceneMutation(
-            [{ type: 'set_lane_count', lane_type: 'video', count: 3 }],
+            [{ type: 'set_lane_count', lane_type: 'video', count: 3, expected: { lane_count: 2 } }],
             { key: 'b', refreshScenes: false, coalesce: false });
         assert.equal(sent.length, 2);
         assert.deepEqual(sent.map(one => one.options.retryOnConflict), [true, false]);
@@ -680,7 +682,7 @@ def test_a_caller_may_lower_the_policy_but_never_raise_it():
             { key: 'a', refreshScenes: false, coalesce: false, retryOnConflict: false });
         // A non-qualifying batch whose caller claims a retry: ignored.
         await w._runSceneMutation(
-            [{ type: 'set_lane_count', lane_type: 'video', count: 3 }],
+            [{ type: 'set_lane_count', lane_type: 'video', count: 3, expected: { lane_count: 2 } }],
             { key: 'b', refreshScenes: false, coalesce: false, retryOnConflict: true });
         assert.deepEqual(sent.map(one => one.options.retryOnConflict), [false, false]);
     """)
@@ -700,7 +702,7 @@ def test_coalescing_derives_from_the_operations_the_queue_actually_sends():
             [{ type: 'update_clip', clip_id: 'c1', fields: { muted: true } }],
             { key: 'same', refreshScenes: false });
         const second = w._runSceneMutation(
-            [{ type: 'set_lane_count', lane_type: 'video', count: 3 }],
+            [{ type: 'set_lane_count', lane_type: 'video', count: 3, expected: { lane_count: 2 } }],
             { key: 'same', refreshScenes: false });
         await Promise.all([first, second]);
         assert.equal(sent.length, 1, 'the two gestures must coalesce');
@@ -719,10 +721,9 @@ def test_coalescing_derives_from_the_operations_the_queue_actually_sends():
 # question a lazily-added coverage entry can hide.
 CANONICAL_PAYLOAD = {
     "update_scene_fields": {"fields": {"width": 640}},
-    "update_lane_configs": {"fields": {}},
     "update_lane_config": {"lane_type": "reference", "lane_index": 0,
                            "fields": {}, "expected": {"lane_id": "L1"}},
-    "set_lane_count": {"lane_type": "video", "count": 2},
+    "set_lane_count": {"lane_type": "video", "count": 2, "expected": {"lane_count": 1}},
     "remove_lane": {"lane_type": "video", "lane_index": 0,
                     "expected": {"lane_count": 2, "config": {}}},
     "move_lane": {"lane_type": "reference", "from_index": 0, "to_index": 1,
@@ -784,7 +785,6 @@ CANONICAL_PAYLOAD = {
 # right. Pinned, so that classifying a new operation as replayable is a visible
 # edit rather than the cheapest way to satisfy the coverage tripwire.
 NEVER_RETRYABLE = frozenset({
-    "update_lane_configs",      # legacy positional whole-array replace
     "set_lane_count",           # absolute count read from the caller's own copy
     "remove_lane",              # guard compares the config AT the index, not uniquely
     "consolidate_items",        # positional target lane, and it removes vacated lanes

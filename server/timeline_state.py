@@ -1725,21 +1725,6 @@ class LaneConfig:
         return self
 
 
-def replace_lane_configs(scene, descriptor, raw_configs) -> None:
-    """Replace one lane family's settings from a whole array, by position.
-
-    A lane the array covers keeps its identity and unknown fields, whatever the array
-    says; a lane past a shorter array is left alone.
-    """
-    configs = getattr(scene, descriptor.configs_attr)
-    for index, raw in enumerate(raw_configs if isinstance(raw_configs, list) else []):
-        incoming = LaneConfig.from_dict(raw)
-        if index < len(configs):
-            configs[index].take_settings(incoming)
-        else:
-            configs.append(LaneConfig().take_settings(incoming))
-
-
 # ---------------------------------------------------------------------------
 # Scene — a composition segment (e.g., "dog eating", "bridge shot")
 # ---------------------------------------------------------------------------

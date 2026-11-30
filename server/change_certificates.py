@@ -45,7 +45,6 @@ EVENT_KEY = "change"
 CERTIFIED_OPERATIONS = frozenset({
     "update_scene_fields",
     "update_lane_config",
-    "update_lane_configs",
     "update_clip",
     "update_audio_track",
     "split_clip",

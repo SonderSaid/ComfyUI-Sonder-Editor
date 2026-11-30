@@ -512,7 +512,8 @@ import {
     variableLaneTypeFor,
 } from "./lane_registry.js";
 import {
-    deriveRetryOnConflict, REPLAY_DECLINED_HEADER, REPLAY_DECLINED_VALUE,
+    deriveRetryOnConflict, missingRequiredEvidence, REPLAY_DECLINED_HEADER, REPLAY_DECLINED_VALUE,
+    withLaneEvidence,
 } from "./scene_mutation_addressing.js";
 import { coalesceSceneMutationIntents } from "./scene_mutation_coalescing.js";
 import {
@@ -840,6 +841,17 @@ const ITEM_TYPE_BY_LIST_FIELD = Object.freeze({ clips: "clip", audio_tracks: "au
 /** Said when a staging, append or Attach names a Library member whose delete
  *  is still in flight: the write would name a member the server is removing. */
 const REFERENCE_MEMBER_BEING_DELETED = "That Library member is being deleted.";
+// A lane gesture that names a lane this editor painted whose write has not come
+// back: the lane has no id the server holds yet, so it is refused locally
+// (write pipeline Phase 4) rather than sent with evidence the server would refuse.
+const LANE_STILL_SAVING = "This lane is still being saved. Try again in a moment.";
+// `_fetchScenes({ reportTransportFailure: true })` answers this when the read never
+// reached the server, so the deferred-refresh owner can retry a heal that failed for
+// the reason its write did (write pipeline Phase 4), instead of forgetting it.
+const SCENE_READ_TRANSPORT_FAILED = "transport_failed";
+// Backoff for a scene heal whose read failed for transport reasons: 2, 5, 10, 30 and
+// 60 s, then every 60 s, until a read lands or the editor, project or scene changes.
+const SCENE_HEAL_RETRY_DELAYS_MS = Object.freeze([2000, 5000, 10000, 30000, 60000]);
 
 // An immediate drop refusal changed nothing: it clears itself, on its own
 // source so it never shares a lifetime with the server's sticky refusals
@@ -2091,8 +2103,11 @@ export class EditorWidget {
         ignoreMutationGate = false,
         reason = "external",
         sceneHistoryLifecycleToken = null,
+        reportTransportFailure = false,
     } = {}) {
         if (!this.projectDir) return false;
+        // A read that resolves after a project switch describes the project left.
+        const fetchedProjectDir = this.projectDir;
         const ownsSceneHistoryLifecycle = () => !!(sceneHistoryLifecycleToken
             && this._sceneHistoryLifecycleOwner === sceneHistoryLifecycleToken);
         if (this._sceneHistoryLifecycleOwner && !ownsSceneHistoryLifecycle()) {
@@ -2125,9 +2140,17 @@ export class EditorWidget {
             // header against itself and always pass.
             const knownVersion = getProjectVersion(dirName);
             const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes`));
+            if (this.projectDir !== fetchedProjectDir) {
+                this._ownReadEnded("scenes");
+                return false;
+            }
             if (resp.ok) {
                 this._clearProjectNotFound();
                 const data = await resp.json();
+                if (this.projectDir !== fetchedProjectDir) {
+                    this._ownReadEnded("scenes");
+                    return false;
+                }
                 if (fetchSeq !== this._sceneFetchSeq) {
                     sessionDiagRecord("scene_refresh_stale", {
                         reason,
@@ -2230,6 +2253,9 @@ export class EditorWidget {
                 }
                 if (staleAccepted) this._ownReadEnded("scenes");
                 else this._ownReadApplied("scenes", headerVersion);
+                // Any applied read heals what a pending heal retry was waiting to
+                // read, whichever path it came from (write pipeline Phase 4).
+                this._clearSceneHealRetry();
                 return true;
             } else if (resp.status === 404) {
                 this._showProjectNotFound();
@@ -2239,7 +2265,10 @@ export class EditorWidget {
         } catch (e) {
             console.warn("[Sonder] Failed to fetch scenes:", e);
             this._ownReadEnded("scenes");
-            return false;
+            // No answer at all: the network, not the server, refused it. Only a
+            // caller that retries asks to be told apart (the deferred-refresh owner).
+            return reportTransportFailure && this.projectDir === fetchedProjectDir
+                ? SCENE_READ_TRANSPORT_FAILED : false;
         }
     }
 
@@ -2337,6 +2366,8 @@ export class EditorWidget {
             this._undoStack = [];
             this._redoStack = [];
             this._releaseRefusedHistoryStep?.();
+            // A heal retry names the scene it heals.
+            this._clearSceneHealRetry?.();
             // Drop stale prompt-usage highlight (sets are keyed by start_frame
             // and would otherwise falsely match the new scene's sections).
             this._promptUsedSections = new Set();
@@ -6327,17 +6358,13 @@ export class EditorWidget {
         const wantsPromptContext = keys.has("prompt_context");
         if (wantsAssets && wantsScenes) {
             this._replayDeferredAssets().then(() => {
-                if (!this._destroyed) {
-                    this._fetchScenes({ ignoreMutationGate: true, reason: "project_mutation_deferred_replay" });
-                }
+                if (!this._destroyed) this._replayDeferredScenes();
             });
         } else {
             if (wantsAssets) {
                 this._replayDeferredAssets();
             }
-            if (wantsScenes) {
-                this._fetchScenes({ ignoreMutationGate: true, reason: "project_mutation_deferred_replay" });
-            }
+            if (wantsScenes) this._replayDeferredScenes();
         }
         if (wantsQueue) {
             this._fetchRenderQueue({ ignoreMutationGate: true, reason: "project_mutation_deferred_replay" });
@@ -6361,6 +6388,162 @@ export class EditorWidget {
         if (wantsPromptContext) {
             this._refreshPromptContextDependencyConsumers({ ignoreGates: true });
         }
+    }
+
+    /** The scenes read the deferred-refresh owner replays. A read that never reached
+     *  the server re-arms with backoff (`_armSceneHealRetry`): the heal of a refused
+     *  or unconfirmed paint fails for the same reason its write did when the network
+     *  is down, and a phantom lane must not outlive the outage (write pipeline
+     *  Phase 4, the 2026-09-21 bug). A read that lands clears it. */
+    _replayDeferredScenes() {
+        const projectDir = this.projectDir;
+        const sceneId = this.activeSceneId;
+        return this._fetchScenes({
+            ignoreMutationGate: true, reason: "project_mutation_deferred_replay",
+            reportTransportFailure: true,
+        }).then((result) => {
+            if (this._destroyed) return;
+            if (result === SCENE_READ_TRANSPORT_FAILED) {
+                if (this.projectDir === projectDir && this.activeSceneId === sceneId) this._armSceneHealRetry();
+            } else if (result === true) {
+                this._clearSceneHealRetry();
+            }
+        });
+    }
+
+    /** One owner, one timer: the next attempt goes back through
+     *  `_deferProjectBackedRefresh`, so it replays only when the queue is idle and
+     *  nothing is being dragged. Cleared on destroy, project switch and scene switch. */
+    _armSceneHealRetry() {
+        if (this._destroyed || !this.projectDir) return;
+        const previous = this._sceneHealRetry;
+        const same = previous && previous.projectDir === this.projectDir
+            && previous.sceneId === this.activeSceneId;
+        clearTimeout(previous?.timer);
+        const attempt = same ? previous.attempt + 1 : 0;
+        const delay = SCENE_HEAL_RETRY_DELAYS_MS[Math.min(attempt, SCENE_HEAL_RETRY_DELAYS_MS.length - 1)];
+        const retry = { projectDir: this.projectDir, sceneId: this.activeSceneId, attempt, timer: null };
+        retry.timer = setTimeout(() => {
+            if (this._sceneHealRetry !== retry) return;
+            retry.timer = null;
+            if (this._destroyed || this.projectDir !== retry.projectDir
+                    || this.activeSceneId !== retry.sceneId) {
+                this._clearSceneHealRetry();
+                return;
+            }
+            this._deferProjectBackedRefresh(["scenes"], "scene_heal_retry");
+        }, delay);
+        this._sceneHealRetry = retry;
+        sessionDiagRecord("scene_heal_retry_armed", { attempt, delay_ms: delay });
+    }
+
+    _clearSceneHealRetry() {
+        clearTimeout(this._sceneHealRetry?.timer);
+        this._sceneHealRetry = null;
+    }
+
+    /** What an optimistic lane paint is about to change, captured BEFORE it: each
+     *  family's count and its configs and recipes lengths, on the scene object the
+     *  paint will write. `_settleOptimisticLanePaint` restores exactly this. */
+    _capturePaintPreImage(laneTypes = []) {
+        const scene = this.activeScene;
+        const lanes = {};
+        for (const laneType of laneTypes) {
+            const descriptor = descriptorForLaneType(laneType);
+            if (!descriptor?.variable) continue;
+            lanes[laneType] = {
+                count: Math.max(1, parseInt(scene?.[descriptor.countField], 10) || 1),
+                configs: (scene?.[descriptor.configsField] || []).length,
+                recipes: descriptor.recipeAttr ? (scene?.[descriptor.recipeAttr] || []).length : 0,
+            };
+        }
+        return { scene, lanes, after: null };
+    }
+
+    /** Record what the paint left, so a settle can tell its own lanes from lanes a
+     *  later gesture painted on top: a rollback runs only for a family this paint
+     *  grew, and only while it still has exactly the count this paint left. A paint
+     *  that never records grew nothing, and its settle takes back rows only. */
+    _recordPaintedLanes(preImage) {
+        if (!preImage) return;
+        preImage.after = this._capturePaintPreImage(Object.keys(preImage.lanes || {})).lanes;
+    }
+
+    /**
+     * Settle an optimistic lane paint whose write did not land (the asset drop in
+     * all its variants, and the Reference stage): one rule, so the two cannot
+     * diverge (write pipeline Phase 4).
+     *
+     *  - **Definite refusal** (a 4xx, or never sent): roll the paint back
+     *    locally from `preImage`, which works without the network, but only while
+     *    the paint is current -- the scene object is the one painted, the painted
+     *    lanes are still the family's last ones and hold nothing but `rows`. Then
+     *    converge through the gated owner.
+     *  - **Unknown outcome** (no status: the reply was lost; or a 5xx, which a
+     *    commit followed by a failed reply also produces): retract nothing. The
+     *    drop may have committed, so a gated read decides and its result is
+     *    adopted: a committed drop stays, an uncommitted one disappears.
+     *
+     * `rows` are the painted rows, `{ listField, idField, id }`. A caller whose
+     * paint needs more than that to take back (the Reference stage voids delete
+     * holds and restores a retyped recipe) passes `rollBack`, run only for a
+     * definite refusal and responsible for its own currency checks. Returns what
+     * was rolled back locally.
+     */
+    _settleOptimisticLanePaint({
+        error = null, preImage = null, rows = [], rollBack = null, reason = "lane_paint_settle",
+    } = {}) {
+        const status = error?.status;
+        const definite = (Number.isInteger(status) && status >= 400 && status < 500)
+            || error?.notSent === true;
+        const undone = { rows: 0, lanes: 0, definite };
+        const scene = preImage?.scene;
+        if (definite && rollBack) {
+            const custom = rollBack() || {};
+            undone.rows = custom.row ? 1 : 0;
+            undone.lanes = custom.lane ? 1 : 0;
+        } else if (definite && scene && this._sceneObjectCurrent(scene)) {
+            for (const row of rows) {
+                const list = scene[row.listField];
+                if (!Array.isArray(list)) continue;
+                const at = list.findIndex((item) => String(item?.[row.idField] || "") === String(row.id || ""));
+                if (at >= 0) {
+                    list.splice(at, 1);
+                    undone.rows += 1;
+                }
+            }
+            for (const [laneType, before] of Object.entries(preImage.lanes || {})) {
+                const descriptor = descriptorForLaneType(laneType);
+                const count = Math.max(1, parseInt(scene[descriptor.countField], 10) || 1);
+                if (count <= before.count) continue;
+                // Only a family this paint grew is its to take back: a drop onto an
+                // existing lane painted no lane, so a lane above it is another
+                // gesture's (Add Lane still queued). And a later paint sitting on top
+                // of this one means its lanes are no longer the family's last.
+                const painted = preImage.after?.[laneType]?.count;
+                if (painted === undefined || painted <= before.count || count !== painted) continue;
+                // Only lanes still the family's last and still empty are this
+                // paint's to take back; anything else is newer than the paint.
+                const occupied = laneItemsForType(scene, descriptor.trackType, null).some((item) =>
+                    (parseInt(item?.[descriptor.itemsSource.indexField], 10) || 0) >= before.count);
+                if (occupied) continue;
+                scene[descriptor.countField] = before.count;
+                if (Array.isArray(scene[descriptor.configsField])) {
+                    scene[descriptor.configsField].splice(before.configs);
+                }
+                if (descriptor.recipeAttr && Array.isArray(scene[descriptor.recipeAttr])) {
+                    scene[descriptor.recipeAttr].splice(before.recipes);
+                }
+                undone.lanes += count - before.count;
+            }
+            if (undone.rows || undone.lanes) {
+                this._buildTrackLayout();
+                this._renderSceneAfterLocalMutation();
+            }
+        }
+        sessionDiagRecord("lane_paint_settled", { reason, definite, rows: undone.rows, lanes: undone.lanes });
+        this._deferProjectBackedRefresh(["scenes"], reason);
+        return undone;
     }
 
     _schedulePostMutationSceneRefresh(reason = "project_mutation") {
@@ -6550,10 +6733,11 @@ export class EditorWidget {
             // tail when an earlier history action restored or removed lanes.
             if (index >= authoredCount) return orderedCount + (index - authoredCount);
             // An equal count does not mean equal lanes: a swap keeps it, and so does
-            // a lane history removed plus a take's lane the author had not seen. Item
-            // lane_index fields still have no lane identity guard, so a number passed
-            // through could rewrite the OTHER lane. Follow the lane's id whenever the
-            // authored and ordered sequences disagree.
+            // a lane history removed plus a take's lane the author had not seen. A
+            // number passed through would name the OTHER lane, which the server now
+            // refuses (`expected_lanes`, write pipeline Phase 4) instead of writing;
+            // following the lane's id whenever the authored and ordered sequences
+            // disagree keeps the edit landing where the author meant.
             if (authoredCount === orderedCount
                     && !laneOrderChanged(laneType, authoredCount)) {
                 return index;
@@ -6651,6 +6835,10 @@ export class EditorWidget {
         // removals of one family ride in one batch, so the rebase has to know
         // how many of them precede each operation.
         const rebasedLaneRemovals = new Map();
+        // How far earlier operations of this batch have moved each family's count,
+        // so a `set_lane_count`'s prior names the count it will meet when it runs
+        // (write pipeline Phase 4).
+        const rebasedLaneNet = new Map();
         for (const operation of rebased.operations) {
             if (!operation || typeof operation !== "object") continue;
             switch (operation.type) {
@@ -6808,6 +6996,19 @@ export class EditorWidget {
                     // about, and the floor stops a scene reaching zero lanes when
                     // history removed more lanes than the delta adds back.
                     operation.count = Math.max(1, laneCount(orderedScene, laneType) + delta);
+                    // The prior the server compares for equality: the ordered
+                    // count moved by what earlier operations of this batch did
+                    // to the family, so a coalesced convert-role burst (two
+                    // counts in one slot) does not refuse its own second count.
+                    // Restated only here, where the count itself is re-derived
+                    // as a delta; an absolute count kept as authored keeps its
+                    // authored prior, which refuses if history moved the family.
+                    const prior = laneCount(orderedScene, laneType) + (rebasedLaneNet.get(laneType) || 0);
+                    operation.expected = {
+                        ...(operation.expected && typeof operation.expected === "object" ? operation.expected : {}),
+                        lane_count: prior,
+                    };
+                    rebasedLaneNet.set(laneType, (rebasedLaneNet.get(laneType) || 0) + (operation.count - prior));
                 }
                 break;
             }
@@ -6823,6 +7024,7 @@ export class EditorWidget {
                 const laneType = String(operation.lane_type || "");
                 const priorRemovals = rebasedLaneRemovals.get(laneType) || 0;
                 rebasedLaneRemovals.set(laneType, priorRemovals + 1);
+                rebasedLaneNet.set(laneType, (rebasedLaneNet.get(laneType) || 0) - 1);
                 if (laneSpecs[laneType]) {
                     operation.lane_index = rebaseLaneIndex(
                         laneType, operation.lane_index);
@@ -7247,6 +7449,7 @@ export class EditorWidget {
                 // this is here so that one appearing cannot acquire a retry that
                 // cannot work. `postProjectJsonWithReconcile` applies the same
                 // rule to every caller that sends its own `If-Match`.
+                this._refuseOperationsMissingEvidence(queuedIntent.operations, label);
                 const retry = (retryOnConflict === false || !!expectedModifiedAt)
                     ? false : deriveRetryOnConflict(queuedIntent.operations);
                 return await this._runVersionedProjectMutation(
@@ -7268,6 +7471,23 @@ export class EditorWidget {
                 );
             },
         });
+    }
+
+    /** Both scene-mutation posters refuse an operation that lacks the evidence the
+     *  server requires (`missingRequiredEvidence`), as a programming error: evidence
+     *  is read by the emitter from the scene its index came from, never filled here
+     *  at send time or from the ordered scene, which would compare the server's own
+     *  answer with itself (write pipeline Phase 4). */
+    _refuseOperationsMissingEvidence(operations, label = "") {
+        const missing = (Array.isArray(operations) ? operations : [])
+            .map((operation) => [operation?.type, missingRequiredEvidence(operation)])
+            .filter(([, paths]) => paths.length);
+        if (!missing.length) return;
+        console.error("[Sonder] Refused to send a scene edit without its evidence:", label, missing);
+        const error = new Error("This edit could not be sent. Reload the editor and try again.");
+        error.code = "evidence_missing_client";
+        error.notSent = true;
+        throw error;
     }
 
     _acceptPromptAttachmentConfiguration(result) {
@@ -7947,21 +8167,22 @@ export class EditorWidget {
         return String((Array.isArray(owners) ? owners[laneIndex] : null)?.lane_id || "").trim();
     }
 
-    /** Ids for the media lanes a `set_lane_count` to `count` would add, for the operation
+    /** Ids for the lanes a `set_lane_count` to `count` would add, for the operation
      *  (`lane_ids`) and its paint (`_applyLocalSetLaneCount`) to share: the lane then has
      *  the id the project will store before the write lands, so the next gesture on it
-     *  can name it. None for a Reference lane, whose recipe id the server mints. Lanes
-     *  adopted from configs kept past the count already have theirs.
+     *  can name it. A media lane's id is its config's, so the missing slots are counted
+     *  on configs (configs kept past the count already have theirs); a Reference lane's
+     *  is its recipe's, so they are counted on recipes (write pipeline Phase 4).
      *
-     *  A server older than lane ids ignores them and mints none, so until its answer
-     *  replaces the paint a lane write can name an id it will not compare. Accepted:
-     *  it takes a page newer than its running server, and a save race in that moment. */
+     *  A server older than lane ids ignores them and mints its own, so until its answer
+     *  replaces the paint a lane write can name an id it will not hold, and is refused
+     *  once. Accepted: it takes a page newer than its running server. */
     _newLaneIds(laneType, count) {
         const descriptor = descriptorFor(laneType);
-        if (!descriptor?.variable || descriptor.recipeAttr) return [];
-        const configs = this.activeScene?.[descriptor.configsField];
+        if (!descriptor?.variable) return [];
+        const owners = this.activeScene?.[descriptor.recipeAttr || descriptor.configsField];
         const missing = Math.max(0, (parseInt(count, 10) || 1)
-            - (Array.isArray(configs) ? configs.length : 0));
+            - (Array.isArray(owners) ? owners.length : 0));
         return Array.from({ length: missing }, () =>
             globalThis.crypto?.randomUUID?.().replaceAll("-", "")
             || `lane${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`);
@@ -7973,7 +8194,7 @@ export class EditorWidget {
         const descriptor = descriptorFor(laneType);
         if (!descriptor?.variable) return;
         this.activeScene[descriptor.countField] = count;
-        if (laneIds.length) {
+        if (laneIds.length && !descriptor.recipeAttr) {
             const configs = Array.isArray(this.activeScene[descriptor.configsField])
                 ? this.activeScene[descriptor.configsField] : [];
             for (const laneId of laneIds) configs.push(this._defaultLaneConfig({ lane_id: laneId }));
@@ -7987,11 +8208,27 @@ export class EditorWidget {
                 ? this.activeScene[descriptor.recipeAttr]
                 : [];
             while (recipes.length > count) recipes.pop();
-            // The server mints these identities. A local draft id would become
-            // a false expected.lane_id on a config edit queued before creation.
-            while (recipes.length < count) recipes.push({ ...this._defaultReferenceLaneRecipe(), lane_id: "" });
+            // Named by the editor, as `_set_scene_lane_count` stores them (a lane
+            // id goes on the RECIPE, never the config). A lane painted without an
+            // id stays blank, and a gesture that needs its id refuses locally.
+            const offered = laneIds.slice();
+            while (recipes.length < count) {
+                recipes.push({ ...this._defaultReferenceLaneRecipe(), lane_id: String(offered.shift() || "") });
+            }
             this.activeScene[descriptor.recipeAttr] = recipes;
         }
+    }
+
+    /** `operations` with the lane evidence they must carry, read from the active scene
+     *  BEFORE anything is painted (`withLaneEvidence`); `null`, after telling the author,
+     *  when a lane they name has no id yet. */
+    _laneEvidencedOperations(operations, { scene = this.activeScene, source = "timeline-lane-saving" } = {}) {
+        const evidenced = withLaneEvidence(operations, scene);
+        if (!evidenced) {
+            notifyWarning(LANE_STILL_SAVING, { source });
+            return null;
+        }
+        return evidenced;
     }
 
     /** Swap two lanes of a movable family in the local scene, optimistically.
@@ -8048,9 +8285,12 @@ export class EditorWidget {
      *     demanding equality would refuse a concurrent append in which nothing
      *     moved at all.
      *   - `lane_id`, the lane's durable id, which settles the case identical
-     *     configs cannot. A blank Reference id is the bootstrap case
-     *     `_apply_lane_config` tolerates, and `move_lane` refuses to swap a
-     *     blank-id lane, so such a lane cannot be reordered behind this caller.
+     *     configs cannot. Mandatory since write pipeline Phase 4: a lane with no
+     *     id yet (one this editor painted whose write has not come back) answers
+     *     `null`, and the gesture refuses locally.
+     *   - `item_ids`, for "Delete Lane and Items": the items the confirm counted
+     *     (`durable_rules.md`, a destructive write carries the set the user
+     *     confirmed). The server refuses an item on the lane that is not in it.
      *
      * `priorRemovals` is how many lanes of this family an EARLIER operation in
      * the same batch already removes. `_deleteSelectedLanesAndItemsWithinGesture`
@@ -8058,7 +8298,7 @@ export class EditorWidget {
      * against one fewer lane than the last, so the guard states the floor that
      * operation expects when it runs rather than when it was authored.
      */
-    _laneRemovalGuard(laneType, laneIndex, priorRemovals = 0) {
+    _laneRemovalGuard(laneType, laneIndex, priorRemovals = 0, { itemIds = null } = {}) {
         // Keyed by LANE type, not track type. The two coincide for every
         // variable family but not for `guides`/`guide`, and a miss here would
         // degrade silently to `{ lane_count: 1 }` rather than raising.
@@ -8078,8 +8318,21 @@ export class EditorWidget {
             },
         };
         const laneId = this._laneIdAt(scene, descriptor, laneIndex);
-        if (laneId) guard.lane_id = laneId;
+        if (!laneId) return null;
+        guard.lane_id = laneId;
+        if (Array.isArray(itemIds)) guard.item_ids = itemIds.map((id) => String(id));
         return guard;
+    }
+
+    /** The ids of a lane's items, as a confirm counts them, or `null` when one is a
+     *  row a drop painted that has not come back (`temp-*`): its lane cannot be
+     *  deleted with its items until the server holds the row. */
+    _confirmedLaneItemIds(trackType, laneIndex) {
+        const descriptor = descriptorFor(trackType);
+        const idField = descriptor?.itemsSource?.idField;
+        const ids = laneItemsForType(this.activeScene, trackType, laneIndex)
+            .map((item) => String(item?.[idField] || ""));
+        return ids.some((id) => !id || id.startsWith("temp-")) ? null : ids;
     }
 
     _applyLocalRemoveLane(laneType, laneIndex, itemPolicy = "require_empty", targetLane = null) {
@@ -13198,6 +13451,10 @@ export class EditorWidget {
                         this._dragLastValidProposed = null;
                         this._dragLastValidSwapTarget = null;
                         this._dragLastValidSwapPlan = null;
+                        // The scene the drag's lane indices are read on: the commit
+                        // reads its lane evidence from this object, and refuses when
+                        // a refresh replaced it mid-drag (write pipeline Phase 4).
+                        this._dragScene = this.activeScene;
                         // Snapshot ALL clip/audio lanes AND positions for swap preview + hold-preview restore (#35)
                         this._origAllClipLanes = {};
                         this._origAllClipStarts = {};
@@ -14816,10 +15073,16 @@ export class EditorWidget {
     }) {
         const scene = this.activeScene;
         const entry = laneEntry;
-        const operations = [];
+        let operations = [];
+        // A new lane is named by this editor, on its recipe, as the server stores
+        // it (write pipeline Phase 4), so the recipe write and the bar below can
+        // name the lane they are aimed at before the server has answered.
+        let newLaneIds = [];
         if (!entry) {
             laneIndex = laneCountFor(scene, TRACK_TYPE.REFERENCE);
-            operations.push({ type: "set_lane_count", lane_type: "reference", count: laneIndex + 1 });
+            newLaneIds = this._newLaneIds("reference", laneIndex + 1);
+            operations.push({ type: "set_lane_count", lane_type: "reference", count: laneIndex + 1,
+                lane_ids: newLaneIds });
         } else {
             laneIndex = entry.laneIndex || 0;
         }
@@ -14827,7 +15090,16 @@ export class EditorWidget {
         let stagedRecipe = null;
         let stagedRecipeLaneId = "";
         if (existingRecipe.media_kind !== mediaKind || !entry) {
-            const laneId = String(scene.reference_lane_recipes?.[laneIndex]?.lane_id || "").trim();
+            const laneId = (!entry && newLaneIds.length)
+                ? newLaneIds[newLaneIds.length - 1]
+                : String(scene.reference_lane_recipes?.[laneIndex]?.lane_id || "").trim();
+            if (!laneId) {
+                // A lane painted by a stage still in flight: its id is not the
+                // server's yet, and a recipe write must name the lane it retypes.
+                this._discardUnstampableUndoEntry(historyEntry);
+                notifyWarning(LANE_STILL_SAVING, { source: "reference-panel-refused" });
+                return "refused";
+            }
             stagedRecipe = this._defaultReferenceLaneRecipe({ media_kind: mediaKind });
             stagedRecipeLaneId = laneId;
             operations.push({
@@ -14835,7 +15107,7 @@ export class EditorWidget {
                 lane_type: "reference",
                 lane_index: laneIndex,
                 fields: { reference_recipe: stagedRecipe },
-                ...(laneId ? { expected: { lane_id: laneId } } : {}),
+                expected: { lane_id: laneId },
             });
         }
         // One scan, and it happens BEFORE the local apply. `end_frame` is
@@ -14882,14 +15154,20 @@ export class EditorWidget {
                 { source: "reference-panel-refused" });
             return "refused";
         }
+        // The lane evidence the count and the bar carry, read from this scene
+        // before the paint below adds the lane it describes.
+        operations = withLaneEvidence(operations, scene);
+        if (!operations) {
+            this._discardUnstampableUndoEntry(historyEntry);
+            notifyWarning(LANE_STILL_SAVING, { source: "reference-panel-refused" });
+            return "refused";
+        }
 
         // The lane, its recipe and the bar are one ordered batch, so the paint
         // is the same sequence in the same order -- and equally all-or-nothing:
         // a row that cannot be painted must not leave its lane and recipe
-        // painted behind it. `_applyLocalSetLaneCount` seeds a blank `lane_id`
-        // deliberately; the server mints that identity, and a local draft would
-        // become a false `expected.lane_id` on a config edit queued before
-        // creation.
+        // painted behind it. The new lane's recipe is painted with the id this
+        // editor offered, which the server stores (or refuses as taken).
         const painted = this._plannedReferenceItemRow(stagedFields);
         // What the lane paint changes, so a failure can put exactly that back:
         // a new lane grows the count and both aligned arrays by one, a retyped
@@ -14901,7 +15179,7 @@ export class EditorWidget {
             recipe: scene.reference_lane_recipes?.[laneIndex],
         };
         if (painted) {
-            if (!entry) this._applyLocalSetLaneCount(TRACK_TYPE.REFERENCE, laneIndex + 1);
+            if (!entry) this._applyLocalSetLaneCount(TRACK_TYPE.REFERENCE, laneIndex + 1, newLaneIds);
             if (stagedRecipe) {
                 const recipes = Array.isArray(scene.reference_lane_recipes)
                     ? scene.reference_lane_recipes : [];
@@ -14991,26 +15269,22 @@ export class EditorWidget {
             // The queue has already said why (`failureMessage`/`failureDetail`)
             // and removed this stage's Undo entry by exact object.
             this._discardUnstampableUndoEntry(historyEntry);
-            const undone = rollBack();
-            // The three were one ordered batch, so they roll back together or
-            // the timeline keeps an empty lane the project never accepted --
-            // which the next ruler drop would then commit, because its lane
-            // count is absolute. When the local undo could not run, heal by
-            // refetch: only when the queue is idle, since an ungated GET would
-            // replace a queued write's paint, and re-armed otherwise.
-            if (this.projectDir !== projectDir) {
-                // A project switch replaced everything this paint touched.
-            } else if (!undone.lane) {
-                const healed = this._hasPendingProjectMutations()
-                    ? (this._deferProjectBackedRefresh(["scenes"], "reference_stage_error"), false)
-                    : await this._fetchScenes({ ignoreMutationGate: true, reason: "reference_stage_error" });
-                if (healed === false) sessionDiagRecord("reference_stage_rollback_deferred", {});
-            } else if (!Number.isInteger(error?.status) || !this._sceneObjectCurrent(scene)) {
-                // No answer arrived, so the stage may have committed; or the
-                // server replaced the scene since. Converge by the gated refresh.
-                this._deferProjectBackedRefresh(["scenes"], "reference_stage_unconfirmed");
+            // The three were one ordered batch, so they settle together: the one
+            // rule every optimistic lane paint follows (`_settleOptimisticLanePaint`).
+            // A definite refusal rolls the bar, lane and recipe back locally, which
+            // works without the network; a lost answer retracts nothing, because the
+            // stage may have committed, and the gated read decides. Either way the
+            // gated owner converges, and retries a read the network refused, so an
+            // empty lane the project never accepted cannot outlive the outage and be
+            // committed by the next drop (whose prior count would refuse it anyway).
+            // An unknown outcome keeps the delete holds: a delete queued behind the
+            // stage that the server answers `item_not_found` (the stage never landed)
+            // never reinserts its bar, and one refused for another reason names a bar
+            // the stage did store, which is right to put back.
+            if (this.projectDir === projectDir) {
+                this._settleOptimisticLanePaint({ error, rollBack, reason: "reference_stage_error" });
             }
-            if (undone.row || paintedLane) this._renderSceneAfterLocalMutation({ viewport: false });
+            if (paintedLane || painted) this._renderSceneAfterLocalMutation({ viewport: false });
             // Staging changes what the Prompt tool resolves, so a refusal has
             // to reach its Reference Prompting rows too.
             this._refreshPromptContextDependencyConsumers();
@@ -15066,9 +15340,11 @@ export class EditorWidget {
 
         // Media creation and any ruler lane creation share one ordered mutation
         // batch, so the exact canonical scene can stamp the composite gesture.
+        // `operations` arrive with their lane evidence already read, by the emitter,
+        // from the scene the indices came from and before the paint
+        // (`_laneEvidencedOperations`); nothing here fills it in.
         const queueDropMutation = ({
-            keySuffix, label, operation, historyEntry = null,
-            laneCountOperations = [],
+            keySuffix, label, operations, historyEntry = null,
         }) => this._queueProjectMutation({
             key: `scene:${dropContext.sceneId}:drop:${dropSeq}:${keySuffix}`,
             label,
@@ -15078,10 +15354,7 @@ export class EditorWidget {
             historyEntry,
             intent: {
                 ...dropContext,
-                operations: [
-                    ...structuredClone(laneCountOperations),
-                    structuredClone(operation),
-                ],
+                operations: structuredClone(operations),
             },
             run: async (orderedIntent, queuedDiagnostics) => {
                 try {
@@ -15095,6 +15368,7 @@ export class EditorWidget {
                     // addressed, so a replay lands the drop on whatever lane that
                     // index means in the newer document.
                     const operations = orderedIntent?.operations || [];
+                    this._refuseOperationsMissingEvidence(operations, label);
                     const retry = deriveRetryOnConflict(operations);
                     const result = await this._runVersionedProjectMutation(
                         `/sonder-editor/project/${encodeURIComponent(dropContext.projectId)}/scenes/${encodeURIComponent(dropContext.sceneId)}/mutations`,
@@ -15164,7 +15438,22 @@ export class EditorWidget {
                 this._showToast("Only one driver clip is allowed per driver lane.");
                 return;
             }
+            const driverOperations = this._laneEvidencedOperations([{
+                type: "create_clip",
+                fields: {
+                    asset_id: asset.asset_id,
+                    timeline_start_frame: frame,
+                    track_index: targetMotionDriverLane,
+                    role: "motion_driver",
+                    strength: this._defaultMotionDriverStrength(),
+                    dual_drop: false,
+                    fit_mode: this._defaultFitMode(),
+                    crop_position: this._defaultCropPosition(),
+                },
+            }]);
+            if (!driverOperations) return;
             const driverUndoEntry = this._pushUndo("add driver");
+            const driverPreImage = this._capturePaintPreImage([]);
             const assetObj = this._findAssetById(asset.asset_id);
             const dropDuration = assetObj ? this._mediaTimelineFrames(assetObj) : 30;
             const dropEnd = frame + dropDuration;
@@ -15191,19 +15480,7 @@ export class EditorWidget {
                     keySuffix: "driver",
                     label: "drop driver clip",
                     historyEntry: driverUndoEntry,
-                    operation: {
-                        type: "create_clip",
-                        fields: {
-                            asset_id: asset.asset_id,
-                            timeline_start_frame: frame,
-                            track_index: targetMotionDriverLane,
-                            role: "motion_driver",
-                            strength: this._defaultMotionDriverStrength(),
-                            dual_drop: false,
-                            fit_mode: this._defaultFitMode(),
-                            crop_position: this._defaultCropPosition(),
-                        },
-                    },
+                    operations: driverOperations,
                 });
                 if (!driverOutcome?.ok) {
                     const error = driverOutcome?.error;
@@ -15212,7 +15489,9 @@ export class EditorWidget {
                     console.warn("[Sonder] Driver clip creation failed:", error?.status, message);
                     notifyError(message, { source: "timeline-drop" });
                     this._discardUnstampableUndoEntry(driverUndoEntry);
-                    await this._fetchScenes({ ignoreMutationGate: true, reason: "drop_motion_driver_error" });
+                    this._settleOptimisticLanePaint({ error, preImage: driverPreImage,
+                        rows: [{ listField: "clips", idField: "clip_id", id: tempClipId }],
+                        reason: "drop_motion_driver_error" });
                     return;
                 }
                 const createdClip = dropOperationResult(
@@ -15227,7 +15506,9 @@ export class EditorWidget {
                     driverOutcome, { reason: "motion_driver_drop_reconcile" });
             } catch (e) {
                 this._discardUnstampableUndoEntry(driverUndoEntry);
-                await this._fetchScenes({ ignoreMutationGate: true, reason: "drop_motion_driver_error" });
+                // A malformed answer is not a refusal: read, and adopt what is there.
+                this._settleOptimisticLanePaint({ error: null, preImage: driverPreImage,
+                    reason: "drop_motion_driver_error" });
                 console.warn("[Sonder] Failed to drop driver:", e);
             }
             return;
@@ -15374,7 +15655,6 @@ export class EditorWidget {
             }
         }
 
-        const assetUndoEntry = this._pushUndo("add asset");
         const laneCountOperations = [];
         const videoCountField = descriptorFor(TRACK_TYPE.VIDEO).countField;
         const audioCountField = descriptorFor(TRACK_TYPE.AUDIO).countField;
@@ -15394,7 +15674,57 @@ export class EditorWidget {
                 count: laneCountFields[audioCountField], lane_ids: newLaneIds.audio,
             });
         }
+        // Every operation a media drop sends, built and given its lane evidence
+        // from THIS scene before the Undo entry and before anything is painted: the
+        // paint below adds the very lanes the evidence describes, so evidence read
+        // after it would compare the paint against itself (write pipeline Phase 4).
+        // A restoring drop starts where the take was, which `frame` already holds.
+        let mediaOperation = null;
+        if (asset.asset_type === "video" && !audioFromVideo) {
+            mediaOperation = {
+                type: "create_clip",
+                fields: {
+                    asset_id: asset.asset_id,
+                    timeline_start_frame: restored ? restored.timeline_start_frame : frame,
+                    track_index: targetVideoLane,
+                    audio_lane_index: dualDrop ? targetAudioLane : 0,
+                    dual_drop: dualDrop,
+                    link_video_audio: this._settings?.timelineBehavior?.linkedVideoAudioDrop !== false,
+                    fit_mode: this._defaultFitMode(),
+                    crop_position: this._defaultCropPosition(),
+                    ...(restored ? { restore_take: true } : {}),
+                },
+                ...(restored ? {
+                    expected: this._takeRestorationExpected(asset, restored, takeBaseline, {
+                        videoLane: targetVideoLane, audioLane: dualDrop ? targetAudioLane : -1,
+                    }),
+                } : {}),
+            };
+        } else if (asset.asset_type === "audio" || audioFromVideo) {
+            mediaOperation = {
+                type: "create_audio_track",
+                fields: {
+                    asset_id: asset.asset_id,
+                    timeline_start_frame: restored ? restored.timeline_start_frame : frame,
+                    lane_index: targetAudioLane,
+                    ...(restored ? { restore_take: true } : {}),
+                },
+                ...(restored ? {
+                    expected: this._takeRestorationExpected(asset, restored, takeBaseline, {
+                        audioLane: targetAudioLane,
+                    }),
+                } : {}),
+            };
+        }
+        const dropOperations = mediaOperation
+            ? this._laneEvidencedOperations([...laneCountOperations, mediaOperation])
+            : [];
+        if (!dropOperations) return;
+        const assetUndoEntry = this._pushUndo("add asset");
 
+        // What the paint below changes, for a definite refusal to put back
+        // without the network (`_settleOptimisticLanePaint`).
+        const dropPreImage = this._capturePaintPreImage(["video", "audio"]);
         // Ruler-zone drops create their new lane(s) optimistically. The count
         // operation and media-create operation execute inside one queue-owned
         // slot below, so no unrelated mutation can interleave between them.
@@ -15406,6 +15736,7 @@ export class EditorWidget {
                         newLaneIds[variableLaneTypeFor(trackType)]);
                 }
             }
+            this._recordPaintedLanes(dropPreImage);
             this._buildTrackLayout();
             this._renderTimeline();
         }
@@ -15500,26 +15831,7 @@ export class EditorWidget {
                     keySuffix: "clip",
                     label: "drop clip",
                     historyEntry: assetUndoEntry,
-                    laneCountOperations,
-                    operation: {
-                        type: "create_clip",
-                        fields: {
-                            asset_id: asset.asset_id,
-                            timeline_start_frame: span.timeline_start_frame,
-                            track_index: targetVideoLane,
-                            audio_lane_index: dualDrop ? targetAudioLane : 0,
-                            dual_drop: dualDrop,
-                            link_video_audio: this._settings?.timelineBehavior?.linkedVideoAudioDrop !== false,
-                            fit_mode: this._defaultFitMode(),
-                            crop_position: this._defaultCropPosition(),
-                            ...(restored ? { restore_take: true } : {}),
-                        },
-                        ...(restored ? {
-                            expected: this._takeRestorationExpected(asset, restored, takeBaseline, {
-                                videoLane: targetVideoLane, audioLane: dualDrop ? targetAudioLane : -1,
-                            }),
-                        } : {}),
-                    },
+                    operations: dropOperations,
                 });
                 if (!clipOutcome?.ok) {
                     const error = clipOutcome?.error;
@@ -15528,7 +15840,11 @@ export class EditorWidget {
                     notifyError(message, { source: "timeline-drop" });
                     this._discardUnstampableUndoEntry(assetUndoEntry);
                     if (restored) this._deferProjectBackedRefresh(["assets"], "take_restore_refused");
-                    await this._fetchScenes({ ignoreMutationGate: true, reason: "drop_clip_error" });
+                    this._settleOptimisticLanePaint({ error, preImage: dropPreImage, rows: [
+                        { listField: "clips", idField: "clip_id", id: optimisticClipId },
+                        ...(optimisticAudioId
+                            ? [{ listField: "audio_tracks", idField: "track_id", id: optimisticAudioId }] : []),
+                    ], reason: "drop_clip_error" });
                     return;
                 }
                 const clipResult = dropOperationResult(
@@ -15602,21 +15918,7 @@ export class EditorWidget {
                     keySuffix: "audio",
                     label: "drop audio track",
                     historyEntry: assetUndoEntry,
-                    laneCountOperations,
-                    operation: {
-                        type: "create_audio_track",
-                        fields: {
-                            asset_id: asset.asset_id,
-                            timeline_start_frame: span.timeline_start_frame,
-                            lane_index: targetAudioLane,
-                            ...(restored ? { restore_take: true } : {}),
-                        },
-                        ...(restored ? {
-                            expected: this._takeRestorationExpected(asset, restored, takeBaseline, {
-                                audioLane: targetAudioLane,
-                            }),
-                        } : {}),
-                    },
+                    operations: dropOperations,
                 });
                 if (!audioOutcome?.ok) {
                     const error = audioOutcome?.error;
@@ -15625,7 +15927,9 @@ export class EditorWidget {
                     notifyError(message, { source: "timeline-drop" });
                     this._discardUnstampableUndoEntry(assetUndoEntry);
                     if (restored) this._deferProjectBackedRefresh(["assets"], "take_restore_refused");
-                    await this._fetchScenes({ ignoreMutationGate: true, reason: "drop_audio_error" });
+                    this._settleOptimisticLanePaint({ error, preImage: dropPreImage, rows: [
+                        { listField: "audio_tracks", idField: "track_id", id: optimisticAudioId },
+                    ], reason: "drop_audio_error" });
                     return;
                 }
                 const audioPayload = dropOperationResult(
@@ -15646,7 +15950,10 @@ export class EditorWidget {
             }
         } catch (e) {
             this._discardUnstampableUndoEntry(assetUndoEntry);
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "asset_drop_error" });
+            // Thrown after the write answered (a malformed result) or by a
+            // guide drop: the outcome is not a refusal, so read and adopt.
+            this._settleOptimisticLanePaint({ error: null, preImage: dropPreImage,
+                reason: "asset_drop_error" });
             console.warn("[Sonder] Failed to drop asset:", e);
         }
     }
@@ -15849,8 +16156,14 @@ export class EditorWidget {
             body.strength = this._defaultMotionDriverStrength();
         }
 
-        this._pushUndo("convert clip role");
         const laneIds = this._newLaneIds(laneType, nextCount);
+        // Read before the paint: the count's prior and the destination lane's id.
+        const operations = this._laneEvidencedOperations([
+            { type: "set_lane_count", lane_type: laneType, count: nextCount, lane_ids: laneIds },
+            { type: "update_clip", clip_id: clipId, fields: body },
+        ]);
+        if (!operations) return;
+        this._pushUndo("convert clip role");
         this._applyLocalSetLaneCount(laneType, nextCount, laneIds);
         Object.assign(clip, body);
         // `oldState` was captured before THIS gesture's local apply, so it is the
@@ -15860,10 +16173,7 @@ export class EditorWidget {
         let isHead = true;
         try {
             await this._runSceneMutation(
-                [
-                    { type: "set_lane_count", lane_type: laneType, count: nextCount, lane_ids: laneIds },
-                    { type: "update_clip", clip_id: clipId, fields: body },
-                ],
+                operations,
                 {
                     key: `clip:${clipId}:role`,
                     label: "convert clip role",
@@ -15883,7 +16193,9 @@ export class EditorWidget {
             // rather than one per collapsed gesture.
             if (!isHead) return;
             Object.assign(clip, oldState);
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "convert_clip_role_error" });
+            // Healed through the gated owner, never an ungated read that would replace
+            // a queued write's paint; it retries a read the network refused.
+            this._deferProjectBackedRefresh(["scenes"], "convert_clip_role_error");
             console.warn("[Sonder] Failed to convert clip role:", e);
             // The mutation queue's rejection handler already raises a toast that
             // carries this code's specific wording, so notifying here too would
@@ -15936,6 +16248,9 @@ export class EditorWidget {
             return;
         }
 
+        // The count's prior and the new lane's offered id, read before the paint.
+        const evidenced = this._laneEvidencedOperations(operations);
+        if (!evidenced) return;
         this._pushUndo("move to new lane");
         // `_applyLocalSetLaneCount` already mirrors the append; the item's own
         // lane field is the only thing left, and it is a single assignment, so
@@ -15946,7 +16261,7 @@ export class EditorWidget {
         this._renderSceneAfterLocalMutation();
 
         try {
-            await this._runSceneMutation(operations, {
+            await this._runSceneMutation(evidenced, {
                 key: `scene:${sceneId}:move-item-new-lane:${Date.now()}`,
                 label: "move item to new lane",
                 coalesce: false,
@@ -15965,11 +16280,9 @@ export class EditorWidget {
             // failure left the timeline unrepainted and nothing was refetched at
             // all. With an optimistic apply that would strand the item on a lane
             // the project does not have.
-            const healed = await this._fetchScenes(
-                { ignoreMutationGate: true, reason: "move_new_lane_error" });
-            if (healed === false) {
-                sessionDiagRecord("move_rollback_deferred", { type: hit.type, lane: true });
-            }
+            // Healed through the gated owner (write pipeline Phase 4), which
+            // retries a read the network refused.
+            this._deferProjectBackedRefresh(["scenes"], "move_new_lane_error");
             this._renderSceneAfterLocalMutation();
             console.warn("[Sonder] Failed to move item to new lane:", e);
         }
@@ -16137,6 +16450,14 @@ export class EditorWidget {
 
         const operations = [];
         const sceneRef = this.activeScene;
+        // A variable lane's write names its lane (write pipeline Phase 4); a lane
+        // painted by a write still in flight has no id the server holds yet.
+        if (laneConfigTargets.some((target) => descriptorFor(target.type)?.variable
+                && !this._laneIdAt(sceneRef, descriptorFor(target.type), target.laneIndex || 0))) {
+            this._discardUndoEntry(undoEntry);
+            notifyWarning(LANE_STILL_SAVING, { source: "timeline-lane-saving" });
+            return;
+        }
         for (const target of laneConfigTargets) {
             target.hidden = !!nextHidden;
             const laneType = this._laneTypeForEntry(target);
@@ -16146,7 +16467,7 @@ export class EditorWidget {
             const fields = { hidden: !!target.hidden };
             const laneId = this._laneIdAt(sceneRef, descriptorFor(target.type), laneIndex);
             operations.push({ type: "update_lane_config", lane_type: laneType, lane_index: laneIndex, fields,
-                ...(laneId ? { expected: { lane_id: laneId } } : {}),
+                ...(descriptorFor(target.type)?.variable ? { expected: { lane_id: laneId } } : {}),
             });
             const cfg = { ...fields };
             if (laneType === "guide") sceneRef.guide_track_config = { ...sceneRef.guide_track_config, ...cfg };
@@ -16242,7 +16563,11 @@ export class EditorWidget {
                 // An ungated GET would replace the paint of a write still queued; the
                 // queue's failure handler has deferred a refresh for once it drains.
                 if (!this._hasPendingProjectMutations()) {
-                    await this._fetchScenes({ ignoreMutationGate: true, reason: "header_visibility_error" });
+                    // A read the network refused is retried by the deferred-refresh
+                    // owner, as every lane heal is (write pipeline Phase 4).
+                    const healed = await this._fetchScenes({ ignoreMutationGate: true,
+                        reason: "header_visibility_error", reportTransportFailure: true });
+                    if (healed === SCENE_READ_TRANSPORT_FAILED) this._armSceneHealRetry();
                 }
                 this._buildTrackLayout();
             }
@@ -16400,6 +16725,19 @@ export class EditorWidget {
         if (!entries.length) return;
         const sceneId = this.activeSceneId;
         const sceneRef = this.activeScene;
+        // Before the Undo entry: a variable lane's write names its lane (write
+        // pipeline Phase 4), and a lane painted by a write still in flight has no
+        // id the server holds yet. A caller's own identity counts for one entry.
+        const unnamed = entries.some((entry) => {
+            const descriptor = descriptorFor(entry.type);
+            if (!descriptor?.variable) return false;
+            const caller = descriptor.recipeAttr && entries.length === 1 ? String(expectedLaneId || "").trim() : "";
+            return !(caller || this._laneIdAt(sceneRef, descriptor, entry.laneIndex || 0));
+        });
+        if (unnamed) {
+            notifyWarning(LANE_STILL_SAVING, { source: "timeline-lane-saving" });
+            return;
+        }
         const undoEntry = undoLabel ? this._pushUndo(undoLabel) : null;
         // A lane's durable id where one is known; fixed tracks and lanes without a
         // known id keep their index. Distinct lanes that occupy the same index at
@@ -16451,11 +16789,12 @@ export class EditorWidget {
             const fields = patchPlan
                 ? { reference_recipe_patch: patchPlan.patch }
                 : { ...configFields, ...(wholeRecipe ? { reference_recipe: wholeRecipe } : {}) };
-            // A patch is only sent with a lane id (above).
+            // A patch is only sent with a lane id (above); a variable lane always
+            // names its lane, a fixed track never has an id.
             operations.push({ type: "update_lane_config", lane_type: laneType, lane_index: laneIndex, fields,
                 ...(patchPlan
                     ? { expected: { lane_id: laneId, reference_recipe_fields: patchPlan.priors } }
-                    : laneId ? { expected: { lane_id: laneId } } : {}),
+                    : descriptor?.variable ? { expected: { lane_id: laneId } } : {}),
             });
             if (callerLaneId && callerLaneId !== storedLaneId) continue;
             // Optimistic per-lane scene write (icon-flicker fix, now scoped):
@@ -16569,10 +16908,13 @@ export class EditorWidget {
                 this._renderTimeline();
                 return;
             }
-            const healed = await this._fetchScenes({ ignoreMutationGate: true, reason: "lane_config_error" });
+            const healed = await this._fetchScenes({ ignoreMutationGate: true,
+                reason: "lane_config_error", reportTransportFailure: true });
             // The heal is the only rollback lock/rename/hide have, and it fails
-            // for the same reason the write did when the server is unreachable.
-            if (healed === false && recipeWrites.length) {
+            // for the same reason the write did when the server is unreachable;
+            // the deferred-refresh owner retries it until it lands.
+            if (healed === SCENE_READ_TRANSPORT_FAILED) this._armSceneHealRetry();
+            if ((healed === false || healed === SCENE_READ_TRANSPORT_FAILED) && recipeWrites.length) {
                 sessionDiagRecord("lane_config_rollback_deferred", {
                     recipe_rolled_back: rolledBack,
                 });
@@ -16802,13 +17144,17 @@ export class EditorWidget {
         if (!laneType) return;
         const nextCount = laneCountFor(this.activeScene, trackType) + 1;
         const undoLabel = "add lane";
-        this._pushUndo(undoLabel);
         const laneIds = this._newLaneIds(laneType, nextCount);
+        // The prior count is read before the paint grows it.
+        const operations = this._laneEvidencedOperations(
+            [{ type: "set_lane_count", lane_type: laneType, count: nextCount, lane_ids: laneIds }]);
+        if (!operations) return;
+        this._pushUndo(undoLabel);
         this._applyLocalSetLaneCount(laneType, nextCount, laneIds);
         this._renderSceneAfterLocalMutation({ viewport: false });
         try {
             await this._runSceneMutation(
-                [{ type: "set_lane_count", lane_type: laneType, count: nextCount, lane_ids: laneIds }],
+                operations,
                 {
                     key: `scene:${this.activeSceneId}:${laneType}-lane-count`,
                     label: "add lane",
@@ -16818,7 +17164,9 @@ export class EditorWidget {
             this._buildTrackLayout();
             this._renderTimeline();
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "add_lane_error" });
+            // Healed through the gated owner, never an ungated read that would replace
+            // a queued write's paint; it retries a read the network refused.
+            this._deferProjectBackedRefresh(["scenes"], "add_lane_error");
             console.warn("[Sonder] Failed to add lane:", e);
         }
     }
@@ -16939,8 +17287,17 @@ export class EditorWidget {
             "consolidateSelectedItemsToLane", () => this._consolidateSelectedItemsToLaneWithinGesture(...args));
     }
 
-    async _consolidateSelectedItemsToLaneWithinGesture(hit) {
+    async _consolidateSelectedItemsToLaneWithinGesture(menuHit) {
         if (!this.activeScene || !this.projectDir) return;
+        // The menu was built from a hit that can outlive a refresh, so the target
+        // lane is read from the LIVE row, in the same scene the lane evidence below
+        // comes from (write pipeline Phase 4: the index and its evidence from one
+        // scene).
+        const hit = this._findSceneItemBySelection(menuHit?.type, menuHit?.id);
+        if (!hit) {
+            notifyWarning("That item is no longer on the timeline.", { source: "timeline-consolidate-refused" });
+            return;
+        }
         const items = this._selectedConsolidationItems(hit);
         const refusal = this._consolidationRefusal(items, hit);
         if (refusal) {
@@ -16949,6 +17306,14 @@ export class EditorWidget {
         }
         const laneType = hit.type === "clip" ? "video" : "audio";
         const targetLane = hit.type === "clip" ? (hit.data.track_index || 0) : (hit.data.lane_index || 0);
+        const operations = this._laneEvidencedOperations([{
+            type: "consolidate_items",
+            lane_type: laneType,
+            item_ids: items.map((item) => String(item.id)),
+            target_lane: targetLane,
+            remove_vacated_lanes: true,
+        }], { source: "timeline-consolidate-refused" });
+        if (!operations) return;
         const selectionSnapshot = (this.selectedItems || []).map((item) => ({ type: item.type, id: item.id }));
         const selectedItemSnapshot = this.selectedItem ? { type: this.selectedItem.type, id: this.selectedItem.id } : null;
         const undoLabel = "consolidate items";
@@ -16960,13 +17325,7 @@ export class EditorWidget {
             laneType, items.map((item) => String(item.id)), targetLane);
         if (painted) this._renderSceneAfterLocalMutation();
         try {
-            await this._runSceneMutation([{
-                type: "consolidate_items",
-                lane_type: laneType,
-                item_ids: items.map((item) => String(item.id)),
-                target_lane: targetLane,
-                remove_vacated_lanes: true,
-            }], {
+            await this._runSceneMutation(operations, {
                 key: `scene:${this.activeSceneId}:consolidate:${laneType}:${Date.now()}`,
                 label: "consolidate items",
                 coalesce: false,
@@ -16989,9 +17348,9 @@ export class EditorWidget {
             // have removed lanes, so leaving that on screen after a refusal is
             // not a cosmetic delay.
             if (painted) {
-                const healed = await this._fetchScenes(
-                    { ignoreMutationGate: true, reason: "consolidate_error" });
-                if (healed === false) sessionDiagRecord("consolidate_rollback_deferred", {});
+                // Healed through the gated owner (write pipeline Phase 4), which
+                // retries a read the network refused.
+                this._deferProjectBackedRefresh(["scenes"], "consolidate_error");
                 this._renderSceneAfterLocalMutation();
             }
         }
@@ -17017,6 +17376,14 @@ export class EditorWidget {
             return;
         }
         const items = this._laneItemsForTrackType(trackType, laneIndex);
+        // The set the confirm counts is the set the write carries; a row still
+        // being saved, or a lane with no id yet, waits.
+        const itemIds = this._confirmedLaneItemIds(trackType, laneIndex);
+        const guard = itemIds && this._laneRemovalGuard(laneType, laneIndex, 0, { itemIds });
+        if (!guard) {
+            notifyWarning(LANE_STILL_SAVING, { source: "timeline-lane-saving" });
+            return;
+        }
         if (!confirm(`Delete ${label} lane ${laneIndex + 1} and ${items.length} item(s) on it?`)) return;
 
         const undoLabel = "delete lane and items";
@@ -17025,7 +17392,7 @@ export class EditorWidget {
             lane_type: laneType,
             lane_index: laneIndex,
             item_policy: "delete_items",
-            expected: this._laneRemovalGuard(laneType, laneIndex),
+            expected: guard,
         };
 
         try {
@@ -17047,7 +17414,9 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "delete_lane_and_items_error" });
+            // Healed through the gated owner, never an ungated read that would replace
+            // a queued write's paint; it retries a read the network refused.
+            this._deferProjectBackedRefresh(["scenes"], "delete_lane_and_items_error");
             console.warn("[Sonder] Failed to delete lane and items:", e);
         }
     }
@@ -17102,24 +17471,34 @@ export class EditorWidget {
             .filter((entry) => entry.type === trackType)
             .sort((a, b) => (b.laneIndex || 0) - (a.laneIndex || 0)));
         if (!orderedEntries.length) return;
-        if (!confirm(`Delete ${orderedEntries.length} selected lane(s) and all items on them?`)) return;
 
         // Descending within a family, so each removal runs against one fewer
-        // lane than the last. The guard has to say which count IT expects.
+        // lane than the last. The guard has to say which count IT expects. Every
+        // entry's ids and confirmed items are read on the scene BEFORE the paint,
+        // where a lower index has not moved yet.
         const removedPerType = new Map();
         const operations = orderedEntries.map((entry) => {
             const laneType = this._laneTypeFromTrackType(entry.type);
             const priorRemovals = removedPerType.get(laneType) || 0;
             removedPerType.set(laneType, priorRemovals + 1);
+            const itemIds = this._confirmedLaneItemIds(entry.type, entry.laneIndex || 0);
             return {
                 type: "remove_lane",
                 lane_type: laneType,
                 lane_index: entry.laneIndex || 0,
                 item_policy: "delete_items",
-                expected: this._laneRemovalGuard(
-                    laneType, entry.laneIndex || 0, priorRemovals),
+                expected: itemIds && this._laneRemovalGuard(
+                    laneType, entry.laneIndex || 0, priorRemovals, { itemIds }),
             };
         });
+        // Refused before the confirm, as the single-lane delete is: the user is not
+        // asked to confirm a delete that cannot be sent. `confirm` blocks, so the
+        // sets built above are still the scene the user confirms.
+        if (operations.some((operation) => !operation.expected)) {
+            notifyWarning(LANE_STILL_SAVING, { source: "timeline-lane-saving" });
+            return;
+        }
+        if (!confirm(`Delete ${orderedEntries.length} selected lane(s) and all items on them?`)) return;
         const undoLabel = "delete selected lanes";
         try {
             this._pushUndo(undoLabel);
@@ -17143,7 +17522,9 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "delete_selected_lanes_error" });
+            // Healed through the gated owner, never an ungated read that would replace
+            // a queued write's paint; it retries a read the network refused.
+            this._deferProjectBackedRefresh(["scenes"], "delete_selected_lanes_error");
             console.warn("[Sonder] Failed to delete selected lanes:", e);
         }
     }
@@ -17174,14 +17555,21 @@ export class EditorWidget {
         if (!confirm(msg)) return;
 
         const undoLabel = "remove lane";
-        const operation = {
+        // The removed lane's guard and the target lane's evidence, read on this
+        // scene before the paint moves anything.
+        const guard = this._laneRemovalGuard(laneType, laneIndex);
+        const [operation] = guard ? (withLaneEvidence([{
             type: "remove_lane",
             lane_type: laneType,
             lane_index: laneIndex,
             item_policy: "move_items",
             target_lane: targetLane,
-            expected: this._laneRemovalGuard(laneType, laneIndex),
-        };
+            expected: guard,
+        }], this.activeScene) || [null]) : [null];
+        if (!operation) {
+            notifyWarning(LANE_STILL_SAVING, { source: "timeline-lane-saving" });
+            return;
+        }
 
         try {
             this._pushUndo(undoLabel);
@@ -17200,7 +17588,9 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "remove_lane_error" });
+            // Healed through the gated owner, never an ungated read that would replace
+            // a queued write's paint; it retries a read the network refused.
+            this._deferProjectBackedRefresh(["scenes"], "remove_lane_error");
             console.warn("[Sonder] Failed to remove lane with items:", e);
         }
     }
@@ -17408,12 +17798,17 @@ export class EditorWidget {
         const currentCount = laneCountFor(this.activeScene, trackType);
         if (currentCount <= 1) return;
         const undoLabel = "remove lane";
+        const guard = this._laneRemovalGuard(laneType, laneIndex);
+        if (!guard) {
+            notifyWarning(LANE_STILL_SAVING, { source: "timeline-lane-saving" });
+            return;
+        }
         const operation = {
             type: "remove_lane",
             lane_type: laneType,
             lane_index: laneIndex,
             item_policy: "require_empty",
-            expected: this._laneRemovalGuard(laneType, laneIndex),
+            expected: guard,
         };
         try {
             this._pushUndo(undoLabel);
@@ -17433,7 +17828,9 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "remove_empty_lane_error" });
+            // Healed through the gated owner, never an ungated read that would replace
+            // a queued write's paint; it retries a read the network refused.
+            this._deferProjectBackedRefresh(["scenes"], "remove_empty_lane_error");
             console.warn("[Sonder] Failed to remove lane:", e);
         }
     }
@@ -21798,6 +22195,13 @@ export class EditorWidget {
         } else if (type === "guide") {
             const frameIndex = parseInt(id, 10);
             const guide = (this.activeScene.guide_frames || []).find((g) => (g.frame_index || 0) === frameIndex);
+            // A guide edit names its guide (write pipeline Phase 4). With no
+            // snapshot and no guide at the frame there is nothing to name.
+            if (!guideCaller && !guide?.guide_id) {
+                this._discardUnstampableUndoEntry(this._historyPostSnapshotCaptureCandidate);
+                notifyWarning("That guide is no longer on the timeline.", { source: "timeline-guide-refused" });
+                return "refused";
+            }
             operation = {
                 type: "update_guide",
                 frame_index: frameIndex,
@@ -21813,6 +22217,20 @@ export class EditorWidget {
             };
         } else {
             operation = { type: "update_audio_track", track_id: id, fields: { ...props }, apply_linked: applyLinked };
+        }
+        // A property that moves the row to another lane names that lane by the id
+        // it has now, before anything below is sent (write pipeline Phase 4).
+        if (missingRequiredEvidence(operation).some((path) => path.startsWith("expected_lanes."))) {
+            const [evidenced] = withLaneEvidence([operation], this.activeScene) || [];
+            if (!evidenced) {
+                this._discardUnstampableUndoEntry(this._historyPostSnapshotCaptureCandidate);
+                notifyWarning(LANE_STILL_SAVING, { source: "timeline-lane-saving" });
+                return "refused";
+            }
+            operation = evidenced;
+            // Lane evidence names one lane; two edits naming different ones are
+            // two writes, never one fold.
+            coalesce = false;
         }
         const fieldNames = Object.keys(props || {}).sort();
         const key = fieldNames.length === 1
@@ -22877,11 +23295,16 @@ export class EditorWidget {
         const sceneId = this.activeSceneId;
         const historyEntry = this._dragHistoryEntry;
         this._dragHistoryEntry = null;
+        const dragScene = this._dragScene || this.activeScene;
+        this._dragScene = null;
 
         return this._withTimelineMutationCommit("moveItem", async () => {
             try {
                 if (this._hasDriverLaneCollision()) {
                     throw new Error("Only one driver clip is allowed per driver lane.");
+                }
+                if (dragScene !== this.activeScene) {
+                    throw new Error("The timeline was refreshed during the drag, so nothing was moved.");
                 }
                 const operations = [];
                 const dragItemsOrig = this._dragItemsOrig || [];
@@ -23018,10 +23441,15 @@ export class EditorWidget {
                                     index_b: indexB,
                                     expected_a: { prompt_id: data.prompt_id || "",
                                         start_frame: orig.origStart, end_frame: orig.origEnd },
-                                    expected_b: targetSnap
-                                        ? { prompt_id: swap.target.prompt_id || "",
-                                            start_frame: targetSnap.start, end_frame: targetSnap.end }
-                                        : undefined,
+                                    // The target's identity always; its range only
+                                    // when the drag snapshotted it (write pipeline
+                                    // Phase 4: a swap names both rows it exchanges).
+                                    expected_b: {
+                                        prompt_id: swap.target.prompt_id || "",
+                                        ...(targetSnap
+                                            ? { start_frame: targetSnap.start, end_frame: targetSnap.end }
+                                            : {}),
+                                    },
                                     fields_a: { start_frame: data.start_frame, end_frame: data.end_frame },
                                     fields_b: { start_frame: swap.target.start_frame, end_frame: swap.target.end_frame },
                                 });
@@ -23046,7 +23474,12 @@ export class EditorWidget {
                 }
 
                 if (operations.length > 0) {
-                    const result = await this._runSceneMutation(operations, {
+                    // Every destination lane is named by the id it had on the scene
+                    // the drag started on: item paint moves rows, never lanes, so
+                    // those ids are the pre-drag ones.
+                    const evidenced = withLaneEvidence(operations, dragScene);
+                    if (!evidenced) throw new Error(LANE_STILL_SAVING);
+                    const result = await this._runSceneMutation(evidenced, {
                         key: `scene:${sceneId}:move-commit:${Date.now()}`,
                         label: "move item commit",
                         coalesce: false,
@@ -23059,7 +23492,9 @@ export class EditorWidget {
             } catch (e) {
                 console.warn("[Sonder] Failed to move items:", e);
                 notifyWarning(e?.message || "Move was refused — timeline restored.", { source: "timeline-move-refused" });
-                await this._fetchScenes({ ignoreMutationGate: true, reason: "moveItem_error" });
+                // Healed through the gated owner, never an ungated read that would replace
+                // a queued write's paint; it retries a read the network refused.
+                this._deferProjectBackedRefresh(["scenes"], "moveItem_error");
                 this._renderTimeline();
            } finally {
                 this._dragPromptSwap = null;
@@ -23146,7 +23581,9 @@ export class EditorWidget {
             } catch (e) {
                 console.warn("[Sonder] Failed to commit trim:", e);
                 notifyWarning(e?.message || "Trim was refused — timeline restored.", { source: "timeline-trim-refused" });
-                await this._fetchScenes({ ignoreMutationGate: true, reason: "trim_error" });
+                // Healed through the gated owner, never an ungated read that would replace
+                // a queued write's paint; it retries a read the network refused.
+                this._deferProjectBackedRefresh(["scenes"], "trim_error");
                 this._renderTimeline();
             }
         });
@@ -24078,6 +24515,16 @@ export class EditorWidget {
                 if (locked || !swapSelect.value) return;
                 const other = guides.find((value) => value.frame_index === Number(swapSelect.value));
                 if (!other) return;
+                // Both rows as the panel drew them, still the ones at their frames
+                // (write pipeline Phase 4: a swap names both guides it exchanges).
+                const identityA = this._guideIdentityForAction(rowGuide);
+                const identityB = identityA && this._guideIdentityForAction(other);
+                if (!identityA || !identityB) return;
+                if (!identityA.guide_id || !identityB.guide_id) {
+                    notifyWarning("These guides need stable identities before they can be swapped.",
+                        { source: "guide-panel-stale" });
+                    return;
+                }
                 const operation = {
                     type: "swap_guides",
                     frame_index_a: rowGuide.frame_index,
@@ -30252,6 +30699,7 @@ export class EditorWidget {
         this._parkedPromptIdentityCreateIntents?.clear?.();
         // Another project: what this editor saw of the last one is no news here.
         this._resetPromptChangeDetector?.();
+        this._clearSceneHealRetry?.();
         this._referenceRecipeFieldSchema = [];
         this._promptContextCatalog = {};
         this._referencesLoaded = false;
@@ -31887,6 +32335,7 @@ export class EditorWidget {
         if (this._destroyed) return;
         this._destroyed = true;
         this._resetPromptChangeDetector();
+        this._clearSceneHealRetry();
         this._unsubscribeProxyStore?.();
         this._proxyMaintenanceDialog?.close();
         this._proxyMaintenanceDialog = null;

@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import server
 import server.routes as routes
+from _lane_evidence import with_evidence
 from server.timeline_renderer import iter_scene_frames
 from server.timeline_state import (
     Asset,
@@ -180,10 +181,10 @@ def test_add_clip_dual_drop_and_audio_route_match_effective_scene_fps(tmp_path, 
         "/sonder-editor/project/{project_id}/scenes/{scene_id}/mutations")
     response = asyncio.run(handler(DummyRequest(
         match_info={"scene_id": "scene-1"},
-        body={"operations": [{"type": "create_clip", "fields": {
+        body={"operations": with_evidence(scene, [{"type": "create_clip", "fields": {
             "asset_id": "video", "timeline_start_frame": 10,
             "dual_drop": True,
-        }}]},
+        }}])},
     )))
     result = _payload(response)["results"][0]
     payload = result["clip"]
@@ -209,9 +210,9 @@ def test_add_audio_track_route_uses_scene_override(tmp_path, monkeypatch):
 
     response = asyncio.run(handler(DummyRequest(
         match_info={"scene_id": "scene-1"},
-        body={"operations": [{"type": "create_audio_track", "fields": {
+        body={"operations": with_evidence(scene, [{"type": "create_audio_track", "fields": {
             "asset_id": "audio", "timeline_start_frame": 5, "lane_index": 0,
-        }}]},
+        }}])},
     )))
     payload = _payload(response)["results"][0]["audio_track"]
     assert response.status == 200

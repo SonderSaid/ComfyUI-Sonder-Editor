@@ -122,7 +122,6 @@ NO_MEDIA = {
     "update_clip": "Changes timeline properties.",
     "update_guide": "Changes guide properties.",
     "update_lane_config": "Changes lane configuration.",
-    "update_lane_configs": "Changes lane configuration arrays.",
     "update_prompt_section": "Changes prompt data.",
     "update_reference_item": "Changes staged existing members.",
     "update_scene_fields": "Changes scene metadata and retimes records.",
@@ -1262,7 +1261,7 @@ _SEVERANCE_CASES = [
     ("{ undoEntry }", "{}", 2, "stopped handing the entry to _applyHeaderVisibilityBulk"),
     ("{ undoEntry = null } = {}", "{} = {}", 1, "lost the receiving parameter"),
     ("historyEntry: undoEntry,", "", 1, "lost explicit historyEntry"),
-    ("operation, historyEntry = null,", "operation,", 1,
+    ("operations, historyEntry = null,", "operations,", 1,
      "lost the helper's entry parameter"),
     ("historyEntry: driverUndoEntry,", "", 1, "stopped forwarding driverUndoEntry"),
     ("historyEntry: assetUndoEntry,", "", 2, "stopped forwarding assetUndoEntry"),
@@ -1532,11 +1531,17 @@ MIRRORED_MODULES = {
         "scope": ("Per-operation addressing class, promotion guards, payload refinements "
                   "and the batch re-application policy, not the traced evidence prose."),
         "authorities": tuple("server/scene_mutation_addressing.py::" + name for name in (
-            "SCENE_MUTATION_ADDRESSING", "scene_mutation_retry_evidence", "derive_batch_addressing")),
+            "SCENE_MUTATION_ADDRESSING", "scene_mutation_retry_evidence", "derive_batch_addressing",
+            "REQUIRED_LANE_EVIDENCE", "REQUIRED_IDENTITY", "missing_required_evidence"))
+        # The lane-id model `withLaneEvidence` walks a batch with (write pipeline Phase 4).
+        + ("server/routes.py::_set_scene_lane_count", "server/routes.py::_lane_id_at"),
         "tests": tuple("test_scene_mutation_addressing_parity.py::" + name for name in (
             "test_the_tables_agree_entry_by_entry", "test_the_shared_constants_agree",
             "test_every_decision_agrees_across_the_battery",
-            "test_batch_addressing_matches_the_browser_batch_policy")),
+            "test_batch_addressing_matches_the_browser_batch_policy",
+            "test_the_evidence_tables_agree_row_by_row",
+            "test_every_evidence_decision_agrees_across_the_battery",
+            "test_with_lane_evidence_names_the_lanes_the_server_resolves")),
     },
     "timeline_gesture_geometry.js": {
         "scope": ("The lane-fit decision a drag commit's final state must pass, not where a "
@@ -1618,7 +1623,9 @@ def test_every_declared_mirror_has_a_live_parity_disposition():
     # 72: `timeline_gesture_geometry.js` joined with one authority (UX pass phase 1).
     # 73: `reference_resolution.js` gained the member display label (UX pass phase 3a).
     # 74: `scene_history_delta.js` (Undo across takes, phase 1).
-    assert sum(len(row["authorities"]) for row in MIRRORED_MODULES.values()) == 74
+    # 79: `scene_mutation_addressing.js` gained the evidence tables and the lane-id
+    #     model `withLaneEvidence` walks (write pipeline Phase 4).
+    assert sum(len(row["authorities"]) for row in MIRRORED_MODULES.values()) == 79
 
 @pytest.mark.parametrize("name, valid", [("TABLE", True), ("row", False), ("transform", True)])
 def test_mirror_authorities_are_module_declarations(tmp_path, name, valid):

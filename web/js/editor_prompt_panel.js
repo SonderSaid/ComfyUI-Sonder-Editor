@@ -4441,6 +4441,13 @@ Server value: ${serverValue}` : ""}`;
             // as the attachment, so one Undo removes both — and, on the
             // first-use path, the materialized handle with them.
             const next = [...current, attachment];
+            // A section edit names its section (write pipeline Phase 4); one this
+            // editor painted whose write has not come back has no id yet.
+            if (section && !String(section.prompt_id || "").trim()) {
+                notifyWarning("This prompt section is still being saved. Try again in a moment.",
+                    { source: "prompt-reference-attach-refused" });
+                return false;
+            }
             const operations = section ? [{
                 type: "update_prompt_section", index: sectionIndex,
                 expected: { prompt_id: section.prompt_id,

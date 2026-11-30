@@ -14,6 +14,7 @@ so a refusal leaves the config list exactly as it was.
 """
 
 
+from _lane_evidence import with_evidence
 import pytest
 
 from server import routes
@@ -26,6 +27,15 @@ from server.timeline_state import (
     TimelineProject,
 )
 
+
+
+def _evidenced_batch(project, scene_id, operations, **kwargs):
+    """A batch as the editor sends it: with the Phase 4 evidence of the scene it is
+    applied to, where the test set none (`_lane_evidence.with_evidence`)."""
+    scene = project.get_scene(scene_id)
+    if scene is not None:
+        operations = with_evidence(scene, list(operations))
+    return routes._apply_scene_mutation_batch(project, scene_id, operations, **kwargs)
 
 def _project():
     scene = Scene(
@@ -52,7 +62,7 @@ def _refused(project, operation):
     scene = project.get_scene("scene-1")
     before = _config_lengths(scene)
     with pytest.raises(routes.ProjectMutationRequestError) as caught:
-        routes._apply_scene_mutation_batch(project, "scene-1", [operation])
+        _evidenced_batch(project, "scene-1", [operation])
     assert _config_lengths(scene) == before, "a refusal padded the config list"
     return caught.value
 
@@ -86,7 +96,7 @@ def test_a_role_only_change_into_a_family_without_that_lane_is_refused():
 
 def test_a_role_change_with_a_lane_the_family_has_is_accepted():
     project = _project()
-    routes._apply_scene_mutation_batch(project, "scene-1", [
+    _evidenced_batch(project, "scene-1", [
         {"type": "update_clip", "clip_id": "clip-1",
          "fields": {"role": "motion_driver", "track_index": 0}}])
     assert (_clip(project).role, _clip(project).track_index) == ("motion_driver", 0)
@@ -94,7 +104,7 @@ def test_a_role_change_with_a_lane_the_family_has_is_accepted():
 
 def test_a_clip_update_within_range_is_accepted():
     project = _project()
-    routes._apply_scene_mutation_batch(project, "scene-1", [
+    _evidenced_batch(project, "scene-1", [
         {"type": "update_clip", "clip_id": "clip-1", "fields": {"track_index": 0}}])
     assert _clip(project).track_index == 0
 
@@ -103,7 +113,7 @@ def test_a_clip_update_naming_no_lane_is_not_range_checked():
     """A stored clip on a lane that is gone still takes a scalar edit."""
     project = _project()
     _clip(project).track_index = 5
-    routes._apply_scene_mutation_batch(project, "scene-1", [
+    _evidenced_batch(project, "scene-1", [
         {"type": "update_clip", "clip_id": "clip-1", "fields": {"opacity": 0.5}}])
     assert _clip(project).opacity == 0.5
 
@@ -134,7 +144,7 @@ def test_an_audio_update_to_a_missing_lane_is_refused(lane_index):
 
 def test_an_audio_update_within_range_is_accepted():
     project = _project()
-    routes._apply_scene_mutation_batch(project, "scene-1", [
+    _evidenced_batch(project, "scene-1", [
         {"type": "update_audio_track", "track_id": "audio-1", "fields": {"lane_index": 0}}])
     assert _audio(project).lane_index == 0
 

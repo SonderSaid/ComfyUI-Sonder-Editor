@@ -2024,7 +2024,7 @@ def test_the_two_real_merges_are_read_as_effective():
 # Phase 3 tripwire clears, because it matches a token on the client. The
 # contracts below are what stop that.
 
-_GUARD_NAME_RE = re.compile(r"\bexpected(?:_[ab])?\b")
+_GUARD_NAME_RE = re.compile(r"\bexpected(?:_[ab]|_lanes)?\b")
 
 
 def _object_literal_keys(text: str) -> tuple[str, ...]:
@@ -2252,17 +2252,21 @@ GUARD_CONTRACTS = {
         "`_apply_swap_prompt_sections` calls `_validate_prompt_identity` twice, "
         "under `expected_a` and `expected_b` rather than `expected`."),
     "create_clip": (_FIXED, _TAKE_RESTORATION_KEYS,
-        "Only a restoring create reads it. `_apply_create_clip` calls "
+        "Only a restoring create reads `expected`. `_apply_create_clip` calls "
         "`_validate_take_restoration_identity` before anything hydrates, then "
         "`_validate_take_restoration_geometry` against what "
-        "`_resolve_take_restoration` recomputed from the asset's record. An "
-        "ordinary drop sends no `expected` and is additive as before."),
+        "`_resolve_take_restoration` recomputed from the asset's record. Every "
+        "create compares `expected_lanes.track_index` (and `audio_lane_index` for a "
+        "dual drop) through `_require_lane_evidence` (write pipeline Phase 4)."),
     "create_audio_track": (_FIXED, _TAKE_RESTORATION_KEYS,
         "As create_clip: `_apply_create_audio_track` validates a restoring "
         "create through `_validate_take_restoration_identity` and "
-        "`_validate_take_restoration_geometry`."),
+        "`_validate_take_restoration_geometry`, and every create's "
+        "`expected_lanes.lane_index` through `_require_lane_evidence`."),
     "create_reference_item": (_FIXED, frozenset({"next_start_frame"}),
-        "The dispatch branch calls `_validate_reference_creation_identity`, which "
+        "`_apply_create_reference_item` compares `expected_lanes.lane_index` "
+        "through `_require_lane_evidence`, then calls "
+        "`_validate_reference_creation_identity`, which "
         "recomputes `_next_reference_start_after` and compares it with what the "
         "caller measured its `end_frame` against. Additive in name only: both "
         "emitters read the next item's start out of their own copy of the lane. "
@@ -2289,24 +2293,41 @@ GUARD_CONTRACTS = {
         "what is being replaced rather than requiring an empty frame, which lets "
         "the deliberate case through and refuses the blind one. The dispatcher "
         "is the only creator since the legacy guide route was retired."),
-    "remove_lane": (_FIXED, frozenset({"lane_count", "config", "lane_id"}),
+    "remove_lane": (_FIXED, frozenset({"lane_count", "config", "lane_id", "item_ids",
+                                       "target_lane"}),
         "`_remove_media_lane` calls `_validate_lane_removal_identity`, which "
         "requires `expected` and compares three things. `config` is the lane's "
-        "normalized settings through `_normalized_lane_config`; it catches a "
-        "permutation that leaves the count unchanged when no id was sent and the "
-        "lanes have different settings. `lane_count` is compared "
-        "as a FLOOR -- a family that only grew cannot have moved the caller's "
-        "lane, because `_set_scene_lane_count` appends -- so demanding equality "
-        "would refuse a concurrent append in which nothing moved. `lane_id` "
-        "settles the rest: `reference` must name a stored one (a blank stored id "
-        "is tolerated as `_apply_lane_config` tolerates it), and a media lane's "
-        "is compared when sent, because a page older than lane ids sends none."),
+        "normalized settings through `_normalized_lane_config`. `lane_count` is "
+        "compared as a FLOOR -- a family that only grew cannot have moved the "
+        "caller's lane, because `_set_scene_lane_count` appends. `lane_id` settles "
+        "the rest and is mandatory for every family since write pipeline Phase 4. "
+        "`_remove_media_lane` itself compares `item_ids`, the set a Delete Lane and "
+        "Items confirm counted, and `expected_lanes.target_lane` (through "
+        "`_require_lane_evidence`) for Move Items."),
     "split_reference_item": (_FIXED, frozenset({
         "reference_item_id", "start_frame", "end_frame", "resolved_end_frame"}),
         "`_apply_split_reference_item` calls `_require_expected` with those four "
         "required and then compares each. `resolved_end_frame` is in the set "
         "because under end_frame == -1 the real bound comes from "
         "scene.duration_frames, which no other key names."),
+
+    # -- write pipeline Phase 4: the lane an index names -------------------------
+    "consolidate_items": (_FIXED, frozenset({"target_lane"}),
+        "`_consolidate_media_items` compares `expected_lanes.target_lane` through "
+        "`_require_lane_evidence` right after its range check; the vacated lanes it "
+        "removes pass `LANE_INDEX_FROM_SERVER_STATE`."),
+    "set_lane_count": (_FIXED, frozenset({"lane_count"}),
+        "The dispatch branch compares `expected.lane_count` with "
+        "`_scene_lane_count` for equality before `_set_scene_lane_count`, which "
+        "`_ensure_scene_lane_config_lengths` also calls and so must not hold it."),
+    "update_clip": (_FIXED, frozenset({"track_index"}),
+        "`_resolve_clip_lane_destination`, on the plain path and before "
+        "`_apply_linked_bounds_update`, compares `expected_lanes.track_index` when "
+        "`fields` names a lane or a role. The clip's geometry is still unguarded: "
+        "the tracked entry about items past the end of their own media."),
+    "update_audio_track": (_FIXED, frozenset({"lane_index"}),
+        "`_resolve_audio_lane_destination` compares `expected_lanes.lane_index` "
+        "when `fields` names a lane, on both paths."),
 
     # -- validates whatever `fields` names -------------------------------------
     "update_reference_item": (_WRITTEN_FIELDS, frozenset(),
@@ -2353,7 +2374,7 @@ GUARD_CONTRACTS = {
         "the items loop reads one."),
 }
 
-# The 21 that read no `expected` on any path. Held as data rather than as
+# The ones that read no `expected` on any path. Held as data rather than as
 # "everything else" so `test_the_guard_contracts_still_match_the_code` can fail
 # in BOTH directions -- an operation that gains validation, and one that loses it.
 #
@@ -2362,9 +2383,6 @@ GUARD_CONTRACTS = {
 # and sixteen of them landed on the PREVIOUS branch's tail -- the reason
 # `test_the_guard_evidence_cites_code_that_exists` now checks every name.
 GUARD_CONTRACTS.update({op: (_NOTHING, frozenset(), evidence) for op, evidence in {
-    "consolidate_items": "`_consolidate_media_items` reads target_lane and "
-                         "item_ids, range-checks the lane and refuses an id it "
-                         "cannot resolve; it reads no expected.",
     "create_prompt_section": "`_apply_create_prompt_section` reads fields only. "
                              "`_require_no_prompt_overlap` is a range check "
                              "against the other sections, not a claim about a "
@@ -2392,19 +2410,6 @@ GUARD_CONTRACTS.update({op: (_NOTHING, frozenset(), evidence) for op, evidence i
                             "twice.",
     "replace_clip_source": "`_apply_replace_clip_source`; the same "
                            "`expected_type` decoy.",
-    "set_lane_count": "`_set_scene_lane_count` takes a count; there is no row to "
-                      "identify.",
-
-    "update_audio_track": "`_apply_update_audio_track` on the plain path and "
-                          "`_apply_linked_bounds_update` on the linked one. "
-                          "Neither reads expected.",
-    "update_clip": "`_apply_update_clip` on the plain path and "
-                   "`_apply_linked_bounds_update` on the linked one. Neither "
-                   "reads expected: the guard gap under the tracked entry about "
-                   "items sitting past the end of their own media is here, not "
-                   "on the client.",
-    "update_lane_configs": "`_apply_lane_configs`, the legacy positional "
-                           "whole-array replacement; nothing compared.",
 }.items()})
 
 
@@ -3061,12 +3066,12 @@ def test_the_guard_tripwire_fires_on_a_guard_the_server_discards():
     never reads. That must fail here.
     """
     faked = _scan_text(
-        'function gesture() { send({ type: "update_clip", clip_id: id,'
+        'function gesture() { send({ type: "delete_clip", clip_id: id,'
         ' fields: { timeline_start_frame: f },'
         ' expected: { timeline_start_frame: prior } }); }\n')
     assert _is_guarded(faked[0]["extent"], faked[0]["mask"]), (
         "the Phase 3 predicate reads this as guarded -- which is the hole")
-    kind, _keys, _why = GUARD_CONTRACTS["update_clip"]
+    kind, _keys, _why = GUARD_CONTRACTS["delete_clip"]
     assert kind == _NOTHING
     paths = _guard_key_paths(faked[0]["extent"], faked[0]["mask"])
     assert ("", "expected", "timeline_start_frame") in paths
@@ -3468,12 +3473,12 @@ def test_a_guard_the_branch_ignores_cannot_hide_behind_an_identifier():
     was checked before the contract, that swap was free and silent.
     """
     opaque = _scan_text(
-        'function gesture() { send({ type: "update_clip", clip_id: id,'
+        'function gesture() { send({ type: "delete_clip", clip_id: id,'
         ' fields: { timeline_start_frame: f }, expected: priorClip }); }\n')
     assert _is_guarded(opaque[0]["extent"], opaque[0]["mask"])
     paths = _guard_key_paths(opaque[0]["extent"], opaque[0]["mask"])
     assert paths == (("", "expected", "<opaque>"),)
-    assert GUARD_CONTRACTS["update_clip"][0] == _NOTHING
+    assert GUARD_CONTRACTS["delete_clip"][0] == _NOTHING
 
     # A spread that hides keys behind a readable one must not be certified by it.
     mixed = _scan_text(
@@ -5004,3 +5009,34 @@ def test_the_take_restoration_guard_matches_its_contract():
                                       "video_lane_config": {"name": "b"}, "audio_lane_config": None}
     assert lane["lane_baseline"]["audio_lane_config"] == {"name": "x"}
     assert lane["lane_baseline"]["video_lane_config"] is None
+
+
+# Write pipeline Phase 4: `withLaneEvidence` models a batch's lane ids through
+# `set_lane_count` and `remove_lane` only. An operation that shifts lanes some other
+# way -- a delete that can compact an emptied lane, a consolidation that removes the
+# lanes it vacates, a lane swap -- must therefore never be emitted in one batch
+# with (in particular, before) an operation whose lane evidence the builder read.
+_LANE_SHIFTING_OPERATIONS = frozenset({
+    "consolidate_items", "move_lane", "delete_clip", "delete_audio_track",
+    "bulk_delete_items", "delete_reference_item",
+})
+
+
+def test_no_emitted_batch_puts_a_lane_shifting_operation_beside_lane_evidence():
+    from server import scene_mutation_addressing as addressing
+    evidence = set(addressing.REQUIRED_LANE_EVIDENCE) | {"set_lane_count"}
+    scopes = {}
+    for literal in _operation_literals():
+        scopes.setdefault((literal["module"], literal["scope"]), []).append(literal["op_type"])
+    mixed = []
+    for scope, types in sorted(scopes.items()):
+        shifting = set(types) & _LANE_SHIFTING_OPERATIONS
+        # An operation may be both (consolidate): its own evidence is compared
+        # before its own lane removals. What is refused is another one beside it.
+        others = (set(types) & evidence) - shifting
+        if shifting and others:
+            mixed.append(f"{scope[0]}:{scope[1]} sends {sorted(shifting)} with {sorted(others)}")
+    assert not mixed, (
+        "a batch that shifts lanes another way than set_lane_count/remove_lane must "
+        "not carry lane evidence beside it: withLaneEvidence does not model the "
+        "shift, so the evidence after it would name the wrong lanes. " + "; ".join(mixed))

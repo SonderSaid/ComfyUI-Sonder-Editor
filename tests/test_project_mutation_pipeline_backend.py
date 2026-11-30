@@ -17,6 +17,7 @@ import server.routes as routes
 from server import prompt_context
 from server.timeline_state import Asset, AudioTrack, ClipReference, GenerationJob, GuideFrame, LaneConfig, PromptSection, ReferenceEntity, ReferenceItem, ReferenceLaneRecipe, ReferenceMember, Scene, TimelineProject
 from legacy_projects import create_legacy_project
+from _lane_evidence import with_evidence
 
 
 class DummyRequest(dict):
@@ -400,7 +401,8 @@ def test_prompt_context_candidate_create_and_compile_share_requested_template(mo
     assert seen["compile"]["id"] == "standard"
 
 
-def _apply_scene_operations(route_module, monkeypatch, project, scene_id, operations, saves):
+def _apply_scene_operations(route_module, monkeypatch, project, scene_id, operations, saves,
+                            *, raw=False):
     monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
     # The route commits through `_apply_project_versioned_sync`, which states
     # the loaded version on every save and verifies it on a no-op. This project
@@ -414,6 +416,11 @@ def _apply_scene_operations(route_module, monkeypatch, project, scene_id, operat
         "POST",
         "/sonder-editor/project/{project_id}/scenes/{scene_id}/mutations",
     )
+    # As the editor sends it: with the Phase 4 evidence of the scene it is applied
+    # to, where the test set none. A test about a guard sets its own.
+    scene = project.get_scene(scene_id)
+    if scene is not None and not raw:
+        operations = with_evidence(scene, operations)
     return asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": scene_id},
         body={"operations": operations},
@@ -535,7 +542,7 @@ def test_media_create_rejects_out_of_range_lane_without_padding_configs(
     saves = []
 
     response = _apply_scene_operations(route_module, monkeypatch, project, "scene", [
-        {"type": "create_clip", "fields": {
+        {"type": "create_clip", "expected_lanes": {"track_index": "a-lane-it-saw"}, "fields": {
             "asset_id": "video", "track_index": 99,
         }},
     ], saves)
@@ -561,7 +568,7 @@ def test_audio_create_rejects_out_of_range_lane_without_padding_configs(
     saves = []
 
     response = _apply_scene_operations(route_module, monkeypatch, project, "scene", [
-        {"type": "create_audio_track", "fields": {
+        {"type": "create_audio_track", "expected_lanes": {"lane_index": "a-lane-it-saw"}, "fields": {
             "asset_id": "audio", "lane_index": 99,
         }},
     ], saves)
@@ -872,7 +879,7 @@ def test_scene_mutation_remove_lane_is_single_save_and_reindexes(monkeypatch, tm
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
         body={
-            "operations": [{
+            "operations": with_evidence(scene, [{
                 "type": "remove_lane",
                 "lane_type": "video",
                 "lane_index": 1,
@@ -880,7 +887,7 @@ def test_scene_mutation_remove_lane_is_single_save_and_reindexes(monkeypatch, tm
                 "target_lane": 0,
                 "expected": {"lane_count": 3, "config": {
                     "name": "V1", "color": "", "locked": False, "hidden": False}},
-            }],
+            }]),
         },
     )))
 
@@ -912,12 +919,12 @@ def test_scene_mutation_guide_identity_mismatch_rejects_before_save(monkeypatch,
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
         body={
-            "operations": [{
+            "operations": with_evidence(scene, [{
                 "type": "move_guide",
                 "from_frame_index": 5,
                 "to_frame_index": 8,
                 "expected": {"frame_index": 5, "asset_id": "different"},
-            }],
+            }]),
         },
     )))
     payload = _response_json(response)
@@ -949,7 +956,7 @@ def test_scene_mutation_move_guide_replaces_destination_frame(monkeypatch, tmp_p
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
         body={
-            "operations": [{
+            "operations": with_evidence(scene, [{
                 "type": "move_guide",
                 "from_frame_index": 5,
                 "to_frame_index": 8,
@@ -960,7 +967,7 @@ def test_scene_mutation_move_guide_replaces_destination_frame(monkeypatch, tmp_p
                 "asset_id": "asset-a",
                 "source": "asset",
                 "strength": 0.7,
-            }],
+            }]),
         },
     )))
     payload = _response_json(response)
@@ -999,7 +1006,7 @@ def test_scene_mutation_linked_move_propagates_to_mixed_items(monkeypatch, tmp_p
     handler = _mutation_handler(route_module)
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [
+        body={"operations": with_evidence(scene, [
             {
                 "type": "create_link_group",
                 "items": [
@@ -1015,7 +1022,7 @@ def test_scene_mutation_linked_move_propagates_to_mixed_items(monkeypatch, tmp_p
                 "fields": {"timeline_start_frame": 10, "timeline_end_frame": 30},
                 "apply_linked": True,
             },
-        ]},
+        ])},
     )))
 
     assert response.status == 200
@@ -1240,11 +1247,11 @@ def test_scene_mutation_update_clip_rejects_driver_lane_collision_atomically(mon
 
     response = asyncio.run(_mutation_handler(route_module)(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "update_clip",
             "clip_id": "render-1",
             "fields": {"role": "motion_driver", "track_index": 0},
-        }]},
+        }])},
     )))
 
     assert response.status == 409
@@ -1795,10 +1802,10 @@ def test_scene_mutation_prompt_overlap_rejected(monkeypatch, tmp_path):
     # Overlapping create → 409 prompt_overlap, nothing saved
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "create_prompt_section",
             "fields": {"start_frame": 10, "end_frame": 30, "prompt": "b"},
-        }]},
+        }])},
     )))
     assert response.status == 409
     assert _response_json(response)["code"] == "prompt_overlap"
@@ -1808,10 +1815,10 @@ def test_scene_mutation_prompt_overlap_rejected(monkeypatch, tmp_path):
     # Abutting create (half-open) is fine
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "create_prompt_section",
             "fields": {"start_frame": 20, "end_frame": 30, "prompt": "b"},
-        }]},
+        }])},
     )))
     assert response.status == 200
     assert len(scene.prompt_sections) == 2
@@ -1820,25 +1827,25 @@ def test_scene_mutation_prompt_overlap_rejected(monkeypatch, tmp_path):
     # section passes (legacy stored overlaps stay editable)
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "update_prompt_section",
             "index": 1,
             "fields": {"start_frame": 15},
             "expected": {"start_frame": 20, "end_frame": 30},
-        }]},
+        }])},
     )))
     assert response.status == 409
     assert _response_json(response)["code"] == "prompt_overlap"
 
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "update_prompt_section",
             "index": 1,
             "fields": {"channels": {"visual": "updated", "speech": "say", "sounds": ""}},
             "expected": {"start_frame": 20, "end_frame": 30,
                          "channels": copy.deepcopy(scene.prompt_sections[1].channels)},
-        }]},
+        }])},
     )))
     assert response.status == 200
     assert scene.prompt_sections[1].channels == {"visual": "updated", "speech": "say", "sounds": ""}
@@ -1857,7 +1864,7 @@ def test_scene_mutation_swap_prompt_sections_atomic(monkeypatch, tmp_path):
 
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "swap_prompt_sections",
             "index_a": 0,
             "index_b": 1,
@@ -1866,7 +1873,7 @@ def test_scene_mutation_swap_prompt_sections_atomic(monkeypatch, tmp_path):
             # Exact previewed final ranges (frontend computes the preview)
             "fields_a": {"start_frame": 40, "end_frame": 50},
             "fields_b": {"start_frame": 0, "end_frame": 40},
-        }]},
+        }])},
     )))
     assert response.status == 200
     assert len(saves) == 1
@@ -1880,13 +1887,13 @@ def test_scene_mutation_swap_prompt_sections_atomic(monkeypatch, tmp_path):
     # Overlapping final state → 409, untouched
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "swap_prompt_sections",
             "index_a": 0,
             "index_b": 1,
             "fields_a": {"start_frame": 0, "end_frame": 45},
             "fields_b": {"start_frame": 40, "end_frame": 50},
-        }]},
+        }])},
     )))
     assert response.status == 409
     assert _response_json(response)["code"] == "prompt_overlap"
@@ -1910,13 +1917,13 @@ def test_scene_mutation_global_prompt_lock_guard(monkeypatch, tmp_path):
     assert saves == []
     assert scene.prompt == ""
 
-    # global_prompt_track_config persists through update_lane_configs
+    # global_prompt_track_config persists through the per-lane config write
     scene.global_prompt_track_config = LaneConfig()
     response = asyncio.run(handler(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
         body={"operations": [{
-            "type": "update_lane_configs",
-            "fields": {"global_prompt_track_config": {"hidden": True, "locked": False}},
+            "type": "update_lane_config", "lane_type": "prompt_global",
+            "fields": {"hidden": True, "locked": False},
         }]},
     )))
     assert response.status == 200
@@ -2871,12 +2878,12 @@ def test_scene_mutation_update_lane_config_partial_fields(monkeypatch, tmp_path)
 
     response = asyncio.run(_mutations_handler(route_module)(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "update_lane_config",
             "lane_type": "video",
             "lane_index": 0,
             "fields": {"locked": True},
-        }]},
+        }])},
     )))
 
     assert response.status == 200
@@ -2900,12 +2907,12 @@ def test_scene_mutation_update_lane_config_pads_short_config_list(monkeypatch, t
     # legal lane whose config must be padded into existence.
     response = asyncio.run(_mutations_handler(route_module)(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "update_lane_config",
             "lane_type": "video",
             "lane_index": 2,
             "fields": {"hidden": True},
-        }]},
+        }])},
     )))
 
     assert response.status == 200
@@ -2928,11 +2935,13 @@ def test_scene_mutation_update_lane_config_index_beyond_count_rejects(monkeypatc
             "lane_type": "audio",
             "lane_index": 2,
             "fields": {"locked": True},
+            "expected": {"lane_id": "a-lane-it-saw"},
         }]},
     )))
 
-    assert response.status == 404
-    assert _response_json(response)["code"] == "item_not_found"
+    # A lane that is gone is a lane that moved (write pipeline Phase 4).
+    assert response.status == 409
+    assert _response_json(response)["code"] == "identity_mismatch"
     assert saves == []
 
 
@@ -2967,12 +2976,12 @@ def test_scene_mutation_update_lane_config_unlocks_locked_lane(monkeypatch, tmp_
     # No lock gate: toggling `locked` itself must work on a locked lane.
     response = asyncio.run(_mutations_handler(route_module)(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [{
+        body={"operations": with_evidence(scene, [{
             "type": "update_lane_config",
             "lane_type": "audio",
             "lane_index": 1,
             "fields": {"locked": False},
-        }]},
+        }])},
     )))
 
     assert response.status == 200
@@ -3010,11 +3019,11 @@ def test_scene_mutation_update_lane_config_multi_op_single_save(monkeypatch, tmp
     # Bulk header apply: several lanes toggled in ONE mutation batch/save.
     response = asyncio.run(_mutations_handler(route_module)(DummyRequest(
         match_info={"project_id": "proj", "scene_id": "scene-1"},
-        body={"operations": [
+        body={"operations": with_evidence(scene, [
             {"type": "update_lane_config", "lane_type": "video", "lane_index": 0, "fields": {"locked": True}},
             {"type": "update_lane_config", "lane_type": "video", "lane_index": 1, "fields": {"locked": True}},
             {"type": "update_lane_config", "lane_type": "audio", "lane_index": 0, "fields": {"locked": True}},
-        ]},
+        ])},
     )))
 
     assert response.status == 200
@@ -4036,6 +4045,8 @@ def test_remove_lane_requires_a_guard_rather_than_defaulting_to_none(monkeypatch
     scene = Scene(scene_id="scene-1", name="Scene")
     scene.video_lane_count = 2
     scene.video_lane_configs = [LaneConfig(), LaneConfig()]
+    scene.identify_new_lanes()
+    lane = scene.video_lane_configs[1].lane_id
     project = TimelineProject(project_dir=str(tmp_path), name="Project", scenes=[scene])
 
     saves = []
@@ -4046,19 +4057,23 @@ def test_remove_lane_requires_a_guard_rather_than_defaulting_to_none(monkeypatch
                        "item_policy": "require_empty", "expected": {}},
                       {"type": "remove_lane", "lane_type": "video", "lane_index": 1,
                        "item_policy": "require_empty",
-                       "expected": {"lane_count": "2", "config": blank}},
+                       "expected": {"lane_count": "2", "config": blank, "lane_id": lane}},
                       {"type": "remove_lane", "lane_type": "video", "lane_index": 1,
                        "item_policy": "require_empty",
-                       "expected": {"lane_count": True, "config": blank}},
+                       "expected": {"lane_count": True, "config": blank, "lane_id": lane}},
                       # The config anchor is as mandatory as the count: without
                       # it the guard cannot see a permutation at equal count.
                       {"type": "remove_lane", "lane_type": "video", "lane_index": 1,
                        "item_policy": "require_empty",
-                       "expected": {"lane_count": 2}}):
+                       "expected": {"lane_count": 2, "lane_id": lane}}):
         response = _apply_scene_operations(
-            route_module, monkeypatch, project, "scene-1", [operation], saves)
+            route_module, monkeypatch, project, "scene-1", [operation], saves, raw=True)
         assert response.status == 400, operation
-        assert _response_json(response)["code"] == "missing_expected_identity"
+        # No lane id at all is a page older than the server (write pipeline
+        # Phase 4); a named lane with a malformed count or config is the guard's.
+        assert _response_json(response)["code"] == (
+            "missing_expected_identity" if "lane_id" in operation.get("expected", {})
+            else "evidence_required")
     assert saves == []
     assert scene.video_lane_count == 2
 
@@ -5102,7 +5117,10 @@ def test_a_link_whose_refs_prune_discards_is_refused_rather_than_misreported(
                                       {"type": "guide", "id": "guide-b"}])],
         saves)
     assert response.status == 400, _response_json(response)
-    assert _response_json(response)["code"] == "invalid_link_group"
+    # A guide whose stored id is not a string cannot be named, so since write
+    # pipeline Phase 4 it is refused before the link is built; either way nothing
+    # is written and no group is misreported.
+    assert _response_json(response)["code"] in {"invalid_link_group", "missing_expected_identity"}
     assert saves == []
     assert [group["group_id"] for group in scene.linked_item_groups] == before
 def _scene_for_reference_staging(tmp_path):

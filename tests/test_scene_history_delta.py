@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from _lane_evidence import with_evidence
 from server import scene_history_delta as delta_module
 from server.lane_registry import ensure_lane_index
 from server.scene_history_merge import MERGED_WRITE_FIELDS
@@ -182,7 +183,7 @@ def test_every_operation_describes_the_scene_it_was_applied_to(tmp_path, monkeyp
         project = _rich_project(tmp_path)
         before = copy.deepcopy(project.scenes[0].to_dict())
         _changed, payload = routes._apply_scene_mutation_batch(
-            project, "scene", copy.deepcopy(_operations(project)[label]))
+            project, "scene", with_evidence(project.scenes[0], copy.deepcopy(_operations(project)[label])))
         after = payload["scene"]
         assert after == project.scenes[0].to_dict(), label
         assert payload["history_before"] == delta_module.delta_between(before, after), label
@@ -382,7 +383,7 @@ class _Server:
 
     def write(self, *operations):
         _changed, payload = self.routes._apply_scene_mutation_batch(
-            self.project, "scene-1", list(operations))
+            self.project, "scene-1", with_evidence(self.project.scenes[0], list(operations)))
         self.reload()
         return self.step(payload)
 

@@ -137,7 +137,7 @@ from .session_registry import (
 )
 from .timeline_state import (
     TimelineProject, Asset, Scene, GuideFrame, PromptSection, AudioTrack,
-    ClipReference, LaneConfig, replace_lane_configs, GenerationJob, ReferenceEntity, ReferenceMember,
+    ClipReference, LaneConfig, GenerationJob, ReferenceEntity, ReferenceMember,
     ReferenceItem, ReferenceLaneRecipe,
     REFERENCE_CLASSES, REFERENCE_KINDS, REFERENCE_TAG_NAMESPACE,
     REFERENCE_TAG_FAMILIES, REFERENCE_TAG_PRESETS,
@@ -1121,19 +1121,44 @@ _LANE_ID_PATTERN = re.compile(r"[0-9A-Za-z_-]{8,64}")
 
 
 def _usable_new_lane_ids(descriptor, offered) -> list[str]:
-    """The ids an editor offered for media lanes it is adding, where they can be used.
+    """The ids an editor offered for the lanes it is adding, where they can be used.
 
     Naming the lanes lets the editor's own paint, and the next gesture on a lane it has
     just added, address the lane the project will store. A malformed one becomes blank;
-    a blank or repeated one is minted with the rest (`identify_new_lanes`).
+    a blank or repeated one is minted with the rest (`identify_new_lanes`). A Reference
+    lane's offered ids name its new RECIPES (`_set_scene_lane_count`), never its configs,
+    which carry no id (`durable_rules.md`, "A lane is its id").
     """
-    if descriptor.recipe_attr or not isinstance(offered, list):
+    if not isinstance(offered, list):
         return []
     return [value if isinstance(value, str) and _LANE_ID_PATTERN.fullmatch(value) else ""
             for value in offered]
 
 
-def _set_scene_lane_count(scene: Scene, lane_type: str, count: int, lane_ids=None) -> None:
+def _taken_reference_lane_ids(project: TimelineProject | None, scene: Scene) -> set[str]:
+    """Every Reference lane id an offered recipe id must not collide with.
+
+    The scene's current recipes, the raw recipes stored for it (unknown recipe fields
+    are re-attached by `lane_id`, `_preserve_scene_unknown_fields`, so a reused id
+    would hand a new lane an old lane's fields), and every Reference lane in the
+    project (the H3 slot resolver looks a lane up by its id alone).
+    """
+    taken = {str(getattr(recipe, "lane_id", "") or "")
+             for recipe in getattr(scene, "reference_lane_recipes", []) or []}
+    raw_scene = getattr(scene, "_raw_data", None)
+    raw = raw_scene.get("reference_lane_recipes") if isinstance(raw_scene, dict) else None
+    for recipe in raw if isinstance(raw, list) else []:
+        if isinstance(recipe, dict):
+            taken.add(str(recipe.get("lane_id", "") or ""))
+    for other in (getattr(project, "scenes", None) or []) if project is not None else []:
+        for recipe in getattr(other, "reference_lane_recipes", []) or []:
+            taken.add(str(getattr(recipe, "lane_id", "") or ""))
+    taken.discard("")
+    return taken
+
+
+def _set_scene_lane_count(scene: Scene, lane_type: str, count: int, lane_ids=None,
+                          project: TimelineProject | None = None) -> None:
     count = max(1, int(count))
     descriptor = variable_descriptor(lane_type)
     if descriptor is None:
@@ -1142,14 +1167,90 @@ def _set_scene_lane_count(scene: Scene, lane_type: str, count: int, lane_ids=Non
     configs = getattr(scene, descriptor.configs_attr)
     offered = iter(_usable_new_lane_ids(descriptor, lane_ids))
     while len(configs) < count:
-        configs.append(LaneConfig(lane_id=next(offered, "")))
+        configs.append(LaneConfig(lane_id="" if descriptor.recipe_attr else next(offered, "")))
     while len(configs) > count:
         configs.pop()
     if descriptor.recipe_attr:
         recipes = getattr(scene, descriptor.recipe_attr)
         while len(recipes) > count:
             recipes.pop()
+        # The editor names the Reference lanes it adds, as it names media lanes, so
+        # its paint and the next gesture on the lane address the recipe the project
+        # stores. A taken id is refused rather than re-minted: the editor's paint
+        # already carries it (`durable_rules.md`, client-minted ids).
+        taken = _taken_reference_lane_ids(project, scene) if lane_ids else set()
+        while len(recipes) < count:
+            lane_id = next(offered, "")
+            if lane_id and lane_id in taken:
+                _mutation_error("That Reference lane id is already in use.", 409, "id_conflict")
+            recipe = ReferenceLaneRecipe()
+            if lane_id:
+                recipe.lane_id = lane_id
+                taken.add(lane_id)
+            recipes.append(recipe)
         pad_lane_recipes(scene, ReferenceLaneRecipe)
+
+
+# Write pipeline Phase 4: what a lane, guide or section named by position must also
+# name, and what the server says when it does not or when the id differs.
+_EVIDENCE_REQUIRED_MESSAGE = "This editor page is older than the server. Reload the editor."
+_LANES_MOVED_MESSAGE = ("The lanes changed since this was aimed (another window or a "
+                        "finished render), so nothing was changed.")
+
+
+def _lane_id_at(scene: Scene, descriptor, index: int) -> str:
+    """The durable id of the lane at `index`, read without padding.
+
+    A media lane's id is its config's, a Reference lane's its recipe's. A lane with
+    no config or recipe yet, or one created in this batch without an offered id,
+    has none; evidence naming it is then refused, never matched.
+    """
+    owners = getattr(scene, descriptor.recipe_attr or descriptor.configs_attr, None) or []
+    if 0 <= index < len(owners):
+        return str(getattr(owners[index], "lane_id", "") or "")
+    return ""
+
+
+def _require_lane_evidence(scene: Scene, expected_lanes, key: str, lane_type: str,
+                           index: int) -> None:
+    """Refuse an operation whose lane index no longer names the lane its author saw.
+
+    Called by each resolver right after its range check and before any other guard
+    (`durable_rules.md`, "A row guard is checked where the row is resolved"): a moved
+    lane must not be reported as a neighbour's change. Compared against the scene at
+    this operation's position in the batch, so a lane an earlier operation created
+    under its offered id passes and one an earlier operation removed does not.
+    """
+    wanted = expected_lanes.get(key) if isinstance(expected_lanes, dict) else None
+    if not isinstance(wanted, str) or scene_mutation_addressing._is_blank(wanted):
+        _mutation_error(_EVIDENCE_REQUIRED_MESSAGE, 400, "evidence_required",
+                        {"missing": [f"expected_lanes.{key}"]})
+    descriptor = variable_descriptor(lane_type)
+    if descriptor is None:
+        _mutation_error(f"Unknown lane type: {lane_type}", 400)
+    actual = _lane_id_at(scene, descriptor, index)
+    if not actual or actual != wanted:
+        _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
+
+
+def _require_operation_evidence(op: dict) -> None:
+    """Refuse an operation that lacks the evidence `scene_mutation_addressing` requires.
+
+    The table is the one authority for WHAT must be carried; the resolvers compare
+    it. A missing confirmed set has its own code (`durable_rules.md`, "A destructive
+    write carries the set the user confirmed"), a missing guide or section id the
+    code its dispatch branch has always used.
+    """
+    missing = scene_mutation_addressing.missing_required_evidence(op)
+    if not missing:
+        return
+    if "expected.item_ids" in missing:
+        _mutation_error("Delete Lane and Items must carry the items it confirmed.", 400,
+                        "confirmed_set_required")
+    if all(path.endswith((".guide_id", ".prompt_id")) for path in missing):
+        _mutation_error(f"{op.get('type')} requires the id of the row it names", 400,
+                        "missing_expected_identity", {"missing": missing})
+    _mutation_error(_EVIDENCE_REQUIRED_MESSAGE, 400, "evidence_required", {"missing": missing})
 
 
 def _lane_config(scene: Scene, lane_type: str, lane_index: int) -> LaneConfig:
@@ -1926,6 +2027,8 @@ def _apply_linked_bounds_update(
     anchor_ref: dict,
     fields: dict,
     validate_lane_collision: bool = False,
+    *,
+    expected_lanes=None,
 ) -> None:
     if not isinstance(fields, dict):
         _mutation_error("Linked update requires fields", 400)
@@ -1941,18 +2044,18 @@ def _apply_linked_bounds_update(
             _apply_ref_muted(scene, ref, bool(fields["muted"]))
         return
 
-    if item_type == "clip":
-        anchor_new_start = max(0, int(fields.get("timeline_start_frame", anchor_old_start)))
-        anchor_new_end = int(fields.get("timeline_end_frame", anchor_old_end + (anchor_new_start - anchor_old_start)))
-    elif item_type == "audio":
-        anchor_new_start = max(0, int(fields.get("timeline_start_frame", anchor_old_start)))
-        anchor_new_end = int(fields.get("timeline_end_frame", anchor_old_end + (anchor_new_start - anchor_old_start)))
+    if item_type in {"clip", "audio"}:
+        anchor_new_start = max(0, _mutation_int(
+            fields.get("timeline_start_frame", anchor_old_start), "timeline_start_frame"))
+        anchor_new_end = _mutation_int(
+            fields.get("timeline_end_frame", anchor_old_end + (anchor_new_start - anchor_old_start)),
+            "timeline_end_frame")
     elif item_type == "guide":
         anchor_new_start = _mutation_int(fields.get("frame_index", anchor_old_start), "frame_index")
         anchor_new_end = anchor_new_start + 1
     elif item_type == "prompt":
-        anchor_new_start = int(fields.get("start_frame", anchor_old_start))
-        anchor_new_end = int(fields.get("end_frame", anchor_old_end))
+        anchor_new_start = _mutation_int(fields.get("start_frame", anchor_old_start), "start_frame")
+        anchor_new_end = _mutation_int(fields.get("end_frame", anchor_old_end), "end_frame")
     else:
         _mutation_error(f"Unsupported linked item type: {item_type}", 400)
 
@@ -2007,13 +2110,13 @@ def _apply_linked_bounds_update(
         anchor = _find_clip(scene, item_id)
         remaining = {key: value for key, value in fields.items()
                      if key not in {"timeline_start_frame", "timeline_end_frame", "muted"}}
-        _apply_update_clip(project, scene, item_id, remaining)
+        _apply_update_clip(project, scene, item_id, remaining, expected_lanes=expected_lanes)
         if "muted" in fields:
             anchor.muted = bool(fields["muted"])
     elif item_type == "audio":
         remaining = {key: value for key, value in fields.items()
                      if key not in {"timeline_start_frame", "timeline_end_frame", "muted"}}
-        _apply_update_audio_track(scene, item_id, remaining)
+        _apply_update_audio_track(scene, item_id, remaining, expected_lanes=expected_lanes)
         if "muted" in fields:
             _find_audio_track(scene, item_id).muted = bool(fields["muted"])
     elif item_type == "guide":
@@ -2742,52 +2845,10 @@ def _apply_scene_fields(project: TimelineProject, scene: Scene, fields: dict) ->
             _require_scene_queue_idle(project, scene.scene_id)
             retime_scene_geometry(scene, old_fps, new_fps)
         scene.fps = new_scene_fps
-    for descriptor in VARIABLE_LANE_DESCRIPTORS:
-        if descriptor.count_attr in fields:
-            _set_scene_lane_count(
-                scene,
-                descriptor.lane_type,
-                max(1, int(fields[descriptor.count_attr])),
-            )
+    # Lane counts are not scene fields: the dispatch branch refuses them, and
+    # lanes change through `set_lane_count` with its prior count.
     _ensure_scene_lane_config_lengths(scene)
     _require_scene_duration_within_cap(scene, previous_duration)
-
-
-def _apply_lane_configs(scene: Scene, fields: dict) -> None:
-    # Legacy positional replacement; removable once no client emits it.
-    if not isinstance(fields, dict):
-        _mutation_error("update_lane_configs requires fields", 400)
-    for descriptor in LANE_DESCRIPTORS:
-        attr = descriptor.configs_attr if descriptor.variable else descriptor.fixed_config_attr
-        if attr and attr in fields:
-            if descriptor.variable:
-                replace_lane_configs(scene, descriptor, fields[attr])
-            else:
-                getattr(scene, attr).take_settings(LaneConfig.from_dict(fields[attr]))
-        if descriptor.variable and descriptor.recipe_attr and descriptor.recipe_attr in fields:
-            _replace_reference_lane_recipes(
-                scene, fields[descriptor.recipe_attr])
-    _ensure_scene_lane_config_lengths(scene)
-
-
-def _replace_reference_lane_recipes(scene: Scene, raw_recipes) -> None:
-    """Replace aligned recipes without losing, orphaning or repeating lane identity."""
-    previous = list(scene.reference_lane_recipes)
-    incoming = []
-    taken = set()
-    for index, raw_recipe in enumerate(
-            raw_recipes if isinstance(raw_recipes, list) else []):
-        raw_value = dict(raw_recipe) if isinstance(raw_recipe, dict) else {}
-        old_lane_id = str(getattr(previous[index], "lane_id", "") or "") \
-            if index < len(previous) else ""
-        if not str(raw_value.get("lane_id") or "") and old_lane_id:
-            raw_value["lane_id"] = old_lane_id
-        recipe = ReferenceLaneRecipe.from_dict(raw_value)
-        if recipe.lane_id in taken:
-            recipe.lane_id = ReferenceLaneRecipe().lane_id
-        taken.add(recipe.lane_id)
-        incoming.append(recipe)
-    scene.reference_lane_recipes = incoming
 
 
 _REFERENCE_RECIPE_PRESET_IDS = frozenset(
@@ -2885,10 +2946,11 @@ def _patched_reference_lane_recipe(stored: ReferenceLaneRecipe, patch: dict,
 def _apply_lane_config(project: TimelineProject, scene: Scene, op: dict) -> dict:
     """Scoped per-lane config update (mutation-integrity F1).
 
-    Unlike the legacy full-replace `update_lane_configs`, this writes exactly
-    one lane/track config so a client can never clobber lanes it did not touch.
+    Writes exactly one lane/track config, so a client can never clobber lanes it
+    did not touch (the whole-list `update_lane_configs` was removed in write
+    pipeline Phase 4).
     Deliberately NO `_require_lane_unlocked`: toggling `locked` itself must
-    work on a locked lane (matches the legacy op, which has no lock gate).
+    work on a locked lane.
     """
     fields = op.get("fields")
     if not isinstance(fields, dict):
@@ -2905,27 +2967,20 @@ def _apply_lane_config(project: TimelineProject, scene: Scene, op: dict) -> dict
     elif descriptor is not None and descriptor.variable:
         lane_index = _mutation_int(op.get("lane_index", 0), "lane_index", 0)
         if lane_index < 0 or lane_index >= _scene_lane_count(scene, lane_type):
-            if not descriptor.recipe_attr and isinstance(op.get("expected"), dict):
-                _require_media_lane_id(None, op["expected"].get("lane_id"))
-            _mutation_error(f"Lane index out of range: {lane_index}", 404, "item_not_found")
+            # A lane that is gone is a lane that moved, not a bad request.
+            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
+        # Mandatory since write pipeline Phase 4 (`REQUIRED_IDENTITY`): every lane
+        # has an id from storage or from the editor that added it, so a caller
+        # always names the lane it saw. A lane with none yet is refused.
+        # The dispatch refused a missing id first (400 `evidence_required`); a
+        # direct caller without one is refused here, never a KeyError.
+        expected = op.get("expected") if isinstance(op.get("expected"), dict) else {}
+        actual = _lane_id_at(scene, descriptor, lane_index)
+        if not actual or expected.get("lane_id") != actual:
+            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
         config = _lane_config(scene, lane_type, lane_index)
     else:
         _mutation_error(f"Unknown lane type: {lane_type}", 400)
-    if descriptor.variable and "expected" in op:
-        # Unlike move_lane, config writes bootstrap recipe-less default Reference
-        # lanes and lanes minted earlier in this batch, whose id the client cannot
-        # know yet, and a page older than media lane ids sends none. Expected stays
-        # optional until every lane has a durable id at creation, no caller writes
-        # before it can read one, and no such page can still be open.
-        expected = op["expected"]
-        wanted = expected.get("lane_id") if isinstance(expected, dict) else None
-        if descriptor.recipe_attr:
-            lane_id = str(getattr(scene, descriptor.recipe_attr)[lane_index].lane_id or "")
-            if not lane_id or wanted != lane_id:
-                _mutation_error("Reference lane identity mismatch", 409,
-                                "identity_mismatch")
-        else:
-            _require_media_lane_id(config, wanted)
     result = {"type": "update_lane_config", "lane_type": lane_type, "lane_index": lane_index}
     # A recipe field edit names only the keys it writes, guarded per key, so a
     # write queued behind a failed one cannot re-commit the failed value
@@ -3413,6 +3468,9 @@ def _consolidate_media_items(scene: Scene, op: dict) -> dict:
     target_lane = _mutation_int(op.get("target_lane"), "target_lane")
     if target_lane < 0 or target_lane >= lane_count:
         _mutation_error("Consolidation target lane is out of range", 400, "invalid_consolidation")
+    # The client's target only: the vacated lanes removed below are named by the
+    # server from state it holds (`LANE_INDEX_FROM_SERVER_STATE`).
+    _require_lane_evidence(scene, op.get("expected_lanes"), "target_lane", lane_type, target_lane)
 
     selected_items = []
     for item_id in item_ids:
@@ -3525,15 +3583,11 @@ def _validate_lane_removal_identity(scene: Scene, descriptor, lane_index: int,
         refuse a concurrent append in which nothing moved at all.
 
       * **The lane's durable `lane_id`**, which settles what neither can: lanes with
-        identical configs. For `reference` (the one movable family) a stored id
-        must be named. For the media families the id is compared when the caller
-        sends one, because a page older than lane ids sends none; such a page
-        keeps only the two checks above. Make it mandatory when no editor that
-        predates `LaneConfig.lane_id` can still be open.
-        Blank Reference ids are tolerated exactly as `_apply_lane_config`
-        tolerates them -- a lane minted earlier in this same batch has no id the
-        caller could have read -- and `_move_media_lane` refuses to swap a
-        blank-id lane, so such a lane cannot be reordered behind the caller's back.
+        identical configs. Mandatory for every family since write pipeline Phase 4
+        (`scene_mutation_addressing.REQUIRED_IDENTITY`; an older page is told to
+        reload): a media lane's is its config's, a Reference lane's its recipe's.
+        A lane with no id (one created in this batch without an offered id) is
+        refused, never matched.
 
     Deliberately NOT guarded on the items the lane holds. Membership is lane
     content, not lane identity (`durable_rules.md`): an ordinary concurrent item
@@ -3571,20 +3625,13 @@ def _validate_lane_removal_identity(scene: Scene, descriptor, lane_index: int,
             "This lane changed elsewhere, so this lane number no longer refers "
             "to the same lane.", 409, "identity_mismatch")
 
-    if not descriptor.recipe_attr:
-        _require_media_lane_id(
-            configs[lane_index] if 0 <= lane_index < len(configs) else None,
-            expected.get("lane_id"))
-        return
-    recipes = getattr(scene, descriptor.recipe_attr, None) or []
-    stored = (str(getattr(recipes[lane_index], "lane_id", "") or "")
-              if 0 <= lane_index < len(recipes) else "")
-    if stored and str(expected.get("lane_id") or "") != stored:
-        _mutation_error("Reference lane identity mismatch", 409,
-                        "identity_mismatch")
+    stored = _lane_id_at(scene, descriptor, lane_index)
+    if not stored or expected.get("lane_id") != stored:
+        _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
 
 
-def _remove_media_lane(scene: Scene, lane_type: str, lane_index: int, item_policy: str, target_lane: int | None = None, *, expected) -> None:
+def _remove_media_lane(scene: Scene, lane_type: str, lane_index: int, item_policy: str,
+                       target_lane: int | None = None, *, expected, expected_lanes=None) -> None:
     descriptor = variable_descriptor(lane_type)
     if descriptor is None or not descriptor.lane_removable:
         _mutation_error(f"Cannot remove lane type: {lane_type}", 400)
@@ -3606,6 +3653,28 @@ def _remove_media_lane(scene: Scene, lane_type: str, lane_index: int, item_polic
     item_policy = str(item_policy or "require_empty")
     if lane_items and item_policy == "require_empty":
         _mutation_error("Lane is not empty", 409, "lane_not_empty")
+
+    from_client = expected is not LANE_INDEX_FROM_SERVER_STATE
+    if item_policy == "move_items" and from_client:
+        # The destination is named by the client, so it carries the id of the lane
+        # its author saw there. There is no server default any more: a target the
+        # client did not name is not a lane anyone looked at.
+        if target_lane is None:
+            _mutation_error("Delete Lane and Move Items must name its target lane", 400,
+                            "evidence_required")
+        target_lane = _mutation_int(target_lane, "target_lane")
+        if target_lane < 0 or target_lane >= current_count or target_lane == lane_index:
+            _mutation_error("Invalid target lane", 400)
+        _require_lane_evidence(scene, expected_lanes, "target_lane", lane_type, target_lane)
+    if item_policy == "delete_items" and from_client:
+        # A destructive write carries the set the user confirmed (`durable_rules.md`).
+        # Fewer is not a refusal: everything deleted was confirmed.
+        confirmed = {str(one) for one in expected["item_ids"]}
+        current = [getattr(item, descriptor.item_id_attr) for item in lane_items]
+        if any(str(one) not in confirmed for one in current):
+            _mutation_error("This lane holds items the delete did not confirm, so nothing "
+                            "was deleted.", 409, "confirmed_set_changed",
+                            {"item_ids": [str(one) for one in current]})
 
     if lane_items and item_policy == "move_items":
         if target_lane is None:
@@ -3742,29 +3811,46 @@ def _validated_crop_position(value) -> str:
     return pos
 
 
+def _resolve_clip_lane_destination(scene: Scene, clip: ClipReference, fields,
+                                   expected_lanes) -> tuple[str, str, int, bool]:
+    """`(target_role, target_lane_type, target_lane, lane_named)` for a clip update.
+
+    A role names a lane as surely as an index does: it moves the clip into the
+    other lane family at the same index, which that family may not have. A named
+    destination is range-checked and then compared with the lane id its author saw
+    (`expected_lanes.track_index`), before any other guard.
+    """
+    if not isinstance(fields, dict):
+        _mutation_error("update_clip requires fields", 400)
+    target_role = fields.get("role", getattr(clip, "role", "render"))
+    if "role" in fields and target_role not in {"render", "motion_driver"}:
+        _mutation_error(f"Invalid clip role: {target_role}", 400)
+    target_lane_type = "video" if target_role in {"", "render"} else "motion_driver"
+    lane_named = "role" in fields or "track_index" in fields
+    if lane_named:
+        target_lane = _require_lane_index_in_range(
+            scene, target_lane_type,
+            fields.get("track_index", getattr(clip, "track_index", 0)), "track_index")
+        _require_lane_evidence(scene, expected_lanes, "track_index", target_lane_type, target_lane)
+    else:
+        target_lane = int(getattr(clip, "track_index", 0) or 0)
+    return target_role, target_lane_type, target_lane, lane_named
+
+
 def _apply_update_clip(
     project: TimelineProject,
     scene: Scene,
     clip_id: str,
     fields: dict,
     validate_lane_collision: bool = False,
+    *,
+    expected_lanes=None,
 ) -> ClipReference:
     if not isinstance(fields, dict):
         _mutation_error("update_clip requires fields", 400)
     clip = _find_clip(scene, clip_id)
-    target_role = fields.get("role", getattr(clip, "role", "render"))
-    if "role" in fields and target_role not in {"render", "motion_driver"}:
-        _mutation_error(f"Invalid clip role: {target_role}", 400)
-    target_lane_type = "video" if target_role in {"", "render"} else "motion_driver"
-    # A role names a lane as surely as an index does: it moves the clip into
-    # the other lane family at the same index, which that family may not have.
-    lane_named = "role" in fields or "track_index" in fields
-    if lane_named:
-        target_lane = _require_lane_index_in_range(
-            scene, target_lane_type,
-            fields.get("track_index", getattr(clip, "track_index", 0)), "track_index")
-    else:
-        target_lane = int(getattr(clip, "track_index", 0) or 0)
+    target_role, target_lane_type, target_lane, lane_named = _resolve_clip_lane_destination(
+        scene, clip, fields, expected_lanes)
     _require_clip_unlocked(scene, clip)
     if ("role" in fields and target_role == "motion_driver"
             and _clip_source_asset_type(project, clip) != "video"):
@@ -3774,18 +3860,20 @@ def _apply_update_clip(
         _require_lane_unlocked(scene, target_lane_type, target_lane)
 
     if validate_lane_collision and any(key in fields for key in ("timeline_start_frame", "timeline_end_frame", "track_index", "role")):
-        proposed_start = max(0, int(fields.get("timeline_start_frame", clip.timeline_start_frame)))
+        proposed_start = max(0, _mutation_int(fields.get("timeline_start_frame", clip.timeline_start_frame),
+                                              "timeline_start_frame"))
         if "timeline_start_frame" in fields and "timeline_end_frame" not in fields:
             proposed_end = proposed_start + (clip.timeline_end_frame - clip.timeline_start_frame)
         else:
-            proposed_end = int(fields.get("timeline_end_frame", clip.timeline_end_frame))
+            proposed_end = _mutation_int(fields.get("timeline_end_frame", clip.timeline_end_frame),
+                                         "timeline_end_frame")
         _require_media_target_bounds_fit(
             scene,
             [(clip, proposed_start, proposed_end, target_lane_type, target_lane)],
         )
 
     if "timeline_start_frame" in fields:
-        new_start = max(0, int(fields["timeline_start_frame"]))
+        new_start = max(0, _mutation_int(fields["timeline_start_frame"], "timeline_start_frame"))
         if "timeline_end_frame" not in fields:
             duration = clip.timeline_end_frame - clip.timeline_start_frame
             clip.timeline_start_frame = new_start
@@ -3793,19 +3881,19 @@ def _apply_update_clip(
         else:
             clip.timeline_start_frame = new_start
     if "timeline_end_frame" in fields:
-        clip.timeline_end_frame = int(fields["timeline_end_frame"])
+        clip.timeline_end_frame = _mutation_int(fields["timeline_end_frame"], "timeline_end_frame")
     if "source_in_frame" in fields:
-        clip.source_in_frame = int(fields["source_in_frame"])
+        clip.source_in_frame = _mutation_int(fields["source_in_frame"], "source_in_frame")
     if "source_out_frame" in fields:
-        clip.source_out_frame = int(fields["source_out_frame"])
+        clip.source_out_frame = _mutation_int(fields["source_out_frame"], "source_out_frame")
     if "opacity" in fields:
-        clip.opacity = float(fields["opacity"])
+        clip.opacity = _mutation_float(fields["opacity"], "opacity")
     if lane_named:
         clip.track_index = target_lane
     if "role" in fields:
         clip.role = target_role
     if "strength" in fields:
-        clip.strength = float(fields["strength"])
+        clip.strength = _mutation_float(fields["strength"], "strength")
     if "muted" in fields:
         clip.muted = bool(fields["muted"])
     if "fit_mode" in fields:
@@ -3816,34 +3904,50 @@ def _apply_update_clip(
     return clip
 
 
+def _resolve_audio_lane_destination(scene: Scene, track: AudioTrack, fields,
+                                    expected_lanes) -> int:
+    """The lane an audio update lands on, range-checked and compared with the lane id
+    its author saw when the update names one (`expected_lanes.lane_index`)."""
+    if not isinstance(fields, dict):
+        _mutation_error("update_audio_track requires fields", 400)
+    if "lane_index" not in fields:
+        return int(getattr(track, "lane_index", 0) or 0)
+    target_lane = _require_lane_index_in_range(scene, "audio", fields["lane_index"], "lane_index")
+    _require_lane_evidence(scene, expected_lanes, "lane_index", "audio", target_lane)
+    return target_lane
+
+
 def _apply_update_audio_track(
     scene: Scene,
     track_id: str,
     fields: dict,
     validate_lane_collision: bool = False,
+    *,
+    expected_lanes=None,
 ) -> AudioTrack:
     if not isinstance(fields, dict):
         _mutation_error("update_audio_track requires fields", 400)
     track = _find_audio_track(scene, track_id)
-    target_lane = (_require_lane_index_in_range(scene, "audio", fields["lane_index"], "lane_index")
-                   if "lane_index" in fields else int(getattr(track, "lane_index", 0) or 0))
+    target_lane = _resolve_audio_lane_destination(scene, track, fields, expected_lanes)
     _require_audio_unlocked(scene, track)
     if "lane_index" in fields:
         _require_lane_unlocked(scene, "audio", target_lane)
 
     if validate_lane_collision and any(key in fields for key in ("timeline_start_frame", "timeline_end_frame", "lane_index")):
-        proposed_start = max(0, int(fields.get("timeline_start_frame", track.timeline_start_frame)))
+        proposed_start = max(0, _mutation_int(fields.get("timeline_start_frame", track.timeline_start_frame),
+                                              "timeline_start_frame"))
         if "timeline_start_frame" in fields and "timeline_end_frame" not in fields:
             proposed_end = proposed_start + (track.timeline_end_frame - track.timeline_start_frame)
         else:
-            proposed_end = int(fields.get("timeline_end_frame", track.timeline_end_frame))
+            proposed_end = _mutation_int(fields.get("timeline_end_frame", track.timeline_end_frame),
+                                         "timeline_end_frame")
         _require_media_target_bounds_fit(
             scene,
             [(track, proposed_start, proposed_end, "audio", target_lane)],
         )
 
     if "timeline_start_frame" in fields:
-        new_start = max(0, int(fields["timeline_start_frame"]))
+        new_start = max(0, _mutation_int(fields["timeline_start_frame"], "timeline_start_frame"))
         if "timeline_end_frame" not in fields:
             duration = track.timeline_end_frame - track.timeline_start_frame
             track.timeline_start_frame = new_start
@@ -3851,13 +3955,13 @@ def _apply_update_audio_track(
         else:
             track.timeline_start_frame = new_start
     if "timeline_end_frame" in fields:
-        track.timeline_end_frame = int(fields["timeline_end_frame"])
+        track.timeline_end_frame = _mutation_int(fields["timeline_end_frame"], "timeline_end_frame")
     if "source_in_frame" in fields:
-        track.source_in_frame = int(fields["source_in_frame"])
+        track.source_in_frame = _mutation_int(fields["source_in_frame"], "source_in_frame")
     if "muted" in fields:
         track.muted = bool(fields["muted"])
     if "volume" in fields:
-        track.volume = float(fields["volume"])
+        track.volume = _mutation_float(fields["volume"], "volume")
     if "lane_index" in fields:
         track.lane_index = target_lane
     return track
@@ -5357,15 +5461,22 @@ def _validate_reference_creation_identity(scene: Scene, lane_index: int,
             "cover the range it was drawn for.", 409, "identity_mismatch")
 
 
-def _apply_create_reference_item(project: TimelineProject, scene: Scene, fields: dict) -> ReferenceItem:
+def _apply_create_reference_item(project: TimelineProject, scene: Scene, fields: dict,
+                                 expected=None, expected_lanes=None) -> ReferenceItem:
     if not isinstance(fields, dict):
         _mutation_error("create_reference_item requires fields", 400)
-    unknown = set(fields).difference(_REFERENCE_ITEM_FIELDS | {"reference_item_id"})
-    if unknown:
-        _mutation_error(f"Unsupported reference item fields: {', '.join(sorted(unknown))}", 400)
     lane_index = _mutation_int(fields.get("lane_index", 0), "lane_index", 0)
     if lane_index < 0 or lane_index >= _scene_lane_count(scene, "reference"):
         _mutation_error("Reference lane index is out of range", 404, "item_not_found")
+    # The lane first, then what the author measured on it: a moved lane is not a
+    # neighbour that changed.
+    _require_lane_evidence(scene, expected_lanes, "lane_index", "reference", lane_index)
+    _validate_reference_creation_identity(
+        scene, lane_index,
+        _mutation_int(fields.get("start_frame", 0), "start_frame", 0), expected)
+    unknown = set(fields).difference(_REFERENCE_ITEM_FIELDS | {"reference_item_id"})
+    if unknown:
+        _mutation_error(f"Unsupported reference item fields: {', '.join(sorted(unknown))}", 400)
     _require_lane_unlocked(scene, "reference", lane_index)
     recipe = _reference_lane_recipe(scene, lane_index)
     start_frame, end_frame = _reference_item_bounds(scene, fields.get("start_frame", 0), fields.get("end_frame", -1))
@@ -5405,11 +5516,14 @@ def _apply_update_reference_item(project: TimelineProject, scene: Scene, operati
     unknown = set(fields).difference(_REFERENCE_ITEM_FIELDS)
     if unknown:
         _mutation_error(f"Unsupported reference item fields: {', '.join(sorted(unknown))}", 400)
-    _reference_item_expected(item, operation.get("expected"), fields.keys())
     old_lane = int(item.lane_index)
     lane_index = _mutation_int(fields.get("lane_index", item.lane_index), "lane_index", item.lane_index)
     if lane_index < 0 or lane_index >= _scene_lane_count(scene, "reference"):
         _mutation_error("Reference lane index is out of range", 404, "item_not_found")
+    if "lane_index" in fields:
+        _require_lane_evidence(scene, operation.get("expected_lanes"), "lane_index",
+                               "reference", lane_index)
+    _reference_item_expected(item, operation.get("expected"), fields.keys())
     _require_lane_unlocked(scene, "reference", old_lane)
     if lane_index != old_lane:
         _require_lane_unlocked(scene, "reference", lane_index)
@@ -5592,10 +5706,10 @@ def _apply_swap_prompt_sections(scene: Scene, op: dict) -> tuple:
     fields_a = op.get("fields_a") if isinstance(op.get("fields_a"), dict) else {}
     fields_b = op.get("fields_b") if isinstance(op.get("fields_b"), dict) else {}
     # Default (no explicit fields): exchange the two ranges verbatim.
-    a_start = int(fields_a.get("start_frame", section_b.start_frame))
-    a_end = int(fields_a.get("end_frame", section_b.end_frame))
-    b_start = int(fields_b.get("start_frame", section_a.start_frame))
-    b_end = int(fields_b.get("end_frame", section_a.end_frame))
+    a_start = _mutation_int(fields_a.get("start_frame", section_b.start_frame), "start_frame")
+    a_end = _mutation_int(fields_a.get("end_frame", section_b.end_frame), "end_frame")
+    b_start = _mutation_int(fields_b.get("start_frame", section_a.start_frame), "start_frame")
+    b_end = _mutation_int(fields_b.get("end_frame", section_a.end_frame), "end_frame")
 
     if a_start < b_end and a_end > b_start:
         _mutation_error("Prompt sections cannot overlap", 409, "prompt_overlap")
@@ -5709,9 +5823,12 @@ def _validate_take_restoration_lanes(scene: Scene, expected: dict, batch_start: 
     Lane indices in a drop are positional. The browser authors them before it
     reads the take's record, and that read can advance the shared version
     without the scene being adopted, so the server compares what the drop saw:
-    each family's lane count before this batch added any, and the config of a
-    target lane that already existed, with its id where the drop knew one. Any
-    difference refuses as stale.
+    each family's lane count before this batch added any, and the settings of a
+    target lane that already existed. Any difference refuses as stale. The
+    geometry the drop restores was measured on that layout, which is what the
+    count and settings protect; WHICH lane the drop targets is the lane evidence
+    its resolver compares (`expected_lanes`, one authority since write pipeline
+    Phase 4).
     """
     baseline = expected.get("lane_baseline")
     if not isinstance(baseline, dict):
@@ -5728,9 +5845,7 @@ def _validate_take_restoration_lanes(scene: Scene, expected: dict, batch_start: 
             # No config on record is a default lane, as `_lane_config` pads it.
             wanted = wanted if isinstance(wanted, dict) else {}
             actual = _lane_config(scene, lane_type, lane_index)
-            wanted_id = str(wanted.get("lane_id") or "")
-            if (_normalized_lane_config(wanted) != _normalized_lane_config(actual)
-                    or (wanted_id and actual.lane_id and wanted_id != actual.lane_id)):
+            if _normalized_lane_config(wanted) != _normalized_lane_config(actual):
                 stale.append(f"{lane_type}_lane_config")
     if stale:
         _mutation_error("The timeline's lanes changed since the take was dropped; the timeline was refreshed.",
@@ -5873,7 +5988,7 @@ def _clip_dual_drop_uses_media_io(asset: Asset, role: str, fields: dict) -> bool
 
 def _apply_create_clip(
         project: TimelineProject, scene: Scene, fields: dict, expected=None,
-        batch_start: dict | None = None,
+        batch_start: dict | None = None, expected_lanes=None,
 ) -> tuple[ClipReference, AudioTrack | None, Asset | None, dict | None]:
     if not isinstance(fields, dict):
         _mutation_error("create_clip requires fields", 400)
@@ -5894,10 +6009,14 @@ def _apply_create_clip(
         if role != "render" or asset.asset_type != "video":
             _mutation_error("Only a video take on a video lane can be restored", 400,
                             "invalid_take_restoration")
+        # The lanes first (`_require_lane_evidence`): a moved lane is not a take
+        # or geometry refusal.
+        _require_restored_clip_lanes(scene, fields, expected_lanes)
         _validate_take_restoration_identity(project, scene, asset, expected)
         restoration = _resolve_take_restoration(project, scene, asset, start_frame)
         _validate_take_restoration_geometry(expected, fields, restoration[1])
-        return _apply_restored_clip(project, scene, asset, fields, restoration, batch_start, expected)
+        return _apply_restored_clip(project, scene, asset, fields, restoration, batch_start, expected,
+                                    expected_lanes)
     native_frame_count = _valid_source_frame_count(asset)
     frame_count = media_timeline_frames(asset, effective_scene_fps(project, scene))
     if (asset.asset_type == "video" and native_frame_count <= 0
@@ -5906,18 +6025,22 @@ def _apply_create_clip(
             "Video asset has invalid duration metadata. Refresh assets or re-import the file.",
             400, "invalid_media_duration")
     frame_count = frame_count or 1
-    track_index = int(fields.get("track_index", 0))
-    audio_lane_idx = int(fields.get("audio_lane_index", 0))
+    track_index = _mutation_int(fields.get("track_index", 0), "track_index")
+    audio_lane_idx = _mutation_int(fields.get("audio_lane_index", 0), "audio_lane_index")
     lane_type = "motion_driver" if role == "motion_driver" else "video"
     if track_index < 0 or track_index >= _scene_lane_count(scene, lane_type):
         _mutation_error(
             f"{lane_type.replace('_', ' ').title()} lane index is out of range",
             404, "item_not_found")
+    _require_lane_evidence(scene, expected_lanes, "track_index", lane_type, track_index)
 
     dual_drop = _clip_dual_drop_uses_media_io(asset, role, fields)
-    if dual_drop and (audio_lane_idx < 0
-                      or audio_lane_idx >= _scene_lane_count(scene, "audio")):
-        _mutation_error("Audio lane index is out of range", 404, "item_not_found")
+    # The table keys the audio lane's evidence on `dual_drop` alone, so it is
+    # compared whenever the request names that lane, extraction or not.
+    if fields.get("dual_drop"):
+        if audio_lane_idx < 0 or audio_lane_idx >= _scene_lane_count(scene, "audio"):
+            _mutation_error("Audio lane index is out of range", 404, "item_not_found")
+        _require_lane_evidence(scene, expected_lanes, "audio_lane_index", "audio", audio_lane_idx)
 
     clip_fit_mode = str(fields.get("fit_mode", DEFAULT_FIT_MODE)
                         or DEFAULT_FIT_MODE).strip().lower()
@@ -5942,7 +6065,7 @@ def _apply_create_clip(
         total_source_frames=frame_count,
         track_index=track_index,
         role=role,
-        strength=float(fields.get("strength", 1.0)),
+        strength=_mutation_float(fields.get("strength", 1.0), "strength", 1.0),
         muted=bool(fields.get("muted", False)),
         fit_mode=clip_fit_mode,
         crop_position=clip_crop_position,
@@ -5985,8 +6108,29 @@ def _apply_create_clip(
     return clip, audio_track, audio_asset, None
 
 
+def _require_restored_clip_lanes(scene: Scene, fields: dict, expected_lanes) -> tuple[int, int, bool]:
+    """Range and lane evidence for a take-restoring `create_clip`: the video lane, and
+    the audio lane whenever the request is a dual drop. Returns the lane indices and
+    whether audio is attempted."""
+    track_index = _mutation_int(fields.get("track_index", 0), "track_index")
+    audio_lane_idx = _mutation_int(fields.get("audio_lane_index", 0), "audio_lane_index")
+    if track_index < 0 or track_index >= _scene_lane_count(scene, "video"):
+        _mutation_error("Video lane index is out of range", 404, "item_not_found")
+    _require_lane_evidence(scene, expected_lanes, "track_index", "video", track_index)
+    # The request decides whether audio is attempted: the take's own audio needs
+    # no embedded stream, and a batch that added a lane for audio must remove it
+    # when none lands. Only extraction depends on `has_audio`.
+    dual_drop = bool(fields.get("dual_drop"))
+    if dual_drop and (audio_lane_idx < 0 or audio_lane_idx >= _scene_lane_count(scene, "audio")):
+        _mutation_error("Audio lane index is out of range", 404, "item_not_found")
+    if dual_drop:
+        _require_lane_evidence(scene, expected_lanes, "audio_lane_index", "audio", audio_lane_idx)
+    return track_index, audio_lane_idx, dual_drop
+
+
 def _apply_restored_clip(project: TimelineProject, scene: Scene, asset: Asset, fields: dict,
                          restoration: tuple[dict, dict], batch_start: dict | None, expected: dict,
+                         expected_lanes=None,
                          ) -> tuple[ClipReference, AudioTrack | None, Asset | None, dict]:
     """Place a video take at its restored geometry, with its audio when dual.
 
@@ -5995,16 +6139,9 @@ def _apply_restored_clip(project: TimelineProject, scene: Scene, asset: Asset, f
     in the response, and an audio lane this batch added for it is removed again.
     """
     source, geometry = restoration
-    track_index = _mutation_int(fields.get("track_index", 0), "track_index")
-    audio_lane_idx = _mutation_int(fields.get("audio_lane_index", 0), "audio_lane_index")
-    if track_index < 0 or track_index >= _scene_lane_count(scene, "video"):
-        _mutation_error("Video lane index is out of range", 404, "item_not_found")
-    # The request decides whether audio is attempted: the take's own audio needs
-    # no embedded stream, and a batch that added a lane for audio must remove it
-    # when none lands. Only extraction depends on `has_audio`.
-    dual_drop = bool(fields.get("dual_drop"))
-    if dual_drop and (audio_lane_idx < 0 or audio_lane_idx >= _scene_lane_count(scene, "audio")):
-        _mutation_error("Audio lane index is out of range", 404, "item_not_found")
+    # Checked again here (cheap, read-only) so a direct caller is guarded too.
+    track_index, audio_lane_idx, dual_drop = _require_restored_clip_lanes(
+        scene, fields, expected_lanes)
     fit_mode = str(fields.get("fit_mode", DEFAULT_FIT_MODE) or DEFAULT_FIT_MODE).strip().lower()
     if fit_mode not in FIT_MODES:
         _mutation_error(f"Invalid fit_mode: {fit_mode}", 400, "invalid_fit_mode")
@@ -6066,7 +6203,7 @@ def _apply_restored_clip(project: TimelineProject, scene: Scene, asset: Asset, f
 
 def _apply_create_audio_track(
         project: TimelineProject, scene: Scene, fields: dict, expected=None,
-        batch_start: dict | None = None,
+        batch_start: dict | None = None, expected_lanes=None,
 ) -> tuple[AudioTrack, Asset | None, dict | None]:
     if not isinstance(fields, dict):
         _mutation_error("create_audio_track requires fields", 400)
@@ -6079,6 +6216,7 @@ def _apply_create_audio_track(
     lane_index = _mutation_int(fields.get("lane_index", 0), "lane_index")
     if lane_index < 0 or lane_index >= _scene_lane_count(scene, "audio"):
         _mutation_error("Audio lane index is out of range", 404, "item_not_found")
+    _require_lane_evidence(scene, expected_lanes, "lane_index", "audio", lane_index)
     _require_lane_unlocked(scene, "audio", lane_index)
 
     if fields.get("restore_take") is True:
@@ -6119,7 +6257,7 @@ def _apply_create_audio_track(
                             "audio_extraction_failed")
         asset = derived_audio_asset
 
-    start_frame = int(fields.get("timeline_start_frame", 0))
+    start_frame = _mutation_int(fields.get("timeline_start_frame", 0), "timeline_start_frame")
     duration_frames = _valid_audio_duration_frames(
         asset, effective_scene_fps(project, scene))
     if asset.asset_type != "audio" or duration_frames <= 0:
@@ -6208,6 +6346,7 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
     if not isinstance(op, dict):
         _mutation_error("Mutation operation must be an object", 400)
     op_type = str(op.get("type", ""))
+    _require_operation_evidence(op)
     if "expected_prompt_template" in op:
         current_template = prompt_channel_templates.project_template_value(
             prompt_channel_templates.resolve_channel_template(project.metadata))
@@ -6216,6 +6355,13 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
                             409, "prompt_template_conflict")
     if op_type == "update_scene_fields":
         operation_fields = op.get("fields", {})
+        # An absolute lane count names no lane it saw; lanes are added by
+        # `set_lane_count`, which carries its prior count. No emitter sends one.
+        if isinstance(operation_fields, dict) and any(
+                descriptor.count_attr in operation_fields
+                for descriptor in VARIABLE_LANE_DESCRIPTORS):
+            _mutation_error("Lane counts change through set_lane_count. "
+                            + _EVIDENCE_REQUIRED_MESSAGE, 400, "evidence_required")
         if (isinstance(operation_fields, dict)
                 and _DIRECT_GLOBAL_PROMPT_FIELDS & operation_fields.keys()):
             _require_lane_unlocked(scene, "prompt_global")
@@ -6224,15 +6370,18 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         _validate_global_prompt_expectations(scene, op.get("expected"))
         _apply_scene_fields(project, scene, op.get("fields", {}))
         return {"type": op_type}
-    if op_type == "update_lane_configs":
-        _apply_lane_configs(scene, op.get("fields", {}))
-        return {"type": op_type}
     if op_type == "update_lane_config":
         return _apply_lane_config(project, scene, op)
     if op_type == "set_lane_count":
         lane_type = str(op.get("lane_type", ""))
+        # The count the author saw, compared for equality here rather than in
+        # `_set_scene_lane_count`, which `_ensure_scene_lane_config_lengths` also
+        # calls. An absolute count against a family another writer (or a finished
+        # render) grew or shrank would pop a lane that writer added.
+        if op["expected"]["lane_count"] != _scene_lane_count(scene, lane_type):
+            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
         _set_scene_lane_count(scene, lane_type, max(1, _mutation_int(op.get("count"), "count")),
-                              op.get("lane_ids"))
+                              op.get("lane_ids"), project)
         return {"type": op_type, "lane_type": lane_type}
     if op_type == "remove_lane":
         _remove_media_lane(
@@ -6242,6 +6391,7 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
             str(op.get("item_policy", "require_empty")),
             op.get("target_lane"),
             expected=op.get("expected"),
+            expected_lanes=op.get("expected_lanes"),
         )
         return {"type": op_type}
     if op_type == "move_lane":
@@ -6257,7 +6407,8 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         return _consolidate_media_items(scene, op)
     if op_type == "create_clip":
         clip, audio_track, audio_asset, restoration = _apply_create_clip(
-            project, scene, op.get("fields", {}), op.get("expected"), batch_start)
+            project, scene, op.get("fields", {}), op.get("expected"), batch_start,
+            op.get("expected_lanes"))
         result = {
             "type": op_type,
             "clip_id": clip.clip_id,
@@ -6270,7 +6421,8 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         return result
     if op_type == "create_audio_track":
         track, audio_asset, restoration = _apply_create_audio_track(
-            project, scene, op.get("fields", {}), op.get("expected"), batch_start)
+            project, scene, op.get("fields", {}), op.get("expected"), batch_start,
+            op.get("expected_lanes"))
         result = {
             "type": op_type,
             "track_id": track.track_id,
@@ -6301,12 +6453,18 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         return {"type": op_type, "group_id": group_id}
     if op_type == "update_clip":
         if op.get("apply_linked"):
+            # The anchor's lane destination is resolved first, so a moved lane is
+            # reported as itself rather than as a linked member's refusal.
+            _resolve_clip_lane_destination(
+                scene, _find_clip(scene, str(op.get("clip_id", ""))),
+                op.get("fields", {}), op.get("expected_lanes"))
             _apply_linked_bounds_update(
                 project,
                 scene,
                 _link_ref("clip", str(op.get("clip_id", ""))),
                 op.get("fields", {}),
                 bool(op.get("validate_lane_collision", False)),
+                expected_lanes=op.get("expected_lanes"),
             )
             return {"type": op_type, "clip_id": str(op.get("clip_id", "")), "linked": True}
         clip = _apply_update_clip(
@@ -6315,6 +6473,7 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
             str(op.get("clip_id", "")),
             op.get("fields", {}),
             bool(op.get("validate_lane_collision", False)),
+            expected_lanes=op.get("expected_lanes"),
         )
         return {"type": op_type, "clip_id": clip.clip_id}
     if op_type == "replace_clip_source":
@@ -6333,12 +6492,16 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         return {"type": op_type, "clip_id": str(op.get("clip_id", ""))}
     if op_type == "update_audio_track":
         if op.get("apply_linked"):
+            _resolve_audio_lane_destination(
+                scene, _find_audio_track(scene, str(op.get("track_id", ""))),
+                op.get("fields", {}), op.get("expected_lanes"))
             _apply_linked_bounds_update(
                 project,
                 scene,
                 _link_ref("audio", str(op.get("track_id", ""))),
                 op.get("fields", {}),
                 bool(op.get("validate_lane_collision", False)),
+                expected_lanes=op.get("expected_lanes"),
             )
             return {"type": op_type, "track_id": str(op.get("track_id", "")), "linked": True}
         track = _apply_update_audio_track(
@@ -6346,6 +6509,7 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
             str(op.get("track_id", "")),
             op.get("fields", {}),
             bool(op.get("validate_lane_collision", False)),
+            expected_lanes=op.get("expected_lanes"),
         )
         return {"type": op_type, "track_id": track.track_id}
     if op_type == "replace_audio_source":
@@ -6363,14 +6527,8 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         _delete_audio_track(scene, str(op.get("track_id", "")), bool(op.get("preserve_lane", False)))
         return {"type": op_type, "track_id": str(op.get("track_id", ""))}
     if op_type == "create_reference_item":
-        creation_fields = op.get("fields", {})
-        if isinstance(creation_fields, dict):
-            _validate_reference_creation_identity(
-                scene,
-                _mutation_int(creation_fields.get("lane_index", 0), "lane_index", 0),
-                _mutation_int(creation_fields.get("start_frame", 0), "start_frame", 0),
-                op.get("expected"))
-        item = _apply_create_reference_item(project, scene, creation_fields)
+        item = _apply_create_reference_item(
+            project, scene, op.get("fields", {}), op.get("expected"), op.get("expected_lanes"))
         return {"type": op_type, "reference_item_id": item.reference_item_id}
     if op_type == "update_reference_item":
         item = _apply_update_reference_item(project, scene, op)
