@@ -114,9 +114,10 @@ _QUEUE_REASON = (
     "Queue mutations rebase a stale If-Match instead of refusing it: the ComfyUI "
     "prompt worker writes job status outside the request cycle (`_consume_queue_job` "
     "flips pending to running and saves, and its failure path saves again), so during "
-    "a render every queue gesture arrives stale through no fault of the client. Three "
-    "callers name a durable job_id or a status predicate, so rebasing cannot touch a "
-    "row they did not name. The two enqueue callers are creates that freeze the scene "
+    "a render every queue gesture arrives stale through no fault of the client. "
+    "`queue/mutations` names a durable job_id or a status predicate in every operation, "
+    "so rebasing cannot touch a row it did not name. The two enqueue callers are creates "
+    "that freeze the scene "
     "of whatever document they loaded: benign for an out-of-band status write, not if "
     "another editor changed the scene in the same window, which nothing here can tell "
     "apart.")
@@ -259,8 +260,6 @@ ROUTES: dict[str, WriteRoute] = {
     f"POST {P}/queue": _queue(),
     f"POST {P}/queue/batch": _queue(),
     f"POST {P}/queue/mutations": _queue(),
-    f"DELETE {P}/queue/{{job_id}}": _queue(),
-    f"DELETE {P}/queue": _queue(),
     # -- runs (server/run_output_routes.py) ---------------------------------------
     f"POST {P}/runs/hold": _none(_RUNS),
     f"POST {P}/runs/release": _none(_RUNS),

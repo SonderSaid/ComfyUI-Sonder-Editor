@@ -1817,12 +1817,6 @@ export class EditorWidget {
             diagnostics?.owner || this._writeOwner);
     }
 
-    /** `fetch` for a raw owned write: the answer and the id it was sent under. */
-    async _ownedWriteFetch(url, init) {
-        const response = await fetch(url, init);
-        return { response, requestId: mutationRequestIdOf(init) };
-    }
-
     // -- Own writes (write pipeline Phase 2, G7-F01) ----------------------------
     // The project update gate skips a `project_updated` refresh only for a commit
     // this editor ADOPTED: the consumer that applied the answer says so, by the
@@ -1999,8 +1993,10 @@ export class EditorWidget {
             onRestoreAsset: async (assetId, diagnostics) => await this._restoreAsset(assetId, diagnostics),
             onBulkRestoreAssets: async (assetIds, diagnostics) =>
                 await this._bulkRestoreAssets(assetIds, diagnostics),
-            onPermanentDeleteAsset: async (assetId, force) => await this._permanentDeleteAsset(assetId, force),
-            onBulkPermanentDeleteAssets: async (assetIds, force) => await this._bulkPermanentDeleteAssets(assetIds, force),
+            onPermanentDeleteAsset: async (assetId, force, expectedUsageCount) =>
+                await this._permanentDeleteAsset(assetId, force, expectedUsageCount),
+            onBulkPermanentDeleteAssets: async (assetIds, force, expectedUsageCount) =>
+                await this._bulkPermanentDeleteAssets(assetIds, force, expectedUsageCount),
             onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),
@@ -2294,29 +2290,34 @@ export class EditorWidget {
         const lifecycleToken = this._beginSceneHistoryLifecycle(
             "create scene", { allowSceneSwitch: true });
         if (!lifecycleToken) return;
-        const dirName = this.projectDir.split(/[/\\]/).pop();
+        const dirName = this._projectDirName();
         try {
-            const { response: resp, requestId: createId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes`), this._withOwnedMutationDiagnostics({
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    name: `Scene ${this.scenes.length + 1}`,
-                    duration_frames: Math.max(1, this._defaultNewSceneDuration()),
-                }),
-            }, diagnostics));
-            if (resp.ok) {
-                const scene = await resp.json();
+            // A version conflict wrote nothing and is resent once (write pipeline
+            // Phase 5): before, a stale page's create vanished without a word.
+            const { payload: scene, requestId: createId } = await this._runVersionedProjectMutation(
+                `/sonder-editor/project/${encodeURIComponent(dirName)}/scenes`,
+                this._withMutationDiagnosticHeaders({
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        name: `Scene ${this.scenes.length + 1}`,
+                        duration_frames: Math.max(1, this._defaultNewSceneDuration()),
+                    }),
+                }, diagnostics),
+                { projectId: dirName, owner: diagnostics?.owner || this._writeOwner });
+            if (scene && typeof scene === "object" && scene.scene_id) {
                 this.scenes.push(scene);
                 // The answer is the new scene, now in the list (write pipeline Phase 2).
                 this._adoptOwnWrite(createId);
                 // The lifecycle owns this switch, so the guard lets it through.
                 await this._promptSavesSentBeforeLeaving?.();
-                if (!this._destroyed && this.projectDir?.split(/[/\\]/).pop() === dirName) {
+                if (!this._destroyed && this._projectDirName() === dirName) {
                     this._setActiveScene(scene, { lifecycleToken });
                 }
             }
         } catch (e) {
             console.warn("[Sonder] Failed to create scene:", e);
+            this._notifyMutationRefusal(e, "Creating a scene", { resynced: false });
         } finally {
             this._endSceneHistoryLifecycle(lifecycleToken);
         }
@@ -5739,7 +5740,8 @@ export class EditorWidget {
                 { method, headers: { "Content-Type": "application/json",
                     ...this._mutationDiagnosticHeaders(diagnostics) },
                     body: JSON.stringify(body) },
-                { projectId: dirName, retryOnConflict: true, maxAttempts: 2 });
+                { projectId: dirName, retryOnConflict: true, maxAttempts: 2,
+                    owner: diagnostics?.owner || this._writeOwner });
             return rememberWriteRequestId(payload && typeof payload === "object" ? payload : {}, requestId);
         } catch (error) {
             const payload = error?.payload;
@@ -5759,6 +5761,9 @@ export class EditorWidget {
      */
     _acknowledgeGalleryAssets(fieldsById, reason, { requestId = "" } = {}) {
         const ids = new Set(Object.keys(fieldsById || {}));
+        // Marked before anything returns: a folder-only write (create, an empty
+        // rename) must supersede a list read in flight too (write pipeline Phase 5).
+        markProjectAssetMutation(this._projectDirName(), reason);
         // The write's answer is what this folds in, so its commit is adopted
         // (write pipeline Phase 2), including an answer that changed nothing.
         if (requestId) adoptWrite(requestId);
@@ -5773,7 +5778,6 @@ export class EditorWidget {
                 if (next.path) this._pathToAsset[next.path] = next;
             }
         }
-        markProjectAssetMutation(this._projectDirName(), reason);
         // Library names, thumbnails and Trashed badges are asset-backed.
         this._referenceLibraryHandle?.render?.();
         // Clip and audio labels read the asset's name, and the timeline's
@@ -5822,21 +5826,32 @@ export class EditorWidget {
 
     async _bulkMoveAssetsWithinGesture(diagnostics, assetIds, folder = "") {
         if (!this.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { updated: 0 };
-        const dirName = this.projectDir.split(/[/\\]/).pop();
+        const projectDir = this.projectDir;
+        const dirName = this._projectDirName();
         markProjectAssetMutation(dirName, "asset_folder_move");
-        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/bulk-move`), this._withOwnedMutationDiagnostics({
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_ids: assetIds, folder }),
-        }, diagnostics));
-        if (!resp.ok) {
-            throw new Error(`Bulk asset move failed: ${resp.status}`);
+        const payload = await this._runGalleryAssetWrite(dirName, "/assets/bulk-move", "PUT",
+            { asset_ids: assetIds, folder }, diagnostics);
+        if (this.projectDir === projectDir) {
+            await this._acknowledgeOrReadGalleryAssets(payload, "asset_folder_move_complete");
         }
-        const payload = await resp.json();
-        // Adopted when the read below applies this commit (write pipeline Phase 2).
-        this._deferOwnWrite(writeRequestId, ["assets"]);
-        await this._fetchAssets({ reason: "asset_folder_move_complete" });
         return payload;
+    }
+
+    /**
+     * Fold a gallery write's committed records (`assets`, write pipeline Phase 5:
+     * bulk move and folder rename answer with them) and adopt it, with no list
+     * read. An answer without them comes from a server older than this page, until
+     * it restarts: that write defers to the read it then makes, as before. Expiry:
+     * with `_committedAssetFields`'s fallback.
+     */
+    async _acknowledgeOrReadGalleryAssets(payload, reason) {
+        const committed = this._committedAssetFields(payload);
+        if (committed) {
+            this._acknowledgeGalleryAssets(committed, reason, { requestId: ownWriteRequestId(payload) });
+            return;
+        }
+        this._deferOwnWrite(payload, ["assets"]);
+        await this._fetchAssets({ reason });
     }
 
     async _deleteAsset(assetId, force = false, diagnostics = null) {
@@ -5981,26 +5996,22 @@ export class EditorWidget {
             "asset_permanent_delete", (diagnostics) => this._permanentDeleteAssetWithinGesture(diagnostics, ...args));
     }
 
-    async _permanentDeleteAssetWithinGesture(diagnostics, assetId, force = false) {
+    // A permanent delete carries the usage count its dialog confirmed: the server
+    // refuses, on every attempt, an asset no longer in Trash (`not_in_trash`) or used
+    // in more places (`usages_changed`), so the version-conflict retry is safe (write
+    // pipeline Phase 5). Only a code-less 409 is a usage question.
+    async _permanentDeleteAssetWithinGesture(diagnostics, assetId, force = false, expectedUsageCount = 0) {
         if (!this.projectDir || !assetId) return { status: "noop" };
-        const dirName = this.projectDir.split(/[/\\]/).pop();
+        const dirName = this._projectDirName();
         const projectDir = this.projectDir;
         markProjectAssetMutation(dirName, "asset_permanent_delete");
-        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/permanent`), this._withOwnedMutationDiagnostics({
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_id: assetId, force: !!force }),
-        }, diagnostics));
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw new Error(`Permanent asset delete failed: ${resp.status}`);
-        }
-        const payload = await resp.json();
+        const payload = await this._runGalleryAssetWrite(dirName, "/assets/permanent", "POST", {
+            asset_id: assetId, force: !!force,
+            expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
+        }, diagnostics);
+        if (payload.status === "conflict") return payload;
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
-        this._deferOwnWrite(writeRequestId, ["assets"]);
+        this._deferOwnWrite(payload, ["assets"]);
         await Promise.all([
             this._fetchAssets(),
             this._fetchRenderQueue(),
@@ -6014,26 +6025,18 @@ export class EditorWidget {
             "asset_bulk_permanent_delete", (diagnostics) => this._bulkPermanentDeleteAssetsWithinGesture(diagnostics, ...args));
     }
 
-    async _bulkPermanentDeleteAssetsWithinGesture(diagnostics, assetIds, force = false) {
+    async _bulkPermanentDeleteAssetsWithinGesture(diagnostics, assetIds, force = false, expectedUsageCount = 0) {
         if (!this.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
-        const dirName = this.projectDir.split(/[/\\]/).pop();
+        const dirName = this._projectDirName();
         const projectDir = this.projectDir;
         markProjectAssetMutation(dirName, "asset_bulk_permanent_delete");
-        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/bulk-permanent-delete`), this._withOwnedMutationDiagnostics({
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_ids: assetIds, force: !!force }),
-        }, diagnostics));
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw new Error(`Bulk permanent asset delete failed: ${resp.status}`);
-        }
-        const payload = await resp.json();
+        const payload = await this._runGalleryAssetWrite(dirName, "/assets/bulk-permanent-delete", "POST", {
+            asset_ids: assetIds, force: !!force,
+            expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
+        }, diagnostics);
+        if (payload.status === "conflict") return payload;
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
-        this._deferOwnWrite(writeRequestId, ["assets"]);
+        this._deferOwnWrite(payload, ["assets"]);
         await Promise.all([
             this._fetchAssets(),
             this._fetchRenderQueue(),
@@ -6075,19 +6078,16 @@ export class EditorWidget {
 
     async _createAssetFolderWithinGesture(diagnostics, folderName) {
         if (!this.projectDir || !folderName) return [];
-        const dirName = this.projectDir.split(/[/\\]/).pop();
+        const projectDir = this.projectDir;
+        const dirName = this._projectDirName();
         markProjectAssetMutation(dirName, "asset_folder_create");
-        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/folders`), this._withOwnedMutationDiagnostics({
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ folder: folderName }),
-        }, diagnostics));
-        if (!resp.ok) {
-            throw new Error(`Folder create failed: ${resp.status}`);
+        const payload = await this._runGalleryAssetWrite(dirName, "/assets/folders", "POST",
+            { folder: folderName }, diagnostics);
+        // The answer is the folder list, which the gallery takes: nothing to read.
+        if (this.projectDir === projectDir) {
+            this._acknowledgeGalleryAssets({}, "asset_folder_create_complete",
+                { requestId: ownWriteRequestId(payload) });
         }
-        const payload = await resp.json();
-        this._deferOwnWrite(writeRequestId, ["assets"]);
-        await this._fetchAssets();
         return payload.folders || [];
     }
 
@@ -6098,19 +6098,14 @@ export class EditorWidget {
 
     async _renameAssetFolderWithinGesture(diagnostics, folderName, newFolderName) {
         if (!this.projectDir || !folderName || !newFolderName) return [];
-        const dirName = this.projectDir.split(/[/\\]/).pop();
+        const projectDir = this.projectDir;
+        const dirName = this._projectDirName();
         markProjectAssetMutation(dirName, "asset_folder_rename");
-        const { response: resp, requestId: writeRequestId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/folders`), this._withOwnedMutationDiagnostics({
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ old_folder: folderName, new_folder: newFolderName }),
-        }, diagnostics));
-        if (!resp.ok) {
-            throw new Error(`Folder rename failed: ${resp.status}`);
+        const payload = await this._runGalleryAssetWrite(dirName, "/assets/folders", "PUT",
+            { old_folder: folderName, new_folder: newFolderName }, diagnostics);
+        if (this.projectDir === projectDir) {
+            await this._acknowledgeOrReadGalleryAssets(payload, "asset_folder_rename_complete");
         }
-        const payload = await resp.json();
-        this._deferOwnWrite(writeRequestId, ["assets"]);
-        await this._fetchAssets();
         return payload || { folders: [] };
     }
 
@@ -9932,19 +9927,18 @@ export class EditorWidget {
             "asset_rename", (diagnostics) => this._renameAssetWithinGesture(diagnostics, ...args));
     }
 
+    // The timeline label's rename: the gallery's metadata write (versioned, a
+    // stale version resent once, write pipeline Phase 5), then the asset read the
+    // gallery needs to show the name it did not paint. A refusal puts the label
+    // back from the host's copy and says so.
     async _renameAssetWithinGesture(diagnostics, asset, newName) {
-        const dirName = this.projectDir.split(/[/\\]/).pop();
         try {
-            const { requestId: renameId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/${asset.asset_id}`), this._withOwnedMutationDiagnostics({
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: newName }),
-            }, diagnostics));
-            // Adopted once the read below shows it (write pipeline Phase 2).
-            this._deferOwnWrite(renameId, ["assets"]);
-            await this._fetchAssets();
+            await this._updateAssetMetadataWithinGesture(diagnostics, asset.asset_id, { name: newName });
+            await this._fetchAssets({ reason: "asset_rename_complete" });
         } catch (e) {
             console.warn("[Sonder] Failed to rename asset:", e);
+            this._renderTimeline();
+            this._notifyMutationRefusal(e, "Renaming the asset", { resynced: false });
         }
     }
 
@@ -22890,71 +22884,78 @@ export class EditorWidget {
         const originalUnplayable = needsProxy(this._projectDirName(), sourceAsset);
         try {
             let asset = null;
+            // The capture and the send are separate (write pipeline Phase 5): only a
+            // capture that failed, or a snapshot the server found unusable
+            // (400/413/415), reaches the backend extract. Any other refusal of a send
+            // that may have published an image (409, 5xx) says the frame was not added,
+            // and an answer that never came says it could not be confirmed: either
+            // way a second capture could make a second asset for one gesture.
+            let snapshot = null;
             const viewportSurface = this._ensureViewportSurface();
             if (viewportSurface?.captureSourceFrame && !originalUnplayable) {
                 try {
-                    const snapshot = await viewportSurface.captureSourceFrame(clip.source_path, sourceFrame, targetLongEdge);
-                    if (snapshot?.blob) {
-                        const formData = new FormData();
-                        formData.append("file", snapshot.blob, `snapshot_f${sourceFrame}.png`);
-                        formData.append("metadata", JSON.stringify({
-                            source_path: clip.source_path,
-                            source_frame_index: sourceFrame,
-                            timeline_frame_index: this.playhead,
-                            extraction_mode: "viewport_snapshot",
-                            snapshot_long_edge: snapshot.targetLongEdge || targetLongEdge,
-                            snapshot_source_long_edge: snapshot.sourceLongEdge || Math.max(snapshot.sourceWidth || 0, snapshot.sourceHeight || 0),
-                        }));
-                        const { response: snapshotResp, requestId: snapshotId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/viewport_snapshot`), this._withOwnedMutationDiagnostics({
-                            method: "POST",
-                            body: formData,
-                        }, diagnostics));
-                        if (snapshotResp.ok) {
-                            asset = await snapshotResp.json();
-                            // The deferred asset read below adopts it (write pipeline Phase 2).
-                            this._deferOwnWrite(snapshotId, ["assets"]);
-                            console.debug?.("[Sonder] Guide captured via viewport snapshot", {
-                                source_path: clip.source_path,
-                                source_frame: sourceFrame,
-                                target_long_edge: snapshot.targetLongEdge || targetLongEdge,
-                            });
-                        } else {
-                            const failure = await snapshotResp.text();
-                            console.warn("[Sonder] Viewport snapshot registration failed:", failure);
-                            // Fall back to the backend extract only when the snapshot itself
-                            // was unusable (400/413/415). A refused or failed commit (409,
-                            // 5xx) may have left a sync placeholder for its image; a second
-                            // capture would add a second asset for one gesture.
-                            if (![400, 413, 415].includes(snapshotResp.status)) {
-                                let detail = "";
-                                try { detail = JSON.parse(failure)?.error || ""; } catch { /* plain text */ }
-                                notifyWarning(detail ? `The frame was not added. ${detail}`
-                                    : "The frame was not added. Try again.");
-                                return;
-                            }
-                        }
+                    snapshot = await viewportSurface.captureSourceFrame(clip.source_path, sourceFrame, targetLongEdge);
+                } catch (captureError) {
+                    console.warn("[Sonder] Viewport snapshot capture failed:", captureError);
+                }
+            }
+            if (snapshot?.blob) {
+                const formData = new FormData();
+                formData.append("file", snapshot.blob, `snapshot_f${sourceFrame}.png`);
+                formData.append("metadata", JSON.stringify({
+                    source_path: clip.source_path,
+                    source_frame_index: sourceFrame,
+                    timeline_frame_index: this.playhead,
+                    extraction_mode: "viewport_snapshot",
+                    snapshot_long_edge: snapshot.targetLongEdge || targetLongEdge,
+                    snapshot_source_long_edge: snapshot.sourceLongEdge || Math.max(snapshot.sourceWidth || 0, snapshot.sourceHeight || 0),
+                }));
+                try {
+                    // A stale version is refused at the route's load, before the body is
+                    // read: resent once. `derived_image_conflict` (after the publish) is
+                    // coded and never resent.
+                    const sent = await this._runVersionedProjectMutation(
+                        `/sonder-editor/project/${encodeURIComponent(dirName)}/assets/viewport_snapshot`,
+                        this._withMutationDiagnosticHeaders({ method: "POST", body: formData }, diagnostics),
+                        { projectId: dirName, owner: diagnostics?.owner || this._writeOwner });
+                    asset = sent.payload;
+                    // The deferred asset read below adopts it (write pipeline Phase 2).
+                    this._deferOwnWrite(sent, ["assets"]);
+                    console.debug?.("[Sonder] Guide captured via viewport snapshot", {
+                        source_path: clip.source_path,
+                        source_frame: sourceFrame,
+                        target_long_edge: snapshot.targetLongEdge || targetLongEdge,
+                    });
+                } catch (sendError) {
+                    console.warn("[Sonder] Viewport snapshot registration failed:", sendError);
+                    if (![400, 413, 415].includes(sendError?.status)) {
+                        this._reportFrameNotAdded(sendError);
+                        return;
                     }
-                } catch (snapshotError) {
-                    console.warn("[Sonder] Viewport snapshot capture failed:", snapshotError);
                 }
             }
 
             if (!asset) {
-                const { response: extractResp, requestId: extractId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/assets/extract_frame`), this._withOwnedMutationDiagnostics({
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        source_path: clip.source_path,
-                        frame_index: backendSourceFrame,
-                        target_long_edge: targetLongEdge,
-                    }),
-                }, diagnostics));
-                if (!extractResp.ok) {
-                    console.warn("[Sonder] Extract frame failed:", await extractResp.text());
+                try {
+                    const sent = await this._runVersionedProjectMutation(
+                        `/sonder-editor/project/${encodeURIComponent(dirName)}/assets/extract_frame`,
+                        this._withMutationDiagnosticHeaders({
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                                source_path: clip.source_path,
+                                frame_index: backendSourceFrame,
+                                target_long_edge: targetLongEdge,
+                            }),
+                        }, diagnostics),
+                        { projectId: dirName, owner: diagnostics?.owner || this._writeOwner });
+                    asset = sent.payload;
+                    this._deferOwnWrite(sent, ["assets"]);
+                } catch (extractError) {
+                    console.warn("[Sonder] Extract frame failed:", extractError);
+                    this._reportFrameNotAdded(extractError);
                     return;
                 }
-                asset = await extractResp.json();
-                this._deferOwnWrite(extractId, ["assets"]);
                 console.debug?.("[Sonder] Guide captured via backend fallback", {
                     source_path: clip.source_path,
                     source_frame: backendSourceFrame,
@@ -22991,6 +22992,18 @@ export class EditorWidget {
             await this._fetchScenes({ ignoreMutationGate: true, reason: "add_guide_error" });
             console.warn("[Sonder] Add frame to guides failed:", e);
         }
+    }
+
+    /** Add Frame to Guides' send was refused, or its answer never came. */
+    _reportFrameNotAdded(error) {
+        if (!Number.isInteger(error?.status)) {
+            // The image may have been committed: a fresh list decides.
+            notifyWarning("The frame could not be confirmed. Reloading the assets.");
+            void this._fetchAssets({ reason: "guide_frame_unconfirmed" });
+            return;
+        }
+        const detail = error?.payload && typeof error.payload === "object" ? error.payload.error || "" : "";
+        notifyWarning(detail ? `The frame was not added. ${detail}` : "The frame was not added. Try again.");
     }
 
     async _deleteSelectedItems(...args) {
@@ -26738,31 +26751,31 @@ export class EditorWidget {
         if (!name || !name.trim()) return;
 
         try {
-            const dirName = encodeURIComponent(this._projectDirName());
+            const dirName = this._projectDirName();
             const sceneId = this.activeScene.scene_id;
-            const { response: resp, requestId: savedId } = await this._ownedWriteFetch(api.apiURL(`/sonder-editor/project/${dirName}/scenes/${sceneId}/saved_selections`), this._withOwnedMutationDiagnostics({
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    name: name.trim(),
-                    start: this.selectionStart,
-                    end: this.selectionEnd,
-                    pre_context_frames: this._contextFrameValue("pre_context_frames"),
-                    post_context_frames: this._contextFrameValue("post_context_frames"),
-                    mask_pre_offset: this._contextFrameValue("mask_pre_offset"),
-                    mask_post_offset: this._contextFrameValue("mask_post_offset"),
-                }),
-            }, diagnostics));
-            if (resp.ok) {
-                this._deferOwnWrite(savedId, ["scenes"]);
-                await this._fetchScenes();
-                notifySuccess(`Saved selection "${name.trim()}"`);
-            } else {
-                notifyError("Failed to save selection.");
-            }
+            // An append: a version conflict wrote nothing and is resent once.
+            const saved = await this._runVersionedProjectMutation(
+                `/sonder-editor/project/${encodeURIComponent(dirName)}/scenes/${sceneId}/saved_selections`,
+                this._withMutationDiagnosticHeaders({
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        name: name.trim(),
+                        start: this.selectionStart,
+                        end: this.selectionEnd,
+                        pre_context_frames: this._contextFrameValue("pre_context_frames"),
+                        post_context_frames: this._contextFrameValue("post_context_frames"),
+                        mask_pre_offset: this._contextFrameValue("mask_pre_offset"),
+                        mask_post_offset: this._contextFrameValue("mask_post_offset"),
+                    }),
+                }, diagnostics),
+                { projectId: dirName, owner: diagnostics?.owner || this._writeOwner });
+            this._deferOwnWrite(saved, ["scenes"]);
+            await this._fetchScenes();
+            notifySuccess(`Saved selection "${name.trim()}"`);
         } catch (e) {
             console.error("Save selection failed:", e);
-            notifyError("Failed to save selection.");
+            this._notifyMutationRefusal(e, "Saving the selection", { resynced: false });
         }
     }
 
@@ -28735,13 +28748,12 @@ export class EditorWidget {
         const gestureInit = typeof this._withMutationDiagnosticHeaders === "function"
             ? this._withMutationDiagnosticHeaders(init, diagnostics)
             : init;
-        const requestInit = typeof this._withMutationRequestDiagnostics === "function"
-            ? this._withMutationRequestDiagnostics(gestureInit)
-            : gestureInit;
-        const { payload, requestId } = await fetchProjectJson(
+        // Through the shared helper for its marker and owner, never retried: the
+        // profile list is a positional whole-list write (write pipeline Phase 5).
+        const { payload, requestId } = await postProjectJsonWithReconcile(
             api.apiURL(`/sonder-editor/project/${encodeURIComponent(dirName)}`),
-            requestInit,
-            { projectId: dirName },
+            gestureInit,
+            { projectId: dirName, retryOnConflict: false, owner: diagnostics?.owner || this._writeOwner },
         );
         this._promptContextProfiles = Array.isArray(payload?.prompt_context_profiles)
             ? payload.prompt_context_profiles : [];

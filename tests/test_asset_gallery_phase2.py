@@ -1238,7 +1238,8 @@ def test_permanent_delete_asset_route_returns_409_for_in_use_asset(tmp_path, mon
     monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
     monkeypatch.setattr(module, "save_project", lambda project, **kwargs: None)
 
-    request = DummyRequest(match_info={"project_id": "phase-2"}, body={"asset_id": "asset-1", "force": False})
+    request = DummyRequest(match_info={"project_id": "phase-2"}, body={"asset_id": "asset-1", "force": False,
+                                                                              "expected_usage_count": 1})
     response = asyncio.run(module.api_permanent_delete_asset(request))
     payload = _response_json(response)
 
@@ -1264,7 +1265,8 @@ def test_permanent_delete_asset_route_force_removes_asset_from_registry(tmp_path
     monkeypatch.setattr(module, "_load_project_from_request", lambda request: project)
     monkeypatch.setattr(module, "save_project", lambda project, **kwargs: None)
 
-    request = DummyRequest(match_info={"project_id": "phase-2"}, body={"asset_id": "asset-1", "force": True})
+    request = DummyRequest(match_info={"project_id": "phase-2"}, body={"asset_id": "asset-1", "force": True,
+                                                                              "expected_usage_count": 2})
     response = asyncio.run(module.api_permanent_delete_asset(request))
     payload = _response_json(response)
 

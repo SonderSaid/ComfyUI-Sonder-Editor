@@ -2109,16 +2109,18 @@ def test_clear_queue_route_removes_only_completed_jobs(tmp_path, monkeypatch):
     monkeypatch.setattr(route_module, "_load_project_from_request", lambda request: project)
     monkeypatch.setattr(route_module, "save_project", lambda project, **kwargs: None)
 
+    # Clear completed is a `queue/mutations` operation (write pipeline Phase 5 removed
+    # `DELETE /queue`).
     clear_queue = _route_handler(
         route_module,
-        "DELETE",
-        "/sonder-editor/project/{project_id}/queue",
+        "POST",
+        "/sonder-editor/project/{project_id}/queue/mutations",
     )
-    response = asyncio.run(clear_queue(DummyRequest(match_info={"project_id": "project"})))
+    response = asyncio.run(clear_queue(DummyRequest(match_info={"project_id": "project"},
+                                                    body={"operations": [{"type": "clear_completed"}]})))
     payload = _response_json(response)
 
-    assert payload["status"] == "cleared"
-    assert payload["removed"] == 1
+    assert payload["results"][0]["removed"] == 1
     assert [job["job_id"] for job in payload["queue"]] == [
         "pending-1",
         "running-1",

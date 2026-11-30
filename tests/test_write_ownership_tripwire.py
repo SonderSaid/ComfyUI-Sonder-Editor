@@ -16,6 +16,8 @@ site fails the suite until it is owned, or listed below with its reason.
 import re
 from pathlib import Path
 
+from _web_write_sites import web_call_sites
+
 ROOT = Path(__file__).resolve().parents[1]
 JS = ROOT / "web" / "js"
 
@@ -36,13 +38,16 @@ UNOWNED_WRITES = {
     ("editor_widget.js", '"/sonder-editor/server-settings"'): "server settings: not a project",
     ("editor_widget.js", '"/sonder-editor/projects/link"'): "project links: not a project write",
     ("editor_widget.js", '"/sonder-editor/projects/unlink"'): "project links: not a project write",
-    ("editor_node_controller.js", "frame_constraint: expected"): "a heal: known cost, converges once (plan §6)",
-    ("editor_node_controller.js", "audio_constraint: expected"): "a heal: known cost, converges once (plan §6)",
     ("editor_node_controller.js", "lane(path)"): "run requests: the session lane, not project.json",
     ("editor_node_controller.js", "/assets/bulk-usages"): "a read-shaped POST: saves nothing",
-    ("editor_node_controller.js", "buildQueueUrl(this.state.projectDir), { method: \"DELETE\" }"):
-        "the dormant queue clear: known cost, converges once (plan §6)",
     ("tab_entry.js", "/widget_state"): "the session registry, not project.json",
+    # Opaque inits the shared enumerator reports (write pipeline Phase 5): each is owned
+    # where it is built, just above the call.
+    ("editor_widget.js", "/assets/import`), init)"): "owned: `init` comes from withEditorMutationDiagnostics(..., owner)",
+    ("editor_widget.js", "/replace`), init)"): "owned: `init` comes from withEditorMutationDiagnostics(..., owner)",
+    ("editor_widget.js", "/restore`),"): "owned: `restoreInit` comes from diagnosticInit (the editor's owner)",
+    ("tab_entry.js", "fetch(api.apiURL(path), init)"): "the tab's session transport (`fetchJson`): session routes",
+    ("tab_entry.js", "fetch(...args)"): "the default fetch handed to the tab's Controls host: relay routes",
     ("editor_session_client.js", "/widget_state"): "the session registry, not project.json",
     ("editor_session_client.js", "api.apiURL(path)"): "session lifecycle routes: not project.json",
 }
@@ -67,24 +72,24 @@ def _statement(source, start):
 
 
 def test_every_mutating_fetch_is_owned_or_listed():
+    """The call sites come from the enumerator shared with the conflict-handling
+    tripwire (`tests/_web_write_sites.py`, write pipeline Phase 5)."""
     unlisted, stale = [], set(UNOWNED_WRITES)
-    for name in FILES:
-        source = _source(name)
-        for match in re.finditer(r"\bfetch\(", source):
-            statement = _statement(source, match.start() + len("fetch"))
-            if not re.search(r'method:\s*"(POST|PUT|DELETE|PATCH)"', statement):
-                continue
-            if any(marker in statement for marker in OWNED_MARKERS):
-                continue
-            # The text just before the call can be the owned helper that wraps it.
-            if any(marker in source[max(0, match.start() - 40):match.start()] for marker in OWNED_MARKERS):
-                continue
-            keys = [key for key in UNOWNED_WRITES if key[0] == name and key[1] in statement]
-            if keys:
-                stale.difference_update(keys)
-                continue
-            line = source.count("\n", 0, match.start()) + 1
-            unlisted.append(f"{name}:{line}: {statement[:120]!r}")
+    sources = {name: _source(name) for name in FILES}
+    for site in web_call_sites():
+        if site.file not in sources or site.name not in ("fetch", "fetchProjectJson") or not site.mutating:
+            continue
+        source = sources[site.file]
+        if any(marker in site.text for marker in OWNED_MARKERS):
+            continue
+        # The text just before the call can be the owned helper that wraps it.
+        if any(marker in source[max(0, site.start - 40):site.start] for marker in OWNED_MARKERS):
+            continue
+        keys = [key for key in UNOWNED_WRITES if key[0] == site.file and key[1] in site.text]
+        if keys:
+            stale.difference_update(keys)
+            continue
+        unlisted.append(f"{site.file}:{site.line}: {site.text[:120]!r}")
     assert not unlisted, "mutating fetch without an owner (own it, or list it with a reason):\n" + "\n".join(unlisted)
     assert not stale, f"listed but no longer present: {sorted(stale)}"
 

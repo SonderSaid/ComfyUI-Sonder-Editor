@@ -330,6 +330,9 @@ export function withMutationRequestDiagnostics(init = {}, attempt = 1, owner = n
     return { ...init, headers };
 }
 
+/** Set on every attempt `postProjectJsonWithReconcile` sends. */
+export const WRITE_PATH_HEADER = "X-Sonder-Write-Path";
+
 /** The request id an init built by `withMutationRequestDiagnostics` sends, or "". */
 export function mutationRequestIdOf(init) {
     return requestIdOf(null, init);
@@ -798,6 +801,10 @@ export async function postProjectJsonWithReconcile(
         // the gesture headers supplied by the enqueue site, but mint request
         // identity and attempt ordinal here for every actual send.
         const attemptInit = withMutationRequestDiagnostics(init, attempt, owner);
+        // Every attempt says it came through the shared conflict handling (write
+        // pipeline Phase 5): the runtime tripwire counts writes without it. No CORS
+        // or CSP middleware reads custom headers, and the server ignores it.
+        attemptInit.headers.set(WRITE_PATH_HEADER, "shared");
         const explicitIfMatch = new Headers(attemptInit.headers || {}).get("If-Match") || "";
         const sentVersion = String(explicitIfMatch || getProjectVersion(projectId) || "")
             .replace(/^W\//, "")

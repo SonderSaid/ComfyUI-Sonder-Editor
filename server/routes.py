@@ -10760,9 +10760,19 @@ def _rename_project_asset_folder(project: TimelineProject, folder: str, new_fold
     assets_moved = 0
     for asset in project.assets:
         next_folder = _rename_folder_path(asset.folder, current, updated)
+        # Only an asset the rename moves is written: assigning every asset rewrote
+        # each stored folder in its normalized spelling (`"Takes/Soundtrack "` became
+        # `"Takes/Soundtrack"` for 42 assets outside the renamed folder).
         if next_folder != _normalize_asset_folder(asset.folder):
             assets_moved += 1
-        asset.folder = next_folder
+            asset.folder = next_folder
+        # An asset in Trash from this folder restores into its new name (write pipeline
+        # Phase 5); before, Restore recreated the old name.
+        previous = getattr(asset, "trash_previous_folder", "") or ""
+        if _asset_is_trashed(asset) and previous:
+            renamed = _rename_folder_path(previous, current, updated)
+            if renamed != _normalize_asset_folder(previous):
+                asset.trash_previous_folder = renamed
 
     next_folders = [
         _rename_folder_path(candidate, current, updated)
@@ -10791,6 +10801,50 @@ def _confirmed_asset_ids(body) -> set[str]:
                         "was confirmed for, so nothing was changed. Reload the page if "
                         "this repeats.", 400, "confirmed_set_required")
     return set(raw)
+
+
+def _confirmed_usage_count(body) -> int:
+    """The usage count a permanent-delete confirmation showed the user
+    (`expected_usage_count`).
+
+    Permanent deletion acts on what was confirmed (write pipeline Phase 5): an asset
+    that has gained usages since the dialog is refused rather than deleted out from
+    under them. A request without the count (an older page) is refused with nothing
+    changed, never trusted."""
+    raw = body.get("expected_usage_count") if isinstance(body, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        _mutation_error("Confirm this again: the request does not say how many places the "
+                        "asset was used when you confirmed, so nothing was deleted. Reload "
+                        "the page if this repeats.", 400, "confirmed_set_required")
+    return raw
+
+
+# A permanent delete acts on what its dialog confirmed (write pipeline Phase 5). Both
+# checks run inside `apply_fn`, on every attempt's document, so a version-conflict
+# retry (the server's re-application or the browser's) never deletes an asset another
+# window restored meanwhile, nor one used in more places than the dialog counted. Both
+# refusals are coded, so no client retries them; their bodies are carried verbatim
+# (`_AssetDeleteRefused`) beside the usage refusals the gallery already reads.
+def _require_still_in_trash(assets: list[Asset]) -> None:
+    live = [asset.asset_id for asset in assets if not _asset_is_trashed(asset)]
+    if live:
+        raise _AssetDeleteRefused({
+            "error": ("Not deleted: the asset is no longer in Trash." if len(assets) == 1
+                      else "Nothing was deleted: an asset is no longer in Trash."),
+            "code": "not_in_trash",
+            "asset_ids": live,
+        })
+
+
+def _require_confirmed_usage_count(usage: dict, expected_usage_count: int) -> None:
+    """Fewer usages than confirmed pass: everything orphaned was confirmed."""
+    if usage["usage_count"] > expected_usage_count:
+        raise _AssetDeleteRefused({
+            "error": "Not deleted: the asset is now used in more places than when you confirmed.",
+            "code": "usages_changed",
+            "usages": usage["usages"],
+            "usage_count": usage["usage_count"],
+        })
 
 
 def _require_confirmed_set(confirmed: set[str], current, message: str) -> None:
@@ -11928,6 +11982,21 @@ def _streamed_import_commit(project_dir: str, staged_path: str, filename: str, f
         except Exception:
             logger.warning("Could not clean an unregistered streamed import", exc_info=True)
         raise
+
+
+def _derived_image_conflict_response() -> web.Response:
+    """Add Frame to Guides' answer to a version conflict raised by `_commit_derived_image`.
+
+    A conflict there comes after the image was published, and its cleanup may leave a
+    sync placeholder at the path, so a resend could make a second asset: it is coded
+    (`derived_image_conflict`), never the middleware's `project_version_conflict`, which
+    the browser's shared helper retries (write pipeline Phase 5). A stale `If-Match` is
+    still refused by the route's validated load, before anything is read or staged, and
+    that one is retried."""
+    return web.json_response({
+        "error": "The project changed while the frame was saved. Try again.",
+        "code": "derived_image_conflict",
+    }, status=409)
 
 
 def _commit_derived_image(request: web.Request, route_key: str, route_project: TimelineProject,
@@ -14171,14 +14240,22 @@ if routes is not None:
             return _json_error("Cannot rename a folder into one of its own descendants", 400)
 
         # Every attempt renames on its own document: a source another writer removed is
-        # 404, a target another writer created is the merge refusal.
+        # 404, a target another writer created is the merge refusal. The ids whose folder
+        # or Restore folder this attempt changed are the ones its answer carries.
+        changed_ids: list[str] = []
+
         def rename_folder(project: TimelineProject) -> tuple[bool, dict]:
             before = _gallery_slice(project, project.assets)
+            placed = {asset.asset_id: (asset.folder, asset.trash_previous_folder)
+                      for asset in project.assets}
             try:
                 folders, assets_moved = _rename_project_asset_folder(
                     project, old_folder, new_folder)
             except FileExistsError as exc:
                 _mutation_error(str(exc), 409, "folder_exists")
+            changed_ids[:] = [asset.asset_id for asset in project.assets
+                              if placed.get(asset.asset_id)
+                              != (asset.folder, asset.trash_previous_folder)]
             return (_gallery_slice(project, project.assets) != before,
                     {"folders": folders, "assets_moved": assets_moved})
 
@@ -14186,7 +14263,11 @@ if routes is not None:
             request, "PUT /sonder-editor/project/{project_id}/assets/folders", rename_folder)
         if refused is not None:
             return refused
-        return web.json_response(result[1])
+        project, payload = result
+        return web.json_response({
+            **payload,
+            "assets": _committed_asset_records(project, changed_ids),
+        })
 
     @routes.delete("/sonder-editor/project/{project_id}/assets/folders")
     async def api_delete_asset_folder(request: web.Request) -> web.Response:
@@ -14353,8 +14434,10 @@ if routes is not None:
                 "POST /sonder-editor/project/{project_id}/assets/viewport_snapshot",
                 project, media_dir, f"snapshot_f{source_frame_index}.png",
                 write_snapshot, build_snapshot_asset, check_snapshot_source)
-        except (ProjectVersionConflict, ProjectBusyError):
-            raise  # the middleware's 409/503; nothing was committed
+        except ProjectVersionConflict:
+            return _derived_image_conflict_response()
+        except ProjectBusyError:
+            raise  # the middleware's 503; nothing was committed
         except ProjectStorageError:
             # A durable component that cannot be written or re-read during the save.
             # The broad catch below would render the message, which for one raise site
@@ -14477,8 +14560,10 @@ if routes is not None:
                 "POST /sonder-editor/project/{project_id}/assets/extract_frame",
                 project, media_dir, f"frame_{frame_index}.png",
                 decode_frame, build_frame_asset, check_frame_source)
-        except (ProjectVersionConflict, ProjectBusyError):
-            raise  # the middleware's 409/503; nothing was committed
+        except ProjectVersionConflict:
+            return _derived_image_conflict_response()
+        except ProjectBusyError:
+            raise  # the middleware's 503; nothing was committed
         except ImportError:
             return _json_error("cv2 (OpenCV) not available", 500)
         except ProjectStorageError:
@@ -14529,7 +14614,15 @@ if routes is not None:
             request, "PUT /sonder-editor/project/{project_id}/assets/bulk-move", move_assets)
         if refused is not None:
             return refused
-        return web.json_response(result[1])
+        project, payload = result
+        # The committed records and folder list (write pipeline Phase 5): both galleries
+        # fold these in instead of re-reading the asset list.
+        return web.json_response({
+            **payload,
+            "folders": _collect_asset_folders(project),
+            "assets": _committed_asset_records(
+                project, [str(value or "").strip() for value in asset_ids]),
+        })
 
     @routes.post("/sonder-editor/project/{project_id}/assets/bulk-usages")
     async def api_bulk_asset_usages(request: web.Request) -> web.Response:
@@ -14684,15 +14777,22 @@ if routes is not None:
         except json.JSONDecodeError:
             return _json_error("Invalid JSON body", 400)
 
+        if not isinstance(body, dict):
+            return _json_error("Invalid JSON body", 400)
         asset_id = str(body.get("asset_id", "")).strip()
         if not asset_id:
             return _json_error("asset_id is required", 400)
         force = bool(body.get("force", False))
+        try:
+            expected_usage_count = _confirmed_usage_count(body)
+        except ProjectMutationRequestError as e:
+            return _mutation_json_error(e)
 
         def permanent_delete(project: TimelineProject, staged) -> tuple[bool, dict]:
             asset = project.get_asset(asset_id)
             if not asset:
                 _mutation_error(f"Asset not found: {asset_id}", 404, "asset_not_found")
+            _require_still_in_trash([asset])
 
             usage = _find_asset_usages(project, asset)
             if _has_pending_frozen_input_usage(usage):
@@ -14702,6 +14802,7 @@ if routes is not None:
                     "usages": usage["usages"],
                     "usage_count": usage["usage_count"],
                 })
+            _require_confirmed_usage_count(usage, expected_usage_count)
             if usage["usage_count"] > 0 and not force:
                 raise _AssetDeleteRefused({
                     "error": "Asset is in use",
@@ -14744,11 +14845,18 @@ if routes is not None:
         except json.JSONDecodeError:
             return _json_error("Invalid JSON body", 400)
 
+        if not isinstance(body, dict):
+            return _json_error("Invalid JSON body", 400)
         asset_ids = body.get("asset_ids", [])
         force = bool(body.get("force", False))
+        try:
+            expected_usage_count = _confirmed_usage_count(body)
+        except ProjectMutationRequestError as e:
+            return _mutation_json_error(e)
 
         def bulk_permanent_delete(project: TimelineProject, staged) -> tuple[bool, dict]:
             assets = _resolve_assets_from_ids(project, asset_ids)
+            _require_still_in_trash(assets)
             usage = _aggregate_asset_usages(project, assets)
             if _has_pending_frozen_input_usage(usage):
                 raise _AssetDeleteRefused({
@@ -14757,6 +14865,7 @@ if routes is not None:
                     "usages": usage["usages"],
                     "usage_count": usage["usage_count"],
                 })
+            _require_confirmed_usage_count(usage, expected_usage_count)
             if usage["usage_count"] > 0 and not force:
                 raise _AssetDeleteRefused({
                     "error": "One or more assets are still in use",
@@ -16848,46 +16957,6 @@ if routes is not None:
         except ProjectMutationRequestError as exc:
             return _mutation_json_error(exc)
 
-        _remember_request_project(request, project)
-        return web.json_response(payload)
-
-    @routes.delete("/sonder-editor/project/{project_id}/queue/{job_id}")
-    async def api_delete_queue_job(request: web.Request) -> web.Response:
-        job_id = request.match_info["job_id"]
-
-        def delete_one(project: TimelineProject) -> tuple[bool, dict]:
-            changed, payload = _apply_queue_mutation_operations(project, [{"type": "delete_job", "job_id": job_id}])
-            removed = int(payload["results"][0].get("removed", 0)) if payload.get("results") else 0
-            return changed, {"status": "deleted", "removed": removed, "queue": payload["queue"]}
-
-        try:
-            project, payload = await run_project_io(
-                _commit_registered_write, request, "DELETE /sonder-editor/project/{project_id}/queue/{job_id}", delete_one)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ProjectMutationRequestError as exc:
-            return _mutation_json_error(exc)
-        _remember_request_project(request, project)
-        return web.json_response(payload)
-
-    @routes.delete("/sonder-editor/project/{project_id}/queue")
-    async def api_clear_queue(request: web.Request) -> web.Response:
-        """Clear completed jobs, or all if ?all=1."""
-        clear_all = request.query.get("all") == "1"
-
-        def clear_queue(project: TimelineProject) -> tuple[bool, dict]:
-            op_type = "clear_all" if clear_all else "clear_completed"
-            changed, payload = _apply_queue_mutation_operations(project, [{"type": op_type}])
-            removed = int(payload["results"][0].get("removed", 0)) if payload.get("results") else 0
-            return changed, {"status": "cleared", "removed": removed, "queue": payload["queue"]}
-
-        try:
-            project, payload = await run_project_io(
-                _commit_registered_write, request, "DELETE /sonder-editor/project/{project_id}/queue", clear_queue)
-        except FileNotFoundError as e:
-            return _json_error(str(e), 404)
-        except ProjectMutationRequestError as exc:
-            return _mutation_json_error(exc)
         _remember_request_project(request, project)
         return web.json_response(payload)
 

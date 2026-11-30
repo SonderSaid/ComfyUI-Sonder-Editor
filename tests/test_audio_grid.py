@@ -215,7 +215,10 @@ def test_mounted_heal_skips_unknown_templates_and_names_its_template():
 def test_dormant_heal_reuses_the_frame_heal_read_and_skips_unknown_templates():
     controller = _source("editor_node_controller.js")
     heal = controller.split("async function healProjectAudioConstraint", 1)[1].split("\nasync function ", 1)[0]
-    assert heal.index("templateIdResolves(templateId, settings)") < heal.index('method: "PUT"')
+    assert heal.index("templateIdResolves(templateId, settings)") < heal.index("sendProjectHeal(")
+    # The send: the shared helper, a PUT, no owner (write pipeline Phase 5).
+    send = controller.split("async function sendProjectHeal", 1)[1].split("\n}\n", 1)[0]
+    assert "postProjectJsonWithReconcile(" in send and 'method: "PUT"' in send and "owner: null" in send
     assert "audio_constraint_template_id: templateId ?? null" in heal
     assert "healedProject = await healProjectFrameConstraint(projectDir);" in controller
     assert "await healProjectAudioConstraint(projectDir, healedProject);" in controller
@@ -433,11 +436,19 @@ const ctl = readFileSync(__CONTROLLER__, "utf8");
 const src = ctl.slice(ctl.indexOf("async function fetchProjectForHeal"), ctl.indexOf("\nasync function fetchJson"));
 const calls = [];
 let projectState;
+// The heals send through the shared helper (write pipeline Phase 5): a stand-in that
+// throws with the status on a refusal, as `postProjectJsonWithReconcile` does.
+const sharedHelper = (fetchImpl) => async (url, init) => {
+    const resp = await fetchImpl(url, init);
+    if (!resp.ok) throw Object.assign(new Error(`Request failed: ${resp.status}`), { status: resp.status });
+    return { payload: {} };
+};
 const factory = (fetchImpl) => new Function("fetch", "buildProjectUrl", "getEditorSettings", "resolveFrameConstraintForTemplate",
     "frameConstraintsEqual", "templateIdResolves", "resolveAudioConstraintForTemplate", "audioConstraintsEqual",
+    "postProjectJsonWithReconcile", "projectIdFromDir",
     `${src}; return { healProjectFrameConstraint, healProjectAudioConstraint };`)(fetchImpl, (d) => `/p/${d}`,
     mod.getEditorSettings, mod.resolveFrameConstraintForTemplate, mod.frameConstraintsEqual, mod.templateIdResolves,
-    mod.resolveAudioConstraintForTemplate, mod.audioConstraintsEqual);
+    mod.resolveAudioConstraintForTemplate, mod.audioConstraintsEqual, sharedHelper(fetchImpl), (d) => d);
 const dormant = factory(async (url, init = {}) => {
     calls.push([init.method || "GET", init.body ? JSON.parse(init.body) : null]);
     if ((init.method || "GET") === "GET") return { ok: true, json: async () => structuredClone(projectState) };

@@ -10,9 +10,8 @@ import {
     updateEditorSettings,
 } from "./editor_settings.js";
 import {
-    createWriteOwner, deferWrite, getWriteLedger, installProjectVersionFetchPatch, mutationRequestIdOf,
+    adoptWrite, createWriteOwner, deferWrite, getWriteLedger, installProjectVersionFetchPatch,
     postProjectJsonWithReconcile, readApplied, readEnded, retireWriteOwner, sameProject,
-    withMutationRequestDiagnostics,
 } from "./api_client.js";
 import { createProjectUpdateGate } from "./project_update_gate.js";
 import {
@@ -576,15 +575,25 @@ async function healProjectFrameConstraint(projectDir, settings = getEditorSettin
     if (!templateIdResolves(templateId, settings)) return project;
     const expected = resolveFrameConstraintForTemplate(templateId, settings);
     if (frameConstraintsEqual(expected, project?.frame_constraint)) return project;
-    const updateResp = await fetch(buildProjectUrl(projectDir), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ frame_constraint: expected, frame_constraint_template_id: templateId ?? null }),
-    });
-    if (!updateResp.ok) {
-        throw new Error(`Frame-constraint self-heal failed: ${updateResp.status}`);
-    }
+    await sendProjectHeal(projectDir, { frame_constraint: expected, frame_constraint_template_id: templateId ?? null },
+        "Frame-constraint self-heal failed");
     return project;
+}
+
+// A heal goes through the shared conflict handling with no owner (write pipeline
+// Phase 5): the server re-checks its template guard on every attempt, so the retry is
+// safe, and Phase 2 accepted that an unowned heal converges once.
+async function sendProjectHeal(projectDir, body, failure) {
+    const projectId = projectIdFromDir(projectDir);
+    try {
+        await postProjectJsonWithReconcile(buildProjectUrl(projectDir), {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        }, { projectId, retryOnConflict: true, maxAttempts: 2, owner: null });
+    } catch (error) {
+        throw new Error(`${failure}: ${error?.status || error?.message || "no answer"}`);
+    }
 }
 
 // Projects the template's audio grid onto the project. Like every heal it never writes
@@ -599,14 +608,8 @@ async function healProjectAudioConstraint(projectDir, project = null, settings =
     if (!templateIdResolves(templateId, settings)) return;
     const expected = resolveAudioConstraintForTemplate(templateId, settings);
     if (audioConstraintsEqual(expected, current?.audio_constraint)) return;
-    const updateResp = await fetch(buildProjectUrl(projectDir), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ audio_constraint: expected, audio_constraint_template_id: templateId ?? null }),
-    });
-    if (!updateResp.ok) {
-        throw new Error(`Audio-constraint self-heal failed: ${updateResp.status}`);
-    }
+    await sendProjectHeal(projectDir, { audio_constraint: expected, audio_constraint_template_id: templateId ?? null },
+        "Audio-constraint self-heal failed");
 }
 
 async function fetchJson(url, signal) {
@@ -1377,35 +1380,31 @@ class DormantNodeCard {
     }
 }
 
-// The shared gallery tells a refused write (an HTTP status) from one whose
-// answer never arrived (none), so a gallery write error carries its status.
-function assetWriteError(message, response) {
-    const error = new Error(message);
-    error.status = response?.status;
-    return error;
+// What the card folds from a write's answer: only the fields that write changes, as
+// the fullscreen host does (`_committedAssetFields`, and a metadata write's own
+// keys). A field it did not change may be older in the answer than in a list read
+// that landed meanwhile (another window's rename), and the list record stays lean.
+const PLACEMENT_FIELDS = ["folder", "trashed_at", "trash_previous_folder"];
+
+function pickAssetFields(record, keys) {
+    const fields = {};
+    for (const key of keys) {
+        if (record && record[key] !== undefined) fields[key] = record[key];
+    }
+    return fields;
 }
 
-// A confirmed-set gallery write (Empty Trash, folder delete): a stale version is
-// healed and resent once (the body names the confirmed ids, which the server
-// re-validates), only a code-less 409 is a usage/favorite conflict to confirm, and
-// every other refusal throws with its status, code and payload.
-async function confirmedSetAssetWrite(projectId, path, method, body, owner = null) {
-    try {
-        const { payload, requestId } = await postProjectJsonWithReconcile(
-            api.apiURL(`/sonder-editor/project/${projectId}${path}`),
-            { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
-            { projectId, retryOnConflict: true, maxAttempts: 2, owner });
-        // Adopted by the card's asset read after it (write pipeline Phase 2).
-        if (owner && requestId) deferWrite(requestId, ["assets"]);
-        return payload && typeof payload === "object" ? payload : {};
-    } catch (error) {
-        const payload = error?.payload;
-        if (error?.status === 409 && payload && typeof payload === "object" && !payload.code) {
-            return { status: "conflict", ...payload };
-        }
-        if (!error?.code && payload?.code) error.code = payload.code;
-        throw error;
-    }
+/**
+ * The placement fields of the committed records a gallery write answers with
+ * (`assets`: Trash and Restore since write pipeline Phase 2, bulk move and folder
+ * rename since Phase 5), by id. Null for an answer without them: a server older
+ * than this page, until it restarts. Expiry: once no supported server answers these
+ * writes without records.
+ */
+function committedGalleryFields(payload) {
+    if (!Array.isArray(payload?.assets)) return null;
+    return Object.fromEntries(payload.assets.filter((record) => record?.asset_id)
+        .map((record) => [record.asset_id, pickAssetFields(record, PLACEMENT_FIELDS)]));
 }
 
 export class EditorNodeController {
@@ -3544,52 +3543,127 @@ export class EditorNodeController {
         return importedAny;
     }
 
-    // The dormant gallery's asset writes keep their raw fetch and the awaited
-    // refresh after each one; the shared gallery paints first and keeps its
-    // pending paints across that refresh, so it shows no flicker. Expiry: when
-    // these move to the shared versioned helper under the roadmap's "Converge
-    // remaining raw-fetch project writes", acknowledge like the fullscreen host
-    // (`_acknowledgeGalleryAssets`) and drop the awaited refreshes.
-    // Each dormant asset write is this card's own (write pipeline Phase 2): it is
-    // minted with the card's owner and deferred to the asset read every one of
-    // them makes (`_refreshAfterAssetMutation`), which adopts it once it applies.
-    async _ownedAssetFetch(url, init = {}) {
-        const owned = withMutationRequestDiagnostics(init, 1, this._writeOwner);
-        const response = await fetch(url, owned);
-        if (response.ok) deferWrite(mutationRequestIdOf(owned), ["assets"]);
-        return response;
+    // -- Gallery writes (write pipeline Phase 5) ----------------------------------
+    // Every dormant gallery write goes through the shared conflict handling: a stale
+    // version is healed and resent once (`postProjectJsonWithReconcile`), the card's
+    // owner minted on every attempt. A write whose answer carries the committed
+    // records (metadata, Trash, Restore, bulk move, folder create and rename) is folded
+    // into the card's list from that answer and adopted, with no list or summary read
+    // after it; the others (permanent deletes, Empty Trash, folder delete, replace)
+    // keep their read and defer to it.
+
+    /**
+     * One gallery write: `{ payload, requestId }`. A code-less 409 (usage or
+     * favorite protection the author can confirm) resolves `payload` to
+     * `{ status: "conflict", ...body }`; every other refusal throws the helper's
+     * error, which carries `status`, `code` and `payload`, so the gallery tells a
+     * refusal from an answer that never arrived (no status).
+     */
+    async _runDormantAssetWrite(path, method, body) {
+        const projectId = projectIdFromDir(this.state.projectDir);
+        try {
+            const { payload, requestId } = await postProjectJsonWithReconcile(
+                api.apiURL(`/sonder-editor/project/${projectId}${path}`),
+                { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+                { projectId, retryOnConflict: true, maxAttempts: 2, owner: this._writeOwner });
+            return { payload: payload && typeof payload === "object" ? payload : {}, requestId: requestId || "" };
+        } catch (error) {
+            const payload = error?.payload;
+            if (error?.status === 409 && payload && typeof payload === "object" && !payload.code) {
+                return { payload: { status: "conflict", ...payload }, requestId: "" };
+            }
+            if (!error?.code && payload?.code) error.code = payload.code;
+            throw error;
+        }
+    }
+
+    /**
+     * Fold a write's committed fields into the card's list, without a read. The
+     * named records are replaced by new objects (the gallery may hold the old
+     * ones), a metadata write's new folder joins the list, and a reply's `folders`
+     * (the committed list, as the card's read builds it) replaces it.
+     *
+     * - The asset-mutation epoch is marked again first, whatever happens after: a
+     *   list read already in flight was answered before this commit and must not
+     *   land over it (as `_acknowledgeGalleryAssets` does).
+     * - Only while the card is still on the project the write was sent for.
+     * - A gallery mounted since the write began (collapsed and expanded again) did
+     *   not paint it: it gets the folded list.
+     * - This node's open fullscreen editor re-reads its assets: the controller's
+     *   gate counts that editor's owner with its own, so the adopted write would
+     *   hide from it.
+     * - Then the write is adopted: the `project_updated` it caused refreshes nothing.
+     */
+    _acknowledgeDormantAssets(fieldsById, {
+        folders = null, requestId = "", projectDir = "", gallery = null, reason = "asset_write_complete",
+    } = {}) {
+        const projectId = projectIdFromDir(projectDir);
+        if (projectId) markProjectAssetMutation(projectId, reason);
+        if (this._destroyed || !projectDir || this.state.projectDir !== projectDir) return false;
+        const cache = this.moduleCache.assets;
+        if (cache && Array.isArray(cache.assets)) {
+            const named = fieldsById || {};
+            const ids = new Set(Object.keys(named));
+            const assets = ids.size
+                ? cache.assets.map((asset) => (ids.has(asset?.asset_id) ? { ...asset, ...named[asset.asset_id] } : asset))
+                : cache.assets;
+            const folderSet = new Set(Array.isArray(folders) ? folders : (cache.folders || []));
+            for (const fields of Object.values(named)) {
+                if (fields?.folder && !fields.trashed_at) folderSet.add(fields.folder);
+            }
+            this.moduleCache.assets = {
+                ...cache,
+                assets,
+                folders: Array.from(folderSet).filter(Boolean).sort((a, b) => a.localeCompare(b)),
+            };
+            const mounted = this._activeDormantAssetGallery;
+            if (mounted && mounted !== gallery) mounted.setData(this.moduleCache.assets);
+            if (mounted) this._dormantAssetGalleryData = this.moduleCache.assets;
+        }
+        this.fullscreenSession?.refresh(["assets"], {
+            assetRefresh: { mode: "read", waveId: allocateAssetRefreshWave(reason), reason },
+        });
+        this._invalidateModules(["assets"], { keepModuleIds: ["assets"] });
+        if (requestId) adoptWrite(requestId);
+        return true;
+    }
+
+    /**
+     * Settle a gallery write whose answer may carry committed records: folded and
+     * adopted when it does, otherwise (a server older than this page, until it
+     * restarts; expiry with `committedGalleryFields`) deferred to the awaited
+     * list read every write made before write pipeline Phase 5.
+     */
+    async _settleDormantAssetWrite({ fieldsById, folders = null, requestId, projectDir, gallery, reason,
+        fullscreenKeys = ["assets"] }) {
+        if (fieldsById) {
+            this._acknowledgeDormantAssets(fieldsById, { folders, requestId, projectDir, gallery, reason });
+            return;
+        }
+        if (requestId) deferWrite(requestId, ["assets"]);
+        this._invalidateModules(["assets"], { keepModuleIds: ["assets"] });
+        this._reloadExpandedModuleIfNeeded(["assets"], { skipModuleIds: ["assets"] });
+        await this._refreshAfterAssetMutation(reason, fullscreenKeys);
+    }
+
+    /** A write the card follows with its asset and summary reads, adopted by them. */
+    async _refreshAfterDeletingAssets(requestId, reason) {
+        if (requestId) deferWrite(requestId, ["assets"]);
+        this._invalidateModules(["assets", "scene", "queue"]);
+        this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
+        await this._refreshAfterAssetMutation(reason);
     }
 
     async _updateAssetMetadata(assetId, updates) {
         if (!this.state.projectDir || !assetId) return null;
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_metadata");
-
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/${assetId}`), {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(updates),
-        });
-        if (!resp.ok) {
-            throw assetWriteError(`Asset update failed: ${resp.status}`, resp);
-        }
-
-        const updatedAsset = await resp.json();
-        if (this.moduleCache.assets?.assets) {
-            this.moduleCache.assets = {
-                ...this.moduleCache.assets,
-                assets: this.moduleCache.assets.assets.map((asset) => (
-                    asset.asset_id === assetId
-                        ? { ...asset, ...updatedAsset, has_thumbnail: asset.has_thumbnail }
-                        : asset
-                )),
-            };
-            if (updatedAsset.folder) {
-                const folders = new Set(this.moduleCache.assets.folders || []);
-                folders.add(updatedAsset.folder);
-                this.moduleCache.assets.folders = Array.from(folders).sort((a, b) => a.localeCompare(b));
-            }
-        }
-        await this._refreshAfterAssetMutation("asset_metadata_complete", ["assets"]);
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_metadata");
+        const { payload: updatedAsset, requestId } = await this._runDormantAssetWrite(
+            `/assets/${encodeURIComponent(assetId)}`, "PUT", updates);
+        // The answer is the full asset as committed; the keys this write set are folded.
+        this._acknowledgeDormantAssets({ [assetId]: pickAssetFields(updatedAsset, Object.keys(updates || {})) },
+            { requestId, projectDir, gallery, reason: "asset_metadata_complete" });
         return updatedAsset;
     }
 
@@ -3617,224 +3691,153 @@ export class EditorNodeController {
 
     async _bulkMoveAssets(assetIds, folder = "") {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { updated: 0 };
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_move");
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-move`), {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_ids: assetIds, folder }),
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_folder_move");
+        const { payload, requestId } = await this._runDormantAssetWrite(
+            "/assets/bulk-move", "PUT", { asset_ids: assetIds, folder });
+        await this._settleDormantAssetWrite({
+            fieldsById: committedGalleryFields(payload),
+            folders: Array.isArray(payload.folders) ? payload.folders : null,
+            requestId, projectDir, gallery, reason: "asset_folder_move_complete",
         });
-        if (!resp.ok) {
-            throw assetWriteError(`Bulk asset move failed: ${resp.status}`, resp);
-        }
-        const payload = await resp.json();
-        await this._refreshAfterAssetMutation("asset_folder_move_complete", ["assets"]);
         return payload;
     }
 
     async _deleteAsset(assetId, force = false) {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_trash");
-
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/${assetId}`), {
-            method: "DELETE",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ force: !!force }),
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_trash");
+        // A code-less 409 is a usage/favorite protection the author can confirm; a
+        // stale version is retried; a frozen input or any other refusal throws.
+        const { payload, requestId } = await this._runDormantAssetWrite(
+            `/assets/${encodeURIComponent(assetId)}`, "DELETE", { force: !!force });
+        if (payload.status === "conflict") return payload;
+        await this._settleDormantAssetWrite({
+            fieldsById: committedGalleryFields(payload), requestId, projectDir, gallery,
+            reason: "asset_trash_complete", fullscreenKeys: ["assets", "scenes", "queue"],
         });
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            // Only a code-less 409 is a usage/favorite protection the author can
-            // confirm; a stale version or a frozen input is a refusal.
-            if (payload?.code) throw assetWriteError(payload.error || `Asset delete failed: ${resp.status}`, resp);
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw assetWriteError(`Asset delete failed: ${resp.status}`, resp);
-        }
-
-        const payload = await resp.json();
-        // The Assets module keeps its list until the refresh below replaces it:
-        // dropping it remounted the gallery mid-write (see `_updateAssetsModule`).
-        this._invalidateModules(["assets"], { keepModuleIds: ["assets"] });
-        this._reloadExpandedModuleIfNeeded(["assets"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_trash_complete");
-        return { status: "trashed", ...(payload || {}) };
+        return { status: "trashed", ...payload };
     }
 
     async _restoreAsset(assetId) {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_restore");
-
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/restore`), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_id: assetId }),
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_restore");
+        const { payload, requestId } = await this._runDormantAssetWrite(
+            "/assets/restore", "POST", { asset_id: assetId });
+        await this._settleDormantAssetWrite({
+            fieldsById: committedGalleryFields(payload), requestId, projectDir, gallery,
+            reason: "asset_restore_complete", fullscreenKeys: ["assets", "scenes", "queue"],
         });
-        if (!resp.ok) {
-            throw assetWriteError(`Asset restore failed: ${resp.status}`, resp);
-        }
-
-        const payload = await resp.json();
-        this._invalidateModules(["assets"], { keepModuleIds: ["assets"] });
-        this._reloadExpandedModuleIfNeeded(["assets"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_restore_complete");
-        return { status: "restored", ...(payload || {}) };
+        return { status: "restored", ...payload };
     }
 
     async _bulkRestoreAssets(assetIds) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_restore");
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-restore`), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_ids: assetIds }),
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_bulk_restore");
+        // `unchanged` records included: already out of Trash, in the folder they name.
+        const { payload, requestId } = await this._runDormantAssetWrite(
+            "/assets/bulk-restore", "POST", { asset_ids: assetIds });
+        await this._settleDormantAssetWrite({
+            fieldsById: committedGalleryFields(payload), requestId, projectDir, gallery,
+            reason: "asset_bulk_restore_complete", fullscreenKeys: ["assets", "scenes", "queue"],
         });
-        if (!resp.ok) {
-            throw assetWriteError(`Bulk asset restore failed: ${resp.status}`, resp);
-        }
-
-        const payload = await resp.json();
-        this._invalidateModules(["assets"], { keepModuleIds: ["assets"] });
-        this._reloadExpandedModuleIfNeeded(["assets"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_bulk_restore_complete");
-        return { status: "restored", ...(payload || {}) };
+        return { status: "restored", ...payload };
     }
 
     async _bulkDeleteAssets(assetIds, force = false) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_trash");
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-delete`), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_ids: assetIds, force: !!force }),
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_bulk_trash");
+        const { payload, requestId } = await this._runDormantAssetWrite(
+            "/assets/bulk-delete", "POST", { asset_ids: assetIds, force: !!force });
+        if (payload.status === "conflict") return payload;
+        await this._settleDormantAssetWrite({
+            fieldsById: committedGalleryFields(payload), requestId, projectDir, gallery,
+            reason: "asset_bulk_trash_complete", fullscreenKeys: ["assets", "scenes", "queue"],
         });
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            // Only a code-less 409 is a usage/favorite protection the author can
-            // confirm; a stale version or a frozen input is a refusal.
-            if (payload?.code) throw assetWriteError(payload.error || `Bulk asset delete failed: ${resp.status}`, resp);
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw assetWriteError(`Bulk asset delete failed: ${resp.status}`, resp);
-        }
-
-        const payload = await resp.json();
-        this._invalidateModules(["assets"], { keepModuleIds: ["assets"] });
-        this._reloadExpandedModuleIfNeeded(["assets"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_bulk_trash_complete");
-        return { status: "trashed", ...(payload || {}) };
+        return { status: "trashed", ...payload };
     }
 
-    async _permanentDeleteAsset(assetId, force = false) {
+    // Permanent deletes carry the usage count their dialog confirmed: the server
+    // refuses an asset no longer in Trash (`not_in_trash`) or used in more places
+    // (`usages_changed`), on every attempt, so the retry is safe. Only a code-less
+    // 409 is a usage question.
+    async _permanentDeleteAsset(assetId, force = false, expectedUsageCount = 0) {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_permanent_delete");
-
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/permanent`), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_id: assetId, force: !!force }),
+        const { payload, requestId } = await this._runDormantAssetWrite("/assets/permanent", "POST", {
+            asset_id: assetId, force: !!force, expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
         });
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw new Error(`Permanent asset delete failed: ${resp.status}`);
-        }
-
-        const payload = await resp.json();
-        this._invalidateModules(["assets", "scene", "queue"]);
-        this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_permanent_delete_complete");
-        return { status: "deleted", ...(payload || {}) };
+        if (payload.status === "conflict") return payload;
+        await this._refreshAfterDeletingAssets(requestId, "asset_permanent_delete_complete");
+        return { status: "deleted", ...payload };
     }
 
-    async _bulkPermanentDeleteAssets(assetIds, force = false) {
+    async _bulkPermanentDeleteAssets(assetIds, force = false, expectedUsageCount = 0) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_permanent_delete");
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/bulk-permanent-delete`), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_ids: assetIds, force: !!force }),
+        const { payload, requestId } = await this._runDormantAssetWrite("/assets/bulk-permanent-delete", "POST", {
+            asset_ids: assetIds, force: !!force,
+            expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
         });
-        if (resp.status === 409) {
-            const payload = await resp.json();
-            return { status: "conflict", ...(payload || {}) };
-        }
-        if (!resp.ok) {
-            throw new Error(`Bulk permanent asset delete failed: ${resp.status}`);
-        }
-
-        const payload = await resp.json();
-        this._invalidateModules(["assets", "scene", "queue"]);
-        this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_bulk_permanent_delete_complete");
-        return { status: "deleted", ...(payload || {}) };
+        if (payload.status === "conflict") return payload;
+        await this._refreshAfterDeletingAssets(requestId, "asset_bulk_permanent_delete_complete");
+        return { status: "deleted", ...payload };
     }
 
     async _emptyTrash(assetIds = []) {
         if (!this.state.projectDir) return { status: "noop" };
-        const projectId = projectIdFromDir(this.state.projectDir);
-        markProjectAssetMutation(projectId, "asset_empty_trash");
-        const payload = await confirmedSetAssetWrite(projectId, "/assets/empty-trash", "POST",
-            { asset_ids: Array.isArray(assetIds) ? assetIds : [] }, this._writeOwner);
-        this._invalidateModules(["assets", "scene", "queue"]);
-        this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_empty_trash_complete");
-        return { status: "deleted", ...(payload || {}) };
+        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_empty_trash");
+        // The ids the user confirmed; the server re-validates them on every attempt.
+        const { payload, requestId } = await this._runDormantAssetWrite("/assets/empty-trash", "POST",
+            { asset_ids: Array.isArray(assetIds) ? assetIds : [] });
+        await this._refreshAfterDeletingAssets(requestId, "asset_empty_trash_complete");
+        return { status: "deleted", ...payload };
     }
 
     async _createAssetFolder(folderName) {
         if (!this.state.projectDir || !folderName) return [];
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_create");
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/folders`), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ folder: folderName }),
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_folder_create");
+        const { payload, requestId } = await this._runDormantAssetWrite(
+            "/assets/folders", "POST", { folder: folderName });
+        const folders = Array.isArray(payload.folders) ? payload.folders : [];
+        this._acknowledgeDormantAssets({}, {
+            folders, requestId, projectDir, gallery, reason: "asset_folder_create_complete",
         });
-        if (!resp.ok) {
-            throw new Error(`Asset folder create failed: ${resp.status}`);
-        }
-        const payload = await resp.json();
-        if (this.moduleCache.assets?.assets) {
-            this.moduleCache.assets = {
-                ...this.moduleCache.assets,
-                folders: Array.isArray(payload.folders) ? payload.folders : (this.moduleCache.assets.folders || []),
-            };
-        }
-        await this._refreshAfterAssetMutation("asset_folder_create_complete", ["assets"]);
-        return Array.isArray(payload.folders) ? payload.folders : [];
+        return folders;
     }
 
     async _renameAssetFolder(folderName, newFolderName) {
         if (!this.state.projectDir || !folderName || !newFolderName) return [];
-        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_rename");
-        const resp = await this._ownedAssetFetch(api.apiURL(`/sonder-editor/project/${projectIdFromDir(this.state.projectDir)}/assets/folders`), {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ old_folder: folderName, new_folder: newFolderName }),
+        const projectDir = this.state.projectDir;
+        const gallery = this._activeDormantAssetGallery;
+        markProjectAssetMutation(projectIdFromDir(projectDir), "asset_folder_rename");
+        const { payload, requestId } = await this._runDormantAssetWrite(
+            "/assets/folders", "PUT", { old_folder: folderName, new_folder: newFolderName });
+        await this._settleDormantAssetWrite({
+            fieldsById: committedGalleryFields(payload),
+            folders: Array.isArray(payload.folders) ? payload.folders : null,
+            requestId, projectDir, gallery, reason: "asset_folder_rename_complete",
         });
-        if (!resp.ok) {
-            throw new Error(`Asset folder rename failed: ${resp.status}`);
-        }
-        const payload = await resp.json();
-        this._invalidateModules(["assets"]);
-        this._reloadExpandedModuleIfNeeded(["assets"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_folder_rename_complete", ["assets"]);
         return payload || { folders: [] };
     }
 
     async _deleteAssetFolder(folderName, force = false, assetIds = []) {
         if (!this.state.projectDir || !folderName) return { status: "noop" };
-        const projectId = projectIdFromDir(this.state.projectDir);
-        markProjectAssetMutation(projectId, "asset_folder_delete");
-        const payload = await confirmedSetAssetWrite(projectId, "/assets/folders", "DELETE",
-            { folder: folderName, force: !!force, asset_ids: Array.isArray(assetIds) ? assetIds : [] },
-            this._writeOwner);
+        markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_folder_delete");
+        const { payload, requestId } = await this._runDormantAssetWrite("/assets/folders", "DELETE",
+            { folder: folderName, force: !!force, asset_ids: Array.isArray(assetIds) ? assetIds : [] });
         if (payload?.status === "conflict") return payload;
-        this._invalidateModules(["assets", "scene", "queue"]);
-        this._reloadExpandedModuleIfNeeded(["assets", "scene", "queue"], { skipModuleIds: ["assets"] });
-        await this._refreshAfterAssetMutation("asset_folder_delete_complete");
+        await this._refreshAfterDeletingAssets(requestId, "asset_folder_delete_complete");
         return { status: "deleted", ...(payload || {}) };
     }
 
@@ -4029,8 +4032,10 @@ export class EditorNodeController {
             onBulkDeleteAssets: async (assetIds, force) => await this._bulkDeleteAssets(assetIds, force),
             onRestoreAsset: async (assetId) => await this._restoreAsset(assetId),
             onBulkRestoreAssets: async (assetIds) => await this._bulkRestoreAssets(assetIds),
-            onPermanentDeleteAsset: async (assetId, force) => await this._permanentDeleteAsset(assetId, force),
-            onBulkPermanentDeleteAssets: async (assetIds, force) => await this._bulkPermanentDeleteAssets(assetIds, force),
+            onPermanentDeleteAsset: async (assetId, force, expectedUsageCount) =>
+                await this._permanentDeleteAsset(assetId, force, expectedUsageCount),
+            onBulkPermanentDeleteAssets: async (assetIds, force, expectedUsageCount) =>
+                await this._bulkPermanentDeleteAssets(assetIds, force, expectedUsageCount),
             onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),
@@ -5265,9 +5270,21 @@ export class EditorNodeController {
                 this.fullscreenSession?.editor?._setRenderQueueActive?.(nextActive, { syncWidget: false });
             },
             onClearCompleted: async () => {
-                const response = await fetch(buildQueueUrl(this.state.projectDir), { method: "DELETE" });
-                if (!response.ok) {
-                    throw new Error(`Clear completed renders failed: ${response.status}`);
+                // A `queue/mutations` operation, as fullscreen sends it (write pipeline
+                // Phase 5 removed `DELETE /queue`). Sent without an owner, so it
+                // converges once, as the raw `DELETE` did: the summary read below may
+                // have started before the clear committed (it joins an active read and
+                // carries no version), so applying it proves nothing about this write.
+                const projectId = projectIdFromDir(this.state.projectDir);
+                try {
+                    await postProjectJsonWithReconcile(
+                        api.apiURL(`/sonder-editor/project/${projectId}/queue/mutations`), {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ operations: [{ type: "clear_completed" }] }),
+                        }, { projectId, retryOnConflict: true, maxAttempts: 2, owner: null });
+                } catch (error) {
+                    throw new Error(`Clear completed renders failed: ${error?.status || error?.message || "no answer"}`);
                 }
                 await this.refreshSummary();
                 this._invalidateModules(["queue", "preview"]);

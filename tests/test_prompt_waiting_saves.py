@@ -350,9 +350,13 @@ let answer; globalThis.fetch = () => new Promise((resolve) => { answer = () => r
 globalThis.withEditorMutationDiagnostics = (init) => init;
 """ + _guard_class().replace("class Host {", "class Host {\n" + _method(widget, "_createSceneWithinGesture", "_setActiveScene")
                              + "\n  _defaultNewSceneDuration() { return 10; }"
-                             # Write pipeline Phase 2: the create is owned and adopted.
-                             + "\n  _withOwnedMutationDiagnostics(init) { return init; }"
-                             + "\n  async _ownedWriteFetch(url, init) { return { response: await fetch(url, init), requestId: '' }; }"
+                             # Write pipeline Phase 2: the create is owned and adopted;
+                             # Phase 5: it goes through the shared helper.
+                             + "\n  _withMutationDiagnosticHeaders(init) { return init; }"
+                             + "\n  async _runVersionedProjectMutation(url, init) {"
+                             + " const response = await fetch(url, init); return { payload: await response.json(), requestId: '' }; }"
+                             + "\n  _projectDirName() { return 'p'; }"
+                             + "\n  _notifyMutationRefusal() {}"
                              + "\n  _adoptOwnWrite() {}") + """
 const sentOn = [];
 const record = async (edit) => { sentOn.push(host.activeSceneId); return await save(edit); };

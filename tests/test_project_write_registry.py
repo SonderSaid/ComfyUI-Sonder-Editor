@@ -688,10 +688,10 @@ _ROUTE_CASES = {
         body={"expected": {"name": "Drop", "start": 10, "end": 20}},
         applied=lambda p: [s["name"] for s in p.get_scene("s1").saved_selections] == ["Keep"]),
     f"POST {P}/assets/permanent": dict(
-        body={"asset_id": "gone-1"},
+        body={"asset_id": "gone-1", "expected_usage_count": 0},
         applied=lambda p: p.get_asset("gone-1") is None),
     f"POST {P}/assets/bulk-permanent-delete": dict(
-        body={"asset_ids": ["gone-1", "gone-2"]},
+        body={"asset_ids": ["gone-1", "gone-2"], "expected_usage_count": 0},
         applied=lambda p: p.get_asset("gone-1") is None and p.get_asset("gone-2") is None),
     f"POST {P}/assets/empty-trash": dict(
         body={"asset_ids": ["gone-1", "gone-2"]},
@@ -722,12 +722,6 @@ _ROUTE_CASES = {
     f"POST {P}/queue/mutations": dict(
         body={"operations": [{"type": "delete_job", "job_id": "waiting"}]},
         applied=lambda p: [j.job_id for j in p.generation_queue] == ["done"]),
-    f"DELETE {P}/queue/{{job_id}}": dict(
-        match={"job_id": "waiting"}, method="DELETE",
-        applied=lambda p: [j.job_id for j in p.generation_queue] == ["done"]),
-    f"DELETE {P}/queue": dict(
-        method="DELETE",
-        applied=lambda p: [j.job_id for j in p.generation_queue] == ["waiting"]),
     # -- converted in write pipeline 1c. `agrees(payload, disk)`: the answer describes
     # the document that committed, not the first attempt's.
     f"PUT {P}": dict(
@@ -742,11 +736,14 @@ _ROUTE_CASES = {
     f"PUT {P}/assets/folders": dict(
         method="PUT", body={"old_folder": "Shots", "new_folder": "Takes"},
         applied=lambda p: p.get_asset("shot-1").folder == "Takes",
-        agrees=lambda payload, disk: payload == {"folders": ["Takes"], "assets_moved": 1}),
+        agrees=lambda payload, disk: {k: v for k, v in payload.items() if k != "assets"}
+            == {"folders": ["Takes"], "assets_moved": 1}
+            and [r["asset_id"] for r in payload["assets"]] == ["shot-1"] and _records_agree(payload, disk)),
     f"PUT {P}/assets/bulk-move": dict(
         method="PUT", body={"asset_ids": ["shot-1"], "folder": "Moved"},
         applied=lambda p: p.get_asset("shot-1").folder == "Moved",
-        agrees=lambda payload, disk: payload == {"updated": 1}),
+        agrees=lambda payload, disk: payload["updated"] == 1 and "Moved" in payload["folders"]
+            and [r["asset_id"] for r in payload["assets"]] == ["shot-1"] and _records_agree(payload, disk)),
     f"POST {P}/assets/bulk-delete": dict(
         body={"asset_ids": ["shot-1"]},
         applied=lambda p: bool(p.get_asset("shot-1").trashed_at),
@@ -942,8 +939,9 @@ def test_a_scene_no_op_rechecks_its_version_and_answers_from_the_current_documen
 @pytest.mark.parametrize("key, match, body, method, clear_completed_first", [
     (f"POST {P}/queue/mutations", None,
      {"operations": [{"type": "delete_job", "job_id": "missing"}]}, "POST", False),
-    (f"DELETE {P}/queue/{{job_id}}", {"job_id": "missing"}, None, "DELETE", False),
-    (f"DELETE {P}/queue", None, None, "DELETE", True),
+    # Clear completed, the dormant card's `DELETE /queue` until write pipeline Phase 5.
+    (f"POST {P}/queue/mutations", None,
+     {"operations": [{"type": "clear_completed"}]}, "POST", True),
 ])
 def test_a_queue_no_op_answers_from_its_own_load_without_the_lock_check(
         key, match, body, method, clear_completed_first, tmp_path, monkeypatch):

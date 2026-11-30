@@ -611,13 +611,15 @@ def test_single_bulk_and_empty_trash_prune_reference_edges(monkeypatch, tmp_path
             ReferenceMember(member_id="member-2", asset_id="audio-1", order=1),
         ],
     )]
+    # Permanent deletion acts only on an asset in Trash (write pipeline Phase 5).
+    project.get_asset("image-1").trashed_at = "2026-08-01T00:00:00"
     save_project(project)
     monkeypatch.setattr(route_module, "_get_base_dir", lambda: str(tmp_path))
 
     single = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/permanent")
     response = asyncio.run(single(DummyRequest(
         match_info={"project_id": "project"}, method="POST",
-        body={"asset_id": "image-1", "force": True},
+        body={"asset_id": "image-1", "force": True, "expected_usage_count": 99},
     )))
     payload = json.loads(response.body.decode("utf-8"))
     assert payload["reference_members_removed"] == 1
@@ -637,14 +639,15 @@ def test_single_bulk_and_empty_trash_prune_reference_edges(monkeypatch, tmp_path
 
     restored = load_project(project.project_dir)
     (tmp_path / "project" / "media" / "alternate.png").write_bytes(b"image")
-    restored.assets.append(Asset(asset_id="image-2", name="Alternate", asset_type="image", path="media/alternate.png"))
+    restored.assets.append(Asset(asset_id="image-2", name="Alternate", asset_type="image", path="media/alternate.png",
+                                 trashed_at="2026-08-01T00:00:00"))
     restored.references[0].members = [ReferenceMember(member_id="member-3", asset_id="image-2", order=0)]
     save_project(restored)
 
     bulk = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/bulk-permanent-delete")
     response = asyncio.run(bulk(DummyRequest(
         match_info={"project_id": "project"}, method="POST",
-        body={"asset_ids": ["image-2"], "force": True},
+        body={"asset_ids": ["image-2"], "force": True, "expected_usage_count": 99},
     )))
     payload = json.loads(response.body.decode("utf-8"))
     assert payload["reference_members_removed"] == 1
@@ -992,12 +995,13 @@ def test_a_permanent_asset_delete_reports_its_staged_cascade_per_scene(monkeypat
     project = _staged_cascade_project(tmp_path)
     (tmp_path / "project" / "media" / "portrait.png").write_bytes(b"image")
     (tmp_path / "project" / "media" / "profile.png").write_bytes(b"image")
+    project.get_asset("image-1").trashed_at = "2026-08-01T00:00:00"
     save_project(project)
     monkeypatch.setattr(route_module, "_get_base_dir", lambda: str(tmp_path))
     single = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/permanent")
     response = asyncio.run(single(DummyRequest(
         match_info={"project_id": "project"}, method="POST",
-        body={"asset_id": "image-1", "force": True},
+        body={"asset_id": "image-1", "force": True, "expected_usage_count": 99},
     )))
     payload = json.loads(response.body.decode("utf-8"))
     # The keys the gallery and editor already read are unchanged.

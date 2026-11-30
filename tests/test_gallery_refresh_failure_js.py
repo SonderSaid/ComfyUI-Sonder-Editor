@@ -130,8 +130,10 @@ def test_a_project_switch_or_a_resolved_refresh_is_silent():
 def test_only_the_button_and_the_menu_are_explicit():
     assert GALLERY.count("await runExplicitRefresh()") == 2
     assert 'label: "Refresh", action: async () => await runExplicitRefresh()' in GALLERY
-    # Implicit refreshes keep calling the host without the flag.
-    assert GALLERY.count("await options.onRefresh?.();") == 5
+    # Implicit refreshes keep calling the host without the flag. A move (bulk or a
+    # folder-header drop) is no longer one: it settles from the host's answer (write
+    # pipeline Phase 5).
+    assert GALLERY.count("await options.onRefresh?.();") == 3
     assert "options.onRefresh({ explicit: true })" in GALLERY
     # The list is never touched on failure.
     assert "setData" not in _inner_function("runExplicitRefresh")

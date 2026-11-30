@@ -34,13 +34,20 @@ a fresh `[Unreleased]` block.
 - Lane edits made while another window, or a take that just landed, had changed the lanes no longer act on the wrong lane. A drop, a drag to another lane, **Add Lane**, a lane delete, **Consolidate** or **Move to New Lane** aimed at a lane that has changed is refused with a notice, and the timeline shows the lanes as they are now. Before, it landed on, moved items to, or deleted whichever lane had taken that number.
 - **Delete Lane and Items** deletes only the items its confirmation counted. If another window added an item to the lane meanwhile, nothing is deleted.
 - A ruler drop that failed while the connection was down no longer leaves extra lanes on the timeline after the connection returns, and the next drop can no longer save them.
+- Edits made right after another window's change no longer fail or vanish without a word. This covers creating a scene, saving a selection, moving assets or creating and renaming folders, **Add Frame to Guides**, and favorites, Trash, Restore and folders in the canvas gallery. Before, some of these did nothing and others said they failed.
+- **Delete Permanently** no longer deletes an asset that another window restored meanwhile. It is kept, and the gallery says so. An asset now used in more places than the confirmation showed is kept too, and you are asked to try again.
+- An asset in Trash from a folder you then renamed restores into the renamed folder, instead of bringing back the old name.
 
 ### Changed
 - An editor page left open across a pack update is told to reload before its next lane, guide or prompt-section edit, instead of sending an edit the server can no longer check.
+- Moving several assets to a folder shows them there at once, without *Refreshing assets…*.
+- The canvas gallery saves favorites, names, folders, Trash and Restore without reloading its whole list after each one, so a second favorite right after the first is no longer held up.
+- Permanent deletes through the REST API now need the usage count their confirmation showed (`expected_usage_count`). A request without it is refused and deletes nothing.
 
 ### Removed
 - The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.
 - The scene mutations endpoint's whole-array lane settings operation (`update_lane_configs`) and lane counts in a scene update. The editor never sent them; lane settings are written one lane at a time and lanes are added with `set_lane_count`.
+- The `DELETE /queue` and `DELETE /queue/{job_id}` routes. Use the queue mutations endpoint's `clear_completed`, `clear_all` and `delete_job` operations, as the editor now does everywhere.
 
 ## [0.9.4] - 2026-11-26
 

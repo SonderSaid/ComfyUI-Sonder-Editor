@@ -24,7 +24,9 @@ _WRITE_FUNCTIONS = (
     "handleBulkDelete", "handleBulkDeleteWithinGesture",
     "handleAssetRestore", "handleBulkRestore", "restoreAssetsWithGesture",
     "handleOverlayAssetDelete", "handleFolderDelete", "handleFolderDeleteWithinGesture",
-    "handleAssetPermanentDelete", "handleEmptyTrash",
+    "handleAssetPermanentDelete", "handleBulkPermanentDelete", "reportPermanentDeleteRefusal",
+    "handleEmptyTrash", "moveAssetsToFolder", "handleBulkMove", "renameFolderLocally", "renameFolderPath",
+    "foldCommittedPlacements", "promptRenameFolder",
     # The confirmed-set helpers Empty Trash and folder delete use (write pipeline 1b).
     "allTrashedAssetIds", "writeErrorCode", "changedConfirmedSet", "withinConfirmedSet",
     "acknowledgedFolderAssetIds",
@@ -94,7 +96,8 @@ GALLERY_HARNESS = """
             return value === root || value.startsWith(`${root}/`);
         };
         let confirm = () => true;
-        const getBulkUsagePayload = async () => ({ usages: [], usage_count: 0 });
+        let getBulkUsagePayload = async () => ({ usages: [], usage_count: 0 });
+        const updateFolderOptions = () => {};
         const summarizeUsageTypes = () => ({});
         const assetDisplayName = (entry) => entry?.name || '';
         const removeAssetsByIds = (ids) => { data.assets = data.assets.filter((entry) => !ids.includes(entry.asset_id)); };
@@ -701,14 +704,21 @@ def test_the_dormant_host_keeps_its_gallery_and_classifies_409s():
         assert.equal(c.moduleCache.preview, undefined);
         // Only a code-less 409 is a protection to confirm.
         c.state = {{ projectDir: 'project' }};
-        let reply;
-        globalThis.fetch = async () => reply;
-        reply = new Response(JSON.stringify({{ usage_count: 1 }}), {{ status: 409 }});
+        const replies = [];
+        let sent = 0;
+        globalThis.fetch = async () => {{ sent += 1; const [status, body] = replies.shift();
+            return new Response(JSON.stringify(body), {{ status }}); }};
+        replies.push([409, {{ usage_count: 1 }}]);
         assert.equal((await c._deleteAsset('a')).status, 'conflict');
-        reply = new Response(JSON.stringify({{ code: 'queued_reference_input', error: 'Frozen' }}), {{ status: 409 }});
-        await assert.rejects(c._deleteAsset('a', true), (error) => error.status === 409 && error.message === 'Frozen');
-        reply = new Response(JSON.stringify({{ code: 'project_version_conflict' }}), {{ status: 409 }});
+        replies.push([409, {{ code: 'queued_reference_input', error: 'Frozen' }}]);
+        await assert.rejects(c._deleteAsset('a', true), (error) => error.status === 409 && error.message === 'Frozen'
+            && error.code === 'queued_reference_input');
+        // A stale version wrote nothing: healed and resent once (write pipeline Phase 5),
+        // and a second refusal throws.
+        sent = 0;
+        replies.push([409, {{ code: 'project_version_conflict' }}], [409, {{ code: 'project_version_conflict' }}]);
         await assert.rejects(c._bulkDeleteAssets(['a']), (error) => error.status === 409);
+        assert.equal(sent, 2);
     """)
 
 
@@ -868,4 +878,145 @@ def test_the_dormant_host_sends_the_confirmed_set_and_classifies_a_folder_delete
         replies.push([200, {{ deleted: ['a'], emptied: 1 }}]);
         await c._emptyTrash(['a']);
         assert.deepEqual(bodies.at(-1), {{ asset_ids: ['a'] }});
+    """)
+
+
+# -- Write pipeline Phase 5: bulk move paints first; permanent delete says what changed --
+
+def test_a_bulk_move_paints_at_once_and_settles_from_the_records_without_a_refresh():
+    _run("""
+        options.onBulkMoveAssets = hostCall('move');
+        let refreshed = 0;
+        options.onRefresh = async () => { refreshed += 1; };
+        data.assets = [asset('a', { folder: 'Old' }), asset('b'), asset('t', { trashed_at: 'T', trash_previous_folder: 'Old' })];
+        data.folders = ['Old'];
+        const moved = moveAssetsToFolder(['a', 'b', 't'], 'New');
+        // Painted before the host answers: live assets into the folder, the one in
+        // Trash keeps no live folder and restores there.
+        assert.deepEqual(['a', 'b'].map((id) => shown(id).folder), ['New', 'New']);
+        assert.equal(shown('t').folder, '');
+        assert.equal(shown('t').trash_previous_folder, 'New');
+        assert.ok(data.folders.includes('New'));
+        await settleTurns();
+        assert.deepEqual(calls.map((c) => [c.kind, c.args]), [['move', [['a', 'b', 't'], 'New']]]);
+        // The server found b trashed meanwhile: its record is what the gallery keeps.
+        await answer({ updated: 3, folders: ['New', 'Old'], assets: [
+            { asset_id: 'a', folder: 'New', trash_previous_folder: '' },
+            { asset_id: 'b', folder: '', trash_previous_folder: 'New', trashed_at: 'T2' },
+            { asset_id: 't', folder: '', trash_previous_folder: 'New' }] });
+        assert.equal(await moved, true);
+        assert.equal(shown('a').folder, 'New');
+        assert.equal(shown('b').folder, '', 'the committed record, not the paint');
+        assert.equal(shown('b').trashed_at, 'T2', 'in Trash, as the server holds it');
+        assert.equal(shown('b').trash_previous_folder, 'New');
+        assert.equal(shown('t').trash_previous_folder, 'New');
+        assert.equal(refreshed, 0, 'no list refresh after a move');
+        assert.deepEqual(refreshes, []);
+    """)
+
+
+def test_a_failed_bulk_move_takes_the_paint_back_and_says_so():
+    _run("""
+        options.onBulkMoveAssets = hostCall('move');
+        data.assets = [asset('a', { folder: 'Old' }), asset('b', { folder: 'Old' })];
+        data.folders = ['Old'];
+        const moved = moveAssetsToFolder(['a', 'b'], 'New');
+        assert.equal(shown('a').folder, 'New');
+        await settleTurns();
+        await fail(httpError(409, 'refused'));
+        assert.equal(await moved, false);
+        assert.deepEqual(['a', 'b'].map((id) => shown(id).folder), ['Old', 'Old']);
+        assert.ok(!data.folders.includes('New'), 'a folder only the paint made goes with it');
+        assert.ok(toasts.some((t) => t.tier === 'error' && t.message === 'Failed to move selected assets.'),
+            JSON.stringify(toasts));
+    """)
+
+
+def test_a_folder_drop_keeps_its_selection_and_shares_the_move():
+    _run("""
+        options.onBulkMoveAssets = hostCall('move');
+        data.assets = [asset('a'), asset('b')];
+        const moved = moveAssetsToFolder(['a', 'b'], 'Drop', { afterPaint: () => applySelectionState(['a', 'b'], 'b') });
+        assert.deepEqual(selection, ['a', 'b']);
+        assert.equal(shown('b').folder, 'Drop');
+        await settleTurns();
+        await answer({ updated: 2 });  // a server older than the page: keys taken as written
+        await moved;
+        assert.deepEqual(['a', 'b'].map((id) => shown(id).folder), ['Drop', 'Drop']);
+    """)
+
+
+def test_a_permanent_delete_sends_the_usage_count_it_confirmed():
+    _run("""
+        data.assets = [asset('a', { trashed_at: 'T' }), asset('b', { trashed_at: 'T' })];
+        getBulkUsagePayload = async () => ({ usages: [{}, {}], usage_count: 2 });
+        let done = handleAssetPermanentDelete(shown('a'));
+        await settleTurns();
+        assert.deepEqual(calls.at(-1).args, ['a', true, 2]);
+        await answer({ status: 'deleted' });
+        await done;
+        options.onBulkPermanentDeleteAssets = hostCall('bulkPermanent');
+        selection = ['b'];
+        data.assets.push(asset('c', { trashed_at: 'T' }));
+        getBulkUsagePayload = async () => ({ usages: [], usage_count: 0 });
+        done = handleBulkPermanentDelete(['b', 'c']);
+        await settleTurns();
+        assert.deepEqual(calls.at(-1).args, [['b', 'c'], false, 0]);
+        await answer({ status: 'deleted' });
+        await done;
+    """)
+
+
+def test_a_refused_permanent_delete_says_what_changed_and_reloads_the_list():
+    _run("""
+        data.assets = [asset('a', { name: 'Clip A', trashed_at: 'T' })];
+        const coded = (code) => Object.assign(new Error('refused'), { status: 409, code,
+            payload: { code, error: 'refused' } });
+        let done = handleAssetPermanentDelete(shown('a'));
+        await settleTurns();
+        await fail(coded('not_in_trash'));
+        await done;
+        assert.ok(toasts.some((t) => t.message === 'Not deleted: "Clip A" was restored in another window.'),
+            JSON.stringify(toasts));
+        assert.ok(shown('a'), 'the asset is kept');
+        assert.deepEqual(refreshes.at(-1), { reason: 'permanent_delete_not_in_trash' });
+        done = handleAssetPermanentDelete(shown('a'));
+        await settleTurns();
+        await fail(coded('usages_changed'));
+        await done;
+        assert.ok(toasts.some((t) => t.message === 'Not deleted: "Clip A" is now used in more places. Try again.'),
+            JSON.stringify(toasts));
+        assert.ok(!toasts.some((t) => t.message.includes('Failed to permanently delete')), JSON.stringify(toasts));
+    """)
+
+
+def test_a_folder_rename_moves_the_restore_folder_of_assets_in_trash_too():
+    _run("""
+        data.assets = [asset('a', { folder: 'Shots' }), asset('t', { trashed_at: 'T', trash_previous_folder: 'Shots/Close' })];
+        renameFolderLocally('Shots', 'Takes', ['Takes']);
+        assert.equal(shown('a').folder, 'Takes');
+        assert.equal(shown('t').trash_previous_folder, 'Takes/Close');
+    """)
+
+
+def test_a_folder_rename_shows_what_the_server_moved_and_says_a_lost_answer():
+    _run("""
+        options.onRenameFolder = hostCall('rename');
+        globalThis.prompt = () => 'R';
+        // x was moved into M by another window; this gallery still shows it elsewhere.
+        data.assets = [asset('a', { folder: 'M' }), asset('x', { folder: 'Other' })];
+        data.folders = ['M', 'Other'];
+        let done = promptRenameFolder('M');
+        await settleTurns();
+        await answer({ folders: ['Other', 'R'], assets_moved: 2,
+            assets: [{ asset_id: 'a', folder: 'R' }, { asset_id: 'x', folder: 'R' }] });
+        await done;
+        assert.deepEqual(['a', 'x'].map((id) => shown(id).folder), ['R', 'R']);
+        globalThis.prompt = () => 'S';
+        done = promptRenameFolder('R');
+        await settleTurns();
+        await fail(new TypeError('Failed to fetch'));
+        await done;
+        assert.ok(toasts.some((t) => t.message.includes('could not be confirmed')), JSON.stringify(toasts));
+        assert.equal(refreshes.length, 1, 'a lost answer reloads the list');
     """)

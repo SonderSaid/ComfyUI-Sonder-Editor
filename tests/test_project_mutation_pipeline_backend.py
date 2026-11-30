@@ -2217,15 +2217,17 @@ def test_queue_delete_absent_job_is_idempotent(monkeypatch, tmp_path):
     monkeypatch.setattr(route_module, "verify_project_version",
                         lambda checked, **kwargs: verified.append(kwargs["expected_modified_at"]))
 
-    handler = _route_handler(route_module, "DELETE", "/sonder-editor/project/{project_id}/queue/{job_id}")
+    # The dormant card's job delete moved to `queue/mutations` (write pipeline Phase 5).
+    handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/queue/mutations")
     response = asyncio.run(handler(DummyRequest(
-        match_info={"project_id": "proj", "job_id": "missing"},
-        method="DELETE",
+        match_info={"project_id": "proj"},
+        method="POST",
+        body={"operations": [{"type": "delete_job", "job_id": "missing"}]},
     )))
     payload = _response_json(response)
 
     assert response.status == 200
-    assert payload["removed"] == 0
+    assert payload["results"][0]["removed"] == 0
     assert _queue_ids(project) == ["job-a"]
     assert saves == []
     assert verified == []
@@ -3944,9 +3946,9 @@ _STORAGE_FAMILIES = {
     # would read as proof of the defect while testing nothing — `asset_id is required`
     # is what the empty body for `permanent_delete` actually proved.
     "permanent_delete": ("POST", "/sonder-editor/project/{project_id}/assets/permanent",
-                         "_apply_asset_delete_gesture", {"asset_id": "asset-1"}),
+                         "_apply_asset_delete_gesture", {"asset_id": "asset-1", "expected_usage_count": 0}),
     "bulk_permanent_delete": ("POST", "/sonder-editor/project/{project_id}/assets/bulk-permanent-delete",
-                              "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"]}),
+                              "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"], "expected_usage_count": 0}),
     "empty_trash": ("POST", "/sonder-editor/project/{project_id}/assets/empty-trash",
                     "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"]}),
     "profile_verify": ("POST", "/sonder-editor/project/{project_id}/prompt-context/profiles/verify",

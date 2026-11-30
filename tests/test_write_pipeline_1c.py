@@ -403,8 +403,10 @@ def test_a_version_conflict_on_every_attempt_is_a_conflict_not_a_500(
 
     monkeypatch.setattr(routes, "save_project", always_beaten)
 
-    with pytest.raises(pm.ProjectVersionConflict):
-        _run(routes, key, make_request(dir_name))
+    # Coded since write pipeline Phase 5, so the browser never retries it: the image
+    # was published, and a resend could make a second asset.
+    response = _run(routes, key, make_request(dir_name))
+    assert response.status == 409 and _payload(response)["code"] == "derived_image_conflict"
     assert _media_files(project_dir) == before
     assert _staged_files(project_dir) == []
 

@@ -3282,9 +3282,14 @@ export function mountSharedAssetGallery(container, options = {}) {
     }
 
     function renameFolderLocally(oldFolder, newFolder, nextFolders = null) {
+        // An asset in Trash from the folder restores into its new name, as the
+        // server renames it (`_rename_project_asset_folder`, write pipeline Phase 5).
         data.assets = data.assets.map((asset) => ({
             ...asset,
             folder: renameFolderPath(asset.folder || "", oldFolder, newFolder),
+            ...(isTrashed(asset) && asset.trash_previous_folder ? {
+                trash_previous_folder: renameFolderPath(asset.trash_previous_folder, oldFolder, newFolder),
+            } : {}),
         }));
         if (Array.isArray(nextFolders)) {
             data.folders = nextFolders.map(normalizeFolderName).filter(Boolean).sort(compareStrings);
@@ -3751,14 +3756,87 @@ export function mountSharedAssetGallery(container, options = {}) {
         const assets = data.assets.filter((asset) => ids.includes(asset.asset_id));
         const currentFolder = commonFolderForAssets(assets);
         showFolderPicker(event, currentFolder, async (folder) => {
-            try {
-                await enqueueAssetWrite(() => options.onBulkMoveAssets(ids, folder));
-                clearUsageView();
-                await options.onRefresh?.();
-            } catch (error) {
-                reportAssetWriteFailure(error, "Failed to move selected assets.");
-            }
+            await moveAssetsToFolder(ids, folder);
         });
+    }
+
+    /**
+     * A write's committed records (`assets`: bulk move and folder rename answer with
+     * them) shown as the server holds them: folder and Trash fields, for every asset
+     * no pending patch still covers (those settle on their own). Returns whether
+     * anything shown changed.
+     */
+    function foldCommittedPlacements(records) {
+        let changed = false;
+        for (const record of Array.isArray(records) ? records : []) {
+            const assetId = record?.asset_id;
+            if (!assetId || assetPatches.get(assetId)?.length) continue;
+            const index = data.assets.findIndex((entry) => entry.asset_id === assetId);
+            if (index < 0) continue;
+            const before = data.assets[index];
+            const fields = pickDefined(record, ["folder", "trashed_at", "trash_previous_folder"]);
+            if (Object.keys(fields).every((key) => (before[key] || "") === (fields[key] || ""))) continue;
+            showAssetAt(index, { ...before, ...fields });
+            changed = true;
+        }
+        return changed;
+    }
+
+    /**
+     * Bulk move and the folder-header drop: the assets show in their folder at
+     * once, then the write follows in the chain and settles from the records the
+     * host answers with (write pipeline Phase 5), as trash and restore do. A live
+     * asset is painted into the folder; one in Trash keeps no live folder, so its
+     * Restore folder is (`_move_asset_to_folder`). A failure takes the paint back.
+     * No list refresh follows: the answer is the committed state.
+     */
+    async function moveAssetsToFolder(assetIds, folder, { afterPaint = null } = {}) {
+        const target = normalizeFolderName(folder);
+        const hadFolder = !target || data.folders.includes(target);
+        const gens = new Map();
+        for (const assetId of assetIds) {
+            const shown = shownAsset(assetId);
+            if (!shown) continue;
+            const gen = paintAssetPatch(assetId, isTrashed(shown)
+                ? { trash_previous_folder: target } : { folder: target });
+            if (gen !== null) gens.set(assetId, gen);
+        }
+        clearUsageView();
+        afterPaint?.();
+        renderAfterAssetPaint(assetIds);
+        try {
+            const result = await enqueueAssetWrite(() => options.onBulkMoveAssets(assetIds, target));
+            const records = new Map((Array.isArray(result?.assets) ? result.assets : [])
+                .map((record) => [record?.asset_id, record]));
+            let changed = settleAssetPatches(gens, (assetId) =>
+                pickDefined(records.get(assetId), ["folder", "trash_previous_folder"]));
+            // An asset another window trashed meanwhile is in Trash on the server:
+            // the record's Trash fields, which the paint did not cover, come too.
+            changed = foldCommittedPlacements(result?.assets) || changed;
+            if (Array.isArray(result?.folders)) {
+                const folders = [...new Set([...data.folders,
+                    ...result.folders.map(normalizeFolderName).filter(Boolean)])].sort(compareStrings);
+                if (folders.join("\n") !== data.folders.join("\n")) {
+                    data.folders = folders;
+                    updateFolderOptions();
+                    changed = true;
+                }
+            }
+            if (changed) renderAfterAssetPaint(assetIds);
+            return true;
+        } catch (error) {
+            let changed = settleAssetPatches(gens, null);
+            // Only the first patch records a folder it added; with every patch
+            // dropped, a folder this move made goes too, unless something holds it.
+            if (!hadFolder && data.folders.includes(target) && !data.assets.some((entry) =>
+                    !isTrashed(entry) && normalizeFolderName(entry.folder || "") === target)) {
+                data.folders = data.folders.filter((entry) => entry !== target);
+                changed = true;
+            }
+            if (changed) renderAfterAssetPaint(assetIds);
+            reportAssetWriteFailure(error, "Failed to move selected assets.");
+            return false;
+        }
     }
 
     async function handleBulkDelete(assetIds = selectedAssetIdsList()) {
@@ -4032,9 +4110,13 @@ export function mountSharedAssetGallery(container, options = {}) {
                 : `Permanently delete "${assetDisplayName(asset)}"? This cannot be undone.`;
             if (!confirm(message)) return;
 
+            // The usage count the dialog showed: the server refuses one used in
+            // more places, or no longer in Trash, on every attempt (write pipeline
+            // Phase 5).
             const result = await enqueueAssetWrite(() => {
                 requireAcknowledgedTrash([asset.asset_id]);
-                return options.onPermanentDeleteAsset(asset.asset_id, usage?.usage_count > 0);
+                return options.onPermanentDeleteAsset(asset.asset_id, usage?.usage_count > 0,
+                    Number(usage?.usage_count) || 0);
             });
             if (result?.status === "conflict") {
                 throw Object.assign(new Error("Permanent delete unexpectedly reported a usage conflict."),
@@ -4044,6 +4126,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             clearUsageView();
             render();
         } catch (error) {
+            if (reportPermanentDeleteRefusal(error, `"${assetDisplayName(asset)}"`)) return;
             reportAssetWriteFailure(error, "Failed to permanently delete asset.");
         }
     }
@@ -4078,7 +4161,8 @@ export function mountSharedAssetGallery(container, options = {}) {
 
             const result = await enqueueAssetWrite(() => {
                 requireAcknowledgedTrash(ids);
-                return options.onBulkPermanentDeleteAssets(ids, usage?.usage_count > 0);
+                return options.onBulkPermanentDeleteAssets(ids, usage?.usage_count > 0,
+                    Number(usage?.usage_count) || 0);
             });
             if (result?.status === "conflict") {
                 throw Object.assign(new Error("Bulk permanent delete unexpectedly reported a usage conflict."),
@@ -4088,8 +4172,31 @@ export function mountSharedAssetGallery(container, options = {}) {
             clearUsageView();
             render();
         } catch (error) {
+            if (reportPermanentDeleteRefusal(error, "the selected assets", { plural: true })) return;
             reportAssetWriteFailure(error, "Failed to permanently delete selected assets.");
         }
+    }
+
+    /**
+     * A permanent delete the server refused because it would act on something
+     * the dialog did not confirm: said in words, and the list reloaded so the
+     * author sees where the asset is now. False for any other failure.
+     */
+    function reportPermanentDeleteRefusal(error, subject, { plural = false } = {}) {
+        const code = writeErrorCode(error);
+        let message = "";
+        if (code === "not_in_trash") {
+            message = plural
+                ? "Not deleted: an asset was restored in another window."
+                : `Not deleted: ${subject} was restored in another window.`;
+        } else if (code === "usages_changed") {
+            message = `Not deleted: ${subject} ${plural ? "are" : "is"} now used in more places. Try again.`;
+        } else {
+            return false;
+        }
+        notifyWarning(message, { source: "gallery-permanent-delete-refused" });
+        void options.onRequestAssetListRefresh?.({ reason: `permanent_delete_${code}` });
+        return true;
     }
 
     /** Every asset in Trash, whatever the gallery filter shows: Empty Trash
@@ -7626,7 +7733,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             updateFolderOptions();
             render();
         } catch (error) {
-            console.warn("[Sonder] Failed to create folder:", error);
+            reportAssetWriteFailure(error, "Failed to create folder.");
         }
     }
 
@@ -7736,10 +7843,13 @@ export function mountSharedAssetGallery(container, options = {}) {
         try {
             const payload = await enqueueAssetWrite(() => options.onRenameFolder(folderName, nextFolder));
             renameFolderLocally(folderName, nextFolder, Array.isArray(payload) ? payload : payload?.folders);
+            // The assets the rename moved on the server, another window's included
+            // (write pipeline Phase 5): the host adopted this write, so no read follows.
+            foldCommittedPlacements(payload?.assets);
             render();
         } catch (error) {
-            console.warn("[Sonder] Failed to rename folder:", error);
-            notifyError(error?.message || "Failed to rename folder.");
+            reportAssetWriteFailure(error, error?.status === 409 && error?.message
+                ? error.message : "Failed to rename folder.");
         }
     }
 
@@ -8129,13 +8239,12 @@ export function mountSharedAssetGallery(container, options = {}) {
                 const assetIds = Array.isArray(payload?.assetIds) ? payload.assetIds : [];
                 const primaryAssetId = typeof payload?.primaryAssetId === "string" ? payload.primaryAssetId : (assetIds[assetIds.length - 1] || "");
                 if (!assetIds.length) return;
-                await enqueueAssetWrite(() => options.onBulkMoveAssets(assetIds, normalized));
-                applySelectionState(assetIds, primaryAssetId);
-                clearUsageView();
-                await options.onRefresh?.();
+                // The dropped selection stays selected.
+                await moveAssetsToFolder(assetIds, normalized,
+                    { afterPaint: () => applySelectionState(assetIds, primaryAssetId) });
             } catch (error) {
                 console.warn("[Sonder] Failed to drop-move assets:", error);
-                notifyError(error?.message || "Failed to move selected assets.");
+                notifyError("Failed to move selected assets.");
             }
         });
         return header;
