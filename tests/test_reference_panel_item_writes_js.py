@@ -78,8 +78,9 @@ for line in sys.stdin:
         _committed, payload = routes._apply_scene_mutation_batch(
             candidate, request["sceneId"], request["operations"])
     except routes.ProjectMutationRequestError as exc:
+        # The route's own answer (`_mutation_json_error`): details ride as `conflict`.
         print("@@" + json.dumps({"ok": False, "status": exc.status, "code": exc.code,
-                                  "message": exc.message}), flush=True)
+                                  "message": exc.message, "conflict": exc.details}), flush=True)
         continue
     except Exception as exc:  # the route would answer 500; keep the child alive
         print("@@" + json.dumps({"ok": False, "status": 500, "code": "server_error",
@@ -333,7 +334,8 @@ globalThis.fetch = async (url, init = {}) => {
     if (script?.kind === 'refuse') return json(script.status, { error: script.code, code: script.code });
     const answer = await ask({ sceneId: decodeURIComponent(mutation[1]), operations });
     return answer.ok ? json(200, answer.payload)
-      : json(answer.status, { error: answer.message, code: answer.code });
+      : json(answer.status, { error: answer.message, code: answer.code,
+        ...(answer.conflict != null ? { conflict: answer.conflict } : {}) });
   }
   if (method === 'GET' && /\/scenes$/.test(path)) {
     gets.push(path);

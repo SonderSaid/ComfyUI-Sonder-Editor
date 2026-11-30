@@ -91,6 +91,13 @@ def _run_node(script: str):
         line = next(row for row in widget.splitlines()
                     if row.startswith("const QUEUED_HISTORY_NOTICE_DELAY_MS ="))
         script = line + chr(10) + script
+    if ("laneEvidenceRefusalMessage(" in script
+            and "function laneEvidenceRefusalMessage" not in script):
+        # The shared failure path's lane-refusal text, as shipped.
+        widget = _source("web/js/editor_widget.js")
+        start = widget.index("function laneEvidenceRefusalMessage")
+        end = widget.index(chr(10) + "}", start) + 2
+        script = widget[start:end] + chr(10) + script
     if "projectErrorMessage(" in script:
         widget = _source("web/js/editor_widget.js")
         errors = widget[widget.index("const PROJECT_ERROR_MESSAGES"):

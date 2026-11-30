@@ -1196,6 +1196,9 @@ def _set_scene_lane_count(scene: Scene, lane_type: str, count: int, lane_ids=Non
 _EVIDENCE_REQUIRED_MESSAGE = "This editor page is older than the server. Reload the editor."
 _LANES_MOVED_MESSAGE = ("The lanes changed since this was aimed (another window or a "
                         "finished render), so nothing was changed.")
+# Marks the refusal as a lane one (`identity_mismatch` is shared with guides, sections and
+# References), so the editor shows its text instead of a generic "failed" notice.
+_LANES_MOVED_DETAILS = {"reason": "lanes_changed"}
 
 
 def _lane_id_at(scene: Scene, descriptor, index: int) -> str:
@@ -1230,7 +1233,7 @@ def _require_lane_evidence(scene: Scene, expected_lanes, key: str, lane_type: st
         _mutation_error(f"Unknown lane type: {lane_type}", 400)
     actual = _lane_id_at(scene, descriptor, index)
     if not actual or actual != wanted:
-        _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
+        _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch", _LANES_MOVED_DETAILS)
 
 
 def _require_operation_evidence(op: dict) -> None:
@@ -2968,7 +2971,7 @@ def _apply_lane_config(project: TimelineProject, scene: Scene, op: dict) -> dict
         lane_index = _mutation_int(op.get("lane_index", 0), "lane_index", 0)
         if lane_index < 0 or lane_index >= _scene_lane_count(scene, lane_type):
             # A lane that is gone is a lane that moved, not a bad request.
-            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
+            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch", _LANES_MOVED_DETAILS)
         # Mandatory since write pipeline Phase 4 (`REQUIRED_IDENTITY`): every lane
         # has an id from storage or from the editor that added it, so a caller
         # always names the lane it saw. A lane with none yet is refused.
@@ -2977,7 +2980,7 @@ def _apply_lane_config(project: TimelineProject, scene: Scene, op: dict) -> dict
         expected = op.get("expected") if isinstance(op.get("expected"), dict) else {}
         actual = _lane_id_at(scene, descriptor, lane_index)
         if not actual or expected.get("lane_id") != actual:
-            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
+            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch", _LANES_MOVED_DETAILS)
         config = _lane_config(scene, lane_type, lane_index)
     else:
         _mutation_error(f"Unknown lane type: {lane_type}", 400)
@@ -3627,7 +3630,7 @@ def _validate_lane_removal_identity(scene: Scene, descriptor, lane_index: int,
 
     stored = _lane_id_at(scene, descriptor, lane_index)
     if not stored or expected.get("lane_id") != stored:
-        _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
+        _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch", _LANES_MOVED_DETAILS)
 
 
 def _remove_media_lane(scene: Scene, lane_type: str, lane_index: int, item_policy: str,
@@ -6379,7 +6382,7 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         # calls. An absolute count against a family another writer (or a finished
         # render) grew or shrank would pop a lane that writer added.
         if op["expected"]["lane_count"] != _scene_lane_count(scene, lane_type):
-            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch")
+            _mutation_error(_LANES_MOVED_MESSAGE, 409, "identity_mismatch", _LANES_MOVED_DETAILS)
         _set_scene_lane_count(scene, lane_type, max(1, _mutation_int(op.get("count"), "count")),
                               op.get("lane_ids"), project)
         return {"type": op_type, "lane_type": lane_type}

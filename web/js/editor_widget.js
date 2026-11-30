@@ -852,6 +852,18 @@ const SCENE_READ_TRANSPORT_FAILED = "transport_failed";
 // Backoff for a scene heal whose read failed for transport reasons: 2, 5, 10, 30 and
 // 60 s, then every 60 s, until a read lands or the editor, project or scene changes.
 const SCENE_HEAL_RETRY_DELAYS_MS = Object.freeze([2000, 5000, 10000, 30000, 60000]);
+// Lane-evidence refusals, whose server text is written for the user ("The lanes changed
+// since this was aimed …", "This editor page is older than the server …"): a write with
+// no failure message of its own shows that text, not "… failed — timeline restored."
+// `identity_mismatch` is shared with guides, sections and References, so it counts only
+// when the server marks it as a lane one.
+function laneEvidenceRefusalMessage(error) {
+    const payload = error?.payload;
+    const code = payload?.code || error?.code;
+    const lane = code === "confirmed_set_changed" || code === "evidence_required"
+        || (code === "identity_mismatch" && payload?.conflict?.reason === "lanes_changed");
+    return lane && typeof error?.message === "string" ? error.message : "";
+}
 
 // An immediate drop refusal changed nothing: it clears itself, on its own
 // source so it never shares a lifetime with the server's sticky refusals
@@ -7348,12 +7360,16 @@ export class EditorWidget {
                 // generic fallback would replace it with "… failed — timeline
                 // restored." and discard the only actionable detail the user
                 // gets. Resolved once here rather than at each lane call site so
-                // any future caller inherits it.
+                // any future caller inherits it. So do the lane-evidence refusals
+                // (write pipeline Phase 4): their server text says what changed, and
+                // a caller with no message of its own shows it instead of the fallback.
+                const evidenceRefusal = laneEvidenceRefusalMessage(error);
                 const message = error?.code === "history_lane_unresolvable"
                     ? error.message
                     : (typeof failureMessage === "function"
                         ? failureMessage(error)
-                        : (failureMessage || `${label || "Project change"} failed — timeline restored.`));
+                        : (failureMessage || evidenceRefusal
+                            || `${label || "Project change"} failed — timeline restored.`));
                 const tier = typeof failureTier === "function" ? failureTier(error) : failureTier;
                 const detail = typeof failureDetail === "function" ? failureDetail(error) : failureDetail;
                 const notify = tier === "warning" ? notifyWarning : notifyError;

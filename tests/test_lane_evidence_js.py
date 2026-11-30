@@ -358,3 +358,33 @@ def test_a_5xx_answer_is_an_unknown_outcome_and_the_read_decides(tmp_path):
     assert result["settled"] == [False]
     assert result["gets"] >= 1
     assert result["now"] == [2, 1]
+
+
+def test_a_refused_add_lane_shows_the_lanes_changed_notice(tmp_path):
+    """Measured with a render (2026-11-30): Add Lane passes no failure message of its
+    own, so a lane refusal showed "add lane failed — timeline restored." The server
+    marks its lane refusals (`conflict.reason`), and the shared failure path shows
+    their text; an `identity_mismatch` without the mark keeps the fallback."""
+    result = run("""
+    // Another window adds a video lane; this page still shows two.
+    const other = await ask({ sceneId: 'scene', operations: [{ type: 'set_lane_count',
+      lane_type: 'video', count: 3, lane_ids: ['other-window-lane'], expected: { lane_count: 2 } }] });
+    await w._addLane('video');
+    await settle();
+    const lane = toasts.filter((t) => t.source === 'project-mutation-failed').map((t) => t.message);
+    const stored = await serverScene();
+    // A repeat on the same source updates that notice in place: read the bus's latest.
+    let latest = null;
+    notes.subscribe((list) => { const n = list.find((x) => x.source === 'project-mutation-failed');
+      if (n) latest = n.message; });
+    refuseNext('identity_mismatch');
+    await w._addLane('video');
+    await settle();
+    const unmarked = [latest];
+    return { other: other.ok, lane, stored: lanes(stored, 'video'), unmarked };
+    """, tmp_path)
+    assert result["other"] is True
+    assert result["lane"] == ["The lanes changed since this was aimed (another window or a "
+                              "finished render), so nothing was changed."]
+    assert result["stored"] == ["lane-v0", "lane-v1", "other-window-lane"]
+    assert result["unmarked"] == ["add lane failed — timeline restored."]
