@@ -104,6 +104,11 @@ const REMOTE_PROMPT_NOTICE_WINDOW_MS = 10000;
 // An Undo or Redo younger than this, or whose result is already painted, raises
 // no notice: a quick one would only flash it.
 const QUEUED_HISTORY_NOTICE_DELAY_MS = 300;
+// A first project read that got a server error or no answer, for a host that gives
+// up its session over it (onProjectLoadFailed): read again this many times, the
+// wait growing by this step each time, before telling the host.
+const PROJECT_LOAD_RETRIES = 2;
+const PROJECT_LOAD_RETRY_STEP_MS = 1000;
 const PROMPT_BAR_LABEL_MEMO = new WeakMap();
 
 if (typeof window !== "undefined" && !window.SONDER_DEBUG_SESSION) {
@@ -1097,6 +1102,15 @@ export class EditorWidget {
         // never passes it, since ComfyUI owns that page's title.
         this.onProjectIdentityChanged = options.onProjectIdentityChanged || null;
         this._reportedProjectName = undefined;
+        // Opt-in: a host that claimed its session before the editor read the
+        // project (the mounted tab, the Sonder App) learns when that project
+        // cannot be read, once, with the HTTP status. Fullscreen and the canvas
+        // pass none and keep ignoring a failed read.
+        this.onProjectLoadFailed = options.onProjectLoadFailed || null;
+        // The project this editor has read once, or already reported unreadable.
+        this._projectLoadSettledFor = "";
+        // Re-reads of a first read that may pass (a server error, no answer).
+        this._projectLoadRetry = { projectDir: "", count: 0, timer: null };
         this.hostMode = options.hostMode || "node";
         // A host that runs the workflow itself (Sonder App): the toolbar shows
         // Generate ×N for it (generate_controls.js). Absent on the canvas modes.
@@ -30919,6 +30933,10 @@ export class EditorWidget {
         const framingAckSeq = this._referenceFramingAckSeq;
         try {
             const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}`));
+            // Settled when the answer is good, before its body is parsed (seconds on
+            // a large project): a concurrent read failing meanwhile is not a first one.
+            if (resp.ok && this.projectDir === projectDir) this._projectLoadSettledFor = projectDir;
+            if (!resp.ok) this._reportProjectLoadFailed(projectDir, resp.status);
             if (resp.ok) {
                 const data = await resp.json();
                 if (this._destroyed || this.projectDir !== projectDir) return;
@@ -30961,6 +30979,43 @@ export class EditorWidget {
             }
         } catch (e) {
             console.warn("[Sonder] Failed to fetch project settings:", e);
+            // No answer at all (status 0): a failed first read too, unless an earlier
+            // good answer settled it (then this was the handling that threw).
+            this._reportProjectLoadFailed(projectDir, 0);
+        }
+    }
+
+    // The first read of a project failed: tell an opted-in host, once. A server
+    // error or no answer may pass, so the editor reads again first (twice, 1 s then
+    // 2 s later); a missing or refused project (4xx) is told at once. A failure
+    // after a good read is a transient one the editor rides out, so it never
+    // reaches the host (which would give up its session over it).
+    _reportProjectLoadFailed(projectDir, status) {
+        if (!this.onProjectLoadFailed || this._destroyed || this.projectDir !== projectDir) return;
+        if (this._projectLoadSettledFor === projectDir) return;
+        const retry = this._projectLoadRetry;
+        if (retry.projectDir !== projectDir) {
+            clearTimeout(retry.timer);
+            Object.assign(retry, { projectDir, count: 0, timer: null });
+        }
+        const clientError = status >= 400 && status < 500;
+        if (!clientError && retry.count < PROJECT_LOAD_RETRIES) {
+            // A read already scheduled answers for this one too.
+            if (retry.timer) return;
+            retry.count += 1;
+            retry.timer = setTimeout(() => {
+                retry.timer = null;
+                if (this._destroyed || this.projectDir !== projectDir) return;
+                if (this._projectLoadSettledFor === projectDir) return;
+                this._fetchProjectSettings({ reason: "project_load_retry" });
+            }, PROJECT_LOAD_RETRY_STEP_MS * retry.count);
+            return;
+        }
+        this._projectLoadSettledFor = projectDir;
+        try {
+            this.onProjectLoadFailed(status);
+        } catch (error) {
+            console.warn("[Sonder] Project load failure handler threw:", error);
         }
     }
 
@@ -32393,6 +32448,7 @@ export class EditorWidget {
         this._proxyMaintenanceDialog = null;
         clearTimeout(this._proxyOverviewTimer);
         TimelineCanvas._releaseTimelineLayerCache(this);
+        clearTimeout(this._projectLoadRetry?.timer);
         // Undecided own writes settle as not adopted at once, so a write that
         // lands after Exit is someone else's change to the next editor and the
         // dormant card (write pipeline Phase 2, baseline case C).

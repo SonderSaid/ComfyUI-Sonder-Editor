@@ -283,14 +283,18 @@ def test_both_tab_pages_wire_the_read_driver():
     source = _tab_source()
     assert source.count("onRunFinished: (event) => runReads.runFinished(event),") == 2
     assert source.count("runReads.connection(state);") == 2
-    assert source.count("runReads.stop();") == 2
-    assert source.count("onProjectUpdated.cancel();") == 2
+    # Each page's stop, plus the Sonder App's project-load failure (quick wins
+    # Phase 4; the mounted tab's goes through stopPageWork).
+    assert source.count("runReads.stop();") == 3
+    assert source.count("onProjectUpdated.cancel();") == 3
 
 
 def test_the_mounted_tab_claims_before_it_reads_and_words_refusals_by_owner():
     source = _tab_source()
     main = source[source.index("async function main()"):]
-    assert main.index("claimEditorSession(projectId, sessionId") < main.index("initialState = await getEditorWidgetState")
+    # Behavior (claim before any project read and the editor import) is held by
+    # test_tab_claims_before_load_js.py; the values are read after the claim.
+    assert main.index("claimEditorSession(projectId, sessionId") < main.index("getEditorWidgetState(projectId, sourceNodeId, hostId)")
     assert "setStatus(mountedRefusalText(claim.owner));" in main
     assert "already open in another editor host" not in source
     assert "reclaim_secret: mountedSecret(tabStorage)," in main
@@ -304,7 +308,8 @@ def test_both_tab_pages_handle_displacement_and_the_back_forward_cache():
     for page in (app, main):
         assert "createPageDisplacement({" in page
         assert 'onClick: () => window.location.reload()' in page
-        assert "if (displace.isDisplaced()) return;" in page[page.index('addEventListener("pagehide"'):]
+        # A displaced page, or one whose project failed to load, already gave its claim back.
+        assert "if (displace.isDisplaced() || projectLoadFailed) return;" in page[page.index('addEventListener("pagehide"'):]
         assert "event.persisted && !displace.isDisplaced()" in page
         assert "blockKeys: () => blockEditorKeys(registerKeyboardConsumer, KEYBOARD_PRIORITY)," in page
     assert 'if (state === "displaced") displace();' in app

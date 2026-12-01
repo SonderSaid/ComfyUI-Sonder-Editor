@@ -363,6 +363,53 @@ function createPageBlocker() {
     };
 }
 
+// The release a closing page sends: a beacon, which outlives the page, or the
+// ordinary request when the browser will not queue one.
+function sendReleaseBeacon(projectId, body, release) {
+    try {
+        const queued = navigator.sendBeacon(
+            api.apiURL(`/sonder-editor/session/${encodeURIComponent(projectId)}/release`),
+            new Blob([JSON.stringify(body)], { type: "application/json" })
+        );
+        if (!queued) release();
+    } catch (_err) {
+        release();
+    }
+}
+
+// From a tab's claim until its own pagehide handler exists (the editor module is
+// still loading), a tab closed or navigated away still gives its claim back:
+// otherwise the session stays held by a page that is gone, and the canvas, which
+// stopped waiting at the claim, cannot open it again. A page restored from the
+// back/forward cache after that release reloads, so it claims afresh. Returns the
+// disarm, called where the page's own handlers take over or the page releases.
+function releaseClaimOnLeave(projectId, body, release) {
+    let armed = true;
+    let released = false;
+    const onPageHide = () => {
+        if (!armed) return;
+        armed = false;
+        released = true;
+        sendReleaseBeacon(projectId, body, release);
+    };
+    const onPageShow = (event) => {
+        if (released && event.persisted) window.location.reload();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+        armed = false;
+        window.removeEventListener("pagehide", onPageHide);
+        window.removeEventListener("pageshow", onPageShow);
+    };
+}
+
+// The message for a project the editor could not read: the HTTP status, or no
+// answer at all (status 0, the server unreachable).
+function projectLoadFailedText(status) {
+    return status ? `Project load failed (${status}).` : "Project load failed (the server did not answer).";
+}
+
 // ── Sonder App (SDK mode) ─────────────────────────────────────────────────
 // Opened by the Launcher at `/sonder-editor/tab/<project folder>?mode=sdk&session=<id>`
 // with the session secret in this tab's sessionStorage. The same editor as the
@@ -371,22 +418,16 @@ function createPageBlocker() {
 // session over (reload, duplicated tab, Take over); a displaced tab never
 // re-claims on its own.
 async function runSdkTab() {
+    // What the claim needs, and nothing more: the editor module and the project
+    // read come after it, as in the mounted tab.
     const [
-        { connectProjectSync },
-        { EditorWidget },
-        { installProjectVersionFetchPatch, rememberProjectVersionFromPayload, getWriteLedger, sameProject },
+        { installProjectVersionFetchPatch, getWriteLedger, sameProject },
         { claimEditorSession, heartbeatEditorSession, releaseEditorSession },
         sdk,
-        { register: registerKeyboardConsumer, PRIORITY: KEYBOARD_PRIORITY },
-        { createProjectUpdateGate },
     ] = await Promise.all([
-        import("./cross_tab_sync.js"),
-        import("./editor_widget.js"),
         import("./api_client.js"),
         import("./editor_session_client.js"),
         import("./sdk_host.js"),
-        import("./keyboard_ownership.js"),
-        import("./project_update_gate.js"),
     ]);
 
     const launcherHref = api.apiURL("/sonder-editor/app");
@@ -432,13 +473,6 @@ async function runSdkTab() {
     const workflowTitle = name => (name ? `${name} · Sonder App` : "Sonder App");
     document.title = workflowTitle(String(stateResp.payload.template_name || ""));
 
-    const projectResp = await fetchJson(`/sonder-editor/project/${encodeURIComponent(projectId)}`);
-    if (!projectResp.ok) {
-        setStatus(`Project load failed (${projectResp.status}).`);
-        return;
-    }
-    rememberProjectVersionFromPayload(projectResp.payload, projectId);
-
     const host = new sdk.SdkWidgetHost({
         sessionId: sdkSessionId,
         secret,
@@ -465,12 +499,43 @@ async function runSdkTab() {
         showEnded();
         return;
     }
+    const disarmEarlyRelease = releaseClaimOnLeave(
+        projectId,
+        { host_id: sdkSessionId, source_node_id: "", session_id: sessionId },
+        () => releaseEditorSession(projectId, sessionId, false, sdkSessionId, "").catch(() => {}),
+    );
+
+    let connectProjectSync, EditorWidget, registerKeyboardConsumer, KEYBOARD_PRIORITY, createProjectUpdateGate;
+    try {
+        [
+            { connectProjectSync },
+            { EditorWidget },
+            { register: registerKeyboardConsumer, PRIORITY: KEYBOARD_PRIORITY },
+            { createProjectUpdateGate },
+        ] = await Promise.all([
+            import("./cross_tab_sync.js"),
+            import("./editor_widget.js"),
+            import("./keyboard_ownership.js"),
+            import("./project_update_gate.js"),
+        ]);
+    } catch (err) {
+        // Claimed but cannot go on: give the claim back; a reload tries again.
+        disarmEarlyRelease();
+        await releaseEditorSession(projectId, sessionId, false, sdkSessionId, "").catch(() => {});
+        setStatus("The editor could not load. Reload this tab to try again.");
+        return;
+    }
 
     const node = projectWidgetNode();
+    // The project read is the editor's own, after the claim: when it fails the tab
+    // gives the claim back (`failProjectLoad`, set once the page's work exists).
+    let pendingLoadFailure = null;
+    let failProjectLoad = (status) => { pendingLoadFailure = status; };
     const editor = new EditorWidget(node, {
         host,
         hostMode: "sdk",
         generationHost: host,
+        onProjectLoadFailed: status => failProjectLoad(status),
         // Exit returns to the Launcher; takes still generating keep going and
         // the Launcher says so.
         onFullscreenExit: async () => {
@@ -659,15 +724,41 @@ async function runSdkTab() {
         workflowLabel: "Sonder App",
     });
 
+    // The editor could not read the project: give back the claim this tab took
+    // and say so, as when the tab read the project before claiming. The session
+    // and its secret stay: the Launcher opens it again.
+    let projectLoadFailed = false;
+    failProjectLoad = (status) => {
+        if (projectLoadFailed || displace.isDisplaced()) return;
+        projectLoadFailed = true;
+        disarmEarlyRelease();
+        tabDiagRecord("project_load_failed", { status });
+        ownership.stop();
+        onProjectUpdated.cancel();
+        runReads.stop();
+        sync.close();
+        try { editor.destroy(); } catch (_err) {}
+        host.destroy();
+        blocker.hide();
+        statusPill.remove();
+        document.body.classList.remove("ready");
+        setStatus(projectLoadFailedText(status));
+        releaseEditorSession(projectId, sessionId, false, sdkSessionId, "").catch(() => {});
+    };
+    if (pendingLoadFailure !== null) failProjectLoad(pendingLoadFailure);
+
     // Runs still generating from an earlier visit (reattach, reload).
     void host.refreshStatus();
     void host.refreshRunFeedback();
 
     // Save the position while the page can still finish a request.
     document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "hidden" && !displace.isDisplaced()) void host.flushValues();
+        if (document.visibilityState === "hidden" && !displace.isDisplaced() && !projectLoadFailed) void host.flushValues();
     });
 
+    // The page's own pageshow and pagehide handlers take over from the release
+    // armed at the claim.
+    disarmEarlyRelease();
     // Restored from the back/forward cache: pagehide already released the
     // claim and stopped the host, so start afresh (the reload re-claims). Not a
     // displaced page: its reload would take the session back on its own.
@@ -676,7 +767,8 @@ async function runSdkTab() {
     });
 
     window.addEventListener("pagehide", () => {
-        if (displace.isDisplaced()) return;
+        // A page whose project failed to load already gave its claim back.
+        if (displace.isDisplaced() || projectLoadFailed) return;
         ownership.stop();
         const savingValues = host.hasUnsavedValues();
         void host.flushValues({ keepalive: true });
@@ -691,15 +783,8 @@ async function runSdkTab() {
         // (not_owner). The owner then lapses to orphaned, which housekeeping
         // also drops, and a reopen takes it over.
         if (host.ownerState === "ended" || savingValues) return;
-        try {
-            const queued = navigator.sendBeacon(
-                api.apiURL(`/sonder-editor/session/${encodeURIComponent(projectId)}/release`),
-                new Blob([JSON.stringify({ host_id: sdkSessionId, source_node_id: "", session_id: sessionId })], { type: "application/json" })
-            );
-            if (!queued) releaseEditorSession(projectId, sessionId, false, sdkSessionId, "").catch(() => {});
-        } catch (_err) {
-            releaseEditorSession(projectId, sessionId, false, sdkSessionId, "").catch(() => {});
-        }
+        sendReleaseBeacon(projectId, { host_id: sdkSessionId, source_node_id: "", session_id: sessionId },
+            () => releaseEditorSession(projectId, sessionId, false, sdkSessionId, "").catch(() => {}));
     });
 }
 
@@ -731,30 +816,19 @@ async function main() {
     tabDiagBootIfNeeded(sessionId);
     tabDiagRecord("tab_main_start", { project_id: projectId, host_id: hostId, source_node_id: sourceNodeId });
 
+    // Claim first, with only the session client loaded: the canvas waits for this
+    // claim, and the handoff token lives 30 s. No project read goes out before it
+    // (the editor reads the project itself once it mounts; the fetch patch learns
+    // the version from that read), and the editor module loads after it.
     const [
-        { connectProjectSync },
-        { EditorWidget },
-        { installProjectVersionFetchPatch, rememberProjectVersionFromPayload, getWriteLedger, sameProject },
+        { installProjectVersionFetchPatch, getWriteLedger, sameProject },
         { claimEditorSession, heartbeatEditorSession, releaseEditorSession, getEditorWidgetState },
-        { register: registerKeyboardConsumer, PRIORITY: KEYBOARD_PRIORITY },
-        { createProjectUpdateGate },
     ] = await Promise.all([
-        import("./cross_tab_sync.js"),
-        import("./editor_widget.js"),
         import("./api_client.js"),
         import("./editor_session_client.js"),
-        import("./keyboard_ownership.js"),
-        import("./project_update_gate.js"),
     ]);
 
     installProjectVersionFetchPatch();
-
-    const projectResp = await fetchJson(`/sonder-editor/project/${encodeURIComponent(projectId)}`);
-    if (!projectResp.ok) {
-        setStatus(`Project load failed (${projectResp.status}).`);
-        return;
-    }
-    rememberProjectVersionFromPayload(projectResp.payload, projectId);
 
     // The handoff and this tab's secret go together: a reload's token is spent, and
     // its secret is what reclaims. Claimed before the widget state is read, because
@@ -771,13 +845,34 @@ async function main() {
         return;
     }
     const sessionTag = claim.session_tag || "";
+    const disarmEarlyRelease = releaseClaimOnLeave(
+        projectId,
+        { host_id: hostId, source_node_id: sourceNodeId, session_id: sessionId },
+        () => releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {}),
+    );
 
     // Nothing else holds this claim yet: a tab that can't go on gives it back, and
     // its values wait for a reload. It must not start on defaults and publish them.
     let initialState;
+    let connectProjectSync, EditorWidget, registerKeyboardConsumer, KEYBOARD_PRIORITY, createProjectUpdateGate;
     try {
-        initialState = await getEditorWidgetState(projectId, sourceNodeId, hostId);
+        [
+            initialState,
+            { connectProjectSync },
+            { EditorWidget },
+            { register: registerKeyboardConsumer, PRIORITY: KEYBOARD_PRIORITY },
+            { createProjectUpdateGate },
+        ] = await Promise.all([
+            getEditorWidgetState(projectId, sourceNodeId, hostId),
+            import("./cross_tab_sync.js"),
+            import("./editor_widget.js"),
+            import("./keyboard_ownership.js"),
+            import("./project_update_gate.js"),
+        ]);
+        // The values route answers its errors (`apiGetJson` never throws on them).
+        if (!initialState?.http_ok) throw new Error(`widget state ${initialState?.status}`);
     } catch (err) {
+        disarmEarlyRelease();
         await releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {});
         setStatus("The editor could not load. Reload this tab to try again.");
         return;
@@ -796,9 +891,17 @@ async function main() {
         },
     });
     const node = projectWidgetNode();
+    // The project read is the editor's own, after the claim: when it fails the tab
+    // gives the claim back (`failProjectLoad`, set once the page's work exists).
+    // After that, replies still in flight (a heartbeat, a presence read) change
+    // nothing on the page: `projectLoadFailed` stops them.
+    let pendingLoadFailure = null;
+    let failProjectLoad = (status) => { pendingLoadFailure = status; };
+    let projectLoadFailed = false;
     const editor = new EditorWidget(node, {
         host, controlsHost,
         hostMode: "tab",
+        onProjectLoadFailed: status => failProjectLoad(status),
         onFullscreenExit: () => window.close(),
         // The tab is named after its project, as the Sonder App names its workflow.
         onProjectIdentityChanged: name => {
@@ -1016,6 +1119,7 @@ async function main() {
                 host_id_match: String(state.host_id || hostId) === hostId,
                 source_match: !state.source_node_id || String(state.source_node_id) === sourceNodeId,
             });
+            if (projectLoadFailed) return;
             if (String(state.host_id || hostId) !== hostId) return;
             if (state.source_node_id && String(state.source_node_id) !== sourceNodeId) return;
             // The tab's own state first: the Controls host reports only while it may write.
@@ -1060,7 +1164,7 @@ async function main() {
                 owner_session_tag: result.owner?.session_tag || "",
                 canvas_host_connected: !!result.canvas_host_connected,
             });
-            if (displace.isDisplaced()) return;
+            if (displace.isDisplaced() || projectLoadFailed) return;
             const action = heartbeatAction(result);
             if (action === "own") {
                 setSessionStatus(result.owner?.status || "active");
@@ -1078,7 +1182,7 @@ async function main() {
                 duration_ms: performance.now() - sentAt,
                 error: String(err && err.message ? err.message : err),
             });
-            if (displace.isDisplaced()) return;
+            if (displace.isDisplaced() || projectLoadFailed) return;
             setSessionStatus("reconnecting");
             updatePill("reconnecting");
         });
@@ -1245,7 +1349,10 @@ async function main() {
         }
     }
 
+    let pageWorkStopped = false;
     function stopPageWork() {
+        if (pageWorkStopped) return;
+        pageWorkStopped = true;
         if (diagHotkeyUnregister) {
             try { diagHotkeyUnregister(); } catch (_) {}
             diagHotkeyUnregister = null;
@@ -1259,6 +1366,29 @@ async function main() {
         sync.close();
     }
 
+    // The editor could not read the project (a folder removed, a server error):
+    // the tab gives back the claim it took and says so, as it did when it read the
+    // project before claiming. The canvas card then offers Open Editor again.
+    failProjectLoad = (status) => {
+        if (projectLoadFailed || displace.isDisplaced()) return;
+        projectLoadFailed = true;
+        disarmEarlyRelease();
+        tabDiagRecord("project_load_failed", { status });
+        host.setPublishingEnabled(false);
+        stopPageWork();
+        try { editor.destroy(); } catch (_err) {}
+        blocker.remove();
+        statusPill.remove();
+        document.body.classList.remove("ready");
+        setStatus(projectLoadFailedText(status));
+        releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {});
+    };
+    if (pendingLoadFailure !== null) failProjectLoad(pendingLoadFailure);
+
+    // The page's own pageshow and pagehide handlers take over from the release
+    // armed at the claim.
+    disarmEarlyRelease();
+
     // Restored from the back/forward cache: pagehide already released the claim
     // and stopped this page, so start afresh (the reload reclaims). Not a displaced
     // page: its reload would take the session back on its own.
@@ -1267,23 +1397,15 @@ async function main() {
     });
 
     window.addEventListener("pagehide", () => {
-        // A displaced page owns nothing, and already stopped.
-        if (displace.isDisplaced()) return;
+        // A displaced page owns nothing, and already stopped; a page whose project
+        // failed to load already gave its claim back.
+        if (displace.isDisplaced() || projectLoadFailed) return;
         try {
             editor?._drainProjectMutations?.("tab_pagehide").catch(() => {});
         } catch (_err) {}
         stopPageWork();
-        try {
-            const queued = navigator.sendBeacon(
-                api.apiURL(`/sonder-editor/session/${encodeURIComponent(projectId)}/release`),
-                new Blob([JSON.stringify({ host_id: hostId, source_node_id: sourceNodeId, session_id: sessionId })], { type: "application/json" })
-            );
-            if (!queued) {
-                releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {});
-            }
-        } catch (_err) {
-            releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {});
-        }
+        sendReleaseBeacon(projectId, { host_id: hostId, source_node_id: sourceNodeId, session_id: sessionId },
+            () => releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {}));
     });
 }
 

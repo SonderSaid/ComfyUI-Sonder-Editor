@@ -814,6 +814,9 @@ def test_tab_session_requires_handoff_and_transfers_owner():
         handoff = await create_handoff(project_id, "fs-1", host_id=host_a)
         assert handoff["ok"] is True
         assert handoff["token"]
+        # The canvas waits as long as the token can claim (quick wins Phase 4).
+        from server import session_registry
+        assert handoff["expires_in_ms"] == int(session_registry.HANDOFF_TTL_SECONDS * 1000) == 30000
 
         wrong_host = await claim_session(project_id, "tab-wrong", "tab", {"host_id": host_b}, handoff_token=handoff["token"])
         assert wrong_host["ok"] is False

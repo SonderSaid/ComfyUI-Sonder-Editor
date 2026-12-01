@@ -82,6 +82,13 @@ import {
 // global before the controller is constructed.
 const SESSION_DIAG_RING_MAX = 2048;
 const WIDGET_STATE_FALLBACK_POLL_MS = 2000;
+// How long Mount in Tab waits for its tab to claim when the handoff reply does not
+// say (`expires_in_ms`, from session_registry.HANDOFF_TTL_SECONDS): a ComfyUI process
+// older than this page (the pack updated and the page reloaded, ComfyUI not
+// restarted). Expiry of that path: removable once a release carrying
+// `expires_in_ms` has shipped and an update from before it cannot run against this
+// frontend without a restart.
+const HANDOFF_WAIT_FALLBACK_MS = 30000;
 
 if (typeof window !== "undefined" && !window.SONDER_DEBUG_SESSION) {
     try {
@@ -1492,6 +1499,7 @@ export class EditorNodeController {
         this._ownerPollInFlight = false;
         this._ownerPollQueued = false;
         this._pendingHandoffTimer = null;
+        this._pendingHandoffWindow = null;
         this._canvasInstanceId = getCanvasInstanceId();
         this._cachedHostNodeId = "";
         this._cachedHostId = "";
@@ -1664,6 +1672,7 @@ export class EditorNodeController {
 
         clearTimeout(this._pendingHandoffTimer);
         this._pendingHandoffTimer = null;
+        this._pendingHandoffWindow = null;
         this._teardownProjectSync();
         this.card.teardown();
 
@@ -2322,6 +2331,7 @@ export class EditorNodeController {
             clearTimeout(this._pendingHandoffTimer);
             this._pendingHandoffTimer = null;
             this.state.pendingTabHandoff = null;
+            this._pendingHandoffWindow = null;
             this._startOwnerPolling(4000);
             this._recordDiagEvent("pending_tab_handoff_cleared", { source });
             changed = true;
@@ -2423,6 +2433,11 @@ export class EditorNodeController {
             });
             if (this._destroyed || projectId !== this._projectId() || hostId !== this._hostId() || sourceNodeId !== this._sourceNodeId()) return;
             this._applyOwnerState(result.owner || null, source);
+            // Still waiting after this answer, and the tab window is gone: it will
+            // never claim, so the button comes back now rather than at the timeout.
+            if (this.state.pendingTabHandoff && this._pendingHandoffWindow?.closed) {
+                this._abandonPendingTabHandoff("window_closed");
+            }
         }).catch((err) => {
             this._recordDiagEvent("owner_poll_error", {
                 source,
@@ -2436,6 +2451,25 @@ export class EditorNodeController {
                 this._pollOwnerState("queued");
             }
         });
+    }
+
+    // A Mount in Tab whose tab never claimed (it timed out, or its window closed):
+    // the canvas stops waiting and polls at its normal pace. Only a timeout is
+    // worth an alert: a closed window is one the user closed, and the button
+    // coming back is all it needs.
+    _abandonPendingTabHandoff(reason) {
+        if (!this.state.pendingTabHandoff) return false;
+        clearTimeout(this._pendingHandoffTimer);
+        this._pendingHandoffTimer = null;
+        this.state.pendingTabHandoff = null;
+        this._pendingHandoffWindow = null;
+        this._recordDiagEvent("pending_tab_handoff_abandoned", { reason });
+        this._startOwnerPolling(4000);
+        this.render();
+        if (reason === "timeout") {
+            window.alert?.("The editor tab did not claim the session. Check popup blockers or try again.");
+        }
+        return true;
     }
 
     _handleSessionChanged(event) {
@@ -3115,15 +3149,14 @@ export class EditorNodeController {
                 throw new Error(`Could not create editor handoff token${reason}.${ownerLabel}`);
             }
             this.state.pendingTabHandoff = { token: handoff.token, openedAt: Date.now() };
+            // Kept so an owner poll can tell the tab was closed before it claimed.
+            this._pendingHandoffWindow = opened;
             this.render();
             clearTimeout(this._pendingHandoffTimer);
-            this._pendingHandoffTimer = setTimeout(() => {
-                if (!this.state.pendingTabHandoff) return;
-                this.state.pendingTabHandoff = null;
-                this._startOwnerPolling(4000);
-                this.render();
-                window.alert?.("The editor tab did not claim the session. Check popup blockers or try again.");
-            }, 10000);
+            // Wait as long as the token can claim (the server says how long;
+            // 30 s from an older server): a slow tab still claims inside it.
+            const waitMs = Number(handoff.expires_in_ms) > 0 ? Number(handoff.expires_in_ms) : HANDOFF_WAIT_FALLBACK_MS;
+            this._pendingHandoffTimer = setTimeout(() => this._abandonPendingTabHandoff("timeout"), waitMs);
             const url = api.apiURL(
                 `/sonder-editor/tab/${encodeURIComponent(projectId)}?handoff=${encodeURIComponent(handoff.token)}&host_id=${encodeURIComponent(this._hostId())}&source_node_id=${encodeURIComponent(this._sourceNodeId())}&workflow_id=${encodeURIComponent(this._workflowId())}&editor_key=${encodeURIComponent(this._rootEditorKey())}&session_name=${encodeURIComponent(this._mountedTabWindowName)}`
             );
@@ -3132,6 +3165,7 @@ export class EditorNodeController {
         } catch (error) {
             opened.close?.();
             this.state.pendingTabHandoff = null;
+            this._pendingHandoffWindow = null;
             clearTimeout(this._pendingHandoffTimer);
             this._pendingHandoffTimer = null;
             this._startOwnerPolling(4000);

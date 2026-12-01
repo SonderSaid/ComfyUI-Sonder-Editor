@@ -851,7 +851,9 @@ async def create_handoff(project_id: str, session_id: str, host_id: str = "", so
                     "from_session_id": session_id,
                     "created_at": _now(),
                 }
-                result = {"ok": True, "token": token, "owner": _public_owner(owner)}
+                # How long the token claims: the canvas waits that long for the tab.
+                result = {"ok": True, "token": token, "owner": _public_owner(owner),
+                          "expires_in_ms": int(HANDOFF_TTL_SECONDS * 1000)}
     _schedule_events(events)
     return result
 

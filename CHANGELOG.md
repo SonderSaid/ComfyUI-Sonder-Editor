@@ -38,6 +38,7 @@ a fresh `[Unreleased]` block.
 - **Delete Permanently** no longer deletes an asset that another window restored meanwhile. It is kept, and the gallery says so. An asset now used in more places than the confirmation showed is kept too, and you are asked to try again.
 - An asset in Trash from a folder you then renamed restores into the renamed folder, instead of bringing back the old name.
 - A run's notification now says what its save did. A run that only added files to the Asset Gallery (a Save Bridge, Save Video in Video mode, a PNG sequence) reads **Saved to Asset Gallery** instead of **Take landed on the timeline**. A run that placed a take and also saved files beside it adds *Also saved N to the Asset Gallery*. A View pane's **Run** that places a take now reads **Take landed on the timeline** instead of **Output ready**. The Sonder App reads the same way.
+- **Mount in Tab** no longer warns that the editor tab did not claim the session when the tab is simply slow to open: the tab takes over before it loads the project, and the canvas waits as long as the tab can still take over (30 s). If you close the tab before it takes over, the button comes back at once, without the warning. The mounted tab and the Sonder App also open sooner.
 
 ### Changed
 - In **Manage** → **Modes**, the choice or category you are editing is highlighted, each Control ticked **In this choice** is shaded as you tick it, and the choice's details sit on their own panel.
