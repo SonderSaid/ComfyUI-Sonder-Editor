@@ -473,7 +473,7 @@ export function mountManageSection(host, { notify = () => {}, success = () => {}
         el,
         render,
         setRebind,
-        memberControl: (spec, previous) => modes.memberControl(spec, previous),
+        memberControl: (spec, previous, paintRow) => modes.memberControl(spec, previous, paintRow),
         canLeave: () => { if (cleanup.busy) { notify("Wait for cleanup to finish."); return false; } return modes.canLeave(); },
         revealModes: () => modes.revealModes(),
         addNote: group => openDraft(typeof group === "string" ? group : ""),

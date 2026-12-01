@@ -254,6 +254,117 @@ def test_update_from_current_values_saves_the_focused_row_first(tmp_path):
     run(PRELUDE + CAPTURE, tmp_path, 'modes-capture')
 
 
+# A browser's style drops every other property when cssText is set; the shared
+# fake keeps them, which would hide a style a repaint forgot to re-apply.
+BROWSER_STYLE = r'''
+const realCreate=document.createElement.bind(document);
+document.createElement=tag=>{const el=realCreate(tag);let css='';const style={};
+    Object.defineProperty(style,'cssText',{get:()=>css,set(v){for(const k of Object.keys(style))delete style[k];css=String(v);}});
+    el.style=style;return el;};
+'''
+
+
+SELECTED = r'''
+// Quick wins Phase 2: what Manage edits looks selected, and a ticked member
+// line hands its state to the row through `paintRow`, the latest one included.
+const {mountModesManage}=await import(MANAGE_URL);
+let view={state:'ready',execution:[{execution_id:'g',label:'Group G',status:'ok'}],
+    bindings:[{binding_id:'steps',label:'Steps',kind:'INT',value:'20',status:'ok'}],
+    presets:[P('a','match',{name:'Fast',members:[{binding_id:'steps',preview:'20',status:'ok'}],execution:[{execution_id:'g',status:'ok',preview:'On'}]}),
+        P('b','differs',{name:'Slow',members:[{binding_id:'steps',preview:'40',status:'ok'}]}),
+        P('m','differs',{name:'Gone',members:[{binding_id:'lost',preview:'1',status:'missing'}]})],
+    preset_categories:[C('x','Speed',['a','b','m'])]};
+globalThis.confirm=()=>true;
+const host={getView:()=>view,freshView:async()=>({view,fresh:true}),applyChanges:async()=>({ok:true,rejected:[]})};
+const manage=mountModesManage(host,{track:w=>w,notify:()=>{},flushPending:async()=>true});
+document.body.append(manage.el);manage.render(view);
+const pick=id=>walk(manage.el).find(n=>n.dataset.controlsModesChoice===id).children[0];
+const edit=()=>walk(manage.el).find(n=>n.tagName==='BUTTON'&&n.attributes['aria-label']==='Edit category Speed');
+assert.deepEqual(['a','b'].map(id=>pick(id).dataset.variant),['secondary','secondary']);
+pick('a').dispatch('click');await settle();
+assert.deepEqual(['a','b'].map(id=>[pick(id).dataset.variant,pick(id).attributes['aria-pressed']]),[['active','true'],['secondary','false']]);
+assert.equal(pick('a').style.flex,'1','the pick keeps its layout after the variant');
+// An unchanged variant is not rewritten, so a hovered button keeps its hover.
+const hover=pick('b').onmouseenter;pick('b').style.background='hovered';manage.render(view);
+assert.equal(pick('b').style.background,'hovered');assert.equal(pick('b').onmouseenter,hover,'not repainted');
+// The category being edited: its Edit button is pressed, as accentSoft.
+edit().dispatch('click');await settle();
+assert.deepEqual([edit().dataset.variant,pick('a').dataset.variant],['accentSoft','secondary']);
+pick('a').dispatch('click');await settle();assert.equal(edit().dataset.variant,'secondary');
+
+// paintRow: called on paint and on each tick, for setting and switch lines.
+const painted=[],paintA=on=>painted.push(['A',on]),paintB=on=>painted.push(['B',on]);
+const line=manage.memberControl(view.bindings[0],null,paintA);assert.deepEqual(painted,[['A',true]]);
+const tick=l=>walk(l).find(n=>n.tagName==='INPUT');
+tick(line).checked=false;tick(line).dispatch('change');assert.deepEqual(painted.at(-1),['A',false]);
+// The line is reused on the next paint; a tick then calls the latest paintRow.
+assert.equal(manage.memberControl(view.bindings[0],line,paintB),line);
+tick(line).checked=true;tick(line).dispatch('change');assert.deepEqual(painted.at(-1),['B',true]);
+const sw=manage.memberControl(view.execution[0],null,paintA);assert.deepEqual(painted.at(-1),['A',true]);
+tick(sw).checked=false;tick(sw).dispatch('change');assert.deepEqual(painted.at(-1),['A',false]);
+// A line without a row (Settings without a Control) paints nothing and still ticks.
+pick('m').dispatch('click');await settle();const before=painted.length;
+const lost=walk(manage.el).find(n=>n.dataset.controlsMember==='binding:lost');
+tick(lost).checked=false;tick(lost).dispatch('change');assert.equal(painted.length,before);
+manage.destroy();console.log('ok');
+'''
+
+
+def test_modes_manage_marks_what_it_edits_and_reports_ticks(tmp_path):
+    run(PRELUDE + BROWSER_STYLE + SELECTED, tmp_path, 'modes-manage-selected')
+
+
+TINT = r'''
+// Quick wins Phase 2, through the real panel and Manage: ticked rows are tinted,
+// the tint survives renders that rewrite the row's style, follows each tick at
+// once, and is gone after Done.
+globalThis.confirm=()=>true;
+const B=(id,value)=>({source:'binding',binding_id:id,label:id,kind:'INT',value,status:'ok',section:'workflow',order:0,group:'',note:''});
+let view={state:'ready',notes:[],execution:[],bindings:[B('steps','20'),B('cfg','7')],
+    presets:[P('p','match',{name:'Fast',members:[{binding_id:'steps',preview:'20',status:'ok'}]}),P('q','match',{name:'Mild',members:[{binding_id:'cfg',preview:'7',status:'ok'}]})],
+    preset_categories:[C('speed','Speed',['p','q'])]};
+let listeners=[];
+const host={getView:()=>view,subscribe:fn=>{listeners.push(fn);return ()=>{listeners=listeners.filter(f=>f!==fn);};},
+    freshView:async()=>({view,fresh:true}),applyChanges:async()=>({ok:true,rejected:[]})};
+const box=document.createElement('div');document.body.append(box);const panel=mountControlsPanel(box,host);
+const rerender=()=>{view={...view};for(const f of listeners)f(view);};
+const row=id=>walk(box).find(n=>n.dataset.controlTarget===`binding:${id}:value`);
+const tinted=id=>!!row(id).style.boxShadow&&/linear-gradient/.test(row(id).style.backgroundImage||'');
+const tick=id=>walk(row(id)).find(n=>n.tagName==='INPUT'&&n.type==='checkbox');
+const toggle=()=>walk(box).find(n=>n.dataset.controlsManageToggle==='true');
+assert.deepEqual([tinted('steps'),tinted('cfg')],[false,false]);
+toggle().dispatch('click');await settle();assert.deepEqual([tinted('steps'),tinted('cfg')],[false,false],'no choice selected');
+walk(box).find(n=>n.dataset.controlsModesChoice==='p').children[0].dispatch('click');await settle();
+assert.deepEqual([tinted('steps'),tinted('cfg')],[true,false]);
+rerender();await settle();rerender();await settle();assert.deepEqual([tinted('steps'),tinted('cfg')],[true,false],'survives two renders');
+// A tick paints at once, before any render; then renders keep it.
+tick('cfg').checked=true;tick('cfg').dispatch('change');assert.equal(tinted('cfg'),true);
+tick('steps').checked=false;tick('steps').dispatch('change');assert.equal(tinted('steps'),false);
+rerender();await settle();assert.deepEqual([tinted('steps'),tinted('cfg')],[false,true]);
+// Another choice: its own members.
+walk(box).find(n=>n.dataset.controlsModesChoice==='p').children[0].dispatch('click');await settle();
+assert.deepEqual([tinted('steps'),tinted('cfg')],[true,false]);
+// Editing the category instead: no choice, no shading (the panel's null branch).
+walk(box).find(n=>n.tagName==='BUTTON'&&n.attributes['aria-label']==='Edit category Speed').dispatch('click');await settle();
+assert.deepEqual([tinted('steps'),tinted('cfg')],[false,false],'a category selects no members');
+walk(box).find(n=>n.dataset.controlsModesChoice==='p').children[0].dispatch('click');await settle();
+assert.equal(tinted('steps'),true);
+// A row kept only because it is being edited skips render; Done still clears it
+// and takes its line away, so a tick there can't shade it again.
+const steps=row('steps');walk(steps).find(n=>n.tagName==='INPUT'&&n.type==='number').focus();
+view={...view,bindings:[view.bindings[1]]};rerender();await settle();
+assert.equal(row('steps'),steps,'kept while edited');assert.equal(tinted('steps'),true);
+toggle().dispatch('click');await settle();await settle();
+assert.equal(toggle().textContent,'Manage');assert.deepEqual([tinted('steps'),tinted('cfg')],[false,false]);
+assert.equal(walk(steps).some(n=>n.dataset.controlsMember),false,'the closed line is gone');
+panel.destroy();console.log('ok');
+'''
+
+
+def test_ticked_rows_are_tinted_through_renders_and_cleared_on_done(tmp_path):
+    run(PRELUDE + BROWSER_STYLE + TINT, tmp_path, 'modes-manage-tint')
+
+
 LOAD = r'''
 // plans/live-workflow-phase-4-controls-modes.md D8 and D9: selecting a saved
 // choice loads it before its editor edits it; deliberate saves confirm.

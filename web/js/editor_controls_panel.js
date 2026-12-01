@@ -1251,6 +1251,13 @@ export function mountControlsPanel(container, host) {
         row.el.append(row.status, row.actions);
         return row;
     }
+    // A row ticked "In this choice" in Manage → Modes: a tint layered over the
+    // row's own background (Cards keep theirs) and an inset left border, so the
+    // layout doesn't shift. Painted from `row.inChoice` alone.
+    function paintMembership(row) {
+        row.el.style.backgroundImage = row.inChoice ? S.inChoiceTint : "";
+        row.el.style.boxShadow = row.inChoice ? S.inChoiceEdge : "";
+    }
     // Rows or Cards, applied on every render so a settings change restyles in place.
     function styleRow(row, spec) {
         const isCards = cards();
@@ -1264,6 +1271,8 @@ export function mountControlsPanel(container, host) {
             || (spec.kind === "COMBO" && String(value ?? "").length > LONG_VALUE);
         row.el.style.cssText = S.rowCss({ cards: isCards, wide });
         if (manageOn && row.grip) row.el.style.paddingRight = `${SPACE.s5}px`;
+        // After the rewrite above, which would otherwise drop it.
+        paintMembership(row);
         if (!row.line) return;
         const inline = spec.kind === "BOOLEAN";
         // A seed's field, steps and mode don't fit beside a label in a narrow
@@ -1338,7 +1347,13 @@ export function mountControlsPanel(container, host) {
     function update(row, spec, fresh) {
         row.spec = spec;
         if (!row.presetMember) { row.presetMember = make("div"); row.el.prepend(row.presetMember); }
-        const membership = manage?.memberControl(spec, row.presetMember.children[0]) || null;
+        // Manage owns the "In this choice" line and calls back with its state;
+        // this panel owns the row and its tint.
+        const membership = manage?.memberControl(spec, row.presetMember.children[0], inChoice => {
+            row.inChoice = !!inChoice;
+            paintMembership(row);
+        }) || null;
+        if (!membership && row.inChoice) { row.inChoice = false; paintMembership(row); }
         if (row.presetMember.children[0] !== membership) row.presetMember.replaceChildren(...(membership ? [membership] : []));
         if (row.grip) {
             const base = baseOf(spec);
@@ -1712,6 +1727,14 @@ export function mountControlsPanel(container, host) {
         } else {
             manage?.destroy();
             manage = null;
+            // Rows a render won't update (one kept only while it is edited) lose
+            // their tint and their "In this choice" line here, so a tick on that
+            // closed Manage's line can't shade the row again; the render below
+            // clears the others too.
+            for (const row of rows.values()) {
+                row.presetMember?.replaceChildren();
+                if (row.inChoice) { row.inChoice = false; paintMembership(row); }
+            }
         }
         host.setManage?.(on, "");
         render();

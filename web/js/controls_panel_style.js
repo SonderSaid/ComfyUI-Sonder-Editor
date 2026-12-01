@@ -20,6 +20,11 @@ export const rowCss = ({ cards, wide }) => (cards
     : `display:flex;flex-direction:column;gap:2px;min-width:0;position:relative;box-sizing:border-box;`
         + `padding:${SPACE.s1}px 2px;border-bottom:1px solid ${COLORS.borderSoft};`);
 
+// A row ticked "In this choice" while Manage edits a Modes choice: a tint
+// layered over the row's background, and an inset accent edge on the left.
+export const inChoiceTint = `linear-gradient(${COLORS.selection},${COLORS.selection})`;
+export const inChoiceEdge = `inset 2px 0 0 ${COLORS.selectionBorder}`;
+
 // The label/control line. Rows: one line, label left, control right (the
 // label column ellipsizes and keeps the full name in its title). Cards: the
 // label above the control, except an on/off setting, which stays on one line.

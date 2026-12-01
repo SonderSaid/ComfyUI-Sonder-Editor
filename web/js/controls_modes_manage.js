@@ -28,6 +28,19 @@ function setInert(el, inert) {
     el.style.cursor = inert ? "default" : "pointer";
 }
 const inert = el => el.attributes?.["aria-disabled"] === "true" || el.getAttribute?.("aria-disabled") === "true";
+// What is being edited looks selected, not only `aria-pressed` (which the
+// theme's buttons don't style). `setButtonVariant` rewrites the whole style and
+// drops a hovered button's hover background, so it runs only when the variant
+// changes; `layout` restores the styles the caller set after it.
+function paintPressed(el, pressed, variant, layout = {}) {
+    el.setAttribute("aria-pressed", String(pressed));
+    const next = pressed ? variant : "secondary";
+    if (el.dataset.variant === next) return;
+    el.dataset.variant = next;
+    setButtonVariant(el, next, {padding: `2px ${SPACE.s2}px`, fontSize: `${TYPE.t11}px`});
+    Object.assign(el.style, layout);
+}
+const PICK_LAYOUT = {flex: "1", minWidth: "0", whiteSpace: "normal", overflowWrap: "anywhere", textAlign: "left"};
 const smallText = `font-size:${TYPE.t11}px;color:${COLORS.textSecondary};overflow-wrap:anywhere;`;
 const STATE_TEXT = { match: " · current values", unavailable: " · unavailable", refused: " · unavailable" };
 const ORIGIN_TEXT = { app_copy: "App copy", app: "App only" };
@@ -52,8 +65,11 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
     addCategory.dataset.controlsAddCategory = "true";
     addCategory.title = "Add a category of choices; one of them is chosen at a time";
     editor.dataset.controlsModesEditor = "true";
+    // Its own panel, so the edited choice's details stand out while scrolling
+    // through the Controls rows above it.
     editor.style.cssText = `display:none;flex-direction:column;gap:${SPACE.s1}px;padding:${SPACE.s2}px;`
-        + `border:1px solid ${COLORS.border};border-radius:${RADIUS.r2}px;`;
+        + `background:${COLORS.accentSoft};border:1px solid ${COLORS.border};border-left:2px solid ${COLORS.selectionBorder};`
+        + `border-radius:${RADIUS.r2}px;`;
     editorTitle.style.cssText = `${smallText}font-weight:${TYPE.fwBold};`;
     loadLine.dataset.controlsModesLoad = "true";
     loadLine.setAttribute("role", "status");
@@ -390,7 +406,8 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
         const row = {el: make("div"), pick: button(""), up: cid ? button("↑") : null, down: cid ? button("↓") : null};
         row.el.dataset.controlsModesChoice = pid;
         row.el.style.cssText = `display:flex;gap:${SPACE.s1}px;min-width:0;`;
-        Object.assign(row.pick.style, {flex: "1", minWidth: "0", whiteSpace: "normal", overflowWrap: "anywhere", textAlign: "left"});
+        row.pick.dataset.variant = "secondary";
+        Object.assign(row.pick.style, PICK_LAYOUT);
         row.pick.addEventListener("click", () => select({kind: "choice", id: pid, draft: false}));
         row.el.append(row.pick);
         if (cid) {
@@ -406,7 +423,10 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
         const preset = choiceRow(pid);
         setText(line.pick, `${preset?.name || pid}${STATE_TEXT[preset?.state] || ""}`);
         line.pick.title = preset?.reason || "";
-        line.pick.setAttribute("aria-pressed", String(isChoice() && sel.id === pid));
+        // A selection, not emphasis: the filled look the Modes table
+        // (controls_modes.js::paintChoice) and the editor's sibling list give the
+        // chosen choice, so one choice looks the same in all three places.
+        paintPressed(line.pick, isChoice() && sel.id === pid, "active", PICK_LAYOUT);
         if (line.up) { setInert(line.up, first); setInert(line.down, last); }
     }
 
@@ -491,7 +511,9 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
             setText(block.title, row.name);
             const count = (row.choices || []).length;
             setText(block.meta, [`${count} ${count === 1 ? "choice" : "choices"}`, ORIGIN_TEXT[row.origin]].filter(Boolean).join(" · "));
-            block.edit.setAttribute("aria-pressed", String(sel?.kind === "category" && sel.id === row.id));
+            // A pressed toggle in a row of small buttons: accentSoft, as Manage's own
+            // Done button, never a filled accent (durable rules, button emphasis).
+            paintPressed(block.edit, sel?.kind === "category" && sel.id === row.id, "accentSoft");
             block.edit.setAttribute("aria-label", `Edit category ${row.name}`);
             setInert(block.up, i === 0);
             setInert(block.down, i === rows.length - 1);
@@ -748,20 +770,29 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
         checkbox.type = "checkbox";
         label.dataset.controlsMember = key;
         label.style.cssText = `display:flex;gap:${SPACE.s1}px;align-items:center;${smallText}`;
-        checkbox.addEventListener("change", () => { onChange(checkbox.checked); membershipDirty = true; });
+        checkbox.addEventListener("change", () => {
+            onChange(checkbox.checked);
+            membershipDirty = true;
+            // The row follows the tick at once, without waiting for a render.
+            label._paintRow?.(checkbox.checked);
+        });
         label.append(checkbox, text);
         return label;
     }
-    function paintMemberLine(label, {checked, disabled, name, text}) {
+    // `paintRow(inChoice)`: the panel's row tint for this member. A reused line
+    // keeps the latest one, so a tick always paints the row it sits in now.
+    function paintMemberLine(label, {checked, disabled, name, text}, paintRow = null) {
         const [checkbox, span] = label.children;
         checkbox.checked = checked;
         checkbox.disabled = disabled;
         checkbox.setAttribute("aria-label", `Include ${name} in this choice`);
         setText(span, text);
+        label._paintRow = paintRow;
+        paintRow?.(checked);
         return label;
     }
     // A node switch member: its captured modes against the current ones.
-    function switchControl(spec, previous) {
+    function switchControl(spec, previous, paintRow = null) {
         const eid = spec.execution_id, stored = (choiceRow(sel.id)?.execution || []).find(m => m.execution_id === eid);
         const checked = switches.has(eid);
         let text = spec.absent ? `${eid} · In this choice` : "In this choice";
@@ -769,11 +800,11 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
         else if (stored) text += ` · Choice: ${stored.preview}`;
         const line = memberLine(`execution:${eid}`, previous, on => { on ? switches.add(eid) : switches.delete(eid); });
         return paintMemberLine(line, {checked, text, name: spec.label || eid,
-            disabled: (!stored && !checked) && (spec.status !== "ok" || spec.read_only)});
+            disabled: (!stored && !checked) && (spec.status !== "ok" || spec.read_only)}, paintRow);
     }
-    function memberControl(spec, previous = null) {
+    function memberControl(spec, previous = null, paintRow = null) {
         if (!isChoice()) return null;
-        if (spec.execution_id) return switchControl(spec, previous);
+        if (spec.execution_id) return switchControl(spec, previous, paintRow);
         if (!spec.binding_id) return null;
         const bid = spec.binding_id, stored = (choiceRow(sel.id)?.members || []).find(m => m.binding_id === bid);
         const checked = members.has(bid);
@@ -787,7 +818,7 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
         if (stored?.seed_mode && spec.seed_mode == null) text += " · Seed mode is skipped on this host";
         const line = memberLine(`binding:${bid}`, previous, on => { on ? members.add(bid) : members.delete(bid); });
         return paintMemberLine(line, {checked, text, name: spec.label || bid,
-            disabled: (!stored && !checked) && (spec.status !== "ok" || spec.hidden)});
+            disabled: (!stored && !checked) && (spec.status !== "ok" || spec.hidden)}, paintRow);
     }
 
     addCategory.addEventListener("click", () => {
