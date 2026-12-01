@@ -39,6 +39,7 @@ a fresh `[Unreleased]` block.
 - An asset in Trash from a folder you then renamed restores into the renamed folder, instead of bringing back the old name.
 
 ### Changed
+- Opening Inspect, from the gallery, a Reference or a View pane, pauses timeline playback on the frame it was showing, instead of letting it play and sound underneath.
 - An editor page left open across a pack update is told to reload before its next lane, guide or prompt-section edit, instead of sending an edit the server can no longer check.
 - Moving several assets to a folder shows them there at once, without *Refreshing assets…*.
 - The canvas gallery saves favorites, names, folders, Trash and Restore without reloading its whole list after each one, so a second favorite right after the first is no longer held up.

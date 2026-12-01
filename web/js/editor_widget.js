@@ -1975,8 +1975,9 @@ export class EditorWidget {
             getProjectDir: () => this.projectDir,
             initialData: { assets: [], folders: [] },
             getCurrentSceneAssetIds: () => this._currentSceneAssetIdsForGallery(),
-            // Inspect plays its own media: a pane that has the sound goes quiet meanwhile.
-            onInspectOpenChange: (open) => this._audioOwnership?.suspend(open),
+            // Inspect plays its own media: the timeline pauses and a pane that has
+            // the sound goes quiet meanwhile.
+            onInspectOpenChange: (open) => this._onInspectOpenChange(open),
             formatReferenceTag: (tag) => this._formatReferenceTag(tag),
             onFoldersChanged: () => this._controlsPickerSources?.foldersChanged(),
             onImportFiles: async (files, folder) => {
@@ -5529,6 +5530,9 @@ export class EditorWidget {
     // never project data. The overlay owns the session once it opens. The latest press
     // wins, and a scope change (`_closeViewInspect`) ends it whatever state it is in.
     async _inspectViewPane(index, { startTime = 0, models = [] } = {}) {
+        // At the press, not once the media has loaded: the pane's `startTime` is
+        // this moment, and the timeline must not run on while Inspect opens.
+        this._pauseTimelineForInspect();
         this._closeViewInspect();
         const controller = new AbortController();
         const session = openInspectSession({
@@ -5551,6 +5555,25 @@ export class EditorWidget {
         this._viewInspect = null;
         session.release();
         notifyWarning("This pane's media could not be opened.", { source: "output-views" });
+    }
+
+    // The gallery's Inspect overlay opened or closed (gallery, Reference and View
+    // pane Inspect alike). Opening pauses the timeline; closing resumes nothing.
+    _onInspectOpenChange(open) {
+        if (open) this._pauseTimelineForInspect();
+        this._audioOwnership?.suspend(open);
+    }
+
+    // Inspect plays its own media, so the timeline stops where it is: the playhead
+    // stays on the frame shown even with Return to playback start on. A stop that
+    // throws never blocks Inspect or the pane-audio suspend that follows it.
+    _pauseTimelineForInspect() {
+        if (!this.isPlaying) return;
+        try {
+            this._stopPlayback({ preservePlayhead: true, reason: "inspect-open" });
+        } catch (error) {
+            console.warn("[Sonder] Pausing the timeline for Inspect failed:", error);
+        }
     }
 
     // Closes a pane's Inspect, or gives up one still opening.
@@ -24763,7 +24786,7 @@ export class EditorWidget {
             ]) +
             this._shortcutSection("Asset Gallery", [
                 ["Arrow keys", "Move asset focus / selection"],
-                ["Space", "Open inspect overlay for focused asset"],
+                ["Double-click", "Open inspect overlay (Space plays the timeline here)"],
                 ["Ctrl+A", "Select all visible assets"],
                 ["S", "Favorite / unfavorite selected asset"],
                 ["Delete", "Trash or permanently delete selection (when gallery focused)"],
@@ -32163,10 +32186,11 @@ export class EditorWidget {
         this._playbackRAF = requestAnimationFrame((t) => this._playbackTick(t));
     }
 
-    _stopPlayback({ preservePlayhead = false } = {}) {
+    _stopPlayback({ preservePlayhead = false, reason = undefined } = {}) {
         const viewportSurface = this._viewportSurface;
         if (viewportSurface) {
-            viewportSurface.stopPlayback({ preservePlayhead });
+            // `reason` labels the playback perf run; omitted, the surface's own default.
+            viewportSurface.stopPlayback(reason ? { preservePlayhead, reason } : { preservePlayhead });
             return;
         }
         if (this._playbackRAF) {

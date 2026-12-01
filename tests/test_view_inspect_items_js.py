@@ -963,9 +963,11 @@ const openInspectSession = args => {
 };
 const notifyWarning = (message, opts) => notices.push([message, opts.source]);
 class Host {
-""" + _method("_inspectViewPane") + _method("_closeViewInspect") + """
+""" + _method("_inspectViewPane") + _method("_closeViewInspect") + _method("_pauseTimelineForInspect") + """
 }
 const h = new Host();
+// Not playing: the press's pause is a no-op here (test_inspect_pauses_timeline_js.py covers it).
+h.isPlaying = false;
 Object.assign(h, { _outputMediaCache: 'cache', _effectiveFps: 24, _viewsCoordinator: { controlsView: () => ({ subgraph_names: { 1: 'S' } }) },
     _viewPanes: { updates: 0, focused: [], update() { this.updates++; }, focusInspect(i) { this.focused.push(i); } },
     _assetGallery: { accept: true, inspectExternal(s, o) { opened.push([s, o]); return this.accept; }, closes: 0, closeExternalInspect() { this.closes++; } } });

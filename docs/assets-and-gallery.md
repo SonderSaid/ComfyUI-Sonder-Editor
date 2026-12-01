@@ -158,8 +158,10 @@ trashed ones.
 
 ## The inspect overlay
 
-Double-click (or Space) a gallery asset for fullscreen inspection. **Inspect**
-on a [View pane](generating.md#the-view-pane) opens its result here too.
+Double-click a gallery asset for fullscreen inspection. **Inspect** on a
+[View pane](generating.md#the-view-pane) opens its result here too. In the
+editor, opening Inspect pauses the timeline on the frame shown; press **Play**
+to continue after you close it.
 
 - **Images** — wheel zoom pivots toward the cursor, up to **16×**; left-drag
   pans.
@@ -303,7 +305,7 @@ export in its target player or editor.
 | Key | Action |
 |---|---|
 | Arrow keys | Move asset focus (inspector follows) |
-| Space | Open the inspect overlay |
+| Space | Open the inspect overlay (node card only; in the editor, Space plays the timeline) |
 | Ctrl+A | Select all visible |
 | S | Favorite / unfavorite |
 | Delete | Trash (or permanently delete a trashed selection) |
