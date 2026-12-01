@@ -121,10 +121,35 @@ export function stageLine(record, appRun = null) {
 }
 
 /**
+ * What the run's saves did: ``{ placed, gallery }`` output counts, from the App
+ * run when there is one, else from the record's terminal. Null when the source
+ * lacks them: a ComfyUI process older than this page (the pack updated and the
+ * page reloaded, ComfyUI not restarted). Expiry of that null path: removable
+ * once a release carrying the counts has shipped and an update from before it
+ * cannot run against this frontend without a restart.
+ */
+function savedCounts(record, appRun) {
+    const source = appRun || record?.terminal || null;
+    const placed = num(source?.placed_count), gallery = num(source?.gallery_count);
+    return placed == null || gallery == null ? null : { placed, gallery };
+}
+
+const LANDED = { tier: "success", message: "Take landed on the timeline", kind: "landed", note: "" };
+const SAVED_TO_GALLERY = { tier: "success", message: "Saved to Asset Gallery", kind: "gallery", note: "" };
+
+// A landed take's note when the run also saved outputs that are only in the gallery.
+function landed(counts) {
+    const n = counts?.placed > 0 ? counts.gallery : 0;
+    return n > 0 ? { ...LANDED, note: `Also saved ${n} to the Asset Gallery` } : LANDED;
+}
+
+/**
  * How a run ended: ``{ tier, message, kind, note }``. ``kind`` keys the receipt
  * toast, so started and unstarted cancels never merge. App runs read their
  * outcome from the App's own state; the record adds the failing node and
- * whether a job went back to pending.
+ * whether a job went back to pending. A completed run is worded by what its
+ * saves did: a placed take landed, gallery-only outputs were saved to the
+ * Asset Gallery, nothing saved completed (or, for a branch, its output is ready).
  */
 export function outcomeFor(record, appRun = null) {
     const terminal = record?.terminal || {};
@@ -135,14 +160,19 @@ export function outcomeFor(record, appRun = null) {
     const failedIn = terminal.node_type ? `Failed in ${terminal.node_type}` : "";
     const note = String(appRun?.note || "").trim();
     const state = appRun ? appRun.state : ({ completed: "completed", failed: "failed", cancelled: "canceled", removed: "removed" })[record?.state];
+    const counts = savedCounts(record, appRun);
     switch (state) {
         case "landed":
-            return { tier: "success", message: "Take landed on the timeline", kind: "landed", note: "" };
-        case "completed":
-            if (branch) return { tier: "success", message: "Output ready", kind: "completed", note: "" };
-            return terminal.take_saved || !record
-                ? { tier: "success", message: "Take landed on the timeline", kind: "landed", note: "" }
+            // The App decided it landed (a save placed a take, or none was noted).
+            return landed(counts);
+        case "completed": {
+            const completed = branch
+                ? { tier: "success", message: "Output ready", kind: "completed", note: "" }
                 : { tier: "success", message: "Run completed", kind: "completed", note: "" };
+            if (counts) return counts.placed > 0 ? landed(counts) : counts.gallery > 0 ? SAVED_TO_GALLERY : completed;
+            // Without counts (an older ComfyUI process, see savedCounts) the old flag decides.
+            return !branch && (terminal.take_saved || !record) ? LANDED : completed;
+        }
         case "failed":
             return {
                 tier: "error",
@@ -269,10 +299,15 @@ export function createRunFeedbackDriver({
     function announce(item, outcome, extraDetail = "") {
         const source = `run-outcome:${page}:${outcome.kind}`;
         let slot = receipts.get(source);
-        if (!slot || !slot.handle?.alive?.()) slot = { handle: null, lines: [] };
-        const summary = receiptSummary(item);
+        if (!slot || !slot.handle?.alive?.()) slot = { handle: null, lines: [], runs: 0 };
+        slot.runs += 1;
+        // A landed take's "Also saved N" belongs to its own run: it travels on
+        // that run's line, so a coalesced receipt never shows it as everyone's.
+        const own = outcome.kind === "landed" ? outcome.note : "";
+        const summary = [receiptSummary(item), own].filter(Boolean).join(" · ");
         if (summary) slot.lines = [...slot.lines, summary].slice(-RECEIPTS_LISTED);
-        const detail = [outcome.note, extraDetail, ...receiptsFor(item, slot)].filter(Boolean).join("\n") || null;
+        const shared = own && slot.runs > 1 ? "" : outcome.note;
+        const detail = [shared, extraDetail, ...receiptsFor(item, slot)].filter(Boolean).join("\n") || null;
         slot.handle = notify({ tier: outcome.tier, message: outcome.message, detail, source });
         receipts.set(source, slot);
     }
@@ -280,7 +315,8 @@ export function createRunFeedbackDriver({
     // A single run's receipt names its full lines; a coalesced toast lists the
     // last few runs it counted.
     function receiptsFor(item, slot) {
-        if (slot.lines.length > 1) return slot.lines;
+        // Coalesced: the runs' own lines, even when only one of them had one.
+        if (slot.runs > 1) return slot.lines;
         const lines = receiptLines(recordOf(item), { timecodeMode: mode() });
         if (appMode && item.app?.template_name) lines.unshift(item.app.template_name);
         return lines;

@@ -230,23 +230,77 @@ def test_an_unsupported_comfyui_refuses_with_no_fallback(world, monkeypatch):
     assert error.code == "unsupported" and error.details["reason"] == "comfyui_too_old" and world.branch.bodies == []
 
 
-@pytest.mark.parametrize("take_saved, state", [(False, COMPLETED), (True, LANDED)])
-def test_a_branch_completes_or_lands_by_whether_a_take_was_saved(world, take_saved, state):
+def test_with_no_save_noted_a_branch_completes_and_a_generate_still_lands(world):
+    """The no-note fallback: a missed note must never turn a real landing into
+    "Run completed", so a Generate keeps landing; a branch completes."""
     async def go():
         session = await world.open()
         await branch(world, session)
         run = session.runs[0]
         world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
-                                         "leased_job_ids": [], "returned_job_ids": [], "take_saved": take_saved})
+                                         "leased_job_ids": [], "returned_job_ids": [], "take_saved": False,
+                                         "placed_count": 0, "gallery_count": 0})
         await world.runner.generate(session, tab_session_id="tab-1")
         generate = session.runs[1]
         world.runner.apply_run_finished({"run_token": generate.token, "prompt_id": generate.prompt_id,
-                                         "outcome": "success", "leased_job_ids": [], "returned_job_ids": []})
+                                         "outcome": "success", "leased_job_ids": [], "returned_job_ids": [],
+                                         "take_saved": False, "placed_count": 0, "gallery_count": 0})
         return run, generate
 
     run, generate = asyncio.run(go())
-    assert run.state == state and (run.note == "Output ready.") is (state == COMPLETED)
-    assert generate.state == LANDED  # a Generate is unchanged
+    assert run.state == COMPLETED and run.note == "Output ready."
+    assert generate.state == LANDED and generate.note == ""
+
+
+def test_a_save_that_committed_no_output_completes_a_branch_and_a_generate(world):
+    """Quick wins Phase 3 (deliberate change): a save was noted but counted no
+    output (a PNG sequence without frames). Before, a noted save landed."""
+    async def go():
+        session = await world.open()
+        await branch(world, session)
+        run = session.runs[0]
+        world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
+                                         "leased_job_ids": [], "returned_job_ids": [], "take_saved": True,
+                                         "placed_count": 0, "gallery_count": 0})
+        await world.runner.generate(session, tab_session_id="tab-1")
+        generate = session.runs[1]
+        world.runner.apply_run_finished({"run_token": generate.token, "prompt_id": generate.prompt_id,
+                                         "outcome": "success", "leased_job_ids": [], "returned_job_ids": [],
+                                         "take_saved": True, "placed_count": 0, "gallery_count": 0})
+        return run, generate
+
+    run, generate = asyncio.run(go())
+    assert (run.state, run.note) == (COMPLETED, "") and (generate.state, generate.note) == (COMPLETED, "")
+
+
+# Quick wins Phase 3: what the saves did decides, for a branch and a Generate alike.
+# No counts at all (the no-note fallback) keeps the states the test above holds.
+@pytest.mark.parametrize("placed, gallery, state", [
+    (1, 0, LANDED),        # placed a take
+    (1, 2, LANDED),        # placed a take and saved two gallery-only outputs
+    (0, 3, COMPLETED),     # saved to the Asset Gallery only
+])
+def test_a_run_lands_only_when_a_save_placed_a_take(world, placed, gallery, state):
+    async def go():
+        session = await world.open()
+        await branch(world, session)
+        run = session.runs[0]
+        world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
+                                         "leased_job_ids": [], "returned_job_ids": [], "take_saved": True,
+                                         "placed_count": placed, "gallery_count": gallery})
+        await world.runner.generate(session, tab_session_id="tab-1")
+        generate = session.runs[1]
+        world.runner.apply_run_finished({"run_token": generate.token, "prompt_id": generate.prompt_id,
+                                         "outcome": "success", "leased_job_ids": [], "returned_job_ids": [],
+                                         "take_saved": True, "placed_count": placed, "gallery_count": gallery})
+        return run, generate
+
+    run, generate = asyncio.run(go())
+    for each in (run, generate):
+        assert each.state == state
+        assert each.note == ""  # the notice words these states; the runner adds nothing
+        public = each.public()
+        assert (public["placed_count"], public["gallery_count"]) == (placed, gallery)
 
 
 def test_cancel_reaches_a_branch_before_comfyuis_reply(world, monkeypatch):

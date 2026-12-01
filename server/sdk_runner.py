@@ -101,7 +101,8 @@ SEED_MAX = 2 ** 64 - 1
 SUBMITTING, UNCONFIRMED = "submitting", "unconfirmed"
 QUEUED, RUNNING, FINISHING = "queued", "running", "finishing"
 LANDED, FAILED, CANCELED, ENDED = "landed", "failed", "canceled", "ended"
-# A branch run that succeeded without a save committing a take: its output is ready.
+# A run that succeeded without placing a take: a branch whose output is ready, or
+# a run whose saves reached the Asset Gallery only.
 COMPLETED = "completed"
 FINAL_STATES = frozenset({LANDED, FAILED, CANCELED, ENDED, COMPLETED})
 PURPOSE_RUN, PURPOSE_BRANCH = "run", "branch"
@@ -152,6 +153,10 @@ class SdkRun:
     # A branch's own prompt id, sent with its submit: cancel can reach it before
     # ComfyUI's reply makes it ``prompt_id``.
     pending_prompt_id: str = ""
+    # What the run's saves did (run_finished): outputs whose take landed on the
+    # timeline, and outputs saved to the Asset Gallery only.
+    placed_count: int = 0
+    gallery_count: int = 0
 
     @property
     def final(self) -> bool:
@@ -172,6 +177,8 @@ class SdkRun:
             "template_id": self.template_id,
             "template_name": self.template_name,
             "purpose": self.purpose,
+            "placed_count": self.placed_count,
+            "gallery_count": self.gallery_count,
         }
 
 
@@ -1442,11 +1449,27 @@ class SdkRunner:
         returned = list(payload.get("returned_job_ids") or [])
         run.job_id = str(payload.get("claimed_job_id") or "") or (leased[0] if leased else run.job_id)
         run.outcome = outcome
+        run.placed_count = max(0, int(payload.get("placed_count") or 0))
+        run.gallery_count = max(0, int(payload.get("gallery_count") or 0))
         if outcome == "success" and returned:
             # It ran, but its job went back to pending: no take for that job.
             state = ENDED
             run.note = str(payload.get("note") or "The run finished without completing its job.")
-        elif outcome == "success" and run.purpose == PURPOSE_BRANCH and not payload.get("take_saved"):
+        elif outcome == "success" and run.placed_count:
+            # A save placed a take; outputs saved beside it are worded by the notice.
+            state = LANDED
+            run.note = ""
+        elif outcome == "success" and (run.gallery_count or payload.get("take_saved")):
+            # Saved to the Asset Gallery only, or a save committed no output at all
+            # (a PNG sequence without frames): it completed, but no take landed.
+            state = COMPLETED
+            run.note = ""
+        # No save noted anything. Kept as before (a Generate lands, a branch
+        # completes): noting needs the run's trusted key, and the Save Bridge
+        # watcher fallback can finalize after the release closed, so a missed note
+        # must not turn a real landing into "Run completed". Expiry: removable once
+        # every save path is shown to note before the release closes.
+        elif outcome == "success" and run.purpose == PURPOSE_BRANCH:
             # A branch that ran no save: its output is ready, but no take landed.
             state = COMPLETED
             run.note = "Output ready."

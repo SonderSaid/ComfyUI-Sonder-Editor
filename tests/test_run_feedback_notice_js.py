@@ -319,6 +319,86 @@ assert.equal(list.find(n => n.tier === 'warning').message,
 console.log('ok');
 '''
 
+SAVE_OUTCOME = r'''
+// Quick wins Phase 3: a completed run is worded by what its saves did.
+const done = (counts, extra = {}) => M.outcomeFor(rec('a', 2, 'completed', {terminal: {outcome: 'success', take_saved: true, ...counts}, ...extra}));
+assert.deepEqual(done({placed_count: 1, gallery_count: 0}),
+    {tier: 'success', message: 'Take landed on the timeline', kind: 'landed', note: ''});
+assert.deepEqual(done({placed_count: 1, gallery_count: 2}),
+    {tier: 'success', message: 'Take landed on the timeline', kind: 'landed', note: 'Also saved 2 to the Asset Gallery'});
+assert.deepEqual(done({placed_count: 0, gallery_count: 3}),
+    {tier: 'success', message: 'Saved to Asset Gallery', kind: 'gallery', note: ''});
+assert.equal(done({placed_count: 0, gallery_count: 0}).message, 'Run completed', 'a save with no output is no landing');
+assert.equal(done({placed_count: 0, gallery_count: 0}, {purpose: 'branch'}).message, 'Output ready');
+assert.equal(done({placed_count: 1, gallery_count: 0}, {purpose: 'branch'}).message, 'Take landed on the timeline',
+    'a branch that placed a take landed');
+assert.equal(done({placed_count: 0, gallery_count: 1}, {purpose: 'branch'}).message, 'Saved to Asset Gallery');
+// Without counts (a record from before they existed) the old flag decides.
+assert.equal(done({}).message, 'Take landed on the timeline');
+assert.equal(done({placed_count: 1}).message, 'Take landed on the timeline', 'half the counts are no counts');
+
+// The Sonder App: its run carries the counts; its state is the App's decision.
+const app = (run) => M.outcomeFor(rec('a', 2, 'completed', {terminal: {outcome: 'success', placed_count: 0, gallery_count: 9}}), run);
+assert.deepEqual(app({state: 'landed', purpose: 'run', placed_count: 1, gallery_count: 2}),
+    {tier: 'success', message: 'Take landed on the timeline', kind: 'landed', note: 'Also saved 2 to the Asset Gallery'});
+assert.equal(app({state: 'landed', purpose: 'run', placed_count: 0, gallery_count: 0}).note, '', 'the no-note fallback lands plainly');
+assert.equal(app({state: 'completed', purpose: 'run', placed_count: 0, gallery_count: 2}).message, 'Saved to Asset Gallery');
+assert.equal(app({state: 'completed', purpose: 'branch', placed_count: 0, gallery_count: 0}).message, 'Output ready');
+assert.equal(M.outcomeFor(null, {state: 'completed', purpose: 'branch', placed_count: 0, gallery_count: 4}).message, 'Saved to Asset Gallery');
+// Counted, but nothing saved: never a landing, with or without a record.
+assert.equal(M.outcomeFor(null, {state: 'completed', purpose: 'run', placed_count: 0, gallery_count: 0}).message, 'Run completed');
+assert.equal(done({placed_count: 0, gallery_count: 0}, {purpose: 'branch'}).kind, 'completed');
+// An App run without counts (an older ComfyUI process) keeps today's wording.
+assert.equal(M.outcomeFor(null, {state: 'completed', purpose: 'run'}).message, 'Take landed on the timeline');
+assert.equal(M.outcomeFor(null, {state: 'landed', purpose: 'run'}).note, '');
+assert.equal(M.outcomeFor(null, {state: 'completed', purpose: 'branch'}).message, 'Output ready');
+
+// A coalesced landed receipt: "Also saved N" stays on its own run's line.
+reset();
+const d = driver();
+for (const pid of ['a', 'b', 'c']) d.applyRecord(rec(pid, 1, 'queued', {receipt: RECEIPT}));
+d.applyRecord(rec('a', 2, 'running', {elapsed_ms: 10}));
+d.applyRecord(rec('a', 3, 'completed', {terminal: {outcome: 'success', take_saved: true, placed_count: 1, gallery_count: 2}}));
+let receipt = list.find(n => n.tier === 'success');
+assert.equal(receipt.detail.split('\n')[0], 'Also saved 2 to the Asset Gallery', 'one run: the note leads');
+d.applyRecord(rec('b', 2, 'running', {elapsed_ms: 10}));
+d.applyRecord(rec('b', 3, 'completed', {terminal: {outcome: 'success', take_saved: true, placed_count: 1, gallery_count: 0}}));
+receipt = list.find(n => n.tier === 'success');
+assert.equal(receipt.count, 2);
+assert.deepEqual(receipt.detail.split('\n'),
+    ['In 0 · Out 48 (48) · Render Queue off · Also saved 2 to the Asset Gallery', 'In 0 · Out 48 (48) · Render Queue off'],
+    'merged: the note is on its run\'s line, not shared');
+// The latest coalesced run carries a note: once, on its own line, never shared.
+d.applyRecord(rec('e', 1, 'queued', {receipt: RECEIPT}));
+d.applyRecord(rec('b2', 1, 'queued', {receipt: {...RECEIPT, requested: [{...RECEIPT.requested[0], selection_end: 24}]}}));
+d.applyRecord(rec('b2', 2, 'running', {elapsed_ms: 10}));
+d.applyRecord(rec('b2', 3, 'completed', {terminal: {outcome: 'success', take_saved: true, placed_count: 1, gallery_count: 5}}));
+receipt = list.find(n => n.tier === 'success');
+const lines = receipt.detail.split('\n');
+assert.equal(receipt.count, 3);
+assert.equal(lines.filter(l => l.includes('Also saved 5')).length, 1, 'the note appears once');
+assert.equal(lines[lines.length - 1], 'In 0 · Out 24 (24) · Render Queue off · Also saved 5 to the Asset Gallery');
+// A gallery-only run is its own receipt, never merged into the landed one.
+d.applyRecord(rec('c', 2, 'running', {elapsed_ms: 10}));
+d.applyRecord(rec('d', 1, 'queued', {receipt: RECEIPT}));
+d.applyRecord(rec('c', 3, 'completed', {terminal: {outcome: 'success', take_saved: true, placed_count: 0, gallery_count: 1}}));
+assert.deepEqual(list.filter(n => n.tier === 'success').map(n => n.message).sort(),
+    ['Saved to Asset Gallery', 'Take landed on the timeline']);
+
+// Runs whose receipts have no lines: a coalesced receipt keeps the earlier run's note.
+reset();
+const q = driver();
+for (const pid of ['x', 'y', 'z']) q.applyRecord(rec(pid, 1, 'queued'));
+q.applyRecord(rec('x', 2, 'running', {elapsed_ms: 10}));
+q.applyRecord(rec('x', 3, 'completed', {terminal: {outcome: 'success', take_saved: true, placed_count: 1, gallery_count: 3}}));
+q.applyRecord(rec('y', 2, 'running', {elapsed_ms: 10}));
+q.applyRecord(rec('y', 3, 'completed', {terminal: {outcome: 'success', take_saved: true, placed_count: 1, gallery_count: 0}}));
+receipt = list.find(n => n.tier === 'success');
+assert.equal(receipt.count, 2);
+assert.equal(receipt.detail, 'Also saved 3 to the Asset Gallery', 'x\'s note survives y coalescing into it');
+console.log('ok');
+'''
+
 COALESCE = r'''
 // D6: a coalescing slot is one source and one tier.
 for (const tier of ['info', 'warning', 'info', 'warning']) N.notify({tier, source: 's', message: tier});
@@ -349,6 +429,6 @@ def run(body, tmp_path, name):
 
 @pytest.mark.parametrize('name,body', [('model', MODEL), ('single', SINGLE), ('batch', BATCH), ('read', READ),
                                        ('app', APP), ('coalesce', COALESCE),
-                                       ('removed_sources', REMOVED_SOURCES)])
+                                       ('removed_sources', REMOVED_SOURCES), ('save_outcome', SAVE_OUTCOME)])
 def test_run_notifications(tmp_path, name, body):
     run(body, tmp_path, name)

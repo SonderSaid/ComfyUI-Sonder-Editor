@@ -37,6 +37,7 @@ a fresh `[Unreleased]` block.
 - Edits made right after another window's change no longer fail or vanish without a word. This covers creating a scene, saving a selection, moving assets or creating and renaming folders, **Add Frame to Guides**, and favorites, Trash, Restore and folders in the canvas gallery. Before, some of these did nothing and others said they failed.
 - **Delete Permanently** no longer deletes an asset that another window restored meanwhile. It is kept, and the gallery says so. An asset now used in more places than the confirmation showed is kept too, and you are asked to try again.
 - An asset in Trash from a folder you then renamed restores into the renamed folder, instead of bringing back the old name.
+- A run's notification now says what its save did. A run that only added files to the Asset Gallery (a Save Bridge, Save Video in Video mode, a PNG sequence) reads **Saved to Asset Gallery** instead of **Take landed on the timeline**. A run that placed a take and also saved files beside it adds *Also saved N to the Asset Gallery*. A View pane's **Run** that places a take now reads **Take landed on the timeline** instead of **Output ready**. The Sonder App reads the same way.
 
 ### Changed
 - In **Manage** → **Modes**, the choice or category you are editing is highlighted, each Control ticked **In this choice** is shaded as you tick it, and the choice's details sit on their own panel.

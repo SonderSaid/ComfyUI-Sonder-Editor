@@ -419,13 +419,16 @@ def _on_progress(snapshot: dict) -> None:
 
 def _removed_terminal() -> dict:
     return {"outcome": sdk_runs.OUTCOME_REMOVED, "note": "", "node_type": "", "claimed_job_ids": [],
-            "returned_job_ids": [], "take_saved": False}
+            "returned_job_ids": [], "take_saved": False, "placed_count": 0, "gallery_count": 0}
 
 
 def on_released(prompt_id: Any, outcome: str, note: str = "", claimed_job_ids=(), returned_job_ids=(),
-                take_saved: bool = False, aliases=(), node_type: str = "") -> None:
+                take_saved: bool = False, aliases=(), node_type: str = "",
+                placed_count: int = 0, gallery_count: int = 0) -> None:
     """The run's release closed: its terminal record, from the release's one outcome.
-    ``node_type`` names a failing node's class only, never its exception text."""
+    ``node_type`` names a failing node's class only, never its exception text.
+    ``placed_count`` and ``gallery_count`` count the outputs whose take landed on
+    the timeline and those saved to the Asset Gallery only."""
     prompt_id = str(prompt_id or "")
     with _LOCK:
         data = _DATA.get(prompt_id)
@@ -439,6 +442,8 @@ def on_released(prompt_id: Any, outcome: str, note: str = "", claimed_job_ids=()
             "claimed_job_ids": [str(item) for item in claimed_job_ids or ()],
             "returned_job_ids": [str(item) for item in returned_job_ids or ()],
             "take_saved": bool(take_saved),
+            "placed_count": max(0, int(placed_count or 0)),
+            "gallery_count": max(0, int(gallery_count or 0)),
         }
         data["state"] = _OUTCOME_STATE.get(str(outcome or ""), "failed")
         data["stage"], data["stage_node"], data["count"] = "", "", None

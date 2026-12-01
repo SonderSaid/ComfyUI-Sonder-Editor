@@ -769,6 +769,19 @@ def _end_run(io_nodes, key, status):
     io_nodes._release_prompt_run(key, status)
 
 
+def test_a_single_bridge_commit_notes_its_file_as_a_gallery_output(tmp_path, monkeypatch):
+    io_nodes, project_manager, project, key = _leased_bridge_run(tmp_path, monkeypatch, with_file=True, leased=False)
+    runs = io_nodes.sdk_runs
+    entry = dict(io_nodes._BRIDGE_REGISTRY[(key, "bridge-1")])
+    io_nodes._finalize_bridge_entry(entry, "success")
+    restored = _load_saved_project(project_manager, project)
+    snapshot = runs.record_snapshot(key)
+    assert snapshot["saved_to_project"] is True
+    assert snapshot["gallery_outputs"] == {a.asset_id for a in restored.assets if a.name.endswith(".png")}
+    assert len(snapshot["gallery_outputs"]) == 1 and snapshot["placed_outputs"] == set()
+    runs.reset_for_tests()
+
+
 def _queue_state(project_manager, project):
     return {job.job_id: (job.status, job.error)
             for job in _load_saved_project(project_manager, project).generation_queue}
@@ -1337,7 +1350,8 @@ def test_group_three_bridges_one_project_commit_once(tmp_path, monkeypatch, capl
     real_load = io_nodes.load_project
     monkeypatch.setattr(io_nodes, "load_project", lambda path, *a, **k: (loads.append(path), real_load(path, *a, **k))[1])
     noted = []
-    monkeypatch.setattr(io_nodes, "_note_saved_to_project", lambda key, committed: noted.append(key))
+    monkeypatch.setattr(io_nodes, "_note_saved_to_project",
+                        lambda key, committed, placed=(), gallery=(): noted.append((key, list(placed), sorted(gallery))))
     caplog.set_level("INFO", logger="sonder_editor")
 
     io_nodes._finalize_prompt_bridges(_registry_key(io_nodes))
@@ -1349,6 +1363,8 @@ def test_group_three_bridges_one_project_commit_once(tmp_path, monkeypatch, capl
     restored = _load_saved_project(project_manager, project)
     assert sorted(asset.name for asset in restored.assets) == ["a_stem_0001.png", "b_stem_0001.png", "c_stem_0001.png"]
     _assert_no_duplicates(restored)
+    # One gallery output per Bridge file, none placed.
+    assert noted[0][1] == [] and noted[0][2] == sorted(asset.asset_id for asset in restored.assets)
 
 
 def test_group_bridges_on_two_projects_commit_once_per_project(tmp_path, monkeypatch):
@@ -1622,9 +1638,35 @@ def test_group_commit_that_wrote_then_raised_registers_nothing_twice(tmp_path, m
     job = restored.generation_queue[0]
     assert job.status == "completed"
     assert job.result_asset_id == next(a.asset_id for a in restored.assets if a.name == "a_stem_0001.png")
-    assert runs.record_snapshot(key)["saved_to_project"] is True
+    snapshot = runs.record_snapshot(key)
+    assert snapshot["saved_to_project"] is True
+    # The held path notes each output the project holds under its own id: three, once.
+    assert snapshot["gallery_outputs"] == {a.asset_id for a in restored.assets}
+    assert runs.saved_output_counts(snapshot) == (0, 3)
     assert runs.holds_lease(project.project_dir, "job-1") is False
     runs.reset_for_tests()
+
+
+def test_the_held_outputs_path_notes_only_the_outputs_the_project_holds(tmp_path, monkeypatch):
+    io_nodes, _ts, _pm, _project = _group_setup(tmp_path, monkeypatch)
+    noted = []
+    monkeypatch.setattr(io_nodes, "_note_saved_to_project",
+                        lambda key, committed, placed=(), gallery=(): noted.append((key, set(gallery))))
+    asset = lambda asset_id: types.SimpleNamespace(asset_id=asset_id)
+    staged = {"entry": {"prompt_key": "k", "project_dir": "dir"}, "queue_job_id": "", "mark_queue_complete": False,
+              "applied_ids": [], "items": [{"asset": asset("held-1")}, {"asset": asset("never-registered")}]}
+    holder = types.SimpleNamespace(assets=[asset("held-1"), asset("someone-else")], generation_queue=[])
+    io_nodes._settle_bookkeeping_for_held_outputs(holder, staged)
+    assert noted == [("k", {"held-1"})]
+    # Nothing held: nothing noted.
+    io_nodes._settle_bookkeeping_for_held_outputs(types.SimpleNamespace(assets=[], generation_queue=[]), staged)
+    assert len(noted) == 1
+    # An output the commit reconciled onto a same-path placeholder is held under the
+    # placeholder's id (the apply's ``applied_ids``) and still counts, by its staged id.
+    staged["applied_ids"] = ["held-1", "placeholder-7"]
+    io_nodes._settle_bookkeeping_for_held_outputs(
+        types.SimpleNamespace(assets=[asset("held-1"), asset("placeholder-7")], generation_queue=[]), staged)
+    assert noted[-1] == ("k", {"held-1", "never-registered"})
 
 
 def test_group_with_empty_base_commit_that_wrote_then_raised_adds_nothing_twice(tmp_path, monkeypatch):
@@ -1687,6 +1729,9 @@ def test_group_commit_that_raised_before_writing_falls_back_per_entry(tmp_path, 
     snapshot = runs.record_snapshot(key)
     assert snapshot["saved_to_project"] is True
     assert snapshot["committed_modified_at"] == restored.modified_at
+    # Each entry alone notes its own file: two gallery outputs, none placed.
+    assert snapshot["gallery_outputs"] == {a.asset_id for a in restored.assets}
+    assert runs.saved_output_counts(snapshot) == (0, 2)
     runs.reset_for_tests()
 
 

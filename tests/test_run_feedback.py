@@ -131,6 +131,17 @@ def test_a_registration_after_the_run_ended_still_gets_the_terminal(clean):
     run_feedback.on_registered("p1")
     last = records(clean)[-1]
     assert last["state"] == "completed" and last["terminal"]["outcome"] == "success" and "receipt" in last
+    # No counts given: none saved either way.
+    assert (last["terminal"]["placed_count"], last["terminal"]["gallery_count"]) == (0, 0)
+
+
+def test_the_terminal_carries_what_the_saves_did(clean):
+    prompt = bind()
+    start("p1", prompt)
+    run_feedback.on_released("p1", "success", take_saved=True, placed_count=1, gallery_count=2)
+    terminal = records(clean)[-1]["terminal"]
+    assert terminal["take_saved"] is True
+    assert (terminal["placed_count"], terminal["gallery_count"]) == (1, 2)
 
 
 def settle():
@@ -447,9 +458,12 @@ def test_a_successful_release_carries_no_returned_job_note(tmp_path, monkeypatch
     prompt = editor_prompt()
     io_nodes._bind_queued_item((0, "p1", prompt, {}, []))
     runs.open_release("k1", "p1", prompt)
+    # The release reads what the run's saves did into the terminal.
+    runs.note_saved_to_project("k1", "v1", gallery=["bridge-1"])
     io_nodes._release_prompt_run("k1", types.SimpleNamespace(status_str="success", messages=[]))
     terminal = records(sent)[-1]["terminal"]
     assert records(sent)[-1]["state"] == "completed" and terminal["note"] == ""
+    assert (terminal["take_saved"], terminal["placed_count"], terminal["gallery_count"]) == (True, 0, 1)
     rf.reset_for_tests()
 
 

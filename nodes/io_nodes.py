@@ -212,14 +212,43 @@ def _save_generated_project(project, base_modified_at: str = "", created_ids=Non
     return committed
 
 
-def _note_saved_to_project(run_key, committed) -> None:
+def _note_saved_to_project(run_key, committed, *, placed=(), gallery=()) -> None:
     """Tell the run's open record its output reached the project, and at which version.
 
     The version lets a later reader tell the run's own commit from edits made
-    after it. Silent without a trusted key.
+    after it. ``placed`` and ``gallery`` name what the save did per output (see
+    ``sdk_runs.note_saved_to_project``); run notifications word the outcome from
+    them. Silent without a trusted key.
     """
     if run_key:
-        sdk_runs.note_saved_to_project(run_key, str(getattr(committed, "modified_at", "") or ""))
+        sdk_runs.note_saved_to_project(run_key, str(getattr(committed, "modified_at", "") or ""),
+                                       placed=placed, gallery=gallery)
+
+
+def _take_on_committed_timeline(committed, scene_id: str, auto_placement_ids) -> bool:
+    """Whether the committed project's scene holds one of this save's automatic
+    placements. The merge drops a produced scene's items when the scene is gone
+    (``project_commit._merge_generated_outputs``), so placed is read after the
+    commit, never from what the run built."""
+    ids = auto_placement_ids or {}
+    clip_ids, track_ids = set(ids.get("clips") or ()), set(ids.get("audio") or ())
+    if committed is None or not scene_id or not (clip_ids or track_ids):
+        return False
+    try:
+        scene = committed.get_scene(scene_id)
+    except Exception:
+        return False
+    if scene is None:
+        return False
+    return (any(getattr(clip, "clip_id", "") in clip_ids for clip in getattr(scene, "clips", None) or [])
+            or any(getattr(track, "track_id", "") in track_ids for track in getattr(scene, "audio_tracks", None) or []))
+
+
+def _bridge_output_ids(staged_entries) -> list[str]:
+    """A Save Bridge commit's outputs: one per staged file, by its staged asset id
+    (before any ``asset_id_remap``, so the per-entry fallback names the same keys)."""
+    return [str(getattr(item.get("asset"), "asset_id", "") or "")
+            for staged in staged_entries for item in staged.get("items") or []]
 
 
 EDITOR_EXPORT_SCHEMA_VERSION = "1.0"
@@ -1288,6 +1317,9 @@ def _release_prompt_run(prompt_key: str, status) -> None:
     announced = set()
     run_token = sdk_runs.run_token_of(record)
     take_saved = bool(record.get("saved_to_project"))
+    # What the saves did: outputs whose take is on the timeline, and outputs saved
+    # to the Asset Gallery only. Run notifications word the outcome from these.
+    placed_count, gallery_count = sdk_runs.saved_output_counts(record)
     # Run feedback's terminal record, from this one outcome, before run_finished.
     # It also reaches the bound run's projects, so a canvas run that failed before
     # its Editor executed still ends its notification.
@@ -1300,7 +1332,8 @@ def _release_prompt_run(prompt_key: str, status) -> None:
         # The note words a returned job ("… before this job completed"); a run that
         # returned none has nothing to say. The failing node is its own field.
         run_feedback.on_released(record.get("prompt_id", ""), outcome, note if returned else "", claimed, returned,
-                                 take_saved, aliases, node_type=_failed_node_type(status))
+                                 take_saved, aliases, node_type=_failed_node_type(status),
+                                 placed_count=placed_count, gallery_count=gallery_count)
     except Exception:
         logger.exception("Run feedback failed to end %s", prompt_key)
 
@@ -1315,6 +1348,8 @@ def _release_prompt_run(prompt_key: str, status) -> None:
             "returned_job_ids": [job_id for job_id in returned if job_id in job_ids],
             "run_token": run_token,
             "take_saved": take_saved,
+            "placed_count": placed_count,
+            "gallery_count": gallery_count,
         })
 
     try:
@@ -1344,6 +1379,9 @@ def _release_prompt_run(prompt_key: str, status) -> None:
         # A save node of this run committed its output to the project: a branch
         # run that ends without one completed, but landed no take.
         "take_saved": take_saved,
+        # Placed takes and gallery-only outputs: the App's run state follows them.
+        "placed_count": placed_count,
+        "gallery_count": gallery_count,
     })
 
 
@@ -2297,7 +2335,7 @@ def _finalize_bridge_entry(entry: dict, outcome: str = "") -> list[Asset]:
         asset_id_remap = None
         if _apply_staged_bridge(project, staged):
             committed_project = _save_generated_project(project, entry.get("base_modified_at", ""), created_ids=created_ids_since(_pre_item_ids, project))
-            _note_saved_to_project(entry.get("prompt_key", ""), committed_project)
+            _note_saved_to_project(entry.get("prompt_key", ""), committed_project, gallery=_bridge_output_ids([staged]))
             asset_id_remap = getattr(committed_project, "_asset_id_remap", {}) if committed_project is not None else {}
         _complete_bridge_entry(project, staged, asset_id_remap)
     finally:
@@ -2448,7 +2486,8 @@ def _finalize_bridge_group(entries: list[dict], outcome: str = "") -> None:
                 if spelling and spelling != project_dir:
                     for job_id in settle_job_ids:
                         sdk_runs.settle_lease(spelling, job_id)
-            _note_saved_to_project(first.get("prompt_key", ""), committed_project)
+            _note_saved_to_project(first.get("prompt_key", ""), committed_project,
+                                   gallery=_bridge_output_ids(staged_entries))
         except Exception:
             logger.exception("Bridge group bookkeeping failed for prompt=%s", first.get("prompt_key"))
 
@@ -2479,7 +2518,8 @@ def _finalize_staged_bridge_alone(staged: dict) -> None:
             asset_id_remap = None
             if _apply_staged_bridge(project, staged):
                 committed_project = _save_generated_project(project, entry.get("base_modified_at", ""), created_ids=created_ids_since(_pre_item_ids, project))
-                _note_saved_to_project(entry.get("prompt_key", ""), committed_project)
+                _note_saved_to_project(entry.get("prompt_key", ""), committed_project,
+                                       gallery=_bridge_output_ids([staged]))
                 asset_id_remap = getattr(committed_project, "_asset_id_remap", {}) or {}
             else:
                 _settle_bookkeeping_for_held_outputs(project, staged)
@@ -2495,15 +2535,19 @@ def _settle_bookkeeping_for_held_outputs(project, staged: dict) -> None:
     reached disk before it raised, do that commit's bookkeeping: note the run's
     save and settle the lease of the job this entry completed or failed there.
 
-    Only assets held under their own staged ids count as this run's; nothing is
-    noted for an entry whose files never registered. Reads the job's root fields
-    only, so nothing is hydrated.
+    Only assets the project holds count as this run's: under their own staged id,
+    or under the id the apply found them held by (a same-path placeholder the
+    commit reconciled them onto, ``applied_ids``). Nothing is noted for an entry
+    whose files never registered. Outputs are noted by staged id, as every other
+    Bridge path notes them. Reads the job's root fields only, so nothing is hydrated.
     """
     entry = staged["entry"]
     held_ids = {asset.asset_id for asset in getattr(project, "assets", []) or []}
-    own_ids = {item["asset"].asset_id for item in staged["items"]}
-    if own_ids & held_ids:
-        _note_saved_to_project(entry.get("prompt_key", ""), project)
+    applied = list(staged.get("applied_ids") or [])
+    saved = {item["asset"].asset_id for index, item in enumerate(staged["items"])
+             if item["asset"].asset_id in held_ids or (index < len(applied) and applied[index] in held_ids)}
+    if saved:
+        _note_saved_to_project(entry.get("prompt_key", ""), project, gallery=saved)
     queue_job_id = staged["queue_job_id"]
     if not (staged["mark_queue_complete"] and queue_job_id):
         return
@@ -2841,7 +2885,9 @@ class SonderSaveVideo:
                 result_asset_id = png_assets[0].asset_id if png_assets else ""
                 _mark_queue_job_completed(project, str(execution_context.get("queue_job_id") or ""), result_asset_id)
             committed_png = _save_generated_project(project, str(execution_context.get("base_modified_at") or ""), created_ids=created_ids_since(_pre_item_ids, project))
-            _note_saved_to_project(sdk_runs.trusted_key_for_prompt(prompt), committed_png)
+            # One output per sequence, keyed by its first frame; none without frames.
+            _note_saved_to_project(sdk_runs.trusted_key_for_prompt(prompt), committed_png,
+                                   gallery=[png_assets[0].asset_id] if png_assets else ())
             preview_images = _save_preview_thumbnail(cv2.cvtColor(rgb_frames[0], cv2.COLOR_RGB2BGR), "sonder_savepng")
             logger.info("Saved PNG sequence to %s (%d frames)", output_path, len(rgb_frames))
             return {
@@ -2979,10 +3025,12 @@ class SonderSaveVideo:
         # scene frames; it travels with the result for Output Views.
         scene_map = None
         auto_placement_ids = {"clips": set(), "audio": set()}
+        placement_scene_id = ""
         if mode == "Take" and hasattr(project, '_execution_context') and project._execution_context:
             ctx = project._execution_context
             scene = project.get_scene(ctx.get("scene_id", ""))
             if scene:
+                placement_scene_id = scene.scene_id
                 # Organize asset into Takes folder
                 asset.folder = f"Takes/{ctx.get('scene_name', scene.name)}"
                 take_generation_params = {
@@ -3127,7 +3175,11 @@ class SonderSaveVideo:
             _mark_queue_job_completed(project, str(ctx.get("queue_job_id") or ""), asset.asset_id)
 
         committed_project = _save_generated_project(project, str(execution_context.get("base_modified_at") or ""), created_ids=created_ids_since(_pre_item_ids, project), auto_placement_ids=auto_placement_ids)
-        _note_saved_to_project(sdk_runs.trusted_key_for_prompt(prompt), committed_project)
+        # Placed only when the committed scene still holds this save's take (Video
+        # mode, an empty take range and a scene deleted mid-run are gallery-only).
+        placed = _take_on_committed_timeline(committed_project, placement_scene_id, auto_placement_ids)
+        _note_saved_to_project(sdk_runs.trusted_key_for_prompt(prompt), committed_project,
+                               placed=[asset.asset_id] if placed else (), gallery=() if placed else [asset.asset_id])
         _build_take_proxy(committed_project if committed_project is not None else project, asset.asset_id)
 
         # Inline node player descriptor — the saved project media file is served via

@@ -162,6 +162,12 @@ def open_release(key: Any, prompt_id: Any = "", prompt: Any = None, roots: Any =
             "scope": _SCOPE_UNSET,
             "saved_to_project": False,
             "committed_modified_at": "",
+            # What the run's saves did, by output key (one per saved output): placed
+            # a take on the timeline, or only registered it in the Asset Gallery.
+            # Sets, so a save noted twice (the Save Bridge fallback after a group
+            # commit that reached disk) counts once; placed wins over gallery.
+            "placed_outputs": set(),
+            "gallery_outputs": set(),
         }
         hinted_token = _prompt_run_token(prompt)
         hinted = _TOKENS.get(hinted_token)
@@ -539,14 +545,32 @@ def execution_scope(key: Any, compute: Callable[[dict, tuple], Any]) -> frozense
         return result
 
 
-def note_saved_to_project(key: Any, committed_modified_at: str = "") -> None:
-    """A save node of this open run committed its output to the project."""
+def note_saved_to_project(key: Any, committed_modified_at: str = "", *, placed=(), gallery=()) -> None:
+    """A save node of this open run committed its output to the project.
+
+    ``placed`` names the outputs whose take is on the committed timeline,
+    ``gallery`` those registered in the Asset Gallery only, by output key (an
+    asset id). An output placed by any save of the run counts as placed.
+    """
+    placed_keys = {str(item) for item in placed or () if item}
+    gallery_keys = {str(item) for item in gallery or () if item}
     with _LOCK:
         record = _RELEASES.get(_key(key))
         if record is not None:
             record["saved_to_project"] = True
             if committed_modified_at:
                 record["committed_modified_at"] = str(committed_modified_at)
+            record["placed_outputs"] |= placed_keys
+            record["gallery_outputs"] |= gallery_keys
+            record["gallery_outputs"] -= record["placed_outputs"]
+
+
+def saved_output_counts(record: dict[str, Any] | None) -> tuple[int, int]:
+    """``(placed, gallery-only)`` output counts of a closed or snapshotted record."""
+    record = record or {}
+    placed = set(record.get("placed_outputs") or ())
+    gallery = set(record.get("gallery_outputs") or ()) - placed
+    return len(placed), len(gallery)
 
 
 def record_snapshot(key: Any) -> dict[str, Any] | None:
@@ -555,7 +579,8 @@ def record_snapshot(key: Any) -> dict[str, Any] | None:
         record = _RELEASES.get(_key(key))
         if record is None:
             return None
-        return {name: value for name, value in record.items()
+        # The output sets are copied: the record keeps changing after the snapshot.
+        return {name: (set(value) if isinstance(value, set) else value) for name, value in record.items()
                 if name not in {"prompt_ref", "results", "leases", "projects", "failures", "preparation",
                                 "identities", "media"}
                 and value is not _SCOPE_UNSET}

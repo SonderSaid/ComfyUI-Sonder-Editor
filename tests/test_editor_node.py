@@ -4972,6 +4972,22 @@ def test_every_noted_run_is_announced_once_even_without_a_lease(tmp_path, monkey
     assert [(alias, event["type"]) for alias, event in events] == [("proj-id", "run_finished")]
 
 
+def test_release_tells_both_listeners_what_the_saves_did(tmp_path, monkeypatch):
+    io_nodes = _import_io_nodes(tmp_path, monkeypatch)
+    runs = _fresh_sdk_runs(io_nodes)
+    _job, _loads, _saves, events = _release_fixture(io_nodes, monkeypatch, "pending")
+    runs.open_release("8", "prompt-8")
+    runs.note_project("8", "dir-a", ["proj-id"])
+    runs.note_saved_to_project("8", "v2", placed=["take-1"], gallery=["bridge-1", "bridge-2"])
+    payloads = []
+    remove = runs.add_run_finished_listener(payloads.append)
+    io_nodes._release_prompt_run("8", types.SimpleNamespace(status_str="success", messages=[]))
+    remove()
+    event = events[0][1]
+    assert (event["take_saved"], event["placed_count"], event["gallery_count"]) == (True, 1, 2)
+    assert (payloads[0]["take_saved"], payloads[0]["placed_count"], payloads[0]["gallery_count"]) == (True, 1, 2)
+
+
 def test_execute_binds_the_run_before_claiming_and_leases_under_its_key(tmp_path, monkeypatch):
     editor_node = _import_editor_node(tmp_path, monkeypatch)
     from server.project_manager import create_project, load_project

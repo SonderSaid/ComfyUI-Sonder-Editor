@@ -29,6 +29,37 @@ def test_a_key_is_trusted_only_while_its_release_is_open():
     assert sdk_runs.close_release("4") is None
 
 
+def test_saves_note_what_they_did_per_output_once():
+    sdk_runs.open_release("5", "prompt-5")
+    sdk_runs.note_saved_to_project("5", "v1", gallery=["bridge-a", "bridge-b", ""])
+    # The Save Bridge fallback noting the same outputs again counts them once.
+    sdk_runs.note_saved_to_project("5", "v2", gallery=["bridge-a"])
+    snapshot = sdk_runs.record_snapshot("5")
+    assert snapshot["saved_to_project"] is True and snapshot["committed_modified_at"] == "v2"
+    assert snapshot["gallery_outputs"] == {"bridge-a", "bridge-b"}  # the empty key is ignored
+    # The snapshot is a copy: later notes do not reach it.
+    sdk_runs.note_saved_to_project("5", "", placed=["video-1"], gallery=["bridge-c"])
+    assert snapshot["gallery_outputs"] == {"bridge-a", "bridge-b"} and snapshot["placed_outputs"] == set()
+    # Placed wins: an output once placed leaves the gallery set, and stays placed.
+    sdk_runs.note_saved_to_project("5", "", placed=["bridge-a"])
+    sdk_runs.note_saved_to_project("5", "", gallery=["video-1"])
+    record = sdk_runs.close_release("5")
+    assert record["placed_outputs"] == {"video-1", "bridge-a"}
+    assert record["gallery_outputs"] == {"bridge-b", "bridge-c"}
+    assert sdk_runs.saved_output_counts(record) == (2, 2)
+    assert sdk_runs.saved_output_counts(None) == (0, 0)
+    # A closed release takes no notes.
+    sdk_runs.note_saved_to_project("5", "", placed=["late"])
+    assert sdk_runs.record_snapshot("5") is None
+
+
+def test_a_save_with_no_outputs_still_marks_the_run_saved():
+    sdk_runs.open_release("6", "prompt-6")
+    sdk_runs.note_saved_to_project("6", "v1")
+    record = sdk_runs.close_release("6")
+    assert record["saved_to_project"] is True and sdk_runs.saved_output_counts(record) == (0, 0)
+
+
 def test_a_lease_needs_an_open_release_and_a_retry_replaces_it():
     assert not sdk_runs.take_lease("9", "dir-a", "job-1")
     sdk_runs.open_release("9", "prompt-9")
