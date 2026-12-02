@@ -11,6 +11,7 @@ import json
 
 import pytest
 
+from _row_field_harness import chain_methods, chain_prelude
 from test_prompt_authoring_ux import ROOT, _method, _run_node, _source
 
 INTENT = json.dumps((ROOT / "web/js/prompt_edit_intent.js").as_uri())
@@ -553,7 +554,9 @@ const {{ normalizeChannels, composeSectionText }} = await import({urls["prompt_c
 const {{ projectTemplateValue, getChannelTemplate }} = await import({urls["prompt_channel_templates"]});
 const promptDocumentText = (d) => String(d?.text || "");
 const notices = []; globalThis.notifyWarning = (message) => notices.push(message);
+{chain_prelude(widget, declared=("notifyWarning",))}
 class Host {{
+{chain_methods(widget)}
 {method}
 {blocked}
 {take}

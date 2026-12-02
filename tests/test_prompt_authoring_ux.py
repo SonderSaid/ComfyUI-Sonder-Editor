@@ -3334,6 +3334,15 @@ try {{ await mod.rollbackPromptPhysicalAttachment({{
     error.code="identity_mismatch"; throw error;}},
   _pushReferenceUndo:(...args)=>changedRecovery.push(args),
 }},history); }} catch(error) {{ changedError=error.message; }}
+// The route's code arrives on `payload.code` (Rollback Phase 1): recognized
+// without the forced Library read.
+const routeRecovery=[]; let routeError=""; let routeReads=0;
+try {{ await mod.rollbackPromptPhysicalAttachment({{
+  _mutateReferences:async()=>{{throw Object.assign(new Error("changed"),
+    {{status:409,payload:{{code:"identity_mismatch"}}}});}},
+  _fetchReferences:async()=>{{routeReads+=1;return true;}},
+  _pushReferenceUndo:(...args)=>routeRecovery.push(args),
+}},history); }} catch(error) {{ routeError=error.message; }}
 const lostResponseRecovery=[];
 const lostResponse={{_references:[{{members:[{{member_id:"m",handle:""}}]}}],
   _mutateReferences:async()=>{{throw new Error("lost response");}},
@@ -3341,8 +3350,11 @@ const lostResponse={{_references:[{{members:[{{member_id:"m",handle:""}}]}}],
   _pushReferenceUndo:(...args)=>lostResponseRecovery.push(args)}};
 const lostResponseResult=await mod.rollbackPromptPhysicalAttachment(lostResponse,history);
 console.log(JSON.stringify({{calls,recovery,failedError,changedRecovery,changedError,
-  lostResponseRecovery,lostResponseResult}}));
+  routeRecovery,routeError,routeReads,lostResponseRecovery,lostResponseResult}}));
 """)
+    assert result["routeRecovery"] == []
+    assert "changed elsewhere and was left untouched" in result["routeError"]
+    assert result["routeReads"] == 0
     assert result["calls"][0][1] == (
         "rollback refused prompt Reference attachment")
     assert result["recovery"][0][0] == "materialize prompt Reference handle"
@@ -10371,10 +10383,14 @@ def test_real_prompt_save_preserves_remote_sibling_and_revision_owned_undo(globa
     # The section save resolves its row through the panel-identity helper.
     resolve = _method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
     blocked = _method(widget, "_promptSaveBlocked", "_updateLinkedPromptAttachment")
+    # Rollback Phase 1: a failed save settles through the row-field chains.
+    from _row_field_harness import chain_methods, chain_prelude
+    chains, prelude = chain_methods(widget), chain_prelude(widget)
     intent_url = (ROOT / "web/js/prompt_edit_intent.js").as_uri()
     composition_url = (ROOT / "web/js/prompt_composition.js").as_uri()
     template_url = (ROOT / "web/js/prompt_channel_templates.js").as_uri()
     result = _run_node(f"""
+{prelude}
 const {{promptEditFields}}=await import({json.dumps(intent_url)});
 const {{normalizeChannels,composeSectionText}}=await import({json.dumps(composition_url)});
 const {{projectTemplateValue,getChannelTemplate}}=await import({json.dumps(template_url)});
@@ -10386,6 +10402,7 @@ class Host {{
  {take}
  {resolve}
  {blocked}
+ {chains}
  constructor() {{this.projectDir="p";this.activeSceneId="s";this.row=structuredClone(baseline);this.row[docsKey].speech.text="REMOTE";this.row[channelsKey].speech="REMOTE";this.activeScene=globalScope?this.row:{{prompt_sections:[this.row]}};this.history=[];this.calls=[];}}
  _projectDirName(){{return "p";}} _channelTemplate(){{return getChannelTemplate("sonder");}}
  _isGlobalPromptTrackLocked(){{return false;}} _isPromptTrackLocked(){{return false;}}

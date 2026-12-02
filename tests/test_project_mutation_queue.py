@@ -1095,8 +1095,13 @@ def test_only_the_head_of_a_coalesced_group_rolls_back_its_scene_edit():
         };
         const busy = (w) => {
             let release; const blocked = new Promise((r) => { release = r; });
+            // A scene batch that cannot move these fields: since Rollback Phase 1 a
+            // queued write the baseline question cannot read (no scene operations)
+            // counts as able to, and the failure would defer to a read instead.
             const done = w._projectMutationQueue.enqueue({
-                key: 'unrelated', coalesce: false, run: () => blocked });
+                key: 'unrelated', coalesce: false, run: () => blocked,
+                intent: { payload: { sceneId: 'scene', operations: [
+                    { type: 'update_clip', clip_id: 'other', fields: { muted: true } }] } } });
             return [done, release];
         };
 
@@ -2695,31 +2700,21 @@ def test_two_clip_role_conversions_share_one_write():
     """)
 
 
-def test_a_superseded_role_conversion_does_not_roll_back():
-    """`oldState` predates the group only for its head.
+def test_a_failed_role_conversion_burst_settles_on_the_acknowledged_role():
+    """Rollback Phase 1 replaced head-ness with the clip's acknowledged-value chain.
 
     Three conversions become TWO writes -- the first dispatches alone, the other
-    two collapse -- so there are two heads, one per write, and two restores.
-    Without `onSupersededByCoalescing` there would be three: the superseded
-    gesture would restore its own `oldState`, which is an earlier sibling's
-    optimistic clip rather than anything the server held.
-
-    Two rather than one is the honest number, and the restores are ordered so
-    the later write's head wins locally. Each restoring gesture then refetches,
-    which is what actually returns the clip to server state; the local restore
-    is the fast path, not the authority.
+    two collapse. Under head-ness the second write's head restored ITS snapshot,
+    which was the first write's paint (Driver, lane 0): a role the server never
+    held. Every write here fails with no status (an unknown outcome), so the
+    chain's last write restores the acknowledged clip -- the one the server last
+    accepted, render on lane 0 -- and a read decides; each failed write also
+    settles its lane paint, which arms the gated read.
     """
     _run_gesture_node(_clip_role_burst(fail=True) + """
-        assert.deepEqual(heals, ['convert_clip_role_error', 'convert_clip_role_error'],
-            `expected one heal per WRITE, got ${JSON.stringify(heals)}`);
-        // And the clip itself, which is what the guard is FOR. Asserting only
-        // the heal count tested the hook's presence, not its placement: moving
-        // `if (!isHead) return;` below the `Object.assign` leaves the count at
-        // two while a superseded gesture restores an earlier sibling's
-        // optimistic clip.
-        assert.deepEqual(restored[0], {role: 'motion_driver', track_index: 0},
-            `the clip must end at the head-of-group state, got `
-            + JSON.stringify(restored[0]));
+        assert.ok(heals.length >= 1, 'a gated read is armed');
+        assert.deepEqual(restored[0], {role: 'render', track_index: 0},
+            `the clip must end at its acknowledged state, got ` + JSON.stringify(restored[0]));
     """)
 
 

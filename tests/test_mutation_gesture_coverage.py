@@ -13,6 +13,7 @@ from pathlib import Path
 
 from test_project_mutation_queue import _run_gesture_node
 from test_gallery_paint_first_js import GALLERY_HARNESS, gallery_write_source
+from _web_helper_sites import WRITE_HELPERS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,6 +48,18 @@ EXEMPT = {
 }
 
 
+# Write helpers that open their own gesture (`_updateItemProperty` wraps
+# `_withMutationGesture`); the boundary test pins that they still do.
+SELF_GESTURE_HELPERS = {"_updateItemProperty"}
+
+
+def test_self_gesture_helpers_open_their_own_gesture():
+    source = (ROOT / "web/js/editor_widget.js").read_text(encoding="utf-8")
+    for name in SELF_GESTURE_HELPERS:
+        body = re.search(r"^    async " + name + r"\(.*?^    \}$", source, re.M | re.S)[0]
+        assert "this._withMutationGesture(" in body, name
+
+
 def _assert_live_writer_exemptions(source):
     methods = {m[1] for m in re.finditer(
         r"^    (?:async )?(\w+)\(.*?^    \}\n",
@@ -66,11 +79,11 @@ def test_editor_writer_boundary_inventory():
     source = (ROOT / "web/js/editor_widget.js").read_text(encoding="utf-8")
     methods = {m[1]: m[0] for m in re.finditer(
         r"^    (?:async )?(\w+)\(.*?^    \}\n", source[source.index("export class EditorWidget {"):], re.M | re.S)}
-    helper_write = re.compile(r"this\.(?:_runSceneMutation|_runQueueMutation|"
-                              r"_queueProjectMutation|_queuePromptProjectWrite|"
-                              r"_mutateReferences|_mutateReferencesPaintFirst|"
-                              r"_runVersionedProjectMutation|"
-                              r"_runGalleryAssetWrite)\(")
+    # The one helper list (`_web_helper_sites.WRITE_HELPERS`), shared with the
+    # rollback inventory, called on `this` -- less the helpers that are gestures
+    # themselves, whose callers need no boundary of their own.
+    helper_write = re.compile(r"this\.(?:" + "|".join(sorted(
+        set(WRITE_HELPERS) - SELF_GESTURE_HELPERS, key=len, reverse=True)) + r")\(")
     uncovered = []
     for name, body in methods.items():
         raw_write = "fetch(api.apiURL(" in body and re.search(

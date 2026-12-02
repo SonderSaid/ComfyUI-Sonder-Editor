@@ -202,6 +202,7 @@ class Host {{
   _renderTimeline() {{}}
   _clearUnconfirmedReferenceRetry() {{}}
   _resetReferenceItemWriteState() {{}}
+  _resetRowFieldWriteState() {{}}
   _setReferenceOverlays(overlays) {{ this._referenceOverlays = overlays; }}
   {methods}
   {update_project}

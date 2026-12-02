@@ -318,8 +318,11 @@ def test_a_server_refusal_of_the_duration_says_why(results):
     assert case["tier"] == "warning"
     assert case["message"] == "Scene duration change refused."
     assert results["label"] in case["detail"]
-    assert case["otherMessage"] == "scene duration failed — timeline restored.", (
-        "any other failure keeps the default sentence")
+    # Since Rollback Phase 1 any other failure is said once by the duration's chain,
+    # when its last write settles ("Scene duration change failed — ..."), so the
+    # queue's own message for it is null.
+    assert case["otherMessage"] is None, (
+        "any other failure is told by the chain, not at the write's settle")
 
 
 def test_a_server_refusal_of_an_fps_retime_names_the_cap_and_the_remedy(results):

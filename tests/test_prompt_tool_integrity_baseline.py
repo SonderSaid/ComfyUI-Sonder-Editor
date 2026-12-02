@@ -30,6 +30,7 @@ import json
 
 import pytest
 
+from _row_field_harness import chain_methods, chain_prelude
 from test_prompt_authoring_ux import ROOT, _method, _run_node, _source
 from test_prompt_chip_enter import _SELECTION
 from test_prompt_context_corrections import _run_chip_dom_script
@@ -240,6 +241,8 @@ def _run_panel(body):
     widget = _source("web/js/editor_widget.js")
     try:
         methods = "\n".join([
+            # Rollback Phase 1: a failed save settles through the row-field chains.
+            chain_methods(widget),
             _method(widget, "_updatePromptSectionWithinGesture", "_updateLinkedPromptAttachment"),
             _method(widget, "_applyLocalPromptUpdate", "_applyLocalPromptDelete"),
             _method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture"),
@@ -251,7 +254,9 @@ def _run_panel(body):
               .replace("__CHIPS__", _url("web/js/prompt_context_chips.js"))
               .replace("__COMPOSITION__", _url("web/js/prompt_composition.js"))
               .replace("__TEMPLATES__", _url("web/js/prompt_channel_templates.js"))
-              .replace("__HOST_METHODS__", methods))
+              .replace("__HOST_METHODS__", methods)
+              .replace("\nclass Host {\n", "\n" + chain_prelude(widget, declared=("notifyWarning",))
+                       + "class Host {\n", 1))
     # A JS exception or a missing export fails `_run_node`'s returncode
     # assert; re-raised as a harness error, it cannot pass as an expected
     # failure (the markers accept only AssertionError).
@@ -315,8 +320,9 @@ def test_panel_and_bar_models_still_mirror_the_source():
         "isAnchoredElsewhere: (attachmentId) => promptAttachmentAnchoredChannels(\n"
         "                    Object.fromEntries(Object.entries(inputs)\n"
         "                        .filter(([channelKey]) => channelKey !== key)",
-        # The refusal render the fake runner's refetch follows.
-        "if (this._promptEditRevisions.get(key) === revision) Object.assign(section, previous);\n"
+        # The refusal render the fake runner's refetch follows (since Rollback
+        # Phase 1 the row's chain has settled the failure just before).
+        "this._settlePromptIdentityCreateIntents(identityCreateIntents, { error, draft });\n"
         "            this._refreshPromptContextDependencyConsumers();",
     ):
         assert line in widget, line
@@ -1440,6 +1446,7 @@ def _identity_save_host(global_scope=False):
     take = _method(widget, "_takePromptIdentityCreateIntents", "_adoptPromptIdentitiesFromMutation")
     resolve = _method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
     blocked = _method(widget, "_promptSaveBlocked", "_updateLinkedPromptAttachment")
+    chains, prelude = chain_methods(widget), chain_prelude(widget)
     urls = {name: json.dumps((ROOT / f"web/js/{name}.js").as_uri()) for name in
             ("prompt_edit_intent", "prompt_composition", "prompt_channel_templates", "prompt_context_chips")}
     return f"""
@@ -1450,7 +1457,9 @@ const {{promptPasteVerdict}}=await import({urls["prompt_context_chips"]});
 const globalScope={json.dumps(global_scope)};
 const docsKey=globalScope?"global_channel_docs":"channel_docs", channelsKey=globalScope?"global_channels":"channels", chipsKey=globalScope?"global_attachments":"attachments";
 const baseline={{prompt_id:"stable",start_frame:0,end_frame:24,[docsKey]:{{visual:{{text:"v"}}}},[channelsKey]:{{visual:"v"}},[chipsKey]:[]}};
+{prelude}
 class Host {{
+ {chains}
  {method}
  {take}
  {resolve}

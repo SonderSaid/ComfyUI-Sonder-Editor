@@ -857,6 +857,96 @@ const SCENE_READ_TRANSPORT_FAILED = "transport_failed";
 // Backoff for a scene heal whose read failed for transport reasons: 2, 5, 10, 30 and
 // 60 s, then every 60 s, until a read lands or the editor, project or scene changes.
 const SCENE_HEAL_RETRY_DELAYS_MS = Object.freeze([2000, 5000, 10000, 30000, 60000]);
+// Which queued scene operations can change a field of a row that a gesture writes
+// paint-first and rolls back itself (`_rowFieldOperationMoves`, Rollback Phase 1).
+// Each kind lists what moves its fields and what cannot; a type in neither is
+// treated as moving, and a test fails when a type the client sends is unlisted.
+// Scene row (duration_frames, width, height): only `update_scene_fields` naming the
+// field, or `fps` for the duration.
+const SCENE_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
+    "update_clip", "update_audio_track", "update_reference_item", "update_guide",
+    "update_lane_config", "update_prompt_section", "set_lane_count", "consolidate_items",
+    "remove_lane", "move_lane", "create_clip", "create_audio_track", "create_guide",
+    "create_reference_item", "create_prompt_section", "create_prompt_semantic_unit",
+    "create_prompt_identity_with_sources", "create_link_group", "delete_clip",
+    "delete_audio_track", "delete_guide", "delete_reference_item", "delete_prompt_section",
+    "delete_link_group", "delete_prompt_semantic_unit_if_unreferenced", "bulk_delete_items",
+    "unlink_items", "split_clip", "split_audio_track", "split_prompt_section",
+    "split_reference_item", "replace_clip_source", "replace_audio_source",
+    "replace_prompt_sections", "move_guide", "swap_guides", "swap_prompt_sections",
+    "import_prompt_context_dependencies",
+]));
+// Clip row (role, track_index, strength): an operation naming the clip, a link
+// operation naming it, a bulk delete listing it, any `apply_linked` edit, and any
+// lane re-indexing of a clip family.
+const CLIP_ROW_NAMING_OPERATIONS = Object.freeze(new Set([
+    "update_clip", "delete_clip", "split_clip", "replace_clip_source",
+]));
+const CLIP_ROW_LANE_OPERATIONS = Object.freeze(new Set([
+    "set_lane_count", "remove_lane", "move_lane", "consolidate_items",
+]));
+const ROW_LINK_OPERATIONS = Object.freeze(new Set([
+    "create_link_group", "unlink_items", "delete_link_group",
+]));
+const CLIP_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
+    "update_audio_track", "update_reference_item", "update_guide", "update_lane_config",
+    "update_scene_fields", "update_prompt_section", "create_clip", "create_audio_track",
+    "create_guide", "create_reference_item", "create_prompt_section",
+    "create_prompt_semantic_unit", "create_prompt_identity_with_sources",
+    "delete_audio_track", "delete_guide", "delete_reference_item", "delete_prompt_section",
+    "delete_prompt_semantic_unit_if_unreferenced", "split_audio_track",
+    "split_prompt_section", "split_reference_item", "replace_audio_source",
+    "replace_prompt_sections", "move_guide", "swap_guides", "swap_prompt_sections",
+    "import_prompt_context_dependencies",
+]));
+// Prompt section row (by prompt_id): every index-addressed or whole-list prompt
+// operation on the scene, and dependency imports or unit deletes that can rewrite
+// chips; `update_scene_fields` naming `fps` for the range (it retimes sections; a
+// duration write never touches them, `routes.py` `_apply_scene_fields`); a bulk
+// delete listing a prompt; any `apply_linked` edit.
+const PROMPT_ROW_MOVING_OPERATIONS = Object.freeze(new Set([
+    "update_prompt_section", "delete_prompt_section", "split_prompt_section",
+    "swap_prompt_sections", "replace_prompt_sections", "create_prompt_section",
+    "import_prompt_context_dependencies", "delete_prompt_semantic_unit_if_unreferenced",
+]));
+const PROMPT_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
+    "update_clip", "update_audio_track", "update_reference_item", "update_guide",
+    "update_lane_config", "set_lane_count", "consolidate_items", "remove_lane", "move_lane",
+    "create_clip", "create_audio_track", "create_guide", "create_reference_item",
+    "create_prompt_semantic_unit", "create_prompt_identity_with_sources", "create_link_group",
+    "delete_clip", "delete_audio_track", "delete_guide", "delete_reference_item",
+    "delete_link_group", "unlink_items", "split_clip", "split_audio_track",
+    "split_reference_item", "replace_clip_source", "replace_audio_source", "move_guide",
+    "swap_guides",
+]));
+// The scene's global prompt context: `update_scene_fields` naming any of these
+// rewrites all four stored fields; a dependency import can rewrite its chips.
+const GLOBAL_PROMPT_FIELD_NAMES = Object.freeze([
+    "global_channels", "global_channel_docs", "global_attachments", "prompt", "prompt_edit",
+]);
+// The scene fields Writing Apply paints besides its sections and the duration, which a
+// definite refusal puts back from its pre-image.
+const APPLY_PAINTED_SCENE_FIELDS = Object.freeze([
+    "global_channels", "global_channel_docs", "global_attachments", "prompt",
+    "prompt_context_profile_id", "prompt_context_profile_config",
+]);
+// The top-level prompt-section fields a section save can paint, each its own chain.
+const PROMPT_ROW_FIELDS = Object.freeze([
+    "channel_docs", "attachments", "channels", "prompt", "start_frame", "end_frame",
+    "global_channel_exceptions", "muted",
+]);
+const GLOBAL_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
+    "update_clip", "update_audio_track", "update_reference_item", "update_guide",
+    "update_lane_config", "update_prompt_section", "set_lane_count", "consolidate_items",
+    "remove_lane", "move_lane", "create_clip", "create_audio_track", "create_guide",
+    "create_reference_item", "create_prompt_section", "create_prompt_semantic_unit",
+    "create_prompt_identity_with_sources", "create_link_group", "delete_clip",
+    "delete_audio_track", "delete_guide", "delete_reference_item", "delete_prompt_section",
+    "delete_link_group", "delete_prompt_semantic_unit_if_unreferenced", "bulk_delete_items",
+    "unlink_items", "split_clip", "split_audio_track", "split_prompt_section",
+    "split_reference_item", "replace_clip_source", "replace_audio_source",
+    "replace_prompt_sections", "move_guide", "swap_guides", "swap_prompt_sections",
+]));
 // Lane-evidence refusals, whose server text is written for the user ("The lanes changed
 // since this was aimed …", "This editor page is older than the server …"): a write with
 // no failure message of its own shows that text, not "… failed — timeline restored."
@@ -2555,52 +2645,53 @@ export class EditorWidget {
         h = Math.max(0, parseInt(h, 10) || 0);
         const sceneRef = this.activeScene;
         const sceneId = this.activeSceneId;
-        const prevWidth = sceneRef.width || 0;
-        const prevHeight = sceneRef.height || 0;
-        let superseded = false;
+        const key = `scene:${sceneId}:width-height`;
+        // A failure settles on what the server holds, never on this gesture's own
+        // snapshot: with a second edit queued behind a running one, that snapshot
+        // is the first edit's paint (Rollback Phase 1, `_settleRowFieldChains`).
+        // Its own row key: a resolution run and a duration run are told apart.
+        const chains = this._openRowFieldChains("scene", sceneRef, `${sceneId}:scene-size`, sceneId,
+            sceneRef, { width: w, height: h }, { ownKey: key });
+        const repaint = () => {
+            if (this.activeScene === sceneRef && this.activeSceneId === sceneId) {
+                this._syncSceneResolutionControls({ detectSelections });
+                this._updateViewportHeader();
+                this._resizeViewportCanvas();
+                this._renderViewportFrame();
+            }
+        };
         sceneRef.width = w;
         sceneRef.height = h;
-        if (this.activeScene === sceneRef && this.activeSceneId === sceneId) {
-            this._syncSceneResolutionControls({ detectSelections });
-            this._updateViewportHeader();
-            this._resizeViewportCanvas();
-            this._renderViewportFrame();
-        }
+        repaint();
+        let result = null;
+        let error = null;
         try {
-            const result = await this._runSceneMutation(
+            result = await this._runSceneMutation(
                 [{ type: "update_scene_fields", fields: { width: w, height: h } }],
                 {
                     diagnostics,
-                    key: `scene:${sceneId}:width-height`,
+                    key,
                     label: "scene resolution",
                     coalesce: true,
                     refreshScenes: false,
-                    // Only the head of a coalesced group may roll back. The queue
-                    // replaces the older intent outright and settles every collapsed
-                    // waiter from the survivor's single result, so on failure each
-                    // gesture's `catch` runs. The head captured `previous` before any
-                    // of the group's local applies, so it alone holds the state the
-                    // server still has; a superseded sibling would restore an earlier
-                    // sibling's optimistic result -- a state the server never held,
-                    // and one nothing refetches under `refreshScenes: false`.
-                    onSupersededByCoalescing: () => { superseded = true; },
+                    // The chain says what happened once its last write settles.
+                    failureMessage: () => null,
                 }
             );
             // The paint is the committed field (write pipeline Phase 2).
             this._adoptOwnWrite(result);
         } catch (e) {
-            if (!superseded) {
-                sceneRef.width = prevWidth;
-                sceneRef.height = prevHeight;
-                if (this.activeScene === sceneRef && this.activeSceneId === sceneId) {
-                    this._syncSceneResolutionControls({ detectSelections });
-                    this._updateViewportHeader();
-                    this._resizeViewportCanvas();
-                    this._renderViewportFrame();
-                }
-            }
+            error = e;
             console.warn("[Sonder] Failed to update scene resolution:", e);
         }
+        this._settleRowFieldChains(chains, { result, error }, {
+            isLive: () => this._sceneObjectCurrent(sceneRef),
+            read: (field) => sceneRef[field],
+            write: (field, value) => { sceneRef[field] = value; },
+            acknowledged: (field) => result?.payload?.scene?.[field],
+            render: repaint,
+            label: "Scene resolution change",
+        });
     }
 
     async _updateSceneFps(fps, diagnostics = null) {
@@ -2828,62 +2919,64 @@ export class EditorWidget {
         this._pushUndo("change duration");
         const sceneRef = this.activeScene;
         const sceneId = this.activeSceneId;
-        const prevDuration = sceneRef.duration_frames || this.totalFrames;
-        let superseded = false;
-        sceneRef.duration_frames = frames;
-        if (this.activeScene === sceneRef && this.activeSceneId === sceneId) {
-            this.totalFrames = frames;
+        const key = `scene:${sceneId}:duration`;
+        // A failure settles on what the server holds, never on this gesture's own
+        // snapshot: with a second edit queued behind a running one, that snapshot
+        // is the first edit's paint (Rollback Phase 1, `_settleRowFieldChains`).
+        const chains = this._openRowFieldChains("scene", sceneRef, `${sceneId}:scene`, sceneId,
+            sceneRef, { duration_frames: frames }, { ownKey: key });
+        // Everything derived from the duration follows the scene's value: the paint
+        // below, and a settle that put the acknowledged value back (also covering
+        // `_commitSceneDurationInput`, which set `totalFrames` before calling here).
+        const repaint = () => {
+            if (this.activeScene !== sceneRef || this.activeSceneId !== sceneId) return;
+            this.totalFrames = Number(sceneRef.duration_frames) || this.totalFrames;
             this._clampTimelineStateToDuration();
             this._refreshDurationInput();
             this._renderTimeline();
             this._renderViewportFrame();
             this._updateToolbar();
             this._updateTransportUI();
-        }
+        };
+        sceneRef.duration_frames = frames;
+        repaint();
+        const durationLimit = (error) => error?.payload?.code === "duration_limit";
+        let result = null;
+        let error = null;
         try {
-            const result = await this._runSceneMutation(
+            result = await this._runSceneMutation(
                 [{ type: "update_scene_fields", fields: { duration_frames: frames } }],
                 {
-                    key: `scene:${sceneId}:duration`,
+                    key,
                     label: "scene duration",
                     coalesce: true,
                     refreshScenes: false,
                     // The code lives on `error.payload`; `api_client.js` lifts
-                    // only a version conflict's code onto `error.code`.
-                    failureTier: (error) => error?.payload?.code === "duration_limit" ? "warning" : "error",
-                    failureMessage: (error) => error?.payload?.code === "duration_limit"
-                        ? "Scene duration change refused."
-                        : "scene duration failed — timeline restored.",
-                    failureDetail: (error) => error?.payload?.code === "duration_limit"
+                    // only a version conflict's code onto `error.code`. A refusal
+                    // the route words is said here, at its own settle; every other
+                    // failure is said by the chain once its last write settles.
+                    failureTier: (error) => durationLimit(error) ? "warning" : "error",
+                    failureMessage: (error) => durationLimit(error)
+                        ? "Scene duration change refused." : null,
+                    failureDetail: (error) => durationLimit(error)
                         ? `A scene may be at most ${SCENE_DURATION_LIMIT_LABEL} frames long.`
                         : null,
-                    // Only the head of a coalesced group may roll back. The queue
-                    // replaces the older intent outright and settles every collapsed
-                    // waiter from the survivor's single result, so on failure each
-                    // gesture's `catch` runs. The head captured `previous` before any
-                    // of the group's local applies, so it alone holds the state the
-                    // server still has; a superseded sibling would restore an earlier
-                    // sibling's optimistic result -- a state the server never held,
-                    // and one nothing refetches under `refreshScenes: false`.
-                    onSupersededByCoalescing: () => { superseded = true; },
                 }
             );
             this._adoptOwnWrite(result);
         } catch (e) {
-            if (!superseded) {
-                sceneRef.duration_frames = prevDuration;
-                if (this.activeScene === sceneRef && this.activeSceneId === sceneId) {
-                    this.totalFrames = prevDuration;
-                    this._clampTimelineStateToDuration();
-                    this._refreshDurationInput();
-                    this._renderTimeline();
-                    this._renderViewportFrame();
-                    this._updateToolbar();
-                    this._updateTransportUI();
-                }
-            }
+            error = e;
             console.warn("[Sonder] Failed to update scene duration:", e);
         }
+        this._settleRowFieldChains(chains, { result, error }, {
+            isLive: () => this._sceneObjectCurrent(sceneRef),
+            read: (field) => sceneRef[field],
+            write: (field, value) => { sceneRef[field] = value; },
+            acknowledged: (field) => result?.payload?.scene?.[field],
+            render: repaint,
+            label: "Scene duration change",
+            worded: durationLimit,
+        });
     }
 
     async _deleteScene(...args) {
@@ -8580,14 +8673,21 @@ export class EditorWidget {
             const key = `${rowKey}:${field}`;
             let chain = chains.get(key);
             if (!chain) {
+                // `run` lives as long as the chain: every write from its first
+                // open to its last settle. `foreign` records that another
+                // writer's write made the baseline unknown, as opposed to this
+                // chain's own unknown outcome (`"unknown"`), which only a
+                // last-write guess (`restoreGuess`) may look past.
                 chain = { acked: row[field], ackedKnown: true, knownFromSeq: 0,
-                    ackedSeq: 0, seq: 0, pending: 0, painted: undefined, ownKeys: new Set() };
+                    ackedSeq: 0, seq: 0, pending: 0, painted: undefined, ownKeys: new Set(),
+                    foreign: false, run: { failed: false, unknown: false, last: "" } };
                 chains.set(key, chain);
             }
             chain.seq += 1;
             if (typeof baselineUnknown === "function" && baselineUnknown(field, chain)) {
                 chain.ackedKnown = false;
                 chain.knownFromSeq = chain.seq;
+                chain.foreign = true;
             }
             chain.pending += 1;
             chain.painted = fields[field];
@@ -8596,43 +8696,361 @@ export class EditorWidget {
     }
 
     /**
-     * Settle one write's links. `outcome` is `"ok"`, `"failed"` (sent and not
-     * accepted) or `"refused"` (nothing was sent). `isLive()` says whether the
+     * Settle one write's links. `outcome` is `"ok"`, `"failed"` (sent and
+     * not accepted), `"unknown"` (sent; it may have committed: no answer, or a
+     * 5xx) or `"refused"` (nothing was sent). `isLive()` says whether the
      * painted row is still the one on screen, in the same scene object;
      * `read`/`write` access one field of it; `equals` compares a field's
-     * values. Returns `{ restored, deferred }` -- the caller renders when
-     * something was restored and records the deferred field NAMES.
+     * values; `acknowledged(field)` is the value the server stored, read from
+     * the reply (default, or when it answers `undefined`: the value sent).
+     *
+     * An `"unknown"` link restores nothing and leaves the chain's baseline
+     * unknown until a write queued after it is accepted: whatever it did, a
+     * later accepted write is what the server holds. A chain whose last write
+     * is a failure restores its acknowledged value only while that is known --
+     * or, with `restoreGuess`, while only this chain's own unknown outcomes
+     * made it unknown (never another writer's): the caller then reads the
+     * project to decide, and says it is checking. A `"refused"` last write
+     * after a failure in the run settles as that failure would have.
+     *
+     * Returns `{ restored, deferred, ended }` -- the caller renders when
+     * something was restored, records the deferred field NAMES, and `ended`
+     * names the fields whose chain has no write left (its `run` says how the
+     * run went: `failed`, `unknown`, and the `last` outcome).
      */
     _settleFieldWriteChains(chains, links, outcome, {
         isLive, read, write, equals = (left, right) => left === right,
+        acknowledged = null, restoreGuess = false,
     }) {
         const deferred = [];
+        const ended = [];
         let restored = false;
         for (const link of links) {
             const { chain, field } = link;
             chain.pending -= 1;
+            const run = chain.run || (chain.run = { failed: false, unknown: false, last: "" });
+            run.last = outcome;
+            if (outcome === "failed" || outcome === "unknown") run.failed = true;
+            if (outcome === "unknown") run.unknown = true;
             if (outcome === "ok" && link.seq > chain.ackedSeq) {
-                chain.acked = link.value;
+                const stored = typeof acknowledged === "function" ? acknowledged(field) : undefined;
+                chain.acked = stored === undefined ? link.value : stored;
                 chain.ackedSeq = link.seq;
-                if (link.seq >= chain.knownFromSeq) chain.ackedKnown = true;
+                if (link.seq >= chain.knownFromSeq) {
+                    chain.ackedKnown = true;
+                    chain.foreign = false;
+                }
+            }
+            if (outcome === "unknown") {
+                chain.ackedKnown = false;
+                // Writes sent after this one still decide: the queue sends in order.
+                chain.knownFromSeq = Math.max(chain.knownFromSeq, link.seq + 1);
             }
             // Nothing was sent: undo this gesture's own paint, unless a newer
-            // paint has already replaced it.
-            if (outcome === "refused" && equals(read(field), link.value)) {
+            // paint has already replaced it -- or, as the run's last write after
+            // a failure, settle below as that failure would have (its prior is
+            // the failed write's paint, a value the server never held).
+            const refusedAfterFailure = outcome === "refused" && chain.pending === 0 && run.failed;
+            if (outcome === "refused" && !refusedAfterFailure && equals(read(field), link.value)) {
                 write(field, link.prior);
                 restored = true;
             }
             if (chain.pending > 0) continue;
             if (chains.get(link.key) === chain) chains.delete(link.key);
-            if (outcome !== "failed") continue;
-            if (chain.ackedKnown && isLive() && equals(read(field), chain.painted)) {
+            ended.push(field);
+            const failedLast = outcome === "failed" || outcome === "unknown" || refusedAfterFailure;
+            if (!failedLast) continue;
+            const known = chain.ackedKnown
+                || (restoreGuess && outcome !== "unknown" && !chain.foreign);
+            if (known && isLive() && equals(read(field), chain.painted)) {
                 write(field, chain.acked);
                 restored = true;
             } else {
                 deferred.push(field);
             }
         }
-        return { restored, deferred };
+        return { restored, deferred, ended };
+    }
+
+    /**
+     * The acknowledged-value chains of scene rows written paint-first by a
+     * gesture that settles itself (Rollback Phase 1): the scene's duration and
+     * resolution, a clip's role, a prompt section's fields and the scene's
+     * global prompt context. One map for every kind, keyed by row and field,
+     * plus `unsettled` -- `"<rowKey>:<field>"` -> the scene object -- for a
+     * field whose last failure deferred or ended unknown: its value is not
+     * known to be the server's until a read replaces that scene object or a
+     * later write of the field is accepted, so the next write of it may not
+     * restore what the row shows.
+     *
+     * Replaced wholesale on a project change and on destroy, never on a
+     * scenes read. A writer captures the object when it opens and settles
+     * against that capture, so a write still settling from another project
+     * touches nothing of this one.
+     */
+    _rowFieldWriteState() {
+        // `rows`: per row key, how its run of writes has gone so far, so the run
+        // is told once, when the row has no write left (`_settleRowFieldChains`).
+        return (this._rowFieldWriteChains ||= { chains: new Map(), unsettled: new Map(), rows: new Map() });
+    }
+
+    _resetRowFieldWriteState() {
+        this._rowFieldWriteChains = null;
+    }
+
+    /**
+     * Whether one scene operation can change `field` of the row `rowId` of
+     * this kind: `true`, `false`, or `undefined` for a type this kind does not
+     * classify, which callers treat as `true`. Every type the client sends
+     * (`SCENE_MUTATION_COALESCING`) is classified by every kind
+     * (`tests/test_row_field_rollback_js.py`), so a new operation type has to
+     * be placed here before it ships. `row` is the row as the chain opened on
+     * it: a clip's lane family is the one its role names then.
+     */
+    _rowFieldOperationMoves(kind, op, rowId, field, row = null) {
+        const type = String(op?.type || "");
+        const fields = op?.fields && typeof op.fields === "object" ? op.fields : {};
+        const names = (key) => Object.prototype.hasOwnProperty.call(fields, key);
+        const id = String(rowId || "");
+        if (kind === "scene") {
+            if (type === "update_scene_fields") {
+                // FPS retimes the duration (`_updateSceneFps`).
+                return names(field) || (field === "duration_frames" && names("fps"));
+            }
+            return SCENE_ROW_NEUTRAL_OPERATIONS.has(type) ? false : undefined;
+        }
+        // A linked edit acts on the whole group the server holds, which can
+        // include this row; the payload does not name the members.
+        if (op?.apply_linked === true && (kind === "clip" || kind === "prompt")) return true;
+        if (kind === "clip") {
+            if (CLIP_ROW_NAMING_OPERATIONS.has(type)) return String(op.clip_id || "") === id;
+            if (CLIP_ROW_LANE_OPERATIONS.has(type)) {
+                // Only a re-indexing of this clip's own family moves its lane.
+                const family = String(op.lane_type || "");
+                const own = row ? (row.role === "motion_driver" ? "motion_driver" : "video") : "";
+                if (!family) return true;
+                return own ? family === own : (family === "video" || family === "motion_driver");
+            }
+            if (type === "bulk_delete_items") {
+                return (op.items || []).some((entry) => entry?.type === "clip" && String(entry.id || "") === id);
+            }
+            if (ROW_LINK_OPERATIONS.has(type)) return JSON.stringify(op).includes(JSON.stringify(id));
+            return CLIP_ROW_NEUTRAL_OPERATIONS.has(type) ? false : undefined;
+        }
+        if (kind === "prompt") {
+            // Index-addressed prompt operations, and whole-list ones, can reach
+            // any row of the scene.
+            if (PROMPT_ROW_MOVING_OPERATIONS.has(type)) return true;
+            if (type === "update_scene_fields") {
+                return (field === "start_frame" || field === "end_frame") && names("fps");
+            }
+            if (type === "bulk_delete_items") {
+                return (op.items || []).some((entry) => entry?.type === "prompt");
+            }
+            return PROMPT_ROW_NEUTRAL_OPERATIONS.has(type) ? false : undefined;
+        }
+        if (kind === "global") {
+            // `prompt_edit` and each of the four rewrite all four
+            // (`timeline_state.py`, global prompt fields).
+            if (type === "update_scene_fields") return GLOBAL_PROMPT_FIELD_NAMES.some(names);
+            if (type === "import_prompt_context_dependencies") return true;
+            return GLOBAL_ROW_NEUTRAL_OPERATIONS.has(type) ? false : undefined;
+        }
+        return undefined;
+    }
+
+    /**
+     * Whether a queued or running write -- other than the caller's own, named
+     * by `excludeKeys` -- can change this row's field, so the row shows that
+     * write's paint or a value the server is about to rewrite rather than what
+     * it holds. A history slot (Undo/Redo carries no operations) and a write
+     * that is not a scene batch count as able to; a Render Queue write
+     * (`project:queue…`) cannot. A scene batch on another scene cannot reach
+     * this row: the mutation route is scene-scoped.
+     */
+    _rowFieldWritePending(kind, scene, rowId, field, { excludeKeys = null, row = null } = {}) {
+        return this._queuedSceneWriteMay(scene, excludeKeys,
+            (op) => this._rowFieldOperationMoves(kind, op, rowId, field, row));
+    }
+
+    /** Whether a queued or running write that can move any prompt field Writing
+     *  Apply paints -- a section of the scene, its global context, its prompt
+     *  profile -- is pending (`_rowFieldWritePending`'s rules). */
+    _promptFieldWritePending(scene, { excludeKeys = null } = {}) {
+        return this._queuedSceneWriteMay(scene, excludeKeys, (op) => {
+            if (this._rowFieldOperationMoves("prompt", op, "", "start_frame") !== false) return true;
+            if (this._rowFieldOperationMoves("global", op, "", "prompt") !== false) return true;
+            const fields = op?.type === "update_scene_fields" && op.fields && typeof op.fields === "object"
+                ? op.fields : {};
+            return ["prompt_context_profile_id", "prompt_context_profile_config"]
+                .some((name) => Object.prototype.hasOwnProperty.call(fields, name));
+        });
+    }
+
+    /** The queue scan behind both: `moves(op)` answers per operation of a scene
+     *  batch on this scene (`false` = cannot); a history slot, a write that is not
+     *  a scene batch, and an unclassified answer count as able to. */
+    _queuedSceneWriteMay(scene, excludeKeys, moves) {
+        const sceneId = String(scene?.scene_id || "");
+        for (const slot of this._projectMutationQueue?.slots?.() || []) {
+            const key = String(slot?.key || "");
+            if (excludeKeys?.has?.(key)) continue;
+            if (key.startsWith("history:")) return true;
+            const payload = slot?.intent?.payload;
+            // The Render Queue's writes (`/queue/mutations`) edit only the queue.
+            if (key.startsWith("project:queue")) continue;
+            // Anything else that is not a scene batch -- References, prompt
+            // project writes, a batch with no scene -- may reach the row.
+            if (!Array.isArray(payload?.operations) || !payload.sceneId) return true;
+            if (String(payload.sceneId) !== sceneId) continue;
+            for (const op of payload.operations) {
+                if (!op || typeof op !== "object") continue;
+                if (moves(op) !== false) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Open one paint-first write on its row's chains (`_rowFieldWriteState`),
+     * before the paint. `values` are the row's fields as the paint will leave
+     * them; `ownKey` is the write's queue key, which the baseline question
+     * leaves out. Returns the handle `_settleRowFieldChains` takes.
+     */
+    _openRowFieldChains(kind, scene, rowKey, rowId, row, values, { ownKey = "" } = {}) {
+        const state = this._rowFieldWriteState();
+        const links = this._openFieldWriteChains(state.chains, rowKey, row, values, {
+            baselineUnknown: (field, chain) => {
+                // The chain's acknowledged value was read from the row object it
+                // opened on. A read that replaced that object (another window may
+                // have changed the field) leaves it describing an older state, so
+                // this write's failure defers to a read instead of restoring it.
+                if (!chain.rowObject) chain.rowObject = row;
+                else if (chain.rowObject !== row) return true;
+                const marked = state.unsettled.get(`${rowKey}:${field}`);
+                if (marked) {
+                    if (marked === scene && this._sceneObjectCurrent(scene)) return true;
+                    state.unsettled.delete(`${rowKey}:${field}`);
+                }
+                return this._rowFieldWritePending(kind, scene, rowId, field,
+                    { excludeKeys: new Set([...chain.ownKeys, ownKey]), row });
+            },
+        });
+        for (const link of links) link.chain.ownKeys.add(ownKey);
+        return { state, links, kind, scene, rowKey, ownKey, projectDir: this.projectDir };
+    }
+
+    /** A 4xx, a write never sent, or a lane history refusal: the write did
+     *  not commit. Anything else (no answer, a 5xx) may have. */
+    _rowFieldErrorIsDefinite(error) {
+        if (error?.notSent === true || error?.code === "history_lane_unresolvable") return true;
+        const status = error?.status;
+        return Number.isInteger(status) && status >= 400 && status < 500;
+    }
+
+    /**
+     * Settle one write opened by `_openRowFieldChains`, from its result or
+     * its error.
+     *
+     *  - A result: accepted; the chain's acknowledged value is the reply's
+     *    (`acknowledged`). `null`: nothing was sent.
+     *  - A definite failure (`_rowFieldErrorIsDefinite`): the chain's last
+     *    write restores the acknowledged value, if known and the row still
+     *    shows the chain's newest paint; otherwise it defers.
+     *  - An unknown outcome on a write that is not its chain's last: nothing
+     *    is restored and the baseline is unknown until a later write is
+     *    accepted. On the chain's last write it restores the acknowledged
+     *    value (unless another writer made it unknown), marks the field and
+     *    reads the project, which decides.
+     *
+     * A deferral or an unknown last write marks the field (`unsettled`) and
+     * arms the gated scenes read, which retries a read the network refused.
+     * When a chain's run ends with a failure and `label` is given, one notice
+     * says which of the three happened -- unless the run's last write was
+     * accepted (the server holds the author's latest value) or `worded(error)`
+     * says the failure was already told in the site's own words. A settle
+     * from a project the editor has left restores only on its own scene
+     * objects (`isLive`) and reads and says nothing.
+     */
+    _settleRowFieldChains(handle, { result = undefined, error = null } = {}, {
+        isLive, read, write, equals = (left, right) => left === right,
+        acknowledged = null, render = null, label = "", worded = null,
+        uniqueOwnKey = false, outcome: forced = "",
+    } = {}) {
+        const { state, links, kind } = handle;
+        let outcome = forced;
+        let unknownLast = false;
+        // A forced unknown is a write whose outcome another gesture owns (Writing
+        // Apply's duration, decided with its sections): no later write of the
+        // field may guess past it (`restoreGuess`), or one row half-restores.
+        if (forced === "unknown") for (const link of links) link.chain.foreign = true;
+        if (!outcome) {
+            if (!error) {
+                outcome = result ? "ok" : "refused";
+            } else if (this._rowFieldErrorIsDefinite(error)) {
+                outcome = "failed";
+            } else if (links.every((link) => link.chain.pending === 1)) {
+                outcome = "failed";
+                unknownLast = true;
+            } else {
+                outcome = "unknown";
+            }
+        }
+        const settled = this._settleFieldWriteChains(state.chains, links, outcome, {
+            isLive, read, write, equals, acknowledged, restoreGuess: unknownLast,
+        });
+        if (uniqueOwnKey) {
+            for (const link of links) link.chain.ownKeys.delete(handle.ownKey);
+        }
+        const here = this.projectDir === handle.projectDir && this._rowFieldWriteChains === state;
+        if (here) {
+            if (outcome === "ok") {
+                for (const link of links) {
+                    if (link.chain.ackedKnown) state.unsettled.delete(link.key);
+                }
+            }
+            const marked = new Set(settled.deferred);
+            if (unknownLast) for (const field of settled.ended) marked.add(field);
+            for (const field of marked) state.unsettled.set(`${handle.rowKey}:${field}`, handle.scene);
+            if (settled.deferred.length) {
+                this._deferProjectBackedRefresh(["scenes"], "row_field_rollback_deferred");
+            } else if (unknownLast) {
+                this._deferProjectBackedRefresh(["scenes"], "row_field_unknown_outcome");
+            }
+        }
+        if (settled.restored && typeof render === "function") render();
+        // The row's run -- every write on any of its fields from the first open to
+        // the last settle -- is told once, when the row has no write left: a
+        // convert to Driver and back opens `strength` on one write only, and that
+        // chain ends first.
+        const rows = state.rows || (state.rows = new Map());
+        const rowRun = rows.get(handle.rowKey) || { failed: false, deferred: false, fields: new Set() };
+        if (links.some((link) => link.chain.run?.failed)) rowRun.failed = true;
+        if (settled.deferred.length) rowRun.deferred = true;
+        for (const field of settled.ended) rowRun.fields.add(field);
+        const prefix = `${handle.rowKey}:`;
+        const idle = ![...state.chains.keys()].some((key) => key.startsWith(prefix));
+        if (idle) rows.delete(handle.rowKey);
+        else rows.set(handle.rowKey, rowRun);
+        const failedRun = idle && rowRun.failed && outcome !== "ok";
+        let said = "";
+        if (failedRun) {
+            said = unknownLast ? "unknown" : (rowRun.deferred ? "deferred" : "restored");
+            // Field names only, never values (`durable_rules.md`, diagnostics).
+            sessionDiagRecord("row_field_rollback", { kind, fields: [...rowRun.fields], result: said });
+        }
+        if (here && failedRun && label && !(error && typeof worded === "function" && worded(error))) {
+            if (said === "unknown") {
+                notifyWarning(`${label} may not have saved — checking the project.`,
+                    { source: "row-field-rollback" });
+            } else if (said === "deferred") {
+                notifyError(`${label} failed — refreshing from the project.`,
+                    { source: "row-field-rollback" });
+            } else {
+                notifyError(`${label} failed — timeline restored.`, { source: "row-field-rollback" });
+            }
+        }
+        return { outcome, unknownLast, said, ...settled };
     }
 
     /**
@@ -8709,9 +9127,13 @@ export class EditorWidget {
             chains: new Map(),
             deleteHolds: new Map(),
             barriers: new Map(),
-            // Queue keys of item writes sent UNPAINTED: the route may rewrite
-            // their members, so they name `members` whatever fields they send.
-            unpaintedKeys: new Set(),
+            // Queue keys of item writes sent UNPAINTED -> whether the route may
+            // rewrite the item's members: only a write naming `members` or
+            // moving the item to another lane (`lane_index`) does
+            // (`routes.py`, `_reference_item_update_bounds`); every other field
+            // it sends is stored as sent. Rollback Phase 1 narrowed it from
+            // "every field of the row".
+            unpaintedKeys: new Map(),
             // A Library delete's staged-item cascade, painted at enqueue: one
             // hold per row it removed (`{kind: "removed", scene, row, index}`)
             // or thinned (`{kind: "thinned", scene, row, before, painted}`),
@@ -8744,10 +9166,10 @@ export class EditorWidget {
      *  * a delete or bulk delete naming the item names every field;
      *  * a split names the end it moves;
      *  * an `update_reference_item` names the fields it writes, and `members`
-     *    only when it writes members or was sent UNPAINTED
-     *    (`state.unpaintedKeys`): the route re-canonicalizes members on a write
-     *    naming them or moving lanes, and a lane move is always sent unpainted,
-     *    while a painted write's members round-trip by construction
+     *    only when it writes members or was sent UNPAINTED naming members or a
+     *    lane (`state.unpaintedKeys`): the route re-canonicalizes members on a
+     *    write naming them or moving lanes, and a lane move is always sent
+     *    unpainted, while a painted write's members round-trip by construction
      *    (`plannedReferenceItemUpdate` declines otherwise).
      *
      * Not visible here, and accepted: an asset-trash cascade, which is written
@@ -8757,7 +9179,7 @@ export class EditorWidget {
     _referenceItemFieldWritePending(sceneId, itemId, field, { excludeKeys = null } = {}) {
         const scene = String(sceneId || "");
         const id = String(itemId || "");
-        const unpainted = this._referenceItemWrites?.unpaintedKeys || new Set();
+        const unpainted = this._referenceItemWrites?.unpaintedKeys || new Map();
         const bounds = field === "start_frame" || field === "end_frame";
         for (const slot of this._projectMutationQueue?.slots?.() || []) {
             const key = String(slot?.key || "");
@@ -8791,7 +9213,7 @@ export class EditorWidget {
                 if (op.type === "split_reference_item" && field === "end_frame") return true;
                 if (op.type === "update_reference_item"
                         && (Object.prototype.hasOwnProperty.call(op.fields || {}, field)
-                            || (field === "members" && unpainted.has(key)))) return true;
+                            || (field === "members" && unpainted.get(key) === true))) return true;
             }
         }
         return false;
@@ -9107,6 +9529,9 @@ export class EditorWidget {
         const writeStamp = `${Date.now()}-${this._referenceItemWriteSeq}`;
         const key = `scene:${scene.scene_id}:${surface.key}:${id}:${writeStamp}`;
         const rowKey = `${scene.scene_id}:${id}`;
+        // Whether the route may rewrite the item's members: a write naming them
+        // or moving it to another lane (`_reference_item_update_bounds`).
+        const namesMembers = names.includes("members") || names.includes("lane_index");
         let links = [];
         if (plan.paintable) {
             links = this._openFieldWriteChains(state.chains, rowKey, row,
@@ -9118,14 +9543,13 @@ export class EditorWidget {
         } else {
             // Nothing is painted, so there is nothing of this write's own to
             // roll back. What the server will hold is unknown until the
-            // response. Every field is treated that way, not only the named
-            // ones. Since backlog step 1 the route rewrites an unnamed field only
-            // on a lane move (members, re-judged against the destination's
-            // recipe), which no panel write sends, so this is conservative:
-            // narrowing it to the named fields is a logged follow-up.
-            // An open chain loses its baseline, and one opening later sees this
-            // write as another writer's.
-            for (const name of REFERENCE_ITEM_FIELDS) {
+            // response, for the fields it names -- and for `members` when it
+            // names them or a lane, the one unnamed field the route rewrites
+            // (re-judged against the destination's recipe;
+            // `test_write_pipeline_part2_1.py` pins that nothing else moves).
+            // An open chain of those fields loses its baseline, and one opening
+            // later sees this write as another writer's.
+            for (const name of namesMembers ? [...new Set([...names, "members"])] : names) {
                 const chain = state.chains.get(`${rowKey}:${name}`);
                 if (chain) {
                     chain.ackedKnown = false;
@@ -9142,7 +9566,7 @@ export class EditorWidget {
             for (const name of names) row[name] = structuredClone(plan.painted[name]);
             this._renderSceneAfterLocalMutation({ viewport: false });
         } else {
-            state.unpaintedKeys.add(key);
+            state.unpaintedKeys.set(key, namesMembers);
             barrier = new Promise((resolve) => { settleBarrier = resolve; });
             state.barriers.set(id, barrier);
         }
@@ -9472,6 +9896,16 @@ export class EditorWidget {
         if (!this.activeScene) return null;
         const section = (this.activeScene.prompt_sections || [])[index];
         if (!section) return null;
+        this._paintPromptRow(section, fields);
+        this.activeScene.prompt_sections.sort((a, b) => (a.start_frame || 0) - (b.start_frame || 0));
+        return section;
+    }
+
+    /** The local paint of a prompt-section update on one row object: what
+     *  `_applyLocalPromptUpdate` does before it re-sorts. Run on a copy, it
+     *  gives the values a paint will leave, which a save's rollback chains
+     *  open with. */
+    _paintPromptRow(section, fields = {}) {
         const { channels, prompt, ...rest } = fields || {};
         Object.assign(section, rest);
         if (channels && typeof channels === "object") {
@@ -9484,7 +9918,6 @@ export class EditorWidget {
             section.prompt = composeSectionText(section.channels, false);
         }
         if (fields.prompt_id && !section.prompt_id) section.prompt_id = fields.prompt_id;
-        this.activeScene.prompt_sections.sort((a, b) => (a.start_frame || 0) - (b.start_frame || 0));
         return section;
     }
 
@@ -16193,11 +16626,6 @@ export class EditorWidget {
             : targetLane + 1;
         const laneType = targetRole === "motion_driver" ? "motion_driver" : "video";
 
-        const oldState = {
-            role: clip.role || "render",
-            track_index: clip.track_index || 0,
-            strength: clip.strength ?? 1.0,
-        };
         const body = { role: targetRole, track_index: targetLane };
         if (targetRole === "motion_driver") {
             body.strength = this._defaultMotionDriverStrength();
@@ -16210,48 +16638,66 @@ export class EditorWidget {
             { type: "update_clip", clip_id: clipId, fields: body },
         ]);
         if (!operations) return;
+        const sceneRef = this.activeScene;
+        const key = `clip:${clipId}:role`;
+        // The clip settles on what the server holds, through its acknowledged-value
+        // chains (Rollback Phase 1); the lane count it paints settles by the lane-paint
+        // rule, from a pre-image taken before the paint (`_settleOptimisticLanePaint`).
+        const chains = this._openRowFieldChains("clip", sceneRef,
+            `${sceneRef.scene_id}:clip:${clipId}`, clipId, clip, body, { ownKey: key });
+        const lanePreImage = this._capturePaintPreImage([laneType]);
         this._pushUndo("convert clip role");
         this._applyLocalSetLaneCount(laneType, nextCount, laneIds);
+        this._recordPaintedLanes(lanePreImage);
         Object.assign(clip, body);
-        // `oldState` was captured before THIS gesture's local apply, so it is the
-        // pre-burst clip only for the head of a coalesced group. A later sibling
-        // captured an earlier sibling's optimistic state, and restoring that
-        // would put the clip into a role the server never held.
-        let isHead = true;
+        const evidenceRefusal = (error) => !!laneEvidenceRefusalMessage(error)
+            || error?.code === "history_lane_unresolvable";
+        let result = null;
+        let error = null;
         try {
-            await this._runSceneMutation(
+            result = await this._runSceneMutation(
                 operations,
                 {
-                    key: `clip:${clipId}:role`,
+                    key,
                     label: "convert clip role",
                     coalesce: true,
                     merge: coalesceSceneMutationIntents,
-                    onSupersededByCoalescing: () => { isHead = false; },
+                    // A lane refusal is told in its own words at its settle (and
+                    // `history_lane_unresolvable` by the queue whatever this says);
+                    // anything else by the chain, once its last write settles.
+                    failureMessage: (error) => laneEvidenceRefusalMessage(error) || null,
                 }
             );
-            this._clearSelection();
-            this._hideItemEditor();
-            this._renderTimeline();
-            this._renderViewportFrame();
         } catch (e) {
-            // Only the head restores. Every collapsed sibling's `catch` runs from
-            // the survivor's single rejection, and the refetch below is what
-            // returns the losers to server state -- one refetch, from the head,
-            // rather than one per collapsed gesture.
-            if (!isHead) return;
-            Object.assign(clip, oldState);
-            // Healed through the gated owner, never an ungated read that would replace
-            // a queued write's paint; it retries a read the network refused.
-            this._deferProjectBackedRefresh(["scenes"], "convert_clip_role_error");
+            error = e;
             console.warn("[Sonder] Failed to convert clip role:", e);
-            // The mutation queue's rejection handler already raises a toast that
-            // carries this code's specific wording, so notifying here too would
-            // show the same failure twice.
-            if (e?.code !== "history_lane_unresolvable") {
-                notifyError(e?.message || "Failed to convert clip role.");
-            }
-            this._renderTimeline();
         }
+        this._settleRowFieldChains(chains, { result, error }, {
+            isLive: () => this._sceneObjectCurrent(sceneRef) && (sceneRef.clips || []).includes(clip),
+            read: (field) => clip[field],
+            write: (field, value) => { clip[field] = value; },
+            acknowledged: (field) => (result?.payload?.scene?.clips || [])
+                .find((row) => row?.clip_id === clipId)?.[field],
+            render: () => this._renderSceneAfterLocalMutation(),
+            label: "Clip role change",
+            worded: evidenceRefusal,
+        });
+        if (error || !result) {
+            // After the clip's settle, so a restored clip has left the lane the
+            // paint added and that lane can be taken back.
+            // The lane paint settles by the same definite/unknown reading as the
+            // clip did (`_rowFieldErrorIsDefinite`): `history_lane_unresolvable`
+            // carries no status but was never applied.
+            const definite = !error || this._rowFieldErrorIsDefinite(error);
+            this._settleOptimisticLanePaint({ error: definite ? { notSent: true } : error,
+                preImage: lanePreImage, reason: "convert_clip_role_error" });
+            this._renderTimeline();
+            return;
+        }
+        this._clearSelection();
+        this._hideItemEditor();
+        this._renderTimeline();
+        this._renderViewportFrame();
     }
 
     async _moveItemToNewLane(...args) {
@@ -17720,7 +18166,9 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "delete_lane_items_error" });
+            // Healed by the queue's gated read (`refreshScenes`), which retries a
+            // read the network refused; an ungated read here would replace a
+            // queued write's paint (Rollback Phase 1).
             console.warn("[Sonder] Failed to delete lane items:", e);
         }
     }
@@ -17824,7 +18272,11 @@ export class EditorWidget {
         } catch (error) {
             notifyWarning(error?.message || "The Reference lane move was refused.",
                 { source: "reference-lane-move-refused" });
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "reference_lane_move_error" });
+            // Its own read (`refreshScenes: false`, so the queue arms none), which
+            // the deferred-refresh owner retries when the network refused it.
+            const healed = await this._fetchScenes({ ignoreMutationGate: true,
+                reason: "reference_lane_move_error", reportTransportFailure: true });
+            if (healed === SCENE_READ_TRANSPORT_FAILED) this._armSceneHealRetry();
             this._refreshPromptContextDependencyConsumers();
         }
     }
@@ -19005,20 +19457,33 @@ export class EditorWidget {
             return [id, pending && { attachmentId: pending.attachmentId,
                 intent: structuredClone(pending.intent) }];
         }).filter(([, pending]) => pending);
+        const queueKey = `scene:${sceneId}:global_prompt_context`;
+        const same = (left, right) => canonicalJson(left ?? null) === canonicalJson(right ?? null);
+        // A failure settles the four fields on what the server holds (Rollback
+        // Phase 1). The chains open with the values the paint leaves, `prompt`
+        // recomputed as it is painted, while the scene still holds the prior ones.
+        const paintedFields = { ...structuredClone(next),
+            prompt: composeSectionText(next.global_channels, false) };
+        const chains = this._openRowFieldChains("global", sceneRef, `${sceneId}:global`, sceneId,
+            sceneRef, Object.fromEntries(Object.entries(paintedFields)
+                .filter(([field, value]) => !same(value, sceneRef[field]))),
+            { ownKey: queueKey });
         const undoEntry = this._pushUndo(undoLabel,
             { promptIdentityCreateIntents: identityCreateIntents });
         const revision = {};
         this._promptEditRevisions ||= new Map();
         this._promptEditRevisions.set(key, revision);
         Object.assign(sceneRef, next);
-        sceneRef.prompt = composeSectionText(next.global_channels, false);
+        sceneRef.prompt = paintedFields.prompt;
         this._renderSceneAfterLocalMutation({ viewport: false });
+        let result = null;
+        let caught = null;
         try {
             this._markPromptIdentityCreatesSending(identityCreateIntents);
-            const result = await this._runSceneMutation(
+            result = await this._runSceneMutation(
                 [...identityCreateIntents, { type: "update_scene_fields", fields,
                     expected_prompt_template: template }],
-                { key: `scene:${sceneId}:global_prompt_context`, sceneId,
+                { key: queueKey, sceneId,
                     label: "global prompt context",
                     // Not coalesced, and umbrella Phase C stage 1 L3 checked
                     // rather than assumed: every live caller reaches this
@@ -19034,6 +19499,22 @@ export class EditorWidget {
                     // oldest.
                     coalesce: false,
                     failureMessage: "Global prompt save failed. The Prompt tool keeps your draft." });
+        } catch (error) {
+            caught = error;
+        }
+        // The queue says what failed, in the draft's words; the chain says nothing.
+        this._settleRowFieldChains(chains, { result: caught ? undefined : result, error: caught }, {
+            isLive: () => this._sceneObjectCurrent(sceneRef),
+            read: (field) => sceneRef[field],
+            write: (field, value) => { sceneRef[field] = structuredClone(value); },
+            equals: same,
+            acknowledged: (field) => result?.payload?.scene?.[field],
+            render: () => {
+                if (this.activeScene === sceneRef) this._renderSceneAfterLocalMutation({ viewport: false });
+            },
+        });
+        try {
+            if (caught) throw caught;
             if (!result) throw this._promptSaveNotSent();
             if (this._promptEditRevisions.get(key) === revision && result?.payload?.scene) {
                 for (const field of Object.keys(next)) sceneRef[field] = structuredClone(result.payload.scene[field]);
@@ -19054,10 +19535,6 @@ export class EditorWidget {
         } catch (error) {
             this._discardUndoEntry(undoEntry);
             this._settlePromptIdentityCreateIntents(identityCreateIntents, { error, draft });
-            if (this._promptEditRevisions.get(key) === revision) {
-                Object.assign(sceneRef, previous);
-                sceneRef.prompt = composeSectionText(previous.global_channels, false);
-            }
             this._refreshPromptContextDependencyConsumers();
             if (identityCreateIntents.length && this._projectDirName() === projectId) await this._fetchReferences({ ignoreMutationGate: true,
                 reason: "global_prompt_identity_error", force: true });
@@ -21032,6 +21509,46 @@ export class EditorWidget {
             return pendingOutcome;
         }
 
+        // Built once: the duration chain names it as its own write.
+        const applyKey = `prompt:${this.activeSceneId}:apply:${Date.now()}`;
+        // What a refused Apply puts back (Rollback Phase 1): everything it paints,
+        // taken before the paint. Trusted only when no other write that can move
+        // a prompt field is pending now; otherwise the scene may show that write's
+        // paint, and a refusal defers to the read instead.
+        const preImage = {
+            prompt_sections: sceneRef.prompt_sections,
+            ...Object.fromEntries(APPLY_PAINTED_SCENE_FIELDS.map((field) =>
+                [field, structuredClone(sceneRef[field])])),
+        };
+        const preImageTrusted = !this._promptFieldWritePending(sceneRef);
+        // The duration joins the scene row's duration chain, as one of its writes.
+        const durationChains = willExtend
+            ? this._openRowFieldChains("scene", sceneRef, `${sceneRef.scene_id}:scene`,
+                sceneRef.scene_id, sceneRef, { duration_frames: nextDuration }, { ownKey: applyKey })
+            : null;
+        const settleDuration = (settle = {}, outcome = "") => {
+            if (!durationChains) return null;
+            return this._settleRowFieldChains(durationChains, settle, {
+                isLive: () => this._sceneObjectCurrent(sceneRef),
+                read: (field) => sceneRef[field],
+                write: (field, value) => { sceneRef[field] = value; },
+                acknowledged: (field) => settle.result?.payload?.scene?.[field],
+                render: () => {
+                    if (this.activeScene !== sceneRef) return;
+                    this.totalFrames = Number(sceneRef.duration_frames) || this.totalFrames;
+                    this._clampTimelineStateToDuration();
+                    this._refreshDurationInput();
+                    this._renderTimeline();
+                    this._updateToolbar();
+                    this._updateTransportUI();
+                },
+                uniqueOwnKey: true,
+                outcome,
+            });
+        };
+        let paintedSections = null;
+        let paintedFields = null;
+
         // Keep the history entry pending only while an outcome is unknown. All
         // fallible setup work above happens before it exists; everything from
         // the optimistic mutation onward is covered by the reconciliation path.
@@ -21071,6 +21588,9 @@ export class EditorWidget {
                 this._clampTimelineStateToDuration();
                 this._refreshDurationInput();
             }
+            paintedSections = sceneRef.prompt_sections;
+            paintedFields = Object.fromEntries(APPLY_PAINTED_SCENE_FIELDS.map((field) =>
+                [field, structuredClone(sceneRef[field])]));
             this._renderSceneAfterLocalMutation({ viewport: false });
             if (willExtend) {
                 this._updateToolbar();
@@ -21079,9 +21599,11 @@ export class EditorWidget {
             releaseNotices = this._holdRemotePromptNotices(sceneRef.scene_id);
             const result = await this._runSceneMutation(operations, {
                 diagnostics,
-                key: `prompt:${this.activeSceneId}:apply:${Date.now()}`,
+                key: applyKey,
                 label: "apply prompt setup",
                 coalesce: false,
+                // One notice, after the settle below says what it did.
+                failureMessage: () => null,
                 // A deliberate caller override the derivation does not
                 // supersede, preserved rather than re-derived. All four op types
                 // in this batch — create_prompt_semantic_unit,
@@ -21107,6 +21629,7 @@ export class EditorWidget {
                 // Apply replaced that changed elsewhere is reported after it
                 // commits (`_reportPromptApplyReplaced`), not refused.
             });
+            settleDuration({ result });
             if (Array.isArray(result?.payload?.prompt_context_profiles)) {
                 this._promptContextProfiles = result.payload.prompt_context_profiles;
             }
@@ -21129,6 +21652,9 @@ export class EditorWidget {
                 const knownRefusal = Number(e?.status) >= 400 && Number(e?.status) < 500;
                 const reconciled = await this._refreshAndReconcilePromptSetupIdentityCreates(
                     undoEntry, identityCreateIntents, nextSections);
+                // The reconcile's reads decided the scene; the duration link only
+                // records whether the Apply is known to have landed.
+                settleDuration({}, reconciled.applied ? "ok" : "unknown");
                 if (reconciled.applied) return reconciled;
                 if (reconciled.outcome_unknown && !knownRefusal) {
                     notifyWarning("Apply may have completed, but its outcome could not be verified. Prompt history and the draft were preserved for reconciliation.",
@@ -21140,9 +21666,49 @@ export class EditorWidget {
                     { source: "prompt-apply-refused" });
                 return reconciled;
             }
-            notifyWarning(e?.message || "Apply prompt setup was refused.",
-                { source: "prompt-apply-refused" });
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "apply_prompt_error" });
+            // A definite refusal puts back the pre-image, when it is trusted, no
+            // write that can move a prompt field is pending now, and the scene still
+            // shows this Apply's paint; otherwise the queue's gated read (Apply keeps
+            // `refreshScenes`) heals. An unknown outcome restores nothing and lets
+            // that read decide -- the duration included, so an Apply never
+            // half-restores. Never an ungated read: it would replace a queued paint.
+            let restored = false;
+            let deferred = false;
+            if (!paintedSections || this._rowFieldErrorIsDefinite(e)) {
+                const same = (left, right) => canonicalJson(left ?? null) === canonicalJson(right ?? null);
+                const showsPaint = !!paintedSections && this._sceneObjectCurrent(sceneRef)
+                    && sceneRef.prompt_sections === paintedSections
+                    && APPLY_PAINTED_SCENE_FIELDS.every((field) => same(sceneRef[field], paintedFields[field]));
+                if (preImageTrusted && showsPaint && !this._promptFieldWritePending(sceneRef,
+                        { excludeKeys: new Set([applyKey]) })) {
+                    sceneRef.prompt_sections = preImage.prompt_sections;
+                    for (const field of APPLY_PAINTED_SCENE_FIELDS) {
+                        if (preImage[field] === undefined) delete sceneRef[field];
+                        else sceneRef[field] = structuredClone(preImage[field]);
+                    }
+                    if (this.activeScene === sceneRef) this._renderSceneAfterLocalMutation({ viewport: false });
+                    restored = true;
+                } else {
+                    deferred = true;
+                    sessionDiagRecord("apply_prompt_rollback_deferred", {
+                        trusted: preImageTrusted, shows_paint: showsPaint });
+                }
+                // The duration settles with the sections: deferred with them, so
+                // the scene never ends before Apply's painted sections do.
+                const duration = settleDuration({ error: e }, deferred ? "unknown" : "failed");
+                if (duration?.deferred?.length) deferred = true;
+                // The queue armed a read for a write it ran; one that threw while
+                // painting never reached it.
+                if (deferred) this._deferProjectBackedRefresh(["scenes"], "apply_prompt_rollback_deferred");
+                const refusal = e?.message || "Apply prompt setup was refused.";
+                notifyWarning(`${refusal}${deferred ? " Refreshing from the project."
+                    : (restored ? " The timeline was restored." : "")}`,
+                    { source: "prompt-apply-refused" });
+            } else {
+                settleDuration({ error: e }, "unknown");
+                notifyWarning("Apply may not have saved — checking the project.",
+                    { source: "prompt-apply-refused" });
+            }
             this._discardUndoEntry(undoEntry);
             // Reports the outcome instead of rethrowing: two other callers
             // simply `await` this and re-render, and turning their click
@@ -21333,6 +21899,21 @@ export class EditorWidget {
             return [id, pending && { attachmentId: pending.attachmentId,
                 intent: structuredClone(pending.intent) }];
         }).filter(([, pending]) => pending);
+        const sceneRef = this.activeScene;
+        const queueKey = `prompt:${sceneId}:${before.prompt_id}:fields`;
+        const same = (left, right) => canonicalJson(left ?? null) === canonicalJson(right ?? null);
+        // A failure settles each field this paint changes on what the server holds
+        // (Rollback Phase 1). The chains open with the values the paint will leave
+        // -- merged `channels`, recomputed `prompt`, merged documents and chips --
+        // read from a copy painted the same way, while the row still holds the
+        // prior ones.
+        const painted = this._paintPromptRow(structuredClone(section), { ...updates });
+        const chainValues = Object.fromEntries(PROMPT_ROW_FIELDS
+            .filter((field) => !same(painted[field], section[field]))
+            .map((field) => [field, structuredClone(painted[field])]));
+        const chains = this._openRowFieldChains("prompt", sceneRef,
+            `${sceneId}:prompt:${before.prompt_id}`, before.prompt_id, section, chainValues,
+            { ownKey: queueKey });
         const undoEntry = this._pushUndo(undoLabel,
             { promptIdentityCreateIntents: identityCreateIntents });
         const revision = {};
@@ -21341,16 +21922,38 @@ export class EditorWidget {
         this._applyLocalPromptUpdate(idx, { ...updates });
         this._selectedPromptIdx = null;
         this._renderSceneAfterLocalMutation({ viewport: false });
+        let result = null;
+        let caught = null;
         try {
             this._markPromptIdentityCreatesSending(identityCreateIntents);
-            const result = await this._runSceneMutation(
+            result = await this._runSceneMutation(
                 [...identityCreateIntents, { type: "update_prompt_section", index: idx,
                     expected, fields, expected_prompt_template: template }],
-                { key: `prompt:${sceneId}:${before.prompt_id}:fields`, sceneId,
+                { key: queueKey, sceneId,
                     label: "edit prompt", coalesce: false,
                     failureMessage: "Prompt save failed. The Prompt tool keeps your draft." });
+        } catch (error) {
+            caught = error;
+        }
+        const savedRow = () => (result?.payload?.scene?.prompt_sections || [])
+            .find((row) => row?.prompt_id === before.prompt_id);
+        // The queue says what failed, in the draft's words; the chain says nothing.
+        this._settleRowFieldChains(chains, { result: caught ? undefined : result, error: caught }, {
+            isLive: () => this._sceneObjectCurrent(sceneRef)
+                && (sceneRef.prompt_sections || []).includes(section),
+            read: (field) => section[field],
+            write: (field, value) => { section[field] = structuredClone(value); },
+            equals: same,
+            acknowledged: (field) => savedRow()?.[field],
+            render: () => {
+                (sceneRef.prompt_sections || []).sort((a, b) => (a.start_frame || 0) - (b.start_frame || 0));
+                if (this.activeScene === sceneRef) this._renderSceneAfterLocalMutation({ viewport: false });
+            },
+        });
+        try {
+            if (caught) throw caught;
             if (!result) throw this._promptSaveNotSent();
-            const saved = result?.payload?.scene?.prompt_sections?.find((row) => row.prompt_id === before.prompt_id);
+            const saved = savedRow();
             if (saved && this._promptEditRevisions.get(key) === revision) Object.assign(section, structuredClone(saved));
             this._settlePromptIdentityCreateIntents(identityCreateIntents, { acknowledged: true, draft });
             if (this._projectDirName() === projectId && this.activeSceneId === sceneId) {
@@ -21363,7 +21966,6 @@ export class EditorWidget {
         } catch (error) {
             this._discardUndoEntry(undoEntry);
             this._settlePromptIdentityCreateIntents(identityCreateIntents, { error, draft });
-            if (this._promptEditRevisions.get(key) === revision) Object.assign(section, previous);
             this._refreshPromptContextDependencyConsumers();
             if (identityCreateIntents.length && this._projectDirName() === projectId) await this._fetchReferences({ ignoreMutationGate: true,
                 reason: "edit_prompt_identity_error", force: true });
@@ -21564,7 +22166,7 @@ export class EditorWidget {
             return true;
         } catch (e) {
             notifyWarning(e?.message || "Prompt delete was refused.", { source: "prompt-delete-refused" });
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "delete_prompt_error" });
+            // Healed by the queue's gated read (`refreshScenes`), with heal retry.
             console.warn("[Sonder] Failed to delete prompt section:", e);
             return false;
         }
@@ -22608,7 +23210,7 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "move_guide_error" });
+            // Healed by the queue's gated read (`refreshScenes`), with heal retry.
             console.warn("[Sonder] Failed to move guide:", e);
         }
     }
@@ -23026,7 +23628,7 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "add_guide_error" });
+            // Healed by the queue's gated read (`refreshScenes`), with heal retry.
             console.warn("[Sonder] Add frame to guides failed:", e);
         }
     }
@@ -23130,7 +23732,7 @@ export class EditorWidget {
                 }
             );
         } catch (e) {
-            await this._fetchScenes({ ignoreMutationGate: true, reason: "delete_items_error" });
+            // Healed by the queue's gated read (`refreshScenes`), with heal retry.
             console.warn("[Sonder] Failed to delete items:", e);
         }
     }
@@ -24352,7 +24954,11 @@ export class EditorWidget {
             });
 
         const refreshPanel = async () => {
-            await this._fetchScenes();
+            // Gated; a read the network refused is retried by the deferred-refresh
+            // owner, since a refused Swap or Delete heals its paint only here
+            // (Rollback Phase 1 inventory).
+            const healed = await this._fetchScenes({ reportTransportFailure: true });
+            if (healed === SCENE_READ_TRANSPORT_FAILED) this._armSceneHealRetry();
             this._renderTimeline();
             this._renderViewportFrame();
             // Closed while the write was in flight: settle, but do not reopen.
@@ -30786,6 +31392,7 @@ export class EditorWidget {
         this._referenceLibraryHandle?.reset?.();
         this._referencePanelHandle?.close?.();
         this._resetReferenceItemWriteState();
+        this._resetRowFieldWriteState();
         this._queueBatchExpanded = {};
         this._updateSceneIdentity("Loading…");
         this._updateProjectIdentity();
@@ -32529,6 +33136,7 @@ export class EditorWidget {
         if (this._promptPanelHandle) { this._promptPanelHandle.cleanup(); this._promptPanelHandle = null; }
         this._referencePanelHandle?.close?.();
         this._resetReferenceItemWriteState();
+        this._resetRowFieldWriteState();
         this._managementActivityOff?.();
         if (this._contextMenuMouseOff) { this._contextMenuMouseOff(); this._contextMenuMouseOff = null; }
         if (this._focusHandler) {

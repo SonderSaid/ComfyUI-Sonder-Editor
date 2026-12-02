@@ -493,10 +493,16 @@ def test_a_pending_write_that_can_change_the_item_field_is_found_and_no_other(tm
     const painted = snapshot('item-1', ['start_frame', 'strength', 'members']);
     const excluded = pending('item-1', 'start_frame', { excludeKeys: new Set(['a']) });
     const others = { otherItem: pending('item-4', 'strength'), otherScene: pending('item-2', 'strength') };
-    w._referenceItemWriteState().unpaintedKeys.add('u');
+    // Unpainted: a scalar write's members are stored as sent (Rollback Phase 1
+    // narrowed this); a lane move may have them rewritten by the route.
+    w._referenceItemWriteState().unpaintedKeys.set('u', false);
     park('u', { sceneId: 'scene', operations: [{ type: 'update_reference_item', reference_item_id: 'item-4',
       fields: { strength: 0.5 } }] });
-    const unpainted = snapshot('item-4', ['members', 'muted']);
+    const unpaintedScalar = snapshot('item-4', ['members', 'muted']);
+    w._referenceItemWriteState().unpaintedKeys.set('u2', true);
+    park('u2', { sceneId: 'scene', operations: [{ type: 'update_reference_item', reference_item_id: 'item-4',
+      fields: { lane_index: 1 } }] });
+    const unpainted = { scalar: unpaintedScalar, laneMove: snapshot('item-4', ['members', 'muted']) };
     park('d', { sceneId: 'scene', operations: [{ type: 'bulk_delete_items',
       items: [{ type: 'clip', id: 'x' }, { type: 'reference', id: 'item-2' }] }] });
     park('e', { sceneId: 'scene', operations: [{ type: 'split_reference_item', reference_item_id: 'item-1', frame: 20 }] });
@@ -510,8 +516,10 @@ def test_a_pending_write_that_can_change_the_item_field_is_found_and_no_other(tm
         "painted": {"start_frame": True, "strength": False, "members": False},
         "excluded": False,
         "others": {"otherItem": False, "otherScene": False},
-        # An unpainted one may have them rewritten by the route.
-        "unpainted": {"members": True, "muted": False},
+        # An unpainted one may have them rewritten by the route only when it names
+        # members or a lane (`test_write_pipeline_part2_1.py` pins the route).
+        "unpainted": {"scalar": {"members": False, "muted": False},
+                      "laneMove": {"members": True, "muted": False}},
         "deletes": {"bulk": True, "splitEnd": True, "splitStrength": False},
     }
 
@@ -577,7 +585,8 @@ def test_a_foreign_write_queued_between_two_chain_writes_makes_the_baseline_unkn
     const failed = w._settleFieldWriteChains(chains, w2, 'failed', access);
     return { failed, shown: row.end_frame };
     """, tmp_path)
-    assert result == {"failed": {"restored": False, "deferred": ["end_frame"]}, "shown": 70}
+    assert result == {"failed": {"restored": False, "deferred": ["end_frame"], "ended": ["end_frame"]},
+                      "shown": 70}
 
 
 def test_a_chain_opened_over_another_writers_paint_defers_instead_of_restoring(tmp_path):
@@ -602,12 +611,12 @@ def test_a_chain_opened_over_another_writers_paint_defers_instead_of_restoring(t
     return { failedUnknown, afterUnknown, failedKnown, afterKnown: 0.2, now: row.strength,
       acceptedThenFailed, open: chains.size };
     """, tmp_path)
-    assert result["failedUnknown"] == {"restored": False, "deferred": ["strength"]}
+    assert result["failedUnknown"] == {"restored": False, "deferred": ["strength"], "ended": ["strength"]}
     assert result["afterUnknown"] == 0.2
-    assert result["failedKnown"] == {"restored": True, "deferred": []}
+    assert result["failedKnown"] == {"restored": True, "deferred": [], "ended": ["strength"]}
     # An accepted write makes an unknown baseline known: the later failure
     # restores the accepted value, not the other writer's paint.
-    assert result["acceptedThenFailed"] == {"restored": True, "deferred": []}
+    assert result["acceptedThenFailed"] == {"restored": True, "deferred": [], "ended": ["strength"]}
     assert result["now"] == 0.9
     assert result["open"] == 0
 
@@ -1564,11 +1573,13 @@ def test_a_field_edit_on_a_locked_lane_is_refused_before_anything_else(tmp_path)
                       "sources": ["reference-panel-refused"]}
 
 
-def test_an_unpainted_write_takes_the_baseline_from_an_open_chain(tmp_path):
-    """A painted edit is in flight when an unpainted one is sent behind it. The
-    host cannot know which fields the unpainted answer rewrites until it
-    arrives, so the first one's failure must not restore the value from before
-    both; the re-armed refresh shows what the server holds instead."""
+def test_an_unpainted_write_takes_the_baseline_only_of_the_fields_it_names(tmp_path):
+    """A painted strength edit is in flight when an unpainted members edit is
+    sent behind it. Since Rollback Phase 1 the unpainted write makes unknown
+    only what it names -- `members`, the one unnamed field the route rewrites,
+    and only on a members or lane write (`test_write_pipeline_part2_1.py`) --
+    so the strength edit's failure still restores strength at once, without
+    the network, and the members edit lands."""
     result = run_item_panel(_UNPAINTED + """
     mount();
     hold(2);
@@ -1584,8 +1595,8 @@ def test_an_unpainted_write_takes_the_baseline_from_an_open_chain(tmp_path):
       final: item('item-2').strength, server: item('item-2', await serverScene()).strength,
       retention: retentionOf('item-2', 'member-c', await serverScene()) };
     """, tmp_path, project=_retention_project())
-    assert result["afterFirst"] == 0.5, "not restored to 1.0 under an unpainted write"
-    assert result["deferred"] >= 1
+    assert result["afterFirst"] == 1.0, "the members write cannot change strength"
+    assert result["deferred"] == 0
     assert result["server"] == 1.0 and result["final"] == 1.0
     assert result["retention"] == "partial"
 

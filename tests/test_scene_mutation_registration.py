@@ -1529,6 +1529,16 @@ _FORWARDING_SCOPES = frozenset({
 # own body still makes it an emitter.
 _LISTENER_ONLY_SCOPES = frozenset({"_showItemEditor"})
 
+# Scopes that schedule READS. `_deferProjectBackedRefresh` replays the deferred
+# scenes, assets and settings reads once the queue drains, and those reads can
+# start a background heal (a frame-constraint heal from the settings read) --
+# a write of its own, enqueued separately, never part of the caller's payload.
+# Rollback Phase 1 made the duration and resolution gestures arm this read when
+# a failure cannot settle locally; without this exclusion the closure reported
+# them as building their payload in a helper. Withheld like the listener scopes:
+# only the transitive hop.
+_DEFERRED_READ_SCOPES = frozenset({"_deferProjectBackedRefresh"})
+
 # A receiver is required. `_queueProjectMutation({` -- the declaration itself --
 # otherwise matches, and reads as a call site with no enclosing scope.
 _ENQUEUE_RE = re.compile(r"\.\s*(_runSceneMutation|_queueProjectMutation)\s*\(")
@@ -4898,7 +4908,8 @@ def _operation_emitting_scopes(sources: tuple) -> dict:
         while changed:
             changed = False
             for name, called in bodies.items():
-                if name in _FORWARDING_SCOPES or name in _LISTENER_ONLY_SCOPES:
+                if (name in _FORWARDING_SCOPES or name in _LISTENER_ONLY_SCOPES
+                        or name in _DEFERRED_READ_SCOPES):
                     continue        # never re-admitted by the closure either
                 if name not in emitters and called & emitters:
                     emitters.add(name)

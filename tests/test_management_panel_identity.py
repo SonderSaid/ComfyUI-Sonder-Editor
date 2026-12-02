@@ -694,17 +694,32 @@ def test_a_refused_move_lets_the_row_follow_the_guide_back_and_retry():
     _run_gesture_node(_PAINT_FIRST_POPUP + """
         w._clearSelection = () => {}; w._hideItemEditor = () => {};
         w._remapSelectedItem = () => {}; w._pruneLocalLinkedGroups = () => {};
-        // The failure heal puts the guide back where the server holds it.
+        // The failure heal puts the guide back where the server holds it: since
+        // Rollback Phase 1 the queue's gated read (`refreshScenes`), replayed here
+        // as the drained queue would.
         w._fetchScenes = async () => {
             fetches += 1;
             w.activeScene.guide_frames = [structuredClone(g1)];
             return true;
         };
+        const heals = [];
+        w._deferProjectBackedRefresh = (keys) => {
+            if (keys.includes('scenes')) heals.push(w._fetchScenes());
+        };
+        // The harness's writes bypass the queue: emulate its failure branch, which
+        // defers a scenes read for every write that keeps `refreshScenes`.
+        const raw = w._runSceneMutation;
+        w._runSceneMutation = (operations, options) => raw(operations, options).catch((error) => {
+            if (options?.refreshScenes !== false) w._deferProjectBackedRefresh(['scenes'], 'queue_error');
+            throw error;
+        });
         fail = true;
         const frameInput = control('Guide frame index');
         frameInput.value = '30';
         frameInput.fire('keydown', { key: 'Enter' });
         release(); await settle();
+        await Promise.all(heals);
+        assert.ok(heals.length >= 1, 'the move armed the gated read');
         assert.equal(w.activeScene.guide_frames[0].frame_index, 10);
         // Enter on the same value again is a retry, not a silent no-op.
         fail = false;

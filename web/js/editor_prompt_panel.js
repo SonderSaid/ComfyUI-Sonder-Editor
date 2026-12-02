@@ -488,7 +488,10 @@ export async function rollbackPromptPhysicalAttachment(host, history = {}) {
             "rollback refused prompt Reference attachment");
         return true;
     } catch (error) {
-        let targetChanged = error?.code === "identity_mismatch";
+        // A route's code is on `error.payload.code` (`api_client.js` lifts only a
+        // version conflict's onto `error.code`); a client-minted code stays on
+        // `error.code`.
+        let targetChanged = (error?.payload?.code || error?.code) === "identity_mismatch";
         if (!targetChanged && typeof host?._fetchReferences === "function") {
             const refreshed = await host._fetchReferences({
                 ignoreMutationGate: true, reason: "physical_handle_rollback_reconcile",
