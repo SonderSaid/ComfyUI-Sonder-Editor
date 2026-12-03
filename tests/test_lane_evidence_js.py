@@ -115,20 +115,26 @@ def test_add_lane_and_lane_removals_carry_their_evidence(tmp_path):
     assert result["stored"] == [1, ["clip-1"]]
 
 
-def test_a_lane_with_no_id_yet_and_a_still_saving_row_refuse_locally(tmp_path):
+def test_a_lane_with_no_id_yet_refuses_locally_and_a_painted_row_is_named_by_its_id(tmp_path):
     result = run("""
     w.activeScene.video_lane_configs[1].lane_id = '';
     await w._removeLane('video', 1);
     const moved = await w._updateItemProperty('clip', 'clip-1', { track_index: 1 });
+    const before = sent.length;
     w.activeScene.video_lane_configs[1].lane_id = 'lane-v1';
-    w.activeScene.clips.push({ clip_id: 'temp-clip-x', track_index: 1, timeline_start_frame: 80,
+    // A drop's painted row: since Rollback Phase 2 it carries the durable id its
+    // create sends, so a lane delete queued behind the create may name it.
+    w.activeScene.clips.push({ clip_id: 'clip-painted-x', track_index: 1, timeline_start_frame: 80,
       timeline_end_frame: 90, role: 'render' });
     await yes(() => w._removeLaneDeletingItems('video', 1));
     await settle();
-    return { sent: sent.length, moved, saving: toasts.some((t) => /still being saved/.test(t.message)) };
+    return { refusedSent: before, sent: sent.length, moved,
+      named: JSON.stringify(sent.at(-1) ?? null).includes('clip-painted-x'),
+      saving: toasts.some((t) => /still being saved/.test(t.message)) };
     """, tmp_path)
-    # Nothing is sent for any of the three; the notice is one (the bus merges repeats).
-    assert result == {"sent": 0, "moved": "refused", "saving": True}
+    # Nothing is sent for the two lane-id refusals; the notice is one (the bus
+    # merges repeats). The lane delete is sent, naming the painted row.
+    assert result == {"refusedSent": 0, "sent": 1, "moved": "refused", "named": True, "saving": True}
 
 
 def test_a_refused_ruler_drop_rolls_back_locally_and_heals_through_the_gated_owner(tmp_path):

@@ -33,7 +33,7 @@ const all={playhead:true,selection:true,clipEdges:true,audioEdges:true,guides:tr
 const scene={clips:[{clip_id:'c1',timeline_start_frame:10,timeline_end_frame:40}],
   audio_tracks:[{track_id:'a1',timeline_start_frame:50,timeline_end_frame:70}],
   guide_frames:[{frame_index:2},{frame_index:-1}],
-  prompt_sections:[{start_frame:3,end_frame:20},{start_frame:20,end_frame:30}],
+  prompt_sections:[{prompt_id:'p0',start_frame:3,end_frame:20},{prompt_id:'p1',start_frame:20,end_frame:30}],
   reference_items:[{reference_item_id:'r1',start_frame:60,end_frame:-1}]};
 const base={playhead:5,selectionStart:7,selectionEnd:9,totalFrames:100,targets:all};
 assert.deepEqual(snap.collectSnapCandidates(scene,base),[5,7,9,10,40,50,70,2,99,3,20,20,30,60,100,0,100]);
@@ -41,10 +41,11 @@ assert.deepEqual(snap.collectSnapCandidates(scene,base),[5,7,9,10,40,50,70,2,99,
 assert.deepEqual(snap.collectSnapCandidates(scene,{...base,targets:{referenceItems:true}}),[60,100]);
 assert.deepEqual(snap.collectSnapCandidates(scene,{...base,targets:{}}),[]);
 // Exclusion is type-qualified: guide 2 does not drop prompt section 2's...
-// and prompt index 1 does not drop the guide at frame 1.
+// and a prompt section is keyed by its prompt_id, never its index.
 const ex=k=>snap.collectSnapCandidates(scene,{...base,targets:{guides:true,promptSections:true},exclude:new Set(k)});
 assert.deepEqual(ex(['guide:2']),[99,3,20,20,30]);
-assert.deepEqual(ex(['prompt:1']),[2,99,3,20]);
+assert.deepEqual(ex(['prompt:p1']),[2,99,3,20]);
+assert.deepEqual(ex(['prompt:1']),[2,99,3,20,20,30]);
 assert.deepEqual(ex(['clip:1','audio:0']),[2,99,3,20,20,30]);
 // Nearest pairing: start or end, whichever is closer; ties keep the earlier point.
 assert.deepEqual(snap.nearestSnap([12,42],[45],5),{distance:3,delta:3,frame:45,point:42});

@@ -3,8 +3,8 @@
 // there). The editor owns when to snap and what to draw; this owns where.
 import { referenceItemEffectiveBounds } from "./scene_reference_geometry.js";
 
-/** A timeline item's snap identity, qualified by type: a prompt's id is its
- *  index and a guide's is its frame, so bare ids of two types can be equal. */
+/** A timeline item's snap identity, qualified by type: a guide's id is its
+ *  frame and a prompt's its `prompt_id`, so bare ids of two types can be equal. */
 export const snapItemKey = (type, id) => `${type}:${id}`;
 
 /** Every frame an edge can snap to, in priority order for equal distances:
@@ -34,9 +34,10 @@ export function collectSnapCandidates(scene, {
         }
     }
     if (targets.promptSections) {
-        (scene?.prompt_sections || []).forEach((section, index) => {
-            if (!skip("prompt", index)) out.push(section.start_frame, section.end_frame);
-        });
+        // Prompt sections are keyed by `prompt_id`, as their selection is.
+        for (const section of scene?.prompt_sections || []) {
+            if (!skip("prompt", String(section.prompt_id || ""))) out.push(section.start_frame, section.end_frame);
+        }
     }
     if (targets.referenceItems) {
         for (const item of scene?.reference_items || []) {

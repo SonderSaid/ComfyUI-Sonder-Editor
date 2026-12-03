@@ -126,6 +126,8 @@ def _phase4_methods(widget: str) -> str:
         _method(widget, "_capturePaintPreImage", "_schedulePostMutationSceneRefresh"),
         _method(widget, "_refuseOperationsMissingEvidence", "_acceptPromptAttachmentConfiguration"),
         _method(widget, "_sceneObjectCurrent", "_referenceItemRowLive"),
+        # Rollback Phase 2: the drop mints, paints and adopts durable ids.
+        _method(widget, "_newLocalItemId", "_linkableItemTypes"),
     ])
 
 
@@ -133,9 +135,15 @@ def _phase4_globals() -> str:
     """Module-level names those methods read, for a harness script."""
     addressing = (ROOT / "web/js/scene_mutation_addressing.js").as_uri()
     lanes = (ROOT / "web/js/lane_registry.js").as_uri()
+    links = (ROOT / "web/js/scene_link_groups.js").as_uri()
+    geometry = (ROOT / "web/js/scene_reference_geometry.js").as_uri()
     return (
         f"const __p4a=await import({json.dumps(addressing)});"
         f"const __p4l=await import({json.dumps(lanes)});"
+        f"const __p4g=await import({json.dumps(links)});"
+        "globalThis.editedLinkGroups??=__p4g.editedLinkGroups;"
+        f"const __p4r=await import({json.dumps(geometry)});"
+        "globalThis.canonicalJson??=__p4r.canonicalJson;"
         "globalThis.withLaneEvidence=__p4a.withLaneEvidence;"
         "globalThis.missingRequiredEvidence=__p4a.missingRequiredEvidence;"
         "globalThis.descriptorForLaneType??=__p4l.descriptorForLaneType;"
@@ -1153,11 +1161,14 @@ def test_linked_edits_use_exact_identity_snapshots_in_one_noncoalesced_batch():
     widget = _source("web/js/editor_widget.js")
     method = _method(widget, "_updateLinkedPromptAttachment", "_deletePromptSection")
     for identity_field in (
-        "prompt_id", "start_frame", "end_frame", "prompt", "muted",
+        "prompt_id", "prompt", "muted",
         "channels", "channel_docs", "attachments",
         "global_channel_exceptions",
     ):
         assert identity_field in method
+    # Rollback Phase 2: a chip edit moves no range, so it carries no range
+    # evidence and another writer's retime does not refuse it.
+    assert "start_frame" not in method and "end_frame" not in method
     assert 'type: "update_prompt_section"' in method
     assert "coalesce: false" in method
     assert "retryOnConflict: false" in method
@@ -5319,7 +5330,8 @@ console.log(JSON.stringify({{laterPendingUndo,laterOrdinaryRedo,earlierPendingRe
 
 def test_later_scene_mutation_rebases_compare_state_and_stable_targets_after_history():
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     queue_mutation = _method(widget, "_queueProjectMutation", "_runSceneMutation")
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     result = _run_node(f"""
@@ -5392,7 +5404,8 @@ def test_later_lane_mutation_rebases_identity_and_count_through_the_queue():
     actually sent.
     """
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     queue_mutation = _method(widget, "_queueProjectMutation", "_runSceneMutation")
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     result = _run_node(f"""
@@ -5448,7 +5461,8 @@ def test_equal_count_lane_content_move_never_retargets_later_destination():
     three lane slots still mean B/C/Target, so the destination must remain 2.
     """
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     queue_mutation = _method(widget, "_queueProjectMutation", "_runSceneMutation")
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     result = _run_node(f"""
@@ -5494,7 +5508,8 @@ def test_production_media_drops_rebase_behind_history_and_stamp_batch_scene():
                          widget.index("        this._projectMutationCloseInProgress = null;")]
     methods = "\n".join([
         _method(widget, "_handleAssetDropWithinGesture", "_firstAvailableLane"),
-        _method(widget, "_historyExpectedProjection", "_queueProjectMutation"),
+        (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry")),
         _method(widget, "_queueProjectMutation", "_runSceneMutation"),
         _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies"),
         _method(widget, "_discardUndoEntry", "_compactEmptyMediaLaneLocal"),
@@ -5560,14 +5575,16 @@ class Harness {{
         this.server[op.lane_type+"_lane_count"]=op.count;
         results.push({{type:op.type}});continue;
       }}
+      // This server re-mints the ids the drop sent, as an older backend does:
+      // the drop's reply heals the painted rows to them (Rollback Phase 2).
       if(op.type==="create_clip"){{
-        const clip={{clip_id:"created",...op.fields}};this.server.clips.push(clip);
+        const clip={{...op.fields,clip_id:"created"}};this.server.clips.push(clip);
         let audio_track=null;
         if(op.fields.dual_drop){{audio_track={{track_id:"paired",lane_index:op.fields.audio_lane_index}};
           this.server.audio_tracks.push(audio_track);}}
         results.push({{type:op.type,clip,audio_track}});continue;
       }}
-      const audio_track={{track_id:"created",...op.fields}};
+      const audio_track={{...op.fields,track_id:"created"}};
       this.server.audio_tracks.push(audio_track);
       results.push({{type:op.type,audio_track}});
     }}
@@ -5694,7 +5711,8 @@ console.log(JSON.stringify({{sentBody,queuedIntent,outcome,
 def test_ruler_drop_sends_one_batch_and_stamps_its_composite_scene():
     """Lane and entity creation stay in one slot and stamp one exact scene."""
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     queue_mutation = _method(widget, "_queueProjectMutation", "_runSceneMutation")
     drop = _method(widget, "_handleAssetDropWithinGesture", "_firstAvailableLane")
     helper = drop[drop.index("const queueDropMutation ="):
@@ -5769,7 +5787,8 @@ console.log(JSON.stringify({{sentBody,stamps:h.stamps,events}}));
 
 def test_lane_rebase_covers_all_drop_lane_fields_without_membership_identity():
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     result = _run_node(f"""
 class Harness {{
 {rebase}
@@ -5889,7 +5908,8 @@ def test_equal_count_lane_rebase_retargets_a_reordered_reference_family():
     or every project without durable ids starts refusing queued lane edits.
     """
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     result = _run_node(f"""
 class Harness {{
 {rebase}
@@ -5942,7 +5962,8 @@ def test_reference_split_expectations_are_never_projected_forward():
     cutting a bar of a different length at the same pixel.
     """
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     result = _run_node(f"""
 class Harness {{
 {rebase}
@@ -6114,7 +6135,8 @@ def test_unresolvable_lane_refusal_surfaces_its_message_and_frees_the_undo_stack
     undo stack where it refuses every later Ctrl+Z.
     """
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     queue_mutation = _method(widget, "_queueProjectMutation", "_runSceneMutation")
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     result = _run_node(f"""
@@ -6338,7 +6360,8 @@ def test_lane_rebase_matches_a_lane_an_earlier_history_action_emptied():
     What a lane holds is not which lane it is, and neither are its settings.
     """
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     result = _run_node(f"""
 class Harness {{
 {rebase}
@@ -6360,7 +6383,8 @@ console.log(JSON.stringify({{rebased}}));
 def test_lane_rebase_prefers_durable_reference_lane_id_over_moved_items():
     """A structural rebase uses durable `lane_id`, even with duplicate configs."""
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     result = _run_node(f"""
 class Harness {{
 {rebase}
@@ -6388,7 +6412,8 @@ def test_lane_rebase_helper_retargets_and_refuses_ambiguous_lanes():
     that one proves production actually reaches it.
     """
     widget = _source("web/js/editor_widget.js")
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     result = _run_node(f"""
 class Harness {{
 {rebase}
@@ -10381,7 +10406,9 @@ def test_real_prompt_save_preserves_remote_sibling_and_revision_owned_undo(globa
     method = _method(widget, "_updateSceneGlobalContext", "_setSectionGlobalInherit") if global_scope else _method(widget, "_updatePromptSection", "_updateLinkedPromptAttachment")
     take = _method(widget, "_takePromptIdentityCreateIntents", "_adoptPromptIdentitiesFromMutation")
     # The section save resolves its row through the panel-identity helper.
-    resolve = _method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
+    resolve = (_method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
+               # Rollback Phase 2: the one id resolver it asks.
+               + _method(widget, "_promptSectionIndexById", "_promptHit"))
     blocked = _method(widget, "_promptSaveBlocked", "_updateLinkedPromptAttachment")
     # Rollback Phase 1: a failed save settles through the row-field chains.
     from _row_field_harness import chain_methods, chain_prelude
@@ -10429,9 +10456,14 @@ const third=structuredClone(value2);third[docsKey].visual.text="C";third[chipsKe
 const fail=submit(third,value2);host.calls[2].reject(new Error("refused identity"));await fail;
 const retry=submit(third,value2);host.calls[3].resolve({{payload:{{}}}});await retry;
 console.log(JSON.stringify({{changed:Object.keys(host.calls[0].operations.at(-1).fields.prompt_edit.documents),afterOldFailure,ownUndo,
- creates:host.calls.slice(2).map(call=>call.operations.filter(op=>op.unit).length)}}));
+ creates:host.calls.slice(2).map(call=>call.operations.filter(op=>op.unit).length),
+ evidence:Object.keys(host.calls[0].operations.at(-1).expected||{{}}).sort()}}));
 """)
+    evidence = result.pop("evidence")
     assert result == {"changed": ["visual"], "afterOldFailure": "B", "ownUndo": True, "creates": [1, 1]}
+    # Rollback Phase 2: a text save moves no range, so it names none; another
+    # writer's retime does not refuse it.
+    assert "start_frame" not in evidence and "end_frame" not in evidence, evidence
 
 
 def test_lane_config_emitters_use_scene_identity_and_merge_by_durable_lane():

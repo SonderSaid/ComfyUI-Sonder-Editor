@@ -739,8 +739,8 @@ BATCH_RULE_REVIEWED = {
         "-> `_muteOperationForItem`, and coalesces on a repeating key, so two "
         "of them CAN share a batch and meet `_apply_scene_mutations_sync`'s "
         "pre-batch validation loop. Safe because that operation's `expected` is "
-        "identity-only -- `start_frame`, `end_frame`, `prompt_id` -- and this "
-        "gesture only ever writes `muted`, which changes none of them, so a "
+        "identity-only -- `prompt_id` alone since Rollback Phase 2 -- and this "
+        "gesture only ever writes `muted`, which does not change it, so a "
         "guard read after an earlier click's optimistic apply still describes "
         "pre-batch state. `test_the_prompt_mute_guard_stays_identity_only` is "
         "what stops that reason silently expiring."),
@@ -748,8 +748,8 @@ BATCH_RULE_REVIEWED = {
         "emits `update_prompt_section` inline for a selected prompt section, "
         "and coalesces on `scene:<id>:selected-mute`, so two toggles CAN put "
         "two of them in one batch. Safe for the same traced reason as the "
-        "lane-header gesture: the guard is `start_frame` / `end_frame` / "
-        "`prompt_id`, read from the section record, and this gesture writes only "
+        "lane-header gesture: the guard is `prompt_id` alone, read from the "
+        "selection entry (Rollback Phase 2), and this gesture writes only "
         "`muted` -- so both guards still describe pre-batch state when the "
         "pre-batch validation loop compares them. Unlike the lane-header "
         "gesture, two of these really can reach one batch: nothing here clears "
@@ -818,8 +818,9 @@ def test_the_batch_rules_concatenation_cannot_satisfy_are_accounted_for():
 def test_the_prompt_mute_guard_stays_identity_only():
     """The reason the lane-header entry above is safe, pinned against drift.
 
-    Its `expected` constrains `start_frame`, `end_frame` and `prompt_id`, none
-    of which a mute changes -- so a guard read after an earlier click's
+    Its `expected` constrains `prompt_id` alone (Rollback Phase 2: a mute moves
+    no range, so a range guard would only refuse it after another writer's
+    retime), which a mute does not change -- so a guard read after an earlier click's
     optimistic apply still describes pre-batch state. If a field the gesture
     WRITES ever joins that bag, the entry's reason stops being true and the
     pre-batch validation loop starts refusing valid bursts.
@@ -841,8 +842,7 @@ def test_the_prompt_mute_guard_stays_identity_only():
         end = source.index(end_anchor, begin)
         prompt = source[source.index('type: "update_prompt_section"', begin):end]
         guard = prompt[prompt.index("expected:"):prompt.index("fields:")]
-        assert sorted(re.findall(r"(\w+):", guard)) == [
-            "end_frame", "expected", "prompt_id", "start_frame"], (
+        assert sorted(re.findall(r"(\w+):", guard)) == ["expected", "prompt_id"], (
             f"{scope}'s prompt mute guard changed shape: {guard}")
         assert "muted" not in guard, (
             f"{scope}'s mute guard now constrains the field the gesture writes, "

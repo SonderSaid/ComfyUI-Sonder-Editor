@@ -1441,10 +1441,11 @@ export function _drawClips(host, ctx, width) {
                 const x2 = host._frameToX(section.end_frame);
                 if (x2 < 0 || x1 > width) continue;
 
-                const isSelected = host._isSelected("prompt", si) ||
-                    (host._selectedPromptIdx !== null &&
-                    host._selectedPromptIdx < sections.length &&
-                    sections[host._selectedPromptIdx] === section);
+                // A prompt section is selected by its `prompt_id`, never by its
+                // index (write pipeline part 2 Phase 2).
+                const sectionId = String(section.prompt_id || "");
+                const isSelected = (!!sectionId && host._isSelected("prompt", sectionId)) ||
+                    (!!sectionId && host._selectedPromptId === sectionId);
                 const sectionMuted = !!section.muted;
                 const sectionHidden = promptHidden || sectionMuted;
 
@@ -1494,7 +1495,7 @@ export function _drawClips(host, ctx, width) {
                     ctx.restore();
                 }
                 {
-                    const linkGroup = host._linkGroupForItem?.({ type: "prompt", id: si, data: section });
+                    const linkGroup = host._linkGroupForItem?.({ type: "prompt", id: String(section.prompt_id || ""), data: section });
                     if (linkGroup) drawLinkBadge(host, ctx, x1 + 1, promptY + 2, x2 - x1 - 2, promptH - 4, linkGroup);
                 }
 
@@ -1815,7 +1816,9 @@ export function _hitTestPrompt(host, x, rawY) {
             const x1 = host._frameToX(section.start_frame);
             const x2 = host._frameToX(section.end_frame);
             if (x >= x1 && x <= x2) {
-                return { type: "prompt", id: i, data: section };
+                // Held by `prompt_id`: an index names another section as soon as
+                // one before it is added or removed.
+                return section.prompt_id ? { type: "prompt", id: String(section.prompt_id), data: section } : null;
             }
         }
         return null;
@@ -1904,8 +1907,9 @@ export function _hitTestEdge(host, x, rawY) {
                 const section = sections[i];
                 const x1 = host._frameToX(section.start_frame);
                 const x2 = host._frameToX(section.end_frame);
-                addCandidate("prompt", i, section, "left", x1, section.start_frame, x2);
-                addCandidate("prompt", i, section, "right", x2, section.start_frame, x1);
+                if (!section.prompt_id) continue;
+                addCandidate("prompt", String(section.prompt_id), section, "left", x1, section.start_frame, x2);
+                addCandidate("prompt", String(section.prompt_id), section, "right", x2, section.start_frame, x1);
             }
         }
 

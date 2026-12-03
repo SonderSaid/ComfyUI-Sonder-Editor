@@ -221,8 +221,8 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
   Object.assign(w, {
     activeScene: scene, activeSceneId: "scene", projectDir: "project", totalFrames: 100,
     assets: structuredClone(ASSETS), _pathToAsset: pathToAsset, _trackLayout: layout,
-    selectedItems: [], selectedItem: null, _selectedLanes: [], _selectedPromptIdx: null,
-    _optimisticSplitHalves: new Set(), playhead: 5,
+    selectedItems: [], selectedItem: null, _selectedLanes: [], _selectedPromptId: null,
+    _optimisticSplitHalves: new Map(), playhead: 5,
     _renderTimeline() { renders += 1; },
     _showContextMenu(x, y, items) {
       shownAt = [x, y];
@@ -244,10 +244,9 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
     ]),
   });
   const find = (type, id) => {
-    if (type === "prompt") {
-      const section = scene.prompt_sections[id];
-      return section ? { type: "prompt", id, data: section } : null;
-    }
+    // Scenarios name a section by its index for readability; the entry is the
+    // editor's own, held by `prompt_id` (write pipeline part 2 Phase 2).
+    if (type === "prompt") return w._findSceneItemBySelection("prompt", scene.prompt_sections[id]?.prompt_id);
     // `_hitTestItem` answers the global prompt lane with id 0.
     if (type === "prompt_global") return { type: "prompt_global", id: 0, data: {} };
     if (type === "guide") {
@@ -279,7 +278,7 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
                    selectedItem: w.selectedItem ? key(w.selectedItem) : null };
   canvas._handlers.contextmenu[0]({ clientX: 10, clientY: 20, preventDefault() {} });
   const after = { selected: w.selectedItems.map(key), lanes: w._selectedLanes.length,
-                  promptIdx: w._selectedPromptIdx,
+                  promptIdx: w._selectedPromptId,
                   selectedItem: w.selectedItem ? key(w.selectedItem) : null, renders };
   let disabledCalls = null;
   if (scenario.invokeDisabled) {
@@ -293,7 +292,7 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
     calls.length = 0;
     item?.action?.();
     invoked[prefix] = { found: !!item, calls: structuredClone(calls),
-                        selected: w.selectedItems.map(key), promptIdx: w._selectedPromptIdx };
+                        selected: w.selectedItems.map(key), promptIdx: w._selectedPromptId };
   }
   out[name] = {
     hit: hit ? key(hit) : null,
@@ -504,8 +503,8 @@ def test_prompt_row_menus(menus):
     entry = menus["prompt_unlocked"]
     assert _labels(entry) == ["Mute Selected (1)", *prompt_entries]
     assert entry["invoked"]["Edit Prompt"]["calls"] == [["showPromptEditor", 0]]
-    assert entry["invoked"]["Edit Prompt"]["promptIdx"] == 0
-    assert entry["invoked"]["Mute Section"]["calls"] == [["toggleSelectedMute", ["prompt:0"]]]
+    assert entry["invoked"]["Edit Prompt"]["promptIdx"] == "p0"
+    assert entry["invoked"]["Mute Section"]["calls"] == [["toggleSelectedMute", ["prompt:p0"]]]
 
 
 def test_global_prompt_menu_is_its_own_and_never_selects(menus):

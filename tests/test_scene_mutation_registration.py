@@ -1288,7 +1288,7 @@ GUARD_EXEMPT_SITES = {
         ('apply_linked', 'items', 'items.<opaque>', 'type'),
     ],
     "editor_widget.js:_handleAssetDropWithinGesture:create_clip": [
-        ('fields', 'fields.asset_id', 'fields.crop_position', 'fields.dual_drop', 'fields.fit_mode', 'fields.role', 'fields.strength', 'fields.timeline_start_frame', 'fields.track_index', 'type'),
+        ('fields', 'fields.asset_id', 'fields.clip_id', 'fields.crop_position', 'fields.dual_drop', 'fields.fit_mode', 'fields.role', 'fields.strength', 'fields.timeline_start_frame', 'fields.track_index', 'type'),
     ],
     "editor_widget.js:_moveItemToFrameWithinGesture:update_audio_track": [
         ('apply_linked', 'fields', 'fields.timeline_start_frame', 'track_id', 'type'),
@@ -3197,7 +3197,8 @@ GUARD_SITE_DISPOSITIONS = {
     # -- creates that really are additive ------------------------------------
     "editor_widget.js:_handleAssetDropWithinGesture:create_clip": (_FAIR,
         "The Driver drop: additive, no prior row exists for an `expected` to "
-        "describe. Its `track_index` is the rebase question, and "
+        "describe; the client-minted `clip_id` is checked by the server's "
+        "`_client_id` (409 `id_conflict` when taken). Its `track_index` is the rebase question, and "
         "`case \"create_clip\"` retargets it. Ordinary media drops are "
         "additive too; a restoring media drop carries a take restoration "
         "guard and is catalogued in OPAQUE_GUARD_SITES."),

@@ -41,6 +41,11 @@ a fresh `[Unreleased]` block.
 - An asset in Trash from a folder you then renamed restores into the renamed folder, instead of bringing back the old name.
 - A run's notification now says what its save did. A run that only added files to the Asset Gallery (a Save Bridge, Save Video in Video mode, a PNG sequence) reads **Saved to Asset Gallery** instead of **Take landed on the timeline**. A run that placed a take and also saved files beside it adds *Also saved N to the Asset Gallery*. A View pane's **Run** that places a take now reads **Take landed on the timeline** instead of **Output ready**. The Sonder App reads the same way.
 - **Mount in Tab** no longer warns that the editor tab did not claim the session when the tab is simply slow to open: the tab takes over before it loads the project, and the canvas waits as long as the tab can still take over (30 s). If you close the tab before it takes over, the button comes back at once, without the warning. The mounted tab and the Sonder App also open sooner.
+- Editing a clip you just dropped, before its save finishes, no longer fails with *Clip not found*. A dropped video and its audio are linked from the moment they appear.
+- A selected prompt section stays selected when sections before it are added or removed, including by Undo or another window, so a mute, delete, move or split acts on the section you chose. If that section was deleted meanwhile, the edit is not sent and the editor says so.
+- Muting or moving half of a linked clip you just split now mutes or moves its partner too.
+- Editing a prompt's text, Context or attached References no longer fails because another window changed its timing.
+- Attaching a Reference to a prompt section lands on the section you picked, even if another window adds or removes a section while the dialog is open.
 
 ### Changed
 - In **Manage** → **Modes**, the choice or category you are editing is highlighted, each Control ticked **In this choice** is shaded as you tick it, and the choice's details sit on their own panel.

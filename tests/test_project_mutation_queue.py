@@ -392,7 +392,8 @@ def test_folded_asset_drop_retry_replays_one_batch_without_duplicate_entities():
 def test_asset_drop_append_rebase_keeps_lane_count_and_create_target_aligned():
     source = (ROOT / "web" / "js" / "editor_widget.js").read_text(
         encoding="utf-8")
-    rebase = _method(source, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(source, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(source, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     _run_node(f"""
         import assert from 'node:assert/strict';
         class Harness {{
@@ -449,7 +450,8 @@ def test_a_media_split_intent_survives_the_history_rebase_byte_identical():
     """
     source = (ROOT / "web" / "js" / "editor_widget.js").read_text(
         encoding="utf-8")
-    rebase = _method(source, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(source, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(source, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     _run_node(f"""
         import assert from 'node:assert/strict';
         class Harness {{
@@ -1196,7 +1198,8 @@ def test_link_operations_rebase_their_positional_refs_like_bulk_delete():
     was queued linked the row that inherited the index instead.
     """
     source = (ROOT / "web" / "js" / "editor_widget.js").read_text(encoding="utf-8")
-    rebase = _method(source, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(source, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(source, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     _run_node(f"""
         import assert from 'node:assert/strict';
         class Harness {{
@@ -1371,7 +1374,8 @@ def test_a_rebased_lane_removal_keeps_its_guard_true():
     refusal on the exact path the rebase exists to rescue.
     """
     source = (ROOT / "web" / "js" / "editor_widget.js").read_text(encoding="utf-8")
-    rebase = _method(source, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(source, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(source, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     _run_node(f"""
         import assert from 'node:assert/strict';
         class Harness {{
@@ -2989,10 +2993,10 @@ def test_split_here_with_nothing_selected_says_so_and_writes_nothing():
 def test_a_prompt_split_is_addressed_by_prompt_id_not_the_selection_index():
     """`_split_prompt_object` re-sorts `prompt_sections` on every cut.
 
-    An index captured when the section was selected therefore names a different
-    row after any earlier cut, and the wire operation is index-addressed, so the
-    translation has nowhere to happen but here. The selection below claims index
-    0 while its `prompt_id` now sits at index 1.
+    An index captured when the section was selected would name a different row
+    after any earlier cut, and the wire operation is index-addressed, so the
+    selection holds the `prompt_id` (Rollback Phase 2) and the index is resolved
+    when the operation is built. The section the entry names sits at index 1.
     """
     _run_gesture_node(_SPLIT_SETUP + """
         const scene = clipScene();
@@ -3002,7 +3006,7 @@ def test_a_prompt_split_is_addressed_by_prompt_id_not_the_selection_index():
         ];
         const w = splitWidget(scene);
         await w._splitItemsAtFrame([
-            {type: 'prompt', id: 0, data: {prompt_id: 'p-late', start_frame: 40, end_frame: 100}},
+            {type: 'prompt', id: 'p-late', data: {prompt_id: 'p-late', start_frame: 40, end_frame: 100}},
         ], 60);
         assert.equal(w.sent.length, 1);
         const op = w.sent[0].operations[0];
@@ -3041,7 +3045,7 @@ def test_follow_up_work_reads_the_whole_closure_not_just_the_anchor():
             const scene = linkedClipAndPrompt();
             const w = splitWidget(scene);
             const clipHit = {type: 'clip', id: 'c1', data: scene.clips[0]};
-            const promptHit = {type: 'prompt', id: 0, data: scene.prompt_sections[0]};
+            const promptHit = {type: 'prompt', id: 'p1', data: scene.prompt_sections[0]};
             const order = anchorFirst === 'clip' ? [clipHit, promptHit] : [promptHit, clipHit];
             await w._splitItemsAtFrame(order, 50);
             assert.equal(w.sent.length, 1, `${anchorFirst}: one closure, one operation`);
@@ -4148,7 +4152,8 @@ def test_link_uses_durable_prompt_and_guide_ids_with_prepaint_guards():
         const prompt = {prompt_id: 'prompt-later', start_frame: 20, end_frame: 40};
         const guide = {guide_id: 'guide-later', frame_index: 30, asset_id: 'asset'};
         w.activeScene.prompt_sections = [prompt]; w.activeScene.guide_frames = [guide];
-        w.selectedItems = [{type: 'prompt', id: 0, data: prompt}, {type: 'guide', id: 30, data: guide}];
+        // A prompt entry is held by its `prompt_id` (Rollback Phase 2).
+        w.selectedItems = [{type: 'prompt', id: 'prompt-later', data: prompt}, {type: 'guide', id: 30, data: guide}];
         const pending = w._createLinkGroupFromSelectionWithinGesture();
         const op = w.sent[0].operations[0];
         assert.deepEqual(op.items.map(i => i.id), ['prompt-later', 'guide-later']);
@@ -4204,7 +4209,7 @@ def test_unlink_on_unreconciled_split_half_reaches_the_server():
     _run_gesture_node(_LINK_SETUP + """
         const w = linkWidget();
         w.selectedItems = [w.selectedItems[0]];
-        w._optimisticSplitHalves = new Set(['clip:c1']);
+        w._optimisticSplitHalves = new Map([["clip:c1", "split:c1"]]);
         const pending = w._unlinkSelectedItemsWithinGesture();
         assert.equal(w.sent.length, 1);
         assert.equal(w.sent[0].operations[0].entire_group, true);
@@ -4312,7 +4317,7 @@ def test_unlink_history_takes_the_servers_unknown_split_partition_from_its_answe
         w._undoStack=[]; w._redoStack=[]; w._maxUndoSteps=100; w._historyStackRevision=0;
         w._replayDeferredHistoryWidgetStateIfIdle=()=>{};
         w._snapshotProjectMutationContext=()=>({projectId:'project',sceneId:'scene'});
-        w._optimisticSplitHalves=new Set(['clip:c1']);
+        w._optimisticSplitHalves=new Map([["clip:c1","split:c1"]]);
         w.selectedItems=[w.selectedItems[0]];
         const canonical=structuredClone(w.activeScene);
         canonical.linked_item_groups=[{group_id:'server-right',items:

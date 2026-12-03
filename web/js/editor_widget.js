@@ -1372,8 +1372,8 @@ export class EditorWidget {
         this.renderQueueActive = coerceBoolean(this._getWidgetValue("render_queue_active", true), true);
         this._savedSelDropdown = null;
 
-        // Prompt section state
-        this._selectedPromptIdx = null;
+        // Prompt section state: the open/highlighted section's `prompt_id`.
+        this._selectedPromptId = null;
 
         // Selected timeline items: array of { type: "clip"|"guide"|"audio"|"prompt", id: string|number, data: object }
         this.selectedItems = [];
@@ -2491,7 +2491,7 @@ export class EditorWidget {
             this._promptUsedSections = new Set();
             this._promptDroppedSections = new Set();
             this.scrollY = 0;
-            this._selectedPromptIdx = null;
+            this._selectedPromptId = null;
             this._hidePromptEditor();
             this._clearSelection();
             this._hideItemEditor();
@@ -6893,8 +6893,10 @@ export class EditorWidget {
         const promptTarget = (operation, expectedKey = "expected", indexKey = "index") => {
             const expected = operation?.[expectedKey];
             const promptId = String(expected?.prompt_id || operation?.prompt_id || "");
+            // The one id resolver: a duplicated id names no section here as
+            // everywhere else (Rollback Phase 2).
             let index = promptId
-                ? prompts.findIndex((value) => String(value?.prompt_id || "") === promptId)
+                ? this._promptSectionIndexById({ prompt_sections: prompts }, promptId)
                 : -1;
             // A numeric prompt index is not identity: history can insert,
             // remove, or reorder rows before this queued edit runs. For older
@@ -8465,15 +8467,17 @@ export class EditorWidget {
         return guard;
     }
 
-    /** The ids of a lane's items, as a confirm counts them, or `null` when one is a
-     *  row a drop painted that has not come back (`temp-*`): its lane cannot be
-     *  deleted with its items until the server holds the row. */
+    /** The ids of a lane's items, as a confirm counts them, or `null` when one has
+     *  no id. A row a drop painted carries the durable id its create sent (write
+     *  pipeline part 2 Phase 2), so a delete queued behind the drop names it; if
+     *  the drop is refused, the server finds fewer rows than confirmed, which it
+     *  accepts. */
     _confirmedLaneItemIds(trackType, laneIndex) {
         const descriptor = descriptorFor(trackType);
         const idField = descriptor?.itemsSource?.idField;
         const ids = laneItemsForType(this.activeScene, trackType, laneIndex)
             .map((item) => String(item?.[idField] || ""));
-        return ids.some((id) => !id || id.startsWith("temp-")) ? null : ids;
+        return ids.some((id) => !id) ? null : ids;
     }
 
     _applyLocalRemoveLane(laneType, laneIndex, itemPolicy = "require_empty", targetLane = null) {
@@ -9924,8 +9928,10 @@ export class EditorWidget {
     _applyLocalPromptDelete(index) {
         if (!this.activeScene || !Array.isArray(this.activeScene.prompt_sections)) return false;
         if (index < 0 || index >= this.activeScene.prompt_sections.length) return false;
-        this.activeScene.prompt_sections.splice(index, 1);
-        if (this._selectedPromptIdx === index) this._selectedPromptIdx = null;
+        const [removed] = this.activeScene.prompt_sections.splice(index, 1);
+        if (this._selectedPromptId && String(removed?.prompt_id || "") === this._selectedPromptId) {
+            this._selectedPromptId = null;
+        }
         this._pruneLocalLinkedGroups();
         return true;
     }
@@ -9965,8 +9971,13 @@ export class EditorWidget {
                 }
                 guideFrames.add(frameIndex);
             } else if (item.type === "prompt") {
-                const idx = parseInt(item.id, 10);
-                if (Number.isFinite(idx)) promptIndexes.push(idx);
+                // A wire item: its `id` is the index resolved at build time,
+                // and its evidence names the section, which is preferred.
+                const promptId = item.expected?.prompt_id;
+                const idx = promptId
+                    ? this._promptSectionIndexById(this.activeScene, promptId)
+                    : parseInt(item.id, 10);
+                if (Number.isFinite(idx) && idx >= 0) promptIndexes.push(idx);
             } else if (item.type === "reference") {
                 referenceIds.add(String(item.id || ""));
             }
@@ -10025,8 +10036,12 @@ export class EditorWidget {
         // Halves painted by a write that has not settled. Scoped to exactly that
         // window: the runner clears each entry when its gesture settles, at
         // which point the canonical scene has the real groups and
-        // `_isLinkedItem` answers correctly on its own.
-        if (!this._optimisticSplitHalves) this._optimisticSplitHalves = new Set();
+        // `_isLinkedItem` answers correctly on its own. A Map from the half's
+        // key to its split's CLOSURE key (one per call: one anchor's closure),
+        // so a gesture on a half still in flight can tell which other halves
+        // are its partners (`_splitClosureSiblings`).
+        if (!this._optimisticSplitHalves) this._optimisticSplitHalves = new Map();
+        const closureKey = `split:${this._newLocalItemId("closure")}`;
         const painted = [];
         for (const member of members) {
             if (!member?.rightId) continue;
@@ -10038,7 +10053,7 @@ export class EditorWidget {
                 Object.assign(clip, halves.left);
                 this.activeScene.clips.push(halves.right);
                 painted.push({ type: "clip", id: member.rightId });
-                this._optimisticSplitHalves.add(`clip:${member.rightId}`);
+                this._optimisticSplitHalves.set(`clip:${member.rightId}`, closureKey);
             } else if (member.type === "audio") {
                 const track = (this.activeScene.audio_tracks || [])
                     .find((row) => String(row.track_id) === String(member.id));
@@ -10047,7 +10062,7 @@ export class EditorWidget {
                 Object.assign(track, halves.left);
                 this.activeScene.audio_tracks.push(halves.right);
                 painted.push({ type: "audio", id: member.rightId });
-                this._optimisticSplitHalves.add(`audio:${member.rightId}`);
+                this._optimisticSplitHalves.set(`audio:${member.rightId}`, closureKey);
             }
         }
         return painted;
@@ -11687,6 +11702,114 @@ export class EditorWidget {
         return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
     }
 
+    /** Remember what a drop painted, so its reply can tell a field edited
+     *  since the paint (kept) from one the reply settles (`_adoptDropReply`). */
+    _recordDropPaint(...rows) {
+        this._dropPaintSnapshots ||= new WeakMap();
+        for (const row of rows) {
+            if (row && typeof row === "object") this._dropPaintSnapshots.set(row, structuredClone(row));
+        }
+    }
+
+    /** Paint a dual drop's link group under the id the create sends, so the pair
+     *  is linked before the reply (`_shouldApplyLinked` sees it). Through the
+     *  link gesture's own helper. Returns the painted group, or null. */
+    _paintDropLinkGroup(groupId, clipId, audioId) {
+        const scene = this.activeScene;
+        if (!scene || !groupId || !clipId || !audioId) return null;
+        const painted = editedLinkGroups(scene, [
+            { type: "clip", id: clipId }, { type: "audio", id: audioId },
+        ], { groupId }, () => this._newLocalItemId("link"));
+        if (!painted) return null;
+        scene.linked_item_groups = painted;
+        return painted.find((group) => group.group_id === groupId) || null;
+    }
+
+    /**
+     * Fold a drop's reply into the rows the drop painted, IN PLACE (write
+     * pipeline part 2 Phase 2). The painted row keeps its object identity: its
+     * keys are replaced by the reply's (absent keys removed, then assigned), so a
+     * drag, trim, selection or item editor holding the painted object keeps a
+     * live reference. A field edited since the paint (`_recordDropPaint`) keeps
+     * its local value, so a reply landing mid-drag does not snap the row back.
+     *
+     * The ids normally match (the create sent them). A reply under another id
+     * (an older backend that ignores the sent ids, until ComfyUI restarts)
+     * renames the row by the same merge, rewrites the painted group's refs to the
+     * reply's ids, and records `drop_id_renamed`. A dual drop whose reply has no
+     * audio removes the painted audio and the painted group; a reply naming no
+     * group (`group_id: ""`) removes the painted group.
+     *
+     * `painted`: `{ clip, audio, groupId }`; `created`: `{ clip, audio, groupId }`
+     * where `created.groupId` is null when the reply carries no `group_id` key.
+     */
+    _adoptDropReply({ painted = {}, created = {} } = {}) {
+        const scene = this.activeScene;
+        const renames = new Map();
+        const merge = (row, reply, idField, type) => {
+            if (!row || !reply) return;
+            const before = String(row[idField] || "");
+            // A field edited since the paint keeps its local value: that edit
+            // is queued behind this create, or still in hand (a drag in
+            // progress), and the reply describes the row before it.
+            const atPaint = this._dropPaintSnapshots?.get(row) || null;
+            const next = { ...reply };
+            for (const [key, value] of Object.entries(atPaint || {})) {
+                if (key === idField || !Object.hasOwn(row, key)) continue;
+                if (canonicalJson(row[key] ?? null) !== canonicalJson(value ?? null)) next[key] = row[key];
+            }
+            // A pure move since the paint (start and end shifted together) keeps
+            // the REPLY's length at the moved start: the painted length can be an
+            // estimate, and a drag commit sends the end it holds, so keeping the
+            // painted end would trim the clip on the server.
+            const startKey = "timeline_start_frame", endKey = "timeline_end_frame";
+            const moved = atPaint && Number.isFinite(row[startKey]) && Number.isFinite(row[endKey])
+                && row[startKey] !== atPaint[startKey]
+                && row[endKey] - row[startKey] === atPaint[endKey] - atPaint[startKey];
+            if (moved && Number.isFinite(reply[startKey]) && Number.isFinite(reply[endKey])) {
+                next[endKey] = row[startKey] + (reply[endKey] - reply[startKey]);
+            }
+            for (const key of Object.keys(row)) {
+                if (!Object.hasOwn(next, key)) delete row[key];
+            }
+            Object.assign(row, next);
+            const after = String(row[idField] || "");
+            if (before && after && before !== after) renames.set(`${type}:${before}`, after);
+        };
+        merge(painted.clip, created.clip, "clip_id", "clip");
+        if (painted.audio && !created.audio && scene) {
+            scene.audio_tracks = (scene.audio_tracks || []).filter((track) => track !== painted.audio);
+        } else {
+            merge(painted.audio, created.audio, "track_id", "audio");
+        }
+        const groupId = String(painted.groupId || "");
+        let groupKind = "";
+        if (groupId && scene && Array.isArray(scene.linked_item_groups)) {
+            const replyGroup = created.groupId;
+            const dropGroup = (painted.audio && !created.audio) || replyGroup === "";
+            if (dropGroup) {
+                scene.linked_item_groups = scene.linked_item_groups.filter((group) => group?.group_id !== groupId);
+            } else {
+                const group = scene.linked_item_groups.find((candidate) => candidate?.group_id === groupId);
+                if (group) {
+                    group.items = (group.items || []).map((ref) => {
+                        const next = renames.get(`${ref?.type}:${ref?.id}`);
+                        return next ? { ...ref, id: next } : ref;
+                    });
+                    if (replyGroup && replyGroup !== groupId) {
+                        group.group_id = replyGroup;
+                        groupKind = "group";
+                    }
+                }
+            }
+        }
+        for (const key of renames.keys()) {
+            sessionDiagRecord("drop_id_renamed", { kind: key.split(":")[0] });
+        }
+        if (groupKind) sessionDiagRecord("drop_id_renamed", { kind: groupKind });
+        return { renamed: renames.size + (groupKind ? 1 : 0) };
+    }
+
     /** The shared list, not a second copy — see `scene_link_groups.js`. */
     _linkableItemTypes() {
         return LINK_ITEM_TYPES;
@@ -11729,11 +11852,9 @@ export class EditorWidget {
             return guide ? { type: "guide", id: guide.frame_index, data: guide } : null;
         }
         if (itemType === "prompt") {
-            const sections = this.activeScene.prompt_sections || [];
-            const idx = sections.findIndex((item, index) =>
-                String(item.prompt_id || "") === itemId || String(index) === itemId
-            );
-            return idx >= 0 ? { type: "prompt", id: idx, data: sections[idx] } : null;
+            // By `prompt_id` only, and answered as the selection holds it.
+            return this._assertPromptEntry(this._promptHit(
+                this._promptSectionIndexById(this.activeScene, itemId)));
         }
         return null;
     }
@@ -11776,6 +11897,70 @@ export class EditorWidget {
     _shouldApplyLinked(item) {
         if (this._isLinkedItem(item)) return true;
         return this._optimisticSplitHalves?.has(this._selectionItemKey(item)) === true;
+    }
+
+    /** Write the reply's link groups that hold any of a split's painted halves
+     *  into the local scene, replacing the local groups that share a member,
+     *  so a half is linked from the reply on even when the scene's adoption is
+     *  deferred. Copies what the server answered; decides nothing. */
+    _adoptSplitHalfGroups(canonicalScene, painted = []) {
+        const scene = this.activeScene;
+        if (!scene || !canonicalScene || !painted.length
+                || String(canonicalScene.scene_id || "") !== String(scene.scene_id || "")) return;
+        const key = (ref) => `${ref?.type}:${ref?.id}`;
+        const halves = new Set(painted.map(key));
+        const incoming = (canonicalScene.linked_item_groups || [])
+            .filter((group) => (group?.items || []).some((ref) => halves.has(key(ref))));
+        if (!incoming.length) return;
+        const members = new Set(incoming.flatMap((group) => (group.items || []).map(key)));
+        const kept = (scene.linked_item_groups || [])
+            .filter((group) => !(group?.items || []).some((ref) => members.has(key(ref))));
+        scene.linked_item_groups = pruneLinkedItemGroups(
+            { ...scene, linked_item_groups: [...kept, ...structuredClone(incoming)] },
+            () => this._newLocalItemId("link"));
+    }
+
+    /** The closure key of a split half still in flight, or "" (`_applyLocalSplit`). */
+    _splitClosureKey(item) {
+        return this._optimisticSplitHalves?.get?.(this._selectionItemKey(item)) || "";
+    }
+
+    /** The scene rows of every half painted by the same split as `closureKey`. */
+    _splitClosureSiblings(closureKey) {
+        if (!closureKey || !this._optimisticSplitHalves) return [];
+        const hits = [];
+        for (const [key, closure] of this._optimisticSplitHalves) {
+            if (closure !== closureKey) continue;
+            const at = key.indexOf(":");
+            const hit = this._findSceneItemForLinkRef({ type: key.slice(0, at), id: key.slice(at + 1) });
+            if (hit) hits.push(hit);
+        }
+        return hits;
+    }
+
+    /** The key that makes several linked operations one: the local group's id,
+     *  or for a split half in flight with no local group, its split's closure. */
+    _linkedEmissionKey(item) {
+        const group = this._linkGroupForItem(item);
+        if (group) return group.group_id || this._linkRefKey(this._linkRefForItem(item));
+        return this._splitClosureKey(item) || this._selectionItemKey(item);
+    }
+
+    /** The drag set: linked partners, plus the painted sibling halves of a split
+     *  still in flight, so the drag preview shows and checks them too. */
+    _expandItemsForDrag(items = this.selectedItems) {
+        const expanded = this._expandItemsWithLinked(items);
+        const seen = new Set(expanded.map((item) => this._selectionItemKey(item)));
+        for (const item of [...expanded]) {
+            if (this._linkGroupForItem(item)) continue;
+            for (const sibling of this._splitClosureSiblings(this._splitClosureKey(item))) {
+                const key = this._selectionItemKey(sibling);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                expanded.push(sibling);
+            }
+        }
+        return expanded;
     }
 
     /** Stable display label for a link group: A..Z, AA, AB... by group order. */
@@ -11858,13 +12043,20 @@ export class EditorWidget {
             };
         }
         if (item.type === "prompt") {
+            // The wire item keeps the INDEX the server's non-linked delete path
+            // requires, resolved now from the entry's `prompt_id`; its evidence
+            // is the entry's id, never the row at an index. An entry whose
+            // section is gone is not sent (null).
+            const index = this._promptIndexOfEntry(item);
+            if (index < 0) return null;
+            const section = this.activeScene.prompt_sections[index];
             return {
                 type: "prompt",
-                id: item.id,
+                id: index,
                 expected: {
-                    start_frame: item.data?.start_frame,
-                    end_frame: item.data?.end_frame,
-                    prompt_id: item.data?.prompt_id || "",
+                    start_frame: section.start_frame,
+                    end_frame: section.end_frame,
+                    prompt_id: String(item.id),
                 },
             };
         }
@@ -13086,11 +13278,12 @@ export class EditorWidget {
             return guide ? { type, id: guide.frame_index, data: guide } : null;
         }
         if (type === "prompt") {
-            const sections = this.activeScene.prompt_sections || [];
-            const idx = sections.findIndex((item, index) =>
-                String(index) === String(id) || String(item.prompt_id || "") === String(id)
-            );
-            return idx >= 0 ? { type, id: idx, data: sections[idx] } : null;
+            // A prompt entry holds its section by `prompt_id` (write pipeline
+            // part 2 Phase 2). An index named another section as soon as one
+            // before it was added or removed, and the edit's identity evidence
+            // was then read from that other row. A missing id drops the entry.
+            return this._assertPromptEntry(this._promptHit(
+                this._promptSectionIndexById(this.activeScene, id)));
         }
         if (type === "reference") {
             const item = (this.activeScene.reference_items || []).find((candidate) =>
@@ -13099,6 +13292,65 @@ export class EditorWidget {
             return item ? { type, id: item.reference_item_id, data: item } : null;
         }
         return null;
+    }
+
+    /** The index of the ONE prompt section holding `promptId`, or -1 when none or
+     *  several do: the single resolver from a selection's `prompt_id` to the
+     *  index the wire operations name. A duplicated id gets one answer
+     *  everywhere (the panel's `_resolvePanelPromptSection` uses it too). */
+    _promptSectionIndexById(scene, promptId) {
+        const id = String(promptId ?? "");
+        if (!id) return -1;
+        const sections = scene?.prompt_sections || [];
+        let found = -1;
+        for (let index = 0; index < sections.length; index += 1) {
+            if (String(sections[index]?.prompt_id || "") !== id) continue;
+            if (found >= 0) return -1;
+            found = index;
+        }
+        return found;
+    }
+
+    /** The prompt selection entry for the section at `index`, held by its
+     *  `prompt_id`, or null. The one way a prompt entry is built. */
+    _promptHit(index, scene = this.activeScene) {
+        const section = Number.isInteger(index) && index >= 0
+            ? (scene?.prompt_sections || [])[index] : null;
+        const promptId = String(section?.prompt_id || "");
+        return section && promptId ? { type: "prompt", id: promptId, data: section } : null;
+    }
+
+    /** The current index of a prompt entry's section, or -1. Emitters resolve
+     *  the index they send here, at build time, and take the identity evidence
+     *  from the entry, never from the row at an index. */
+    _promptIndexOfEntry(item) {
+        return this._promptSectionIndexById(this.activeScene, item?.id);
+    }
+
+    /** Said once per gesture when a prompt entry no longer resolves. */
+    _notifyStalePromptEntry() {
+        notifyWarning("This prompt section changed or was removed since it was shown.",
+            { source: "prompt-section-stale" });
+    }
+
+    /** The current index of the section a deferred action (a menu entry) was
+     *  built for, by its `prompt_id`; -1, told once, when it is gone. */
+    _promptIndexForAction(promptId) {
+        const index = this._promptSectionIndexById(this.activeScene, promptId);
+        if (index < 0) this._notifyStalePromptEntry();
+        return index;
+    }
+
+    /** With the test harness's `assertSelectionIdentity` on, refuse a prompt
+     *  entry whose `id` is not its section's `prompt_id`. A no-op otherwise. */
+    _assertPromptEntry(entry) {
+        if (entry && this._assertSelectionIdentity && entry.type === "prompt") {
+            const id = entry.id;
+            if (typeof id !== "string" || !id || id !== String(entry.data?.prompt_id || "")) {
+                throw new Error(`prompt selection entry is not held by its prompt_id: ${JSON.stringify(id)}`);
+            }
+        }
+        return entry;
     }
 
     /** Detect if the mouse is near the left or right edge of a clip/audio track for trimming.
@@ -13170,6 +13422,12 @@ export class EditorWidget {
     }
 
     _reconcileSelection() {
+        // The open bar's highlight names a section by id; gone, it names none,
+        // so an Undo that brings the id back does not re-highlight it unasked.
+        if (this._selectedPromptId && this.activeScene
+                && this._promptSectionIndexById(this.activeScene, this._selectedPromptId) < 0) {
+            this._selectedPromptId = null;
+        }
         if (!this.activeScene || !this.selectedItems.length) return;
 
         const reconciled = this.selectedItems
@@ -13375,7 +13633,8 @@ export class EditorWidget {
             for (let i = 0; i < sections.length; i++) {
                 const section = sections[i];
                 if (intersectsFrames(section.start_frame || 0, section.end_frame || 0)) {
-                    hits.push({ type: "prompt", id: i, data: section });
+                    const hit = this._promptHit(i);
+                    if (hit) hits.push(hit);
                 }
             }
         }
@@ -13859,7 +14118,7 @@ export class EditorWidget {
                             // Plain click on already-selected item = keep selection (for drag)
                             this._refreshSelectedHit(hit);
                         }
-                        this.selectedItems = this._expandItemsWithLinked(this.selectedItems);
+                        this.selectedItems = this._expandItemsForDrag(this.selectedItems);
                         this.selectedItem = this._findSceneItemBySelection(hit.type, hit.id) || hit;
                         this._hideItemEditor(); // Will show on mouseup if no drag
                         // Block drag if any selected item is on a locked lane
@@ -14415,8 +14674,9 @@ export class EditorWidget {
                     this._hideItemEditor();
                     if (this.selectedItems.length === 1) {
                         if (trimInfo.type === "prompt") {
-                            const sections = this.activeScene?.prompt_sections || [];
-                            if (trimInfo.id >= 0 && trimInfo.id < sections.length) this._selectedPromptIdx = trimInfo.id;
+                            if (this._promptSectionIndexById(this.activeScene, trimInfo.id) >= 0) {
+                                this._selectedPromptId = String(trimInfo.id);
+                            }
                         } else {
                             this._showItemEditor();
                         }
@@ -14441,10 +14701,9 @@ export class EditorWidget {
                         if (this.selectedItem?.type === "prompt") {
                             // Single click only SELECTS a prompt section —
                             // double-click opens the editor (B7 semantics)
-                            const sections = this.activeScene?.prompt_sections || [];
-                            const idx = this.selectedItem.id;
-                            if (idx >= 0 && idx < sections.length) {
-                                this._selectedPromptIdx = idx;
+                            const promptId = String(this.selectedItem.id ?? "");
+                            if (this._promptSectionIndexById(this.activeScene, promptId) >= 0) {
+                                this._selectedPromptId = promptId;
                             }
                         } else {
                             this._showItemEditor();
@@ -14609,8 +14868,9 @@ export class EditorWidget {
                 // space creates (B7 — fixes dblclick-on-section warning)
                 const sectionHit = this._hitTestPrompt(x, rawY);
                 if (sectionHit) {
-                    const idx = sectionHit.id;
-                    this._selectedPromptIdx = idx;
+                    const idx = this._promptIndexOfEntry(sectionHit);
+                    if (idx < 0) return;
+                    this._selectedPromptId = sectionHit.id;
                     this._showPromptEditor(sectionHit.data, idx);
                     this._renderTimeline();
                     return;
@@ -14631,7 +14891,7 @@ export class EditorWidget {
             ) {
                 this._selectItem(itemHit);
                 this.selectedItem = this._findSceneItemBySelection(itemHit.type, itemHit.id) || itemHit;
-                this._selectedPromptIdx = null;
+                this._selectedPromptId = null;
                 this._showItemEditor();
                 this._renderTimeline();
             }
@@ -14643,10 +14903,10 @@ export class EditorWidget {
             // When clicking empty space, deselect prompt editor too
             const { rawY } = this._canvasMouseCoords(e);
 
-            if (this._selectedPromptIdx !== null) {
+            if (this._selectedPromptId !== null) {
                 const promptLayoutIdx = this._promptLayoutIdx();
                 if (promptLayoutIdx >= 0 && this._layoutIndexFromRawY(rawY) !== promptLayoutIdx) {
-                    this._selectedPromptIdx = null;
+                    this._selectedPromptId = null;
                     this._hidePromptEditor();
                     this._renderTimeline();
                 }
@@ -15065,29 +15325,44 @@ export class EditorWidget {
         const menuItems = [];
         const sections = this.activeScene?.prompt_sections || [];
         const idx = sections.findIndex(s => frame >= s.start_frame && frame <= s.end_frame);
-        if (idx < 0) return menuItems;
+        // The menu holds the section by its `prompt_id`, and each action
+        // resolves the index when it runs: a section moved, inserted before or
+        // removed while the menu was open is not mistaken for another.
+        const sectionHit = this._promptHit(idx);
+        if (!sectionHit) return menuItems;
+        const promptId = sectionHit.id;
         const promptLocked = this._isPromptTrackLocked();
         menuItems.push({
             label: promptLocked ? "Edit Prompt (locked)" : "Edit Prompt",
             action: promptLocked ? () => {} : () => {
-                this._selectedPromptIdx = idx;
-                this._showPromptEditor(sections[idx], idx);
+                const at = this._promptIndexForAction(promptId);
+                if (at < 0) return;
+                this._selectedPromptId = promptId;
+                this._showPromptEditor(this.activeScene.prompt_sections[at], at);
                 this._renderTimeline();
             },
             disabled: promptLocked,
         });
         menuItems.push({
             label: "Set Selection to Prompt",
-            action: () => this._setSelectionToFrameRange(sections[idx].start_frame || 0, sections[idx].end_frame || 0),
+            action: () => {
+                const at = this._promptIndexForAction(promptId);
+                if (at < 0) return;
+                const section = this.activeScene.prompt_sections[at];
+                this._setSelectionToFrameRange(section.start_frame || 0, section.end_frame || 0);
+            },
         });
         menuItems.push({
             label: "Queue Prompt Section",
-            action: () => { this._queuePromptSection(sections[idx]).catch(() => {}); },
+            action: () => {
+                const at = this._promptIndexForAction(promptId);
+                if (at < 0) return;
+                this._queuePromptSection(this.activeScene.prompt_sections[at]).catch(() => {});
+            },
         });
         // Muting the section selects it and mutes it with its links, so it is
         // refused -- and greyed here, before anything is selected -- when the
         // track or any linked partner is locked.
-        const sectionHit = { type: "prompt", id: idx, data: sections[idx] };
         const muteLocked = this._expandItemsWithLinked([sectionHit]).some((item) => this._isItemLocked(item));
         const muteLabel = sections[idx].muted ? "Unmute Section" : "Mute Section";
         menuItems.push({
@@ -15099,7 +15374,7 @@ export class EditorWidget {
             disabled: muteLocked,
         });
         menuItems.push({ label: "Open Prompt Management", action: () => this._showPromptManagementPanel() });
-        const promptSelected = this.selectedItems.some((item) => item.type === "prompt" && item.id === idx);
+        const promptSelected = this.selectedItems.some((item) => item.type === "prompt" && item.id === promptId);
         const promptLinked = promptSelected && this.selectedItems.some((item) => this._isLinkedItem(item));
         const promptExpanded = promptLinked ? this._expandItemsWithLinked(this.selectedItems) : [];
         const promptDeleteLocked = promptLinked
@@ -15113,7 +15388,8 @@ export class EditorWidget {
             if (promptLinked) {
                 this._deleteSelectedItems();
             } else if (confirm("Delete this prompt section?")) {
-                this._deletePromptSection(idx);
+                const at = this._promptIndexForAction(promptId);
+                if (at >= 0) this._deletePromptSection(at);
             }
         }, danger: true, disabled: promptDeleteLocked });
         return menuItems;
@@ -15918,9 +16194,14 @@ export class EditorWidget {
                 this._showToast("Only one driver clip is allowed per driver lane.");
                 return;
             }
+            // The painted row's durable id, sent with the create (write pipeline
+            // part 2 Phase 2): an edit authored on the painted clip before the
+            // reply names the row the server will hold.
+            const driverClipId = this._newLocalItemId("clip");
             const driverOperations = this._laneEvidencedOperations([{
                 type: "create_clip",
                 fields: {
+                    clip_id: driverClipId,
                     asset_id: asset.asset_id,
                     timeline_start_frame: frame,
                     track_index: targetMotionDriverLane,
@@ -15937,10 +16218,9 @@ export class EditorWidget {
             const assetObj = this._findAssetById(asset.asset_id);
             const dropDuration = assetObj ? this._mediaTimelineFrames(assetObj) : 30;
             const dropEnd = frame + dropDuration;
-            const tempClipId = `temp-driver-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
             this.activeScene.clips = this.activeScene.clips || [];
-            this.activeScene.clips.push({
-                clip_id: tempClipId,
+            const paintedDriver = {
+                clip_id: driverClipId,
                 source_path: assetObj?.path || asset.path || "",
                 timeline_start_frame: frame,
                 timeline_end_frame: dropEnd,
@@ -15953,7 +16233,9 @@ export class EditorWidget {
                 muted: false,
                 fit_mode: this._defaultFitMode(),
                 crop_position: this._defaultCropPosition(),
-            });
+            };
+            this.activeScene.clips.push(paintedDriver);
+            this._recordDropPaint(paintedDriver);
             this._renderSceneAfterLocalMutation();
             try {
                 const driverOutcome = await queueDropMutation({
@@ -15970,7 +16252,7 @@ export class EditorWidget {
                     notifyError(message, { source: "timeline-drop" });
                     this._discardUnstampableUndoEntry(driverUndoEntry);
                     this._settleOptimisticLanePaint({ error, preImage: driverPreImage,
-                        rows: [{ listField: "clips", idField: "clip_id", id: tempClipId }],
+                        rows: [{ listField: "clips", idField: "clip_id", id: driverClipId }],
                         reason: "drop_motion_driver_error" });
                     return;
                 }
@@ -15979,8 +16261,7 @@ export class EditorWidget {
                 if (!createdClip) {
                     throw new Error("Driver creation returned no clip result.");
                 }
-                const clipIdx = (this.activeScene.clips || []).findIndex((clip) => clip.clip_id === tempClipId);
-                if (clipIdx >= 0) this.activeScene.clips[clipIdx] = createdClip;
+                this._adoptDropReply({ painted: { clip: paintedDriver }, created: { clip: createdClip } });
                 this._renderSceneAfterLocalMutation();
                 this._reconcileActiveSceneFromMutation(
                     driverOutcome, { reason: "motion_driver_drop_reconcile" });
@@ -16159,17 +16440,30 @@ export class EditorWidget {
         // paint below adds the very lanes the evidence describes, so evidence read
         // after it would compare the paint against itself (write pipeline Phase 4).
         // A restoring drop starts where the take was, which `frame` already holds.
+        // The rows' durable ids, minted here and sent with the create, so the
+        // painted rows below carry the ids the server will store (write pipeline
+        // part 2 Phase 2; the server refuses a taken id `409 id_conflict` rather
+        // than re-minting it). A group only when the drop will link: the server
+        // links only then, so a painted group would name one it never makes.
+        const linkVideoAudio = this._settings?.timelineBehavior?.linkedVideoAudioDrop !== false;
+        const mintedClipId = asset.asset_type === "video" && !audioFromVideo ? this._newLocalItemId("clip") : "";
+        const mintedAudioId = (dualDrop || asset.asset_type === "audio" || audioFromVideo)
+            ? this._newLocalItemId("audio") : "";
+        const mintedGroupId = dualDrop && linkVideoAudio ? this._newLocalItemId("link") : "";
         let mediaOperation = null;
         if (asset.asset_type === "video" && !audioFromVideo) {
             mediaOperation = {
                 type: "create_clip",
                 fields: {
+                    clip_id: mintedClipId,
+                    ...(dualDrop ? { audio_track_id: mintedAudioId } : {}),
+                    ...(mintedGroupId ? { link_group_id: mintedGroupId } : {}),
                     asset_id: asset.asset_id,
                     timeline_start_frame: restored ? restored.timeline_start_frame : frame,
                     track_index: targetVideoLane,
                     audio_lane_index: dualDrop ? targetAudioLane : 0,
                     dual_drop: dualDrop,
-                    link_video_audio: this._settings?.timelineBehavior?.linkedVideoAudioDrop !== false,
+                    link_video_audio: linkVideoAudio,
                     fit_mode: this._defaultFitMode(),
                     crop_position: this._defaultCropPosition(),
                     ...(restored ? { restore_take: true } : {}),
@@ -16184,6 +16478,7 @@ export class EditorWidget {
             mediaOperation = {
                 type: "create_audio_track",
                 fields: {
+                    track_id: mintedAudioId,
                     asset_id: asset.asset_id,
                     timeline_start_frame: restored ? restored.timeline_start_frame : frame,
                     lane_index: targetAudioLane,
@@ -16270,7 +16565,7 @@ export class EditorWidget {
                     timeline_start_frame: frame, timeline_end_frame: frame + frameCount,
                     source_in_frame: 0, source_out_frame: frameCount, total_source_frames: frameCount,
                 };
-                optimisticClipId = `temp-clip-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+                optimisticClipId = mintedClipId;
                 const optimisticClip = {
                     clip_id: optimisticClipId,
                     source_path: assetObj?.path || asset.path || "",
@@ -16289,9 +16584,10 @@ export class EditorWidget {
                 };
                 this.activeScene.clips = this.activeScene.clips || [];
                 this.activeScene.clips.push(optimisticClip);
+                let optimisticAudio = null;
                 if (dualDrop) {
-                    optimisticAudioId = `temp-audio-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
-                    const optimisticAudio = {
+                    optimisticAudioId = mintedAudioId;
+                    optimisticAudio = {
                         track_id: optimisticAudioId,
                         source_path: "",
                         timeline_start_frame: span.timeline_start_frame,
@@ -16306,6 +16602,11 @@ export class EditorWidget {
                     this.activeScene.audio_tracks = this.activeScene.audio_tracks || [];
                     this.activeScene.audio_tracks.push(optimisticAudio);
                 }
+                // The pair is linked from the paint, so a mute or move authored on
+                // it before the reply sends `apply_linked` (`_shouldApplyLinked`).
+                const paintedGroup = mintedGroupId
+                    ? this._paintDropLinkGroup(mintedGroupId, optimisticClipId, optimisticAudioId) : null;
+                this._recordDropPaint(optimisticClip, optimisticAudio);
                 this._renderSceneAfterLocalMutation();
                 const clipOutcome = await queueDropMutation({
                     keySuffix: "clip",
@@ -16324,6 +16625,8 @@ export class EditorWidget {
                         { listField: "clips", idField: "clip_id", id: optimisticClipId },
                         ...(optimisticAudioId
                             ? [{ listField: "audio_tracks", idField: "track_id", id: optimisticAudioId }] : []),
+                        ...(paintedGroup
+                            ? [{ listField: "linked_item_groups", idField: "group_id", id: mintedGroupId }] : []),
                     ], reason: "drop_clip_error" });
                     return;
                 }
@@ -16334,18 +16637,11 @@ export class EditorWidget {
                 if (!createdClip) {
                     throw new Error("Clip creation returned no clip result.");
                 }
-                const clipIdx = (this.activeScene.clips || []).findIndex((clip) => clip.clip_id === optimisticClipId);
-                if (clipIdx >= 0) {
-                    this.activeScene.clips[clipIdx] = createdClip;
-                }
-                if (optimisticAudioId) {
-                    if (createdAudioTrack) {
-                        const audioIdx = (this.activeScene.audio_tracks || []).findIndex((track) => track.track_id === optimisticAudioId);
-                        if (audioIdx >= 0) this.activeScene.audio_tracks[audioIdx] = createdAudioTrack;
-                    } else {
-                        this.activeScene.audio_tracks = (this.activeScene.audio_tracks || []).filter((track) => track.track_id !== optimisticAudioId);
-                    }
-                }
+                this._adoptDropReply({
+                    painted: { clip: optimisticClip, audio: optimisticAudio, groupId: paintedGroup ? mintedGroupId : "" },
+                    created: { clip: createdClip, audio: createdAudioTrack || null,
+                        groupId: Object.hasOwn(clipResult || {}, "group_id") ? String(clipResult.group_id || "") : null },
+                });
                 // The server removed the audio lane this drop added for audio
                 // that never landed; drop the optimistic one now rather than
                 // when a deferred refresh adopts the scene.
@@ -16374,7 +16670,7 @@ export class EditorWidget {
                 if (audioFromVideo) {
                     droppedVideoHasAudio = true; // extraction registers a derived audio asset
                 }
-                optimisticAudioId = `temp-audio-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+                optimisticAudioId = mintedAudioId;
                 const span = restored || {
                     timeline_start_frame: frame, timeline_end_frame: frame + durationFrames,
                     source_in_frame: 0, total_source_frames: durationFrames,
@@ -16393,6 +16689,7 @@ export class EditorWidget {
                 };
                 this.activeScene.audio_tracks = this.activeScene.audio_tracks || [];
                 this.activeScene.audio_tracks.push(optimisticAudio);
+                this._recordDropPaint(optimisticAudio);
                 this._renderSceneAfterLocalMutation();
                 const audioOutcome = await queueDropMutation({
                     keySuffix: "audio",
@@ -16417,8 +16714,7 @@ export class EditorWidget {
                 if (!audioPayload) {
                     throw new Error("Audio track creation returned no track result.");
                 }
-                const audioIdx = (this.activeScene.audio_tracks || []).findIndex((track) => track.track_id === optimisticAudioId);
-                if (audioIdx >= 0) this.activeScene.audio_tracks[audioIdx] = audioPayload;
+                this._adoptDropReply({ painted: { audio: optimisticAudio }, created: { audio: audioPayload } });
                 this._renderSceneAfterLocalMutation();
                 this._reconcileActiveSceneFromMutation(
                     audioOutcome, { reason: "asset_drop_reconcile" });
@@ -16818,14 +17114,16 @@ export class EditorWidget {
             };
         }
         if (item.type === "prompt") {
+            // Resolved from the entry's `prompt_id` at build time. Evidence is
+            // the identity only: a mute does not move the range, and a range
+            // guard would refuse it after another writer's retime; nor its
+            // before-value, which would refuse the second of two coalesced mutes.
+            const index = this._promptIndexOfEntry(item);
+            if (index < 0) return null;
             return {
                 type: "update_prompt_section",
-                index: item.id,
-                expected: {
-                    start_frame: item.data.start_frame,
-                    end_frame: item.data.end_frame,
-                    prompt_id: item.data.prompt_id || "",
-                },
+                index,
+                expected: { prompt_id: String(item.id) },
                 fields: { muted: !!muted },
                 apply_linked: applyLinked,
             };
@@ -16849,16 +17147,19 @@ export class EditorWidget {
         }
         const operations = [];
         const emittedGroups = new Set();
+        let stalePrompt = false;
         for (const item of expanded) {
-            const group = this._linkGroupForItem(item);
-            if (group) {
-                const groupKey = group.group_id || this._linkRefKey(this._linkRefForItem(item));
+            const applyLinked = this._shouldApplyLinked(item);
+            if (applyLinked) {
+                const groupKey = this._linkedEmissionKey(item);
                 if (emittedGroups.has(groupKey)) continue;
                 emittedGroups.add(groupKey);
             }
-            const operation = this._muteOperationForItem(item, muted, !!group);
+            const operation = this._muteOperationForItem(item, muted, applyLinked);
             if (operation) operations.push(operation);
+            else if (item.type === "prompt") stalePrompt = true;
         }
+        if (stalePrompt) this._notifyStalePromptEntry();
         return { operations, targets: expanded, locked: false };
     }
 
@@ -16926,7 +17227,7 @@ export class EditorWidget {
                         if (!data?.muted) continue;
                         const id = type === "audio" ? data.track_id
                             : type === "guide" ? data.frame_index
-                                : type === "prompt" ? (this.activeScene?.prompt_sections || []).indexOf(data)
+                                : type === "prompt" ? (data.prompt_id ? String(data.prompt_id) : null)
                                     : type === "reference" ? data.reference_item_id : data.clip_id;
                         if (id !== undefined && id !== null && id !== -1) unmuteSeeds.push({ type, id, data });
                     }
@@ -19240,7 +19541,7 @@ export class EditorWidget {
                 // The mutation clears the lane highlight; an open bar should
                 // keep pointing at the section its Save/Delete still target.
                 if (!close) {
-                    this._selectedPromptIdx = idx;
+                    this._selectedPromptId = String(shownSection.prompt_id || "") || null;
                     this._renderTimeline();
                 }
             }
@@ -19262,7 +19563,7 @@ export class EditorWidget {
             commit,
             () => {
                 this._hidePromptEditor({ commit: false });
-                this._selectedPromptIdx = null;
+                this._selectedPromptId = null;
                 this._renderTimeline();
             },
             {
@@ -19289,7 +19590,10 @@ export class EditorWidget {
         deleteBtn.addEventListener("mousedown", () => { discard = true; });
         deleteBtn.addEventListener("click", () => {
             if (confirm(`Delete this prompt section?`)) {
-                this._deletePromptSection(idx);
+                // By the section the bar shows, not the index it opened at:
+                // a same-scene refresh keeps the bar open while sections
+                // before it come and go (Rollback Phase 2 audit #1).
+                this._deletePromptSection(idx, { promptId: String(shownSection.prompt_id || "") });
             } else {
                 discard = false;
             }
@@ -21880,8 +22184,11 @@ export class EditorWidget {
         }
         const fields = edit ? promptEditBody(edit) : promptEditFields(before, updates);
         if (!Object.keys(fields).length) return { status: "no-op" };
-        const expected = { prompt_id: before.prompt_id,
-            start_frame: before.start_frame, end_frame: before.end_frame };
+        // Identity, plus the before-value of each field the save names. The
+        // range is evidence only when the save writes it: a text, chip, mute or
+        // inherit save is not refused because another writer retimed the
+        // section (write pipeline part 2 Phase 2).
+        const expected = { prompt_id: before.prompt_id };
         for (const field of Object.keys(fields)) {
             if (field !== "prompt_edit") expected[field] = structuredClone(before[field] ?? null);
         }
@@ -21920,7 +22227,7 @@ export class EditorWidget {
         this._promptEditRevisions ||= new Map();
         this._promptEditRevisions.set(key, revision);
         this._applyLocalPromptUpdate(idx, { ...updates });
-        this._selectedPromptIdx = null;
+        this._selectedPromptId = null;
         this._renderSceneAfterLocalMutation({ viewport: false });
         let result = null;
         let caught = null;
@@ -22023,10 +22330,11 @@ export class EditorWidget {
             operations.push({
                 type: "update_prompt_section",
                 index,
+                // Every content field, but not the range: a chip edit does
+                // not move the section, so another writer's retime must not
+                // refuse it (write pipeline part 2 Phase 2).
                 expected: {
                     prompt_id: section.prompt_id,
-                    start_frame: section.start_frame,
-                    end_frame: section.end_frame,
                     prompt: section.prompt,
                     muted: Boolean(section.muted),
                     channels: structuredClone(section.channels || {}),
@@ -22061,8 +22369,8 @@ export class EditorWidget {
                 // replay the stale attachment edit onto freshly fetched state.
                 //
                 // A deliberate caller override, not a restatement of the
-                // derivation: every member carries the full `_PROMPT_KEYS`
-                // snapshot including `prompt_id`, which
+                // derivation: every member carries a `_PROMPT_KEYS` snapshot
+                // (all but the range) including `prompt_id`, which
                 // `_validate_prompt_identity` compares, so
                 // `scene_mutation_addressing.js` derives `true` here and a
                 // replay would be refused rather than misapplied. This caller
@@ -22114,7 +22422,8 @@ export class EditorWidget {
     _resolvePanelPromptSection(idx, promptId = "") {
         const sections = this.activeScene?.prompt_sections || [];
         if (!promptId) return sections[idx] ? idx : -1;
-        const index = sections.findIndex((row) => row.prompt_id === promptId);
+        // The one id resolver: a duplicated id answers -1 here as everywhere.
+        const index = this._promptSectionIndexById(this.activeScene, promptId);
         if (index < 0) {
             // Worded for any surface: the timeline prompt bar resolves its
             // draft baseline through here too, with no panel open.
@@ -22144,7 +22453,7 @@ export class EditorWidget {
         };
         const keyId = section.prompt_id || `index-${idx}`;
         this._applyLocalPromptDelete(idx);
-        this._selectedPromptIdx = null;
+        this._selectedPromptId = null;
         // Discard any pending inline edit: it targets a section that is gone,
         // and the indices behind it have already shifted.
         this._hidePromptEditor({ commit: false });
@@ -22932,8 +23241,13 @@ export class EditorWidget {
     }
 
     async _toggleSelectedMuteWithinGesture() {
-        const targets = this._expandItemsWithLinked(this.selectedItems)
+        const candidates = this._expandItemsWithLinked(this.selectedItems)
             .filter((item) => item?.type === "clip" || item?.type === "audio" || item?.type === "guide" || item?.type === "prompt" || item?.type === "reference");
+        // A prompt entry whose section is gone is dropped, told once, BEFORE
+        // the Undo entry: a gesture left with nothing to send owes no entry,
+        // and an empty one would clear Redo and cost an extra Undo press.
+        const targets = candidates.filter((item) => item.type !== "prompt" || this._promptIndexOfEntry(item) >= 0);
+        if (targets.length < candidates.length) this._notifyStalePromptEntry();
         if (!targets.length) return;
         if (targets.some((item) => this._isItemLocked(item))) {
             notifyWarning("Linked mute refused because one or more selected items are locked.", { source: "timeline-mute-refused" });
@@ -22954,12 +23268,15 @@ export class EditorWidget {
         this._pushUndo(nextMuted ? "mute items" : "unmute items");
         const operations = [];
         const emittedLinkedGroups = new Set();
+        let stalePrompt = false;
         for (const item of targets) {
             item.data.muted = nextMuted;
-            const group = this._linkGroupForItem(item);
-            const applyLinked = !!group;
-            if (group) {
-                const groupKey = group.group_id || this._linkRefKey(this._linkRefForItem(item));
+            // `_shouldApplyLinked`, not the local group: a split half still in
+            // flight has no group yet, but the server will have made one by the
+            // time this queued write runs, so its partner mutes with it.
+            const applyLinked = this._shouldApplyLinked(item);
+            if (applyLinked) {
+                const groupKey = this._linkedEmissionKey(item);
                 if (emittedLinkedGroups.has(groupKey)) continue;
                 emittedLinkedGroups.add(groupKey);
             }
@@ -22980,14 +23297,17 @@ export class EditorWidget {
                     apply_linked: applyLinked,
                 });
             } else if (item.type === "prompt") {
+                // Resolved by the entry's `prompt_id`; identity-only evidence
+                // (`_muteOperationForItem` says why).
+                const index = this._promptIndexOfEntry(item);
+                if (index < 0) {
+                    stalePrompt = true;
+                    continue;
+                }
                 operations.push({
                     type: "update_prompt_section",
-                    index: item.id,
-                    expected: {
-                        start_frame: item.data?.start_frame,
-                        end_frame: item.data?.end_frame,
-                        prompt_id: item.data?.prompt_id || "",
-                    },
+                    index,
+                    expected: { prompt_id: String(item.id) },
                     fields: { muted: nextMuted },
                     apply_linked: applyLinked,
                 });
@@ -23000,6 +23320,7 @@ export class EditorWidget {
                 });
             }
         }
+        if (stalePrompt) this._notifyStalePromptEntry();
         try {
             await this._runSceneMutation(operations, {
                 key: `scene:${this.activeSceneId}:selected-mute:${selectionKey}`,
@@ -23703,11 +24024,19 @@ export class EditorWidget {
             notifyWarning("Delete refused because one or more linked/selected items are locked.", { source: "timeline-delete-refused" });
             return;
         }
-        const applyLinked = expanded.length > targets.length
-            || targets.some((item) => this._shouldApplyLinked(item));
+        // A target linked locally is one `_shouldApplyLinked` answers for, so
+        // this also covers every case the expansion grew.
+        const applyLinked = targets.some((item) => this._shouldApplyLinked(item));
         const undoLabel = "delete items";
-        this._pushUndo(undoLabel);
         const items = expanded.map((item) => this._mutationItemFromSelection(item)).filter(Boolean);
+        // A prompt entry whose section is gone is dropped from the delete, once
+        // told, rather than deleting whatever now sits at its old index; and
+        // before the Undo entry, so a delete left with nothing owes none.
+        if (expanded.some((item) => item?.type === "prompt" && this._promptIndexOfEntry(item) < 0)) {
+            this._notifyStalePromptEntry();
+        }
+        if (!items.length) return;
+        this._pushUndo(undoLabel);
         this._applyLocalBulkDeleteItems(items);
         // A selection the author changed during the wait is theirs: only the
         // deleted rows leave it.
@@ -23983,22 +24312,31 @@ export class EditorWidget {
                 const origClipStarts = this._origAllClipStarts || {};
                 const origAudioStarts = this._origAllAudioStarts || {};
                 const emittedLinkedGroups = new Set();
+                let stalePrompt = false;
                 const linkedAwareOperation = (hit, operation) => {
+                    const applyLinked = this._shouldApplyLinked(hit);
+                    if (!applyLinked) return operation;
+                    // The members are the local group's, or for a split half still
+                    // in flight (no local group yet) its split's painted halves.
                     const group = this._linkGroupForItem(hit);
-                    if (!group) return operation;
+                    const members = group
+                        ? (group.items || []).map((ref) => this._findSceneItemForLinkRef(ref))
+                        : this._splitClosureSiblings(this._splitClosureKey(hit));
                     const anchorType = this._dragAnchorType || "";
                     const anchorId = String(this._dragAnchorId ?? "");
-                    const groupHasAnchor = anchorType && (group.items || []).some((ref) => {
-                        const anchorHit = this._findSceneItemForLinkRef(ref);
-                        return anchorHit?.type === anchorType && String(anchorHit.id) === anchorId;
-                    });
+                    const groupHasAnchor = anchorType && members.some((member) =>
+                        member?.type === anchorType && String(member.id) === anchorId);
                     if (groupHasAnchor && !(hit.type === anchorType && String(hit.id) === anchorId)) {
                         return null;
                     }
-                    const groupKey = group.group_id || this._linkRefKey(this._linkRefForItem(hit));
+                    const groupKey = this._linkedEmissionKey(hit);
                     if (emittedLinkedGroups.has(groupKey)) return null;
                     emittedLinkedGroups.add(groupKey);
-                    return { ...operation, apply_linked: true };
+                    // A partner the server links but this client has not drawn is not
+                    // named in the batch, so the per-batch check does not judge it:
+                    // ask the server to check every member as it moves.
+                    return { ...operation, apply_linked: applyLinked,
+                        ...(group ? {} : { validate_lane_collision: true }) };
                 };
 
                 for (const clip of (this.activeScene.clips || [])) {
@@ -24123,13 +24461,18 @@ export class EditorWidget {
                                 });
                             }
                         } else {
-                            const operation = linkedAwareOperation({ type: "prompt", id, data }, {
+                            // The entry's id is its `prompt_id`; the wire index
+                            // is resolved from it now.
+                            const promptId = String(id);
+                            const promptIndex = this._promptSectionIndexById(this.activeScene, promptId);
+                            if (promptIndex < 0) { stalePrompt = true; continue; }
+                            const operation = linkedAwareOperation({ type: "prompt", id: promptId, data }, {
                                 type: "update_prompt_section",
-                                index: id,
+                                index: promptIndex,
                                 expected: {
                                     start_frame: orig.origStart,
                                     end_frame: orig.origEnd,
-                                    prompt_id: data.prompt_id || "",
+                                    prompt_id: promptId,
                                 },
                                 fields: {
                                     start_frame: data.start_frame,
@@ -24141,6 +24484,7 @@ export class EditorWidget {
                     }
                 }
 
+                if (stalePrompt) this._notifyStalePromptEntry();
                 if (operations.length > 0) {
                     // Every destination lane is named by the id it had on the scene
                     // the drag started on: item paint moves rows, never lanes, so
@@ -24155,6 +24499,11 @@ export class EditorWidget {
                         historyEntry,
                     });
                     this._reconcileActiveSceneFromMutation(result, { reason: "moveItem_commit", ignoreTimelineGate: true });
+                } else {
+                    // Every dragged row dropped out (a prompt section another
+                    // writer removed): nothing is sent, so the drag's Undo entry
+                    // is owed nothing.
+                    this._discardUnstampableUndoEntry(historyEntry);
                 }
                 this._renderTimeline();
             } catch (e) {
@@ -24207,13 +24556,23 @@ export class EditorWidget {
                     });
                 } else if (type === "prompt") {
                     if (this._isPromptTrackLocked()) return;
+                    // `id` is the trimmed entry's `prompt_id`; the wire index
+                    // is resolved from it now.
+                    const promptIndex = this._promptSectionIndexById(this.activeScene, id);
+                    if (promptIndex < 0) {
+                        // Nothing is sent, so the entry pushed at mousedown is
+                        // owed nothing: left, it costs an extra Undo press.
+                        this._discardUnstampableUndoEntry(trimInfo.historyEntry);
+                        this._notifyStalePromptEntry();
+                        return;
+                    }
                     operations.push({
                         type: "update_prompt_section",
-                        index: id,
+                        index: promptIndex,
                         expected: {
                             start_frame: origStart,
                             end_frame: origEnd,
-                            prompt_id: data.prompt_id || "",
+                            prompt_id: String(id),
                         },
                         fields: {
                             start_frame: data.start_frame,
@@ -24307,28 +24666,19 @@ export class EditorWidget {
 
     /** Resolve a split target against the scene as it stands now.
      *
-     *  Clip, audio and Reference hits carry a durable id, so the generic
-     *  selection resolver is exact for them. A prompt hit carries a LIST INDEX,
-     *  and `_split_prompt_object` re-sorts `prompt_sections` on every cut, so an
-     *  index captured when the section was selected can name a different section
-     *  by the time the gesture runs. Resolve that one by `prompt_id` -- the
-     *  durable identity the row already carries -- and report the index it
-     *  currently occupies, because the wire operation is index-addressed and the
-     *  translation has nowhere else to happen.
+     *  Every hit carries a durable id: a prompt hit is held by its
+     *  `prompt_id` (write pipeline part 2 Phase 2), and the index the wire
+     *  operation names is resolved from it when the operation is built. A
+     *  prompt entry whose section is gone resolves to null and the cut is
+     *  refused `missing`, rather than cutting whatever sits at an old index.
      *
-     *  Falls back to the hit itself rather than refusing, so this changes what a
-     *  stale selection resolves to and never whether it resolves at all.
+     *  Other types fall back to the hit itself rather than refusing.
      */
     _resolveSplitTarget(hit) {
         if (!hit) return null;
         if (hit.type === "prompt") {
-            const sections = this.activeScene?.prompt_sections || [];
-            const promptId = String(hit.data?.prompt_id || "");
-            const index = promptId
-                ? sections.findIndex((section) => String(section.prompt_id || "") === promptId)
-                : -1;
-            if (index >= 0) return { type: "prompt", id: index, data: sections[index] };
-            return hit;
+            return this._assertPromptEntry(this._promptHit(
+                this._promptSectionIndexById(this.activeScene, hit.id)));
         }
         return this._findSceneItemBySelection(hit.type, hit.id) || hit;
     }
@@ -24349,6 +24699,7 @@ export class EditorWidget {
         const type = String(hit?.type || rawHit?.type || "");
         const id = hit?.id ?? rawHit?.id;
         const refuse = (refusal) => ({ type, id, refusal });
+        if (!hit && type === "prompt") return refuse("missing");
         if (!hit || !SPLITTABLE_ITEM_TYPES.has(type)) return refuse("not_splittable");
         // Optional-chained because a selection can name a row the scene no
         // longer holds -- `_resolveSplitTarget` falls back to the raw hit rather
@@ -24489,13 +24840,15 @@ export class EditorWidget {
                     }
                     : {
                         type: "split_prompt_section",
-                        index: hit.id,
+                        // Resolved from the hit's `prompt_id`, which
+                        // `_resolveSplitTarget` has just matched.
+                        index: this._promptIndexOfEntry(hit),
                         frame,
                         apply_linked: applyLinked,
                         expected: {
                             start_frame: hit.data?.start_frame,
                             end_frame: hit.data?.end_frame,
-                            prompt_id: hit.data?.prompt_id || "",
+                            prompt_id: String(hit.id),
                         },
                     };
         return {
@@ -24797,6 +25150,12 @@ export class EditorWidget {
             // real one. A minted id arriving in `right_items` is the sharper
             // evidence, because it proves the server built the half under the
             // name already painted here.
+            // The halves' canonical groups, now: the scene's own adoption can be
+            // deferred (queue busy, drag, gate), and the entries below are
+            // released when this settles, so without them a mute or move on a
+            // half in that gap would send `apply_linked: false` (Rollback
+            // Phase 2 audit #2).
+            this._adoptSplitHalfGroups(result?.payload?.scene, painted);
             const shortfall = this._splitOutcomeShortfall(result, planned);
             if (shortfall.length) {
                 sessionDiagRecord("split_outcome_shortfall", {
@@ -24886,9 +25245,10 @@ export class EditorWidget {
             }
             console.warn(`[Sonder] Failed to split ${[...types].join("+")}:`, e);
         } finally {
-            // Released on BOTH paths. On success the canonical scene carries the
-            // server's groups, so `_isLinkedItem` is right again; on failure the
-            // halves are gone. Leaving an entry behind would make a later cut on
+            // Released on BOTH paths. On success the reply's groups for the
+            // halves were written locally (`_adoptSplitHalfGroups`), so
+            // `_isLinkedItem` is right again even before the scene is adopted;
+            // on failure the halves are gone. Leaving an entry behind would make a later cut on
             // an unrelated row claim linkage it does not have -- and the id is
             // durable, so the entry would outlive the window it describes.
             for (const ref of painted) {

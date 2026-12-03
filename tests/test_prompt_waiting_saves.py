@@ -545,7 +545,9 @@ def test_a_save_that_cannot_be_sent_is_refused_and_told_once(global_scope):
         else _method(widget, "_updatePromptSection", "_promptSaveBlocked")
     blocked = _method(widget, "_promptSaveBlocked", "_updateLinkedPromptAttachment")
     take = _method(widget, "_takePromptIdentityCreateIntents", "_adoptPromptIdentitiesFromMutation")
-    resolve = _method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
+    resolve = (_method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
+               # Rollback Phase 2: the one id resolver it asks.
+               + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     urls = {name: json.dumps((ROOT / f"web/js/{name}.js").as_uri()) for name in
             ("prompt_edit_intent", "prompt_composition", "prompt_channel_templates", "prompt_context_chips")}
     result = _run_node(f"""

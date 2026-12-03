@@ -139,7 +139,7 @@ def _operations(project):
         "guide deleted": [{"type": "delete_guide", "frame_index": 10,
                            "expected": {"guide_id": "g1", "frame_index": 10, "asset_id": "img_a"}}],
         "guide created": [{"type": "create_guide", "fields": {
-            "frame_index": 33, "asset_id": "img_a", "guide_id": "g3"},
+            "frame_index": 33, "asset_id": "img_a", "guide_id": "guide003"},
             "expected": {"replaces_guide_id": ""}}],
         "dependencies imported": [{"type": "import_prompt_context_dependencies",
                                    "profiles": [], "semantic_units": []}],

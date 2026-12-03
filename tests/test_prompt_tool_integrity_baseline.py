@@ -246,6 +246,8 @@ def _run_panel(body):
             _method(widget, "_updatePromptSectionWithinGesture", "_updateLinkedPromptAttachment"),
             _method(widget, "_applyLocalPromptUpdate", "_applyLocalPromptDelete"),
             _method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture"),
+            # Rollback Phase 2: the one id resolver it asks.
+            _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"),
         ])
     except AssertionError as error:
         raise HarnessError(f"lifted host method missing: {error}") from None
@@ -1444,7 +1446,8 @@ def _identity_save_host(global_scope=False):
     method = (_method(widget, "_updateSceneGlobalContext", "_setSectionGlobalInherit") if global_scope
               else _method(widget, "_updatePromptSection", "_updateLinkedPromptAttachment"))
     take = _method(widget, "_takePromptIdentityCreateIntents", "_adoptPromptIdentitiesFromMutation")
-    resolve = _method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
+    resolve = (_method(widget, "_resolvePanelPromptSection", "_deletePromptSectionWithinGesture")
+               + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     blocked = _method(widget, "_promptSaveBlocked", "_updateLinkedPromptAttachment")
     chains, prelude = chain_methods(widget), chain_prelude(widget)
     urls = {name: json.dumps((ROOT / f"web/js/{name}.js").as_uri()) for name in

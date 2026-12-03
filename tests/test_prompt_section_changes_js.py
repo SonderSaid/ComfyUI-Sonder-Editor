@@ -156,7 +156,10 @@ def test_legacy_sections_compare_by_content_not_minted_ids(monkeypatch, tmp_path
         section.pop("prompt_id")
     minted_a, minted_b = (_sections(Scene.from_dict(copy.deepcopy(without_ids)).to_dict())
                           for _ in range(2))
-    assert {s["prompt_id"] for s in minted_a}.isdisjoint({s["prompt_id"] for s in minted_b})
+    # Since Rollback Phase 2 the load mint is deterministic (scene id and position), so
+    # two loads of a section stored without an id agree on it before a save persists it.
+    assert [s["prompt_id"] for s in minted_a] == [s["prompt_id"] for s in minted_b]
+    assert all(s["prompt_id"] for s in minted_a)
     [(same, _), (unrelated, _)] = _diff([[first, second], [minted_a, minted_b]])
     assert same == []
     assert unrelated == []

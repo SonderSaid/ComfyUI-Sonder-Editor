@@ -2146,147 +2146,174 @@ def _apply_linked_bounds_update(
 _CLIENT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{3,63}$")
 
 
+def _client_id(raw_id, taken: "set[str]", label: str, *, blank: str = "absent",
+               pattern=_CLIENT_ID_PATTERN, invalid_message: str = "") -> str:
+    """A client-minted durable id for a new row, or "" when none was supplied.
+
+    The one validator every create and id-bearing branch calls: split halves,
+    link groups, Reference items, Library rows, clips, audio tracks, guides
+    and prompt sections. The editor paints the new row under this id before the
+    write answers, so its next write -- a mute, a trim, a split, a Remove --
+    names it. The rule, and why:
+
+    * A taken id is REFUSED `409 id_conflict`, never re-minted. A silently
+      substituted id hands the caller back a row under a name its painted copy
+      does not carry, so every edit authored against the painted row 404s (the
+      `temp-clip-...` defect). A 409 is recoverable; a silent substitution is
+      not.
+    * A string, not anything that stringifies: `str(12345)` would pass the
+      pattern and store a value whose TYPE the caller does not hold. A
+      non-string or a pattern miss is `400 invalid_id`.
+    * `blank="absent"` (the default) reads None or "" as "not supplied" and
+      returns "", so the server mints, as these fields always did. `"invalid"`
+      refuses a blank: split's key is present only when an id is meant, so a
+      blank there is a caller bug.
+    * `taken` is never added to here. Each call site owns its set, because what
+      counts as taken differs per kind (`_taken_media_row_ids`,
+      `_taken_scene_member_ids`, the scene's groups after `_unlink_refs`, the
+      Library's ids plus those retired earlier in the batch), and whether two
+      ids of one operation are compared with each other is the caller's call.
+
+    `label` names the kind in both messages ("Link group id x is already in
+    use"); `invalid_message`, when given, replaces the invalid one.
+
+    No compatibility is owed for narrowing these fields: they are REST surface,
+    not durable project data and not the published node contract, and stored
+    ids are never revalidated -- only newly supplied ones.
+    """
+    if raw_id is None or raw_id == "":
+        if blank == "invalid":
+            _mutation_error(invalid_message or f"{label} id is not a usable id", 400, "invalid_id")
+        return ""
+    candidate = raw_id if isinstance(raw_id, str) else None
+    if candidate is None or not pattern.match(candidate):
+        _mutation_error(invalid_message or f"{label} id is not a usable id", 400, "invalid_id")
+    if candidate in taken:
+        _mutation_error(f"{label} id {candidate} is already in use", 409, "id_conflict")
+    return candidate
+
+
 def _client_split_half_id(right_ids, item_type: str, item_id: str,
                           taken: "set[str]") -> str:
-    """A client-minted durable id for the right half of a split, or "".
+    """The right half's client-minted id for a split, or "" (`_client_id`).
 
     Keyed by the LEFT ref rather than positionally, because under `apply_linked`
     several rows split inside one operation and each needs its own id -- while a
     member the client does not mint for, such as a prompt section whose right
     half `clone_for_split` builds, simply has no entry and stays
-    server-authoritative.
-
-    A colliding id is REFUSED, not re-minted. The behaviour deliberately not
-    copied is `_apply_create_reference_item`'s: it substituted
-    `uuid.uuid4().hex` for a supplied id that was taken, and was the
-    counter-example this docstring was written against. It adopted the refusal
-    when Reference staging started painting optimistically, so all three
-    client-minted ids now agree and the example below is historical. Silently
-    substituting an id hands the caller back a row under a name its optimistic
-    copy does not carry, so the client holds a half the server has never heard
-    of and every edit authored against it 404s. That is the shape of the tracked
-    `temp-clip-...` defect reached from another direction.
-    A 409 is recoverable; a silent substitution is not. New behaviour rather
-    than precedent -- neither `_apply_create_guide` nor
-    `_apply_create_prompt_section` validates a supplied id at all.
-
-    `taken` is passed in rather than re-derived per call, so two halves minted
-    inside ONE operation cannot collide with each other: they arrive together
-    and nothing else would compare them.
+    server-authoritative. `taken` (the scene's clip and track ids) ACCUMULATES
+    here, so two halves minted inside one operation cannot collide.
     """
     if not isinstance(right_ids, dict) or not right_ids:
         return ""
     raw_id = right_ids.get(f"{item_type}:{item_id}")
     if raw_id is None:
         return ""
-    # A string, not anything that stringifies. `str(12345)` would pass the
-    # pattern below and be stored as "12345", so the client would be holding a
-    # NUMBER where the server holds a string -- the exact mismatch between the
-    # painted half and the saved half this landing exists to remove, arriving
-    # through the type system instead of through the id. Nothing in the editor
-    # can produce a non-string here, so refusing is free and fails closed.
-    candidate = raw_id if isinstance(raw_id, str) else None
-    if candidate is None or not _CLIENT_ID_PATTERN.match(candidate):
-        _mutation_error(
-            f"Split half id for {item_type} {item_id} is not a usable id",
-            400, "invalid_id")
-    if candidate in taken:
-        _mutation_error(
-            f"Split half id {candidate} is already in use", 409, "id_conflict")
+    candidate = _client_id(raw_id, taken, "Split half", blank="invalid",
+                           invalid_message=f"Split half id for {item_type} {item_id} is not a usable id")
     taken.add(candidate)
     return candidate
 
 
 def _client_link_group_id(raw_id, taken: "set[str]") -> str:
-    """A client-minted durable id for a new link group, or "".
+    """A new link group's client-minted id, or "" (`_client_id`).
 
-    The same contract as `_client_split_half_id` above, and deliberately so.
-    The question this settles is one the split landing raised and left open for
-    link groups: `_prune_linked_item_groups` SILENTLY RE-MINTS a colliding
-    `group_id`, which is exactly the behaviour split refused to copy -- and
-    which the branch `_client_reference_item_id` below guards was the last route
-    surface to still do. A client that paints a link badge before the write has
-    to be holding the name the server will store, or the badge names a group the
-    project does not have and the next edit authored against it addresses
-    nothing.
-
-    Link groups do not diverge from split on the POLICY. Three mechanical
-    differences, stated because "the same contract" would otherwise read as
-    "identical code":
-
-    * `taken` is compared, not accumulated. Split mints several halves inside
-      one operation and has to compare them against each other; a link group is
-      one row, compared against the groups the scene holds at the moment it is
-      appended.
-    * `""` is ABSENT here, where split treats it as invalid. `right_ids[key] = ""`
-      is a caller that built a key and filled nothing, which is a bug; this
-      field was previously read as `str(op.get("group_id", "") or "")`, so a
-      blank has always meant "not supplied" and refusing it now would break a
-      caller that never sent an id.
-    * No compatibility is owed for narrowing this field. `group_id` was
-      accepted and stored permissively before, so a non-editor caller could
-      name a group `"My Group 1"` and can no longer. It is REST surface, not
-      durable project data and not the published node contract, and existing
-      stored ids are never revalidated -- only newly supplied ones.
+    `taken` is the scene's groups AFTER `_unlink_refs` (compared, not
+    accumulated: one group per call), so a group this very operation dissolves
+    has released its id. `_prune_linked_item_groups` would silently re-mint a
+    colliding id, which is why the check runs here first.
     """
-    if raw_id is None or raw_id == "":
-        return ""
-    # A string, not anything that stringifies, for the reason
-    # `_client_split_half_id` states: `str(12345)` would pass the pattern and
-    # store a value whose TYPE the caller does not hold.
-    candidate = raw_id if isinstance(raw_id, str) else None
-    if candidate is None or not _CLIENT_ID_PATTERN.match(candidate):
-        _mutation_error("Link group id is not a usable id", 400, "invalid_id")
-    if candidate in taken:
-        _mutation_error(
-            f"Link group id {candidate} is already in use", 409, "id_conflict")
-    return candidate
+    return _client_id(raw_id, taken, "Link group")
 
 
 def _client_reference_item_id(raw_id, taken: "set[str]") -> str:
-    """A client-minted durable id for a newly staged Reference item, or "".
+    """A newly staged Reference item's client-minted id, or "" (`_client_id`).
 
-    The third and last site of the contract `_client_split_half_id` states and
-    `_client_link_group_id` adopted, and the one both of those comments name as
-    the counter-example: this branch used to substitute `uuid4().hex` for a
-    colliding id without telling anyone. That is now gone, so the reference in
-    those two docstrings is historical -- they say what the rule is, this says
-    where the last violation of it was.
-
-    The reason it had to close here is narrower than "consistency". A staged
-    Reference bar is addressed by `reference_item_id` for the rest of its life,
-    and the very next gesture over it is an APPEND -- `update_reference_item`
-    resolved through `_find_reference_item`. A painted bar carrying an id the
-    server replaced would take that append to a row that does not exist, so the
-    author's second drop would 404 while their first one sits on the timeline.
-    That is the tracked `temp-clip-...` defect, reached from a third direction.
-
-    Mechanically this is `_client_link_group_id`, including its two deliberate
-    differences from the split minter -- `taken` is compared rather than
-    accumulated, because one create appends one row, and `""` means ABSENT
-    rather than invalid, because `str(fields.get("reference_item_id", "") or ...)`
-    read a blank as "not supplied" long before anything minted client-side.
-
-    No compatibility is owed for narrowing the field: it is REST surface, not
-    durable project data and not the published node contract, and stored ids are
-    never revalidated. `uuid4().hex` satisfies the pattern, so every id this
-    route has ever minted would still be accepted if a caller sent it back.
-
-    Retire with the other two, per the `durable_rules.md` entry: when every
-    optimistic create mints client-side behind a guard, the rule is the norm.
+    The staged bar is addressed by `reference_item_id` for the rest of its
+    life, and the next gesture over it is usually an append, so a substituted
+    id would 404 the author's second drop.
     """
-    if raw_id is None or raw_id == "":
-        return ""
-    # A string, not anything that stringifies, for the reason
-    # `_client_split_half_id` states: `str(12345)` would pass the pattern and
-    # store a value whose TYPE the caller does not hold.
-    candidate = raw_id if isinstance(raw_id, str) else None
-    if candidate is None or not _CLIENT_ID_PATTERN.match(candidate):
-        _mutation_error("Reference item id is not a usable id", 400, "invalid_id")
-    if candidate in taken:
-        _mutation_error(
-            f"Reference item id {candidate} is already in use", 409, "id_conflict")
-    return candidate
+    return _client_id(raw_id, taken, "Reference item")
+
+
+def _taken_media_row_ids(project: TimelineProject, scene: Scene) -> "set[str]":
+    """Clip and audio-track ids a new clip or track may not take.
+
+    Unique project-wide by design (`api_duplicate_scene` re-mints them,
+    `project_commit.snapshot_item_ids` diffs them, the generated-take merge
+    skips a produced clip whose id exists), plus the ids this scene's LOADED
+    document held: `_preserve_scene_unknown_fields` overlays unknown fields by
+    these ids until the next save, so an id a delete retired earlier in the
+    batch would inherit the deleted row's unknown fields.
+    """
+    taken: set[str] = set()
+    for each in getattr(project, "scenes", None) or []:
+        taken.update(str(getattr(clip, "clip_id", "") or "") for clip in each.clips)
+        taken.update(str(getattr(track, "track_id", "") or "") for track in each.audio_tracks)
+    if scene is not None and not any(each is scene for each in getattr(project, "scenes", None) or []):
+        taken.update(str(getattr(clip, "clip_id", "") or "") for clip in scene.clips)
+        taken.update(str(getattr(track, "track_id", "") or "") for track in scene.audio_tracks)
+    raw = getattr(scene, "_raw_data", None)
+    if isinstance(raw, dict):
+        for field_name, key in (("clips", "clip_id"), ("audio_tracks", "track_id")):
+            taken.update(str(row.get(key) or "") for row in raw.get(field_name) or []
+                         if isinstance(row, dict))
+    taken.discard("")
+    return taken
+
+
+def _taken_scene_member_ids(scene: Scene, field_name: str, key: str) -> "set[str]":
+    """Guide or prompt ids a new guide or section of this scene may not take.
+
+    Per scene, not project-wide: Duplicate Scene copies these ids unchanged, so
+    they repeat across scenes by design. The scene's current ids plus those
+    its loaded document held (the unknown-field overlay matches by them).
+    """
+    taken = {str(getattr(row, key, "") or "") for row in getattr(scene, field_name, None) or []}
+    raw = getattr(scene, "_raw_data", None)
+    if isinstance(raw, dict):
+        taken.update(str(row.get(key) or "") for row in raw.get(field_name) or []
+                     if isinstance(row, dict))
+    taken.discard("")
+    return taken
+
+
+def _link_group_id_for(scene: Scene, item_type: str, item_id: str) -> str:
+    """The id of the link group holding this row, or ""."""
+    wanted = (str(item_type), str(item_id))
+    for group in getattr(scene, "linked_item_groups", None) or []:
+        if not isinstance(group, dict):
+            continue
+        if any(isinstance(ref, dict) and _link_ref_key(ref) == wanted
+               for ref in group.get("items") or []):
+            return str(group.get("group_id", "") or "")
+    return ""
+
+
+def _create_clip_client_ids(project: TimelineProject, scene: Scene, fields: dict, *,
+                            makes_audio: bool) -> tuple[str, str, str]:
+    """The clip, audio-track and link-group ids a `create_clip` adopts.
+
+    Checked BEFORE any mint, lane change or extraction, so a refused id writes
+    nothing (no derived audio file either). The audio id only when the create
+    can produce audio, the group id only when it will also link (the
+    `link_video_audio` the client sent from its own setting); otherwise both
+    are ignored, because the client paints neither. Returns "" for an id the
+    server should mint.
+    """
+    taken = _taken_media_row_ids(project, scene)
+    clip_id = _client_id(fields.get("clip_id"), taken, "Clip")
+    track_id = group_id = ""
+    if makes_audio:
+        if clip_id:
+            taken.add(clip_id)
+        track_id = _client_id(fields.get("audio_track_id"), taken, "Audio track")
+        if fields.get("linked") is not False and fields.get("link_video_audio", True):
+            groups = {str(group.get("group_id", "") or "")
+                      for group in getattr(scene, "linked_item_groups", None) or []
+                      if isinstance(group, dict)}
+            group_id = _client_id(fields.get("link_group_id"), groups, "Link group")
+    return clip_id, track_id, group_id
 
 
 # A client-minted custom recipe id: the `custom:` namespace the server mints
@@ -2296,10 +2323,9 @@ _CLIENT_RECIPE_ID_PATTERN = re.compile(r"^custom:[a-z0-9][a-z0-9_-]{3,63}$")
 
 def _client_library_id(raw_id, taken: "set[str]", label: str, *,
                        pattern=_CLIENT_ID_PATTERN) -> str:
-    """A client-minted durable id for a new Library row, or "".
+    """A client-minted durable id for a new Library row, or "" (`_client_id`).
 
-    The contract `_client_reference_item_id` states, for the Reference
-    Library's creates: `create_reference`'s op-level `reference_id`,
+    For the Reference Library's creates: `create_reference`'s op-level `reference_id`,
     `create_member`'s op-level `member_id`, and a `create_recipe` whose
     `fields.id` the client supplied. The editor paints the new row under this
     id before the write answers, so its next write -- an edit, a Remove, a stage
@@ -2313,19 +2339,9 @@ def _client_library_id(raw_id, taken: "set[str]", label: str, *,
     `member_id` until the next save, so a reused id would inherit the deleted
     row's unknown fields.
 
-    `""` or None is ABSENT (the server mints, as before), as for the other
-    client ids. Stored ids are never revalidated.
+    `""` or None is ABSENT (the server mints, as before).
     """
-    if raw_id is None or raw_id == "":
-        return ""
-    # A string, not anything that stringifies, for the reason
-    # `_client_split_half_id` states.
-    candidate = raw_id if isinstance(raw_id, str) else None
-    if candidate is None or not pattern.match(candidate):
-        _mutation_error(f"{label} id is not a usable id", 400, "invalid_id")
-    if candidate in taken:
-        _mutation_error(f"{label} id {candidate} is already in use", 409, "id_conflict")
-    return candidate
+    return _client_id(raw_id, taken, label, pattern=pattern)
 
 
 def _split_clip_object(scene: Scene, clip: ClipReference, split_frame: int,
@@ -4235,8 +4251,18 @@ def _apply_move_guide(scene: Scene, op: dict) -> GuideFrame:
     guide = _find_guide(scene, old_frame)
     _validate_guide_identity(guide, op.get("expected"))
     _validate_guide_destination(scene, new_frame, op.get("expected"), ignore=guide)
+    # The editor sends the moving guide's own id; equal to it, it is accepted as
+    # is (a stored id that fails the pattern can still be moved). A different
+    # id is a rename and is checked like a create.
+    own_id = str(getattr(guide, "guide_id", "") or "")
+    raw_id = op.get("guide_id")
+    if raw_id is None or raw_id == "" or raw_id == own_id:
+        next_id = own_id
+    else:
+        next_id = _client_id(raw_id, _taken_scene_member_ids(scene, "guide_frames", "guide_id"),
+                             "Guide")
     next_guide = GuideFrame(
-        guide_id=str(op.get("guide_id", getattr(guide, "guide_id", "")) or getattr(guide, "guide_id", "") or uuid.uuid4().hex[:8]),
+        guide_id=next_id or uuid.uuid4().hex[:8],
         frame_index=new_frame,
         asset_id=str(op.get("asset_id", getattr(guide, "asset_id", "")) or ""),
         source=str(op.get("source", getattr(guide, "source", "") or "asset") or "asset"),
@@ -4343,8 +4369,12 @@ def _validate_guide_creation_identity(scene: Scene, fields: dict, expected) -> N
 
 def _apply_create_guide(scene: Scene, fields: dict) -> GuideFrame:
     _require_lane_unlocked(scene, "guide")
+    # Read before the guide it replaces is removed, so a replaced guide's id
+    # stays taken (the unknown-field overlay still holds it until a save).
+    guide_id = _client_id(fields.get("guide_id"),
+                          _taken_scene_member_ids(scene, "guide_frames", "guide_id"), "Guide")
     guide = GuideFrame(
-        guide_id=str(fields.get("guide_id", "") or uuid.uuid4().hex[:8]),
+        guide_id=guide_id or uuid.uuid4().hex[:8],
         frame_index=_mutation_int(fields.get("frame_index", 0), "frame_index", 0),
         asset_id=str(fields.get("asset_id", "") or ""),
         source=str(fields.get("source", "asset") or "asset"),
@@ -4431,6 +4461,9 @@ def _apply_delete_prompt_section(scene: Scene, index: int, expected: dict | None
 
 def _apply_create_prompt_section(scene: Scene, fields: dict) -> PromptSection:
     _require_lane_unlocked(scene, "prompt")
+    prompt_id = _client_id(fields.get("prompt_id"),
+                           _taken_scene_member_ids(scene, "prompt_sections", "prompt_id"),
+                           "Prompt section")
     raw_channels = fields.get("channels")
     start_frame = _mutation_int(fields.get("start_frame", 0), "start_frame", 0)
     end_frame = _mutation_int(fields.get("end_frame", 0), "end_frame", 0)
@@ -4451,8 +4484,8 @@ def _apply_create_prompt_section(scene: Scene, fields: dict) -> PromptSection:
                       if isinstance(fields.get("channel_docs"), dict) else None),
         attachments=_validated_attachments(fields.get("attachments"), scene=scene),
     )
-    if fields.get("prompt_id"):
-        section.prompt_id = str(fields.get("prompt_id"))
+    if prompt_id:
+        section.prompt_id = prompt_id
     scene.prompt_sections.append(section)
     scene.prompt_sections.sort(key=lambda s: s.start_frame)
     return section
@@ -4521,8 +4554,15 @@ def _apply_replace_prompt_sections(scene: Scene, values) -> list[PromptSection]:
     for raw in sorted((value for value in values if isinstance(value, dict)),
                       key=lambda value: int(value.get("start_frame", 0) or 0)):
         section = PromptSection.from_dict(raw)
+        # A section sent without an id (a REST caller; the editor always sends
+        # one) is minted here, as `from_dict` does for an absent key. Writing's
+        # own ids are `draft:<uuid>`, which `_client_id`'s pattern refuses, so
+        # this op keeps its own duplicate check instead of the create
+        # validator; retain until Writing drafts stop minting `draft:` ids.
+        if not str(section.prompt_id or ""):
+            section.prompt_id = uuid.uuid4().hex[:8]
         prompt_id = str(section.prompt_id or "")
-        if not prompt_id or prompt_id in seen_ids:
+        if prompt_id in seen_ids:
             _mutation_error("Writing reconciliation contains duplicate prompt ids",
                             409, "invalid_prompt_reconciliation")
         if section.end_frame <= section.start_frame or section.start_frame < previous_end:
@@ -6018,8 +6058,10 @@ def _apply_create_clip(
         _validate_take_restoration_identity(project, scene, asset, expected)
         restoration = _resolve_take_restoration(project, scene, asset, start_frame)
         _validate_take_restoration_geometry(expected, fields, restoration[1])
+        client_ids = _create_clip_client_ids(
+            project, scene, fields, makes_audio=bool(fields.get("dual_drop")))
         return _apply_restored_clip(project, scene, asset, fields, restoration, batch_start, expected,
-                                    expected_lanes)
+                                    expected_lanes, client_ids)
     native_frame_count = _valid_source_frame_count(asset)
     frame_count = media_timeline_frames(asset, effective_scene_fps(project, scene))
     if (asset.asset_type == "video" and native_frame_count <= 0
@@ -6058,6 +6100,8 @@ def _apply_create_clip(
     _require_lane_unlocked(scene, lane_type, track_index)
     if dual_drop:
         _require_lane_unlocked(scene, "audio", audio_lane_idx)
+    clip_id, track_id, group_id = _create_clip_client_ids(
+        project, scene, fields, makes_audio=dual_drop)
 
     clip = ClipReference(
         source_path=asset.path,
@@ -6073,6 +6117,8 @@ def _apply_create_clip(
         fit_mode=clip_fit_mode,
         crop_position=clip_crop_position,
     )
+    if clip_id:
+        clip.clip_id = clip_id
     scene.clips.append(clip)
     try:
         _validate_single_driver_per_lane(scene)
@@ -6085,6 +6131,8 @@ def _apply_create_clip(
     if dual_drop:
         # Extraction failure remains non-fatal: the video clip is still a valid
         # drop and the returned canonical scene records that only it landed.
+        # Only extraction and the track build are inside the `try`: the link
+        # below must not have a refusal swallowed (its id was checked above).
         try:
             audio_asset = _prepare_video_audio_asset(project, asset)
             if audio_asset:
@@ -6098,15 +6146,18 @@ def _apply_create_clip(
                     total_source_frames=frame_count,
                     lane_index=audio_lane_idx,
                 )
+                if track_id:
+                    audio_track.track_id = track_id
                 scene.audio_tracks.append(audio_track)
-                if fields.get("linked") is not False and fields.get(
-                        "link_video_audio", True):
-                    _add_link_group(scene, [
-                        {"type": "clip", "id": clip.clip_id},
-                        {"type": "audio", "id": audio_track.track_id},
-                    ])
         except Exception as exc:
             logger.warning("Dual drop audio extraction failed: %s", exc)
+            audio_track = None
+        if audio_track is not None and fields.get("linked") is not False and fields.get(
+                "link_video_audio", True):
+            _add_link_group(scene, [
+                {"type": "clip", "id": clip.clip_id},
+                {"type": "audio", "id": audio_track.track_id},
+            ], group_id or None)
 
     return clip, audio_track, audio_asset, None
 
@@ -6133,7 +6184,7 @@ def _require_restored_clip_lanes(scene: Scene, fields: dict, expected_lanes) -> 
 
 def _apply_restored_clip(project: TimelineProject, scene: Scene, asset: Asset, fields: dict,
                          restoration: tuple[dict, dict], batch_start: dict | None, expected: dict,
-                         expected_lanes=None,
+                         expected_lanes=None, client_ids: tuple[str, str, str] | None = None,
                          ) -> tuple[ClipReference, AudioTrack | None, Asset | None, dict]:
     """Place a video take at its restored geometry, with its audio when dual.
 
@@ -6145,6 +6196,8 @@ def _apply_restored_clip(project: TimelineProject, scene: Scene, asset: Asset, f
     # Checked again here (cheap, read-only) so a direct caller is guarded too.
     track_index, audio_lane_idx, dual_drop = _require_restored_clip_lanes(
         scene, fields, expected_lanes)
+    clip_id, track_id, group_id = client_ids if client_ids is not None else (
+        _create_clip_client_ids(project, scene, fields, makes_audio=dual_drop))
     fit_mode = str(fields.get("fit_mode", DEFAULT_FIT_MODE) or DEFAULT_FIT_MODE).strip().lower()
     if fit_mode not in FIT_MODES:
         _mutation_error(f"Invalid fit_mode: {fit_mode}", 400, "invalid_fit_mode")
@@ -6174,6 +6227,8 @@ def _apply_restored_clip(project: TimelineProject, scene: Scene, asset: Asset, f
         fit_mode=fit_mode,
         crop_position=crop_position,
     )
+    if clip_id:
+        clip.clip_id = clip_id
     # Checked before any media work: an occupied range refuses the whole create.
     targets = [(clip, start, end, "video", track_index)]
     if dual_drop:
@@ -6191,12 +6246,14 @@ def _apply_restored_clip(project: TimelineProject, scene: Scene, asset: Asset, f
             project, asset, source, geometry, effective_scene_fps(project, scene))
         if audio_asset is not None:
             audio_track = _restored_audio_track(audio_asset, geometry, audio_lane_idx)
+            if track_id:
+                audio_track.track_id = track_id
             scene.audio_tracks.append(audio_track)
             if fields.get("linked") is not False and fields.get("link_video_audio", True):
                 _add_link_group(scene, [
                     {"type": "clip", "id": clip.clip_id},
                     {"type": "audio", "id": audio_track.track_id},
-                ])
+                ], group_id or None)
         else:
             info["warnings"].append("Placed the take's video, but its audio could not be restored.")
             info["removed_audio_lane"] = _remove_batch_created_audio_lane(
@@ -6221,6 +6278,9 @@ def _apply_create_audio_track(
         _mutation_error("Audio lane index is out of range", 404, "item_not_found")
     _require_lane_evidence(scene, expected_lanes, "lane_index", "audio", lane_index)
     _require_lane_unlocked(scene, "audio", lane_index)
+    # Before the restore branch and any extraction: a refused id writes nothing.
+    track_id = _client_id(fields.get("track_id"), _taken_media_row_ids(project, scene),
+                          "Audio track")
 
     if fields.get("restore_take") is True:
         if asset.asset_type not in {"video", "audio"}:
@@ -6242,6 +6302,8 @@ def _apply_create_audio_track(
                 _mutation_error("This take has no audio that can be restored", 409,
                                 "take_audio_unavailable", {"reason": "no_audio"})
         track = _restored_audio_track(audio, geometry, lane_index)
+        if track_id:
+            track.track_id = track_id
         scene.audio_tracks.append(track)
         info = {"same_scene": source["scene_id"] == scene.scene_id,
                 "audio_source": audio_source, "warnings": []}
@@ -6274,6 +6336,8 @@ def _apply_create_audio_track(
         total_source_frames=duration_frames,
         lane_index=lane_index,
     )
+    if track_id:
+        track.track_id = track_id
     scene.audio_tracks.append(track)
     return track, derived_audio_asset, None
 
@@ -6415,6 +6479,9 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         result = {
             "type": op_type,
             "clip_id": clip.clip_id,
+            # The group the create made, or "" (none: linking off, no audio).
+            # The editor compares it with the id it minted and painted.
+            "group_id": _link_group_id_for(scene, "clip", clip.clip_id) if audio_track else "",
             "clip": clip.to_dict(),
             "audio_track": audio_track.to_dict() if audio_track else None,
             "audio_asset": audio_asset.to_dict() if audio_asset else None,
@@ -6629,7 +6696,7 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         _validate_guide_creation_identity(
             scene, op.get("fields", {}), op.get("expected"))
         guide = _apply_create_guide(scene, op.get("fields", {}))
-        return {"type": op_type, "frame_index": guide.frame_index}
+        return {"type": op_type, "frame_index": guide.frame_index, "guide_id": guide.guide_id}
     if op_type == "update_prompt_section":
         index = _mutation_int(op.get("index"), "index")
         operation_fields = op.get("fields", {})
@@ -6679,7 +6746,8 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
         return result
     if op_type == "create_prompt_section":
         section = _apply_create_prompt_section(scene, op.get("fields", {}))
-        return {"type": op_type, "start_frame": section.start_frame, "end_frame": section.end_frame}
+        return {"type": op_type, "start_frame": section.start_frame, "end_frame": section.end_frame,
+                "prompt_id": section.prompt_id}
     if op_type == "replace_prompt_sections":
         _validate_prompt_replacement_identity(scene, op.get("expected"))
         sections = _apply_replace_prompt_sections(scene, op.get("sections", []))

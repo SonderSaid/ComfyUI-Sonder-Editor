@@ -172,12 +172,16 @@ def batch_is_certifiable(operations) -> bool:
                     for operation in operations))
 
 
-# `Scene._ensure_stable_link_item_ids` mints a RANDOM id on every load for a
-# guide, prompt section or Reference item whose stored id is missing or
-# duplicated. Two loads of one version then compile differently, so a witness
-# comparing one draw against itself would call a read "unchanged" while the
-# client's earlier result carries ids the document no longer has. Such a scene
-# is not certified; its first save persists the ids and ends the condition.
+# `Scene._ensure_stable_link_item_ids` mints an id on load for a guide, prompt
+# section or Reference item whose stored id is missing or duplicated. Since
+# Rollback Phase 2 the guide and prompt mints are deterministic (the scene id
+# and the row's position), so two loads agree on them; a Reference item's is
+# still RANDOM, and two loads of one version then compile differently, so a
+# witness comparing one draw against itself would call a read "unchanged" while
+# the client's earlier result carries ids the document no longer has. Such a
+# scene is not certified, whichever kind was minted; its first save persists
+# the ids and ends the condition. Certifying a scene whose only mints are the
+# stable guide and prompt ones is a separate question for this module's owner.
 _LOAD_MINTED_ID_FIELDS = (
     ("guide_frames", "guide_id"),
     ("prompt_sections", "prompt_id"),

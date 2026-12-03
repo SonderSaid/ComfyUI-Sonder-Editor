@@ -4351,11 +4351,23 @@ Server value: ${serverValue}` : ""}`;
             const lifecycleToken = host._beginSceneHistoryLifecycle?.("attach prompt Reference");
             if (supportsLifecycle && !lifecycleToken) return false;
             try {
-                const sectionIndex = Number(target?.sectionIndex);
+                // The dialog names the section by `prompt_id`; its index is
+                // resolved now, through the editor's one id resolver.
+                // Against the scene the editor holds NOW: the panel does not
+                // rebuild while this dialog is open, so `scene` is the one it
+                // rendered (Rollback Phase 2 audit #3).
+                const liveScene = host.activeScene?.scene_id === scene?.scene_id ? host.activeScene : scene;
+                const sectionIndex = target?.scope === "section"
+                    ? host._promptSectionIndexById(liveScene, target?.promptId) : -1;
+            if (target?.scope === "section" && sectionIndex < 0) {
+                notifyWarning("This prompt section changed or was removed since it was shown.",
+                    { source: "prompt-reference-attach-refused" });
+                return false;
+            }
             const section = target?.scope === "section"
-                ? scene.prompt_sections?.[sectionIndex] : null;
+                ? liveScene.prompt_sections?.[sectionIndex] : null;
             const current = normalizePromptAttachments(section
-                ? section.attachments : scene.global_attachments);
+                ? section.attachments : liveScene.global_attachments);
             const alreadyAttached = current.some((attachment) =>
                 sameReferenceOwner(attachment, owner));
             // Validate/build before crossing either durable handle mutation
@@ -4453,8 +4465,9 @@ Server value: ${serverValue}` : ""}`;
             }
             const operations = section ? [{
                 type: "update_prompt_section", index: sectionIndex,
-                expected: { prompt_id: section.prompt_id,
-                    start_frame: section.start_frame, end_frame: section.end_frame },
+                // Identity only: attaching does not move the section, so
+                // another writer's retime must not refuse it.
+                expected: { prompt_id: section.prompt_id },
                 fields: promptEditFields(
                     { attachments: current }, { attachments: next }),
             }] : [{

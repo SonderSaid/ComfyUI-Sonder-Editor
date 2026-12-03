@@ -47,15 +47,22 @@ def _run(cases):
         _method(widget, "_capturePaintPreImage", "_schedulePostMutationSceneRefresh"),
         _method(widget, "_refuseOperationsMissingEvidence", "_acceptPromptAttachmentConfiguration"),
         _method(widget, "_sceneObjectCurrent", "_referenceItemRowLive"),
+        # Rollback Phase 2: the drop mints, paints and adopts durable ids.
+        _method(widget, "_newLocalItemId", "_linkableItemTypes"),
     ])
     addressing = (ROOT / "web/js/scene_mutation_addressing.js").as_uri()
     lanes = (ROOT / "web/js/lane_registry.js").as_uri()
+    links = (ROOT / "web/js/scene_link_groups.js").as_uri()
+    geometry = (ROOT / "web/js/scene_reference_geometry.js").as_uri()
     restoration = (ROOT / "web/js/take_restoration.js").as_uri()
     script = f"""
 const {{TRACK_TYPE, descriptorFor, descriptorForLaneType, laneCountFor, laneAcceptsAssetType, laneItemsForType, variableLaneTypeFor}} = await import({json.dumps(lanes)});
 const {{withLaneEvidence, missingRequiredEvidence}} = await import({json.dumps(addressing)});
+const {{editedLinkGroups}} = await import({json.dumps(links)});
+const {{canonicalJson}} = await import({json.dumps(geometry)});
+const diag = [];
 globalThis.LANE_STILL_SAVING = "This lane is still being saved. Try again in a moment.";
-globalThis.sessionDiagRecord = () => {{}};
+globalThis.sessionDiagRecord = (kind, data) => diag.push([kind, data]);
 const {{restoreTakeGeometry, takeAudioCovers, takeRestorationSource, TAKE_RESTORATION_REASONS}} =
   await import({json.dumps(restoration)});
 const notices = [];
@@ -76,10 +83,11 @@ class Harness {{
     this.projectDir = "projects/project"; this.activeSceneId = "scene"; this.fps = 24;
     this.activeScene = {{scene_id: "scene", fps: c.sceneFps || 24, video_lane_count: 1, audio_lane_count: 1,
       motion_driver_lane_count: 1, video_lane_configs: [{{name: "V", lane_id: "lane-v"}}], audio_lane_configs: [{{name: "A", lane_id: "lane-a"}}],
-      motion_driver_lane_configs: [{{lane_id: "lane-d"}}], clips: [], audio_tracks: []}};
-    this._settings = {{timelineBehavior: {{restoreTakePlacement: c.setting !== false, linkedVideoAudioDrop: true}}}};
+      motion_driver_lane_configs: [{{lane_id: "lane-d"}}], clips: [], audio_tracks: [], linked_item_groups: []}};
+    this._settings = {{timelineBehavior: {{restoreTakePlacement: c.setting !== false, linkedVideoAudioDrop: c.link !== false}}}};
     this.assets = {{video: [], audio: []}};
-    this._trackLayout = [{{type: c.lane === "audio" ? TRACK_TYPE.AUDIO : TRACK_TYPE.VIDEO, laneIndex: 0}}];
+    this._trackLayout = [{{type: c.lane === "audio" ? TRACK_TYPE.AUDIO
+      : c.lane === "driver" ? TRACK_TYPE.MOTION_DRIVER : TRACK_TYPE.VIDEO, laneIndex: 0}}];
     this._undoStack = [];
   }}
   get _effectiveFps() {{ return this.activeScene?.fps > 0 ? this.activeScene.fps : (this.fps || 24); }}
@@ -89,7 +97,7 @@ class Harness {{
   _withMutationDiagnosticHeaders(init) {{ return init; }}
   _timelineRulerHeight() {{ return 10; }} _layoutIndexFromRawY() {{ return 0; }}
   _isLaneLocked() {{ return !!this.c.locked; }} _driverClipInLane() {{ return false; }}
-  _isRenderClip(clip) {{ return clip.role !== "motion_driver"; }}
+  _isRenderClip(clip) {{ return clip.role !== "motion_driver"; }} _defaultMotionDriverStrength() {{ return 1; }}
   _findAssetById() {{ return null; }} _mediaTimelineFrames() {{ return 40; }}
   _defaultFitMode() {{ return "pad_edge"; }} _defaultCropPosition() {{ return "center"; }}
   _renderSceneAfterLocalMutation() {{}} _buildTrackLayout() {{}} _renderTimeline() {{}}
@@ -99,12 +107,28 @@ class Harness {{
   async _fetchScenes() {{ return true; }}
   async _queueProjectMutation(options) {{ return options.run(options.intent, null); }}
   async _runVersionedProjectMutation(path, init) {{
-    this.painted = structuredClone({{clips: this.activeScene.clips, audio: this.activeScene.audio_tracks}});
+    this.painted = structuredClone({{clips: this.activeScene.clips, audio: this.activeScene.audio_tracks,
+      groups: this.activeScene.linked_item_groups}});
     const body = JSON.parse(init.body);
     this.sent.push(body);
     const create = body.operations.find((op) => op.type.startsWith("create_"));
+    // A drag of the painted clip in progress while the write is out.
+    if (this.c.dragTo != null) {{ this.dragged = this.activeScene.clips[0];
+      const length = this.dragged.timeline_end_frame - this.dragged.timeline_start_frame;
+      this.dragged.timeline_start_frame = this.c.dragTo;
+      this.dragged.timeline_end_frame = this.c.dragTo + length; }}
+    if (this.c.refuse) throw Object.assign(new Error(this.c.refuse), {{status: 409, payload: {{code: "id_conflict"}}}});
+    // The reply echoes the ids the create sent, as the server does, unless the
+    // case says otherwise (an older backend that re-mints, an extraction failure).
+    const f = create.fields;
+    const audio = f.dual_drop && !this.c.replyNoAudio
+      ? {{track_id: this.c.replyAudioId || f.audio_track_id || "created-audio", lane_index: f.audio_lane_index ?? 0,
+          timeline_start_frame: f.timeline_start_frame, timeline_end_frame: (f.timeline_start_frame || 0) + 40}} : null;
+    const group = audio && f.linked !== false && f.link_video_audio !== false
+      ? (this.c.replyGroupId || f.link_group_id || "") : "";
     return {{payload: {{scene: this.activeScene, results: [{{type: create.type,
-      clip: {{clip_id: "created", ...create.fields}}, audio_track: null,
+      clip: {{...f, clip_id: this.c.replyClipId || f.clip_id || "created",
+        timeline_end_frame: (f.timeline_start_frame || 0) + (this.c.replyLength || 40)}}, audio_track: audio, group_id: group,
       take_restoration: this.c.warnings ? {{warnings: this.c.warnings,
         ...(this.c.removedLane ? {{removed_audio_lane: true}} : {{}})}} : undefined}}]}}}};
   }}
@@ -122,8 +146,11 @@ for (const c of cases) {{
     provenance_revision: "rev", path: "media/take.mp4", media_probe_signature: "1:1", frame_count: 40,
     duration_sec: 40 / 24, has_audio: c.hasAudio !== false, media_replaced_at: c.replaced || "",
     ...(c.payloadProvenance ? {{_provenance: {{revision: "rev", params: c.params}}}} : {{}})}};
+  diag.length = 0;
   await h._handleAssetDropWithinGesture(asset, c.cursor ?? 100, c.rawY ?? 0, "seq", null);
   out.push({{sent: h.sent, painted: h.painted, notices: [...notices], detailCalls, refreshes: h.refreshes,
+    clips: h.activeScene.clips, audio: h.activeScene.audio_tracks, groups: h.activeScene.linked_item_groups,
+    diag: [...diag], keptDraggedObject: h.dragged ? h.activeScene.clips[0] === h.dragged : null,
     audioLanes: h.activeScene.audio_lane_count, audioConfigs: h.activeScene.audio_lane_configs}});
 }}
 console.log(JSON.stringify(out));

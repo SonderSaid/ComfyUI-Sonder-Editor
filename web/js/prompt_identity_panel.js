@@ -400,10 +400,13 @@ function openAttachmentTargetPicker({ scene, owner, onAttach, onClose, onError,
             owner?.handle || "Reference"})`;
     const target = makeSelect([
         ["global", "Scene-wide Context"],
+        // Each section is named by its `prompt_id`, not its position: a
+        // section added or removed while the dialog is open must not move the
+        // attachment onto its neighbour. One without an id yet is still saving.
         ...(scene?.prompt_sections || []).map((section, index) => [
-            `section:${index}`,
+            `section:${String(section.prompt_id || "")}`,
             `Section ${index + 1} - ${section.start_frame || 0}-${section.end_frame || 0}`,
-        ]),
+        ]).filter(([value]) => value !== "section:"),
     ], "global");
     const hint = document.createElement("span");
     hint.textContent = "The attachment follows current Reference/Identity defaults. Override any of them here, or later from the chip.";
@@ -461,10 +464,10 @@ function openAttachmentTargetPicker({ scene, owner, onAttach, onClose, onError,
     attach.addEventListener("click", async () => {
         if (fieldset.validate()) return;
         setButtonDisabled(attach, true);
-        const sectionMatch = String(target.value || "").match(/^section:(\d+)$/);
+        const sectionMatch = String(target.value || "").match(/^section:(.+)$/);
         try {
             await onAttach?.(owner, sectionMatch
-                ? { scope: "section", sectionIndex: Number(sectionMatch[1]) }
+                ? { scope: "section", promptId: sectionMatch[1] }
                 : { scope: "global" }, fieldset.collect());
             close();
         } catch (error) {

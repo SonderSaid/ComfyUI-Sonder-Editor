@@ -592,8 +592,11 @@ def test_a_scene_whose_ids_were_minted_at_load_is_not_certified(route_module, tm
     changed, flags = _apply(route_module, project, [
         {"type": "update_lane_config", "lane_type": "video", "lane_index": 0,
          "fields": {"locked": True}}])
+    # A duplicated prompt id is re-minted on load. Since Rollback Phase 2 that
+    # mint is deterministic, but a scene whose ids were minted at load is still
+    # withheld until its first save persists them (`scene_ids_minted_at_load`).
     assert changed and flags is None, (
-        "two loads of this version mint different ids, so nothing may be certified")
+        "ids minted at load are not yet stored, so nothing may be certified")
     clean = TimelineProject.from_dict(copy.deepcopy(
         _project(tmp_path).to_dict(include_internal=True)))
     assert change_certificates.scene_ids_minted_at_load(clean.get_scene("scene")) is False

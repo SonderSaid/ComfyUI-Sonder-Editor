@@ -2231,7 +2231,7 @@ class Scene:
         scene.reference_items = [
             ReferenceItem.from_dict(item) for item in data.get("reference_items", [])
         ]
-        scene._ensure_stable_link_item_ids()
+        scene._ensure_stable_link_item_ids(data)
         scene.linked_item_groups = scene._normalize_linked_item_groups(
             data.get("linked_item_groups", [])
         )
@@ -2291,22 +2291,46 @@ class Scene:
         scene._raw_data = copy.deepcopy(data)
         return scene
 
-    def _ensure_stable_link_item_ids(self) -> None:
-        seen_guides = set()
-        for guide in self.guide_frames:
-            guide_id = str(getattr(guide, "guide_id", "") or "")
-            if not guide_id or guide_id in seen_guides:
-                guide_id = uuid.uuid4().hex[:8]
-                guide.guide_id = guide_id
-            seen_guides.add(guide_id)
+    def _ensure_stable_link_item_ids(self, raw: dict | None = None) -> None:
+        """Give every guide and prompt section a usable, unique id.
 
-        seen_prompts = set()
-        for section in self.prompt_sections:
-            prompt_id = str(getattr(section, "prompt_id", "") or "")
-            if not prompt_id or prompt_id in seen_prompts:
-                prompt_id = uuid.uuid4().hex[:8]
-                section.prompt_id = prompt_id
-            seen_prompts.add(prompt_id)
+        `raw` is the stored scene (`Scene.from_dict`). A guide or section whose
+        stored id is blank or repeats an earlier one gets a DETERMINISTIC id,
+        seeded by the scene id and its position, as lanes do
+        (`assign_loaded_lane_ids`): a GET and the following mutation see the
+        same id even before a save persists it, so a selection held by that id
+        (prompt sections are selected by `prompt_id`) never drops between two
+        reads. The first holder of a duplicate keeps it. Every id the scene
+        stores is `seen`, so a minted id never collides with an authored one.
+        This is an in-memory load repair, never a rewrite at rest; retain it
+        until no saved scene can lack a guide or prompt id.
+
+        Without `raw` (a scene already in memory, e.g. after
+        `replace_prompt_sections`), the current ids are the authored ones.
+        """
+        for field_name, key, kind in (("guide_frames", "guide_id", "guide"),
+                                      ("prompt_sections", "prompt_id", "prompt")):
+            rows = getattr(self, field_name, None) or []
+            raw_rows = raw.get(field_name) if isinstance(raw, dict) else None
+            authored = []
+            for index, row in enumerate(rows):
+                if isinstance(raw_rows, list) and index < len(raw_rows):
+                    stored = raw_rows[index]
+                    value = stored.get(key) if isinstance(stored, dict) else None
+                else:
+                    value = getattr(row, key, "")
+                authored.append(value if isinstance(value, str) else (
+                    "" if value is None else str(value)))
+            seen = {value for value in authored if value}
+            taken = set()
+            for index, row in enumerate(rows):
+                value = authored[index]
+                if not value or value in taken:
+                    value = _deterministic_reference_id(
+                        str(getattr(self, "scene_id", "") or ""), f"{kind}/{index}", seen)
+                    seen.add(value)
+                setattr(row, key, value)
+                taken.add(value)
 
         seen_references = set()
         for item in self.reference_items:

@@ -244,7 +244,8 @@ console.log(JSON.stringify(cases.map((value) => h._sameLanes(...value))));
 
 def _rebase(operation, ordered, authored):
     widget = _source(WIDGET)
-    rebase = _method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+    rebase = (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
+        + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry"))
     return _run_node(f"""
 class Harness {{
 {rebase}
