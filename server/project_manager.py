@@ -1,3 +1,5 @@
+import asyncio
+import contextvars
 import json
 import copy
 import hashlib
@@ -52,8 +54,40 @@ _PROJECT_SAVED_HOOKS: list[Callable[[TimelineProject], None]] = []
 _PROJECT_WRITE_LOCKS: dict[str, threading.Lock] = {}
 _PROJECT_WRITE_LOCKS_GUARD = threading.Lock()
 
+# The aiohttp loop never takes the write lock (Rollback Phase 3): a hold can last
+# seconds, and the loop thread waiting on it stalls every request. The test suite arms
+# this check (`SONDER_ASSERT_LOCK_OFF_LOOP=1`, tests/conftest.py), so a route that
+# reaches storage on the loop fails its test instead of stalling a user. Production
+# leaves it off. A worker thread running its own loop (the ComfyUI prompt worker's
+# `asyncio.run`) is not the loop thread, so it passes.
+LOCK_OFF_LOOP_ENV = "SONDER_ASSERT_LOCK_OFF_LOOP"
+_LOCK_ON_LOOP_ALLOWED: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "sonder_project_lock_on_loop_allowed", default="")
+
+
+@contextmanager
+def allow_project_lock_on_loop(reason: str):
+    """Tests only: let storage code called directly inside an ``async def`` test take the
+    write lock on the main thread. ``reason`` says why; tests/test_write_pipeline_part2_3
+    lists every use, so a new one is a reviewed decision."""
+    if not str(reason or "").strip():
+        raise ValueError("allow_project_lock_on_loop needs a reason")
+    token = _LOCK_ON_LOOP_ALLOWED.set(str(reason))
+    try:
+        yield
+    finally:
+        _LOCK_ON_LOOP_ALLOWED.reset(token)
+
+
+def _assert_lock_off_loop() -> None:
+    if os.environ.get(LOCK_OFF_LOOP_ENV) != "1" or _LOCK_ON_LOOP_ALLOWED.get():
+        return
+    if threading.current_thread() is threading.main_thread() and asyncio._get_running_loop() is not None:
+        raise RuntimeError("the event loop thread must not take the project write lock")
+
 
 def _project_write_lock(project_dir: str) -> threading.Lock:
+    _assert_lock_off_loop()
     try:
         key = os.path.normcase(os.path.realpath(project_dir))
     except OSError:

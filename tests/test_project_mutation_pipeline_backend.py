@@ -442,7 +442,8 @@ def test_create_clip_batch_adds_tail_lane_audio_link_and_saves_once(
         assets=[video])
     saves = []
     monkeypatch.setattr(
-        route_module, "_prepare_video_audio_asset", lambda *_args: audio)
+        route_module, "_prepare_video_audio_asset",
+        lambda *_args: route_module.DerivedAudio("extracted", audio))
 
     response = _apply_scene_operations(route_module, monkeypatch, project, "scene", [
         {"type": "set_lane_count", "lane_type": "video", "count": 2},
@@ -470,20 +471,23 @@ def test_create_clip_batch_adds_tail_lane_audio_link_and_saves_once(
     assert {item["type"] for item in group["items"]} == {"clip", "audio"}
 
 
-def test_create_clip_dual_drop_keeps_clip_when_extraction_fails(
-        monkeypatch, tmp_path):
+@pytest.mark.parametrize("kind", ["no_audio", "invalid_duration"])
+def test_create_clip_dual_drop_places_the_video_when_its_audio_cannot_be_placed(
+        monkeypatch, tmp_path, kind):
     route_module = _load_route_module(monkeypatch)
     scene = Scene(scene_id="scene")
     video = Asset(
         asset_id="video", asset_type="video", path="media/video.mp4",
         frame_count=24, duration_sec=1.0, has_audio=True)
+    candidate = Asset(asset_id="derived", asset_type="audio", path="media/x.wav",
+                      duration_sec=0.01)
     project = TimelineProject(
         project_dir=str(tmp_path), project_id="proj", scenes=[scene],
         assets=[video])
     saves = []
     monkeypatch.setattr(
         route_module, "_prepare_video_audio_asset",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("ffmpeg failed")))
+        lambda *_args: route_module.DerivedAudio(kind, None if kind == "no_audio" else candidate))
 
     response = _apply_scene_operations(route_module, monkeypatch, project, "scene", [{
         "type": "create_clip", "fields": {
@@ -497,8 +501,33 @@ def test_create_clip_dual_drop_keeps_clip_when_extraction_fails(
     assert result["clip"]["clip_id"]
     assert result["audio_track"] is None
     assert result["audio_asset"] is None
+    assert result["audio_dropped"] == {"reason": kind, "removed_audio_lane": False}
     assert len(scene.clips) == 1
     assert scene.audio_tracks == []
+    assert [asset.asset_id for asset in project.assets] == ["video"]
+
+
+def test_create_clip_dual_drop_never_swallows_an_extraction_error(monkeypatch, tmp_path):
+    route_module = _load_route_module(monkeypatch)
+    scene = Scene(scene_id="scene")
+    video = Asset(
+        asset_id="video", asset_type="video", path="media/video.mp4",
+        frame_count=24, duration_sec=1.0, has_audio=True)
+    project = TimelineProject(
+        project_dir=str(tmp_path), project_id="proj", scenes=[scene],
+        assets=[video])
+    saves = []
+    monkeypatch.setattr(
+        route_module, "_prepare_video_audio_asset",
+        lambda *_args: (_ for _ in ()).throw(OSError("publish failed")))
+
+    with pytest.raises(OSError):
+        _apply_scene_operations(route_module, monkeypatch, project, "scene", [{
+            "type": "create_clip", "fields": {
+                "asset_id": "video", "dual_drop": True,
+            },
+        }], saves)
+    assert saves == []
 
 
 @pytest.mark.parametrize(("fields", "status", "code"), [
@@ -581,12 +610,13 @@ def test_audio_create_rejects_out_of_range_lane_without_padding_configs(
     assert saves == []
 
 
-@pytest.mark.parametrize(("has_audio", "prepared", "status", "code"), [
-    (False, None, 400, "no_embedded_audio"),
-    (True, None, 500, "audio_extraction_failed"),
+@pytest.mark.parametrize(("has_audio", "status", "code"), [
+    (False, 400, "no_embedded_audio"),
+    # Nothing extracted is a definite refusal, never a 500 read as an unknown outcome.
+    (True, 422, "audio_extraction_failed"),
 ])
 def test_create_audio_track_from_video_reports_extraction_refusals(
-        monkeypatch, tmp_path, has_audio, prepared, status, code):
+        monkeypatch, tmp_path, has_audio, status, code):
     route_module = _load_route_module(monkeypatch)
     scene = Scene(scene_id="scene")
     video = Asset(
@@ -597,7 +627,8 @@ def test_create_audio_track_from_video_reports_extraction_refusals(
         assets=[video])
     saves = []
     monkeypatch.setattr(
-        route_module, "_prepare_video_audio_asset", lambda *_args: prepared)
+        route_module, "_prepare_video_audio_asset",
+        lambda *_args: route_module.DerivedAudio("no_audio"))
 
     response = _apply_scene_operations(route_module, monkeypatch, project, "scene", [
         {"type": "create_audio_track", "fields": {"asset_id": "video"}},
@@ -695,7 +726,7 @@ def test_media_io_cap_ignores_non_extracting_media_creates(monkeypatch, tmp_path
 
     def prepare(*_args):
         extraction_calls.append(True)
-        return derived_audio
+        return route_module.DerivedAudio("extracted", derived_audio)
 
     monkeypatch.setattr(route_module, "_prepare_video_audio_asset", prepare)
     response = _apply_scene_operations(route_module, monkeypatch, project, "scene", [
@@ -2362,7 +2393,9 @@ def test_save_path_version_mismatch_returns_projection_and_healing_headers(
     assert current.modified_at != expected
 
     async def stale_save(_request):
-        route_module.save_project(stale, expected_modified_at=expected)
+        with server.project_manager.allow_project_lock_on_loop(
+                "a stand-in handler raises a version conflict through the middleware"):
+            route_module.save_project(stale, expected_modified_at=expected)
         return web.json_response({"unexpected": True})
 
     request = DummyRequest(
@@ -3946,9 +3979,9 @@ _STORAGE_FAMILIES = {
     # would read as proof of the defect while testing nothing — `asset_id is required`
     # is what the empty body for `permanent_delete` actually proved.
     "permanent_delete": ("POST", "/sonder-editor/project/{project_id}/assets/permanent",
-                         "_apply_asset_delete_gesture", {"asset_id": "asset-1", "expected_usage_count": 0}),
+                         "_apply_asset_delete_gesture", {"asset_id": "asset-1", "confirmed_usage_keys": []}),
     "bulk_permanent_delete": ("POST", "/sonder-editor/project/{project_id}/assets/bulk-permanent-delete",
-                              "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"], "expected_usage_count": 0}),
+                              "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"], "confirmed_usage_keys": []}),
     "empty_trash": ("POST", "/sonder-editor/project/{project_id}/assets/empty-trash",
                     "_apply_asset_delete_gesture", {"asset_ids": ["asset-1"]}),
     "profile_verify": ("POST", "/sonder-editor/project/{project_id}/prompt-context/profiles/verify",

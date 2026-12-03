@@ -173,7 +173,8 @@ def test_add_clip_dual_drop_and_audio_route_match_effective_scene_fps(tmp_path, 
     )
     project = TimelineProject(project_dir=str(tmp_path), fps=24.0, scenes=[scene], assets=[video, derived_audio])
     monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
-    monkeypatch.setattr(route_module, "_prepare_video_audio_asset", lambda *_args: derived_audio)
+    monkeypatch.setattr(route_module, "_prepare_video_audio_asset",
+                        lambda *_args: route_module.DerivedAudio("reused", derived_audio))
     monkeypatch.setattr(route_module, "save_project", lambda _project, **_kwargs: None)
 
     handler = _route_handler(

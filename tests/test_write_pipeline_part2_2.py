@@ -65,9 +65,10 @@ def _extraction(monkeypatch):
     refusal on an id can be shown to happen before any extraction work."""
     reached = []
 
-    def prepare(project, asset, **_kwargs):
+    def prepare(project, asset, *_args, **_kwargs):
         reached.append(asset.asset_id)
-        return next(candidate for candidate in project.assets if candidate.asset_id == "audio")
+        return routes.DerivedAudio(
+            "reused", next(candidate for candidate in project.assets if candidate.asset_id == "audio"))
     monkeypatch.setattr(routes, "_prepare_video_audio_asset", prepare)
     return reached
 
@@ -234,7 +235,8 @@ def test_a_create_refused_on_its_id_writes_no_file(monkeypatch):
     project = _loaded()
     saves = []
     monkeypatch.setattr(route_module, "_prepare_video_audio_asset",
-                        lambda project, asset, **_k: project.assets[1])
+                        lambda project, asset, *_a, **_k: route_module.DerivedAudio(
+                            "reused", project.assets[1]))
     monkeypatch.setattr(route_module, "_load_project_from_request",
                         lambda request, **_k: copy.deepcopy(project))
     monkeypatch.setattr(route_module, "save_project", lambda *a, **k: saves.append(a))

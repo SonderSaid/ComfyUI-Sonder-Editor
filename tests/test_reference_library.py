@@ -619,7 +619,8 @@ def test_single_bulk_and_empty_trash_prune_reference_edges(monkeypatch, tmp_path
     single = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/permanent")
     response = asyncio.run(single(DummyRequest(
         match_info={"project_id": "project"}, method="POST",
-        body={"asset_id": "image-1", "force": True, "expected_usage_count": 99},
+        body={"asset_id": "image-1", "force": True,
+              "confirmed_usage_keys": _confirmed_keys(route_module, project.project_dir, "image-1")},
     )))
     payload = json.loads(response.body.decode("utf-8"))
     assert payload["reference_members_removed"] == 1
@@ -647,7 +648,8 @@ def test_single_bulk_and_empty_trash_prune_reference_edges(monkeypatch, tmp_path
     bulk = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/bulk-permanent-delete")
     response = asyncio.run(bulk(DummyRequest(
         match_info={"project_id": "project"}, method="POST",
-        body={"asset_ids": ["image-2"], "force": True, "expected_usage_count": 99},
+        body={"asset_ids": ["image-2"], "force": True,
+              "confirmed_usage_keys": _confirmed_keys(route_module, restored.project_dir, "image-2")},
     )))
     payload = json.loads(response.body.decode("utf-8"))
     assert payload["reference_members_removed"] == 1
@@ -1001,7 +1003,8 @@ def test_a_permanent_asset_delete_reports_its_staged_cascade_per_scene(monkeypat
     single = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/permanent")
     response = asyncio.run(single(DummyRequest(
         match_info={"project_id": "project"}, method="POST",
-        body={"asset_id": "image-1", "force": True, "expected_usage_count": 99},
+        body={"asset_id": "image-1", "force": True,
+              "confirmed_usage_keys": _confirmed_keys(route_module, project.project_dir, "image-1")},
     )))
     payload = json.loads(response.body.decode("utf-8"))
     # The keys the gallery and editor already read are unchanged.
@@ -1381,3 +1384,11 @@ def test_a_subject_unit_stored_without_an_id_keeps_one_id_and_its_member_deletes
         body={"operations": [{"type": "delete_member", "reference_id": "ref-1",
                               "member_id": "member-a", "expected": expected}]})))
     assert response.status == 200, json.loads(response.body)
+
+
+def _confirmed_keys(route_module, project_dir, asset_id):
+    """Every use of `asset_id` as a permanent-delete dialog would show it, by key
+    (Rollback Phase 3): the test confirms all of them."""
+    project = load_project(project_dir)
+    return [row["usage_key"] for row in
+            route_module._find_asset_usages(project, project.get_asset(asset_id))["usages"]]

@@ -2098,10 +2098,10 @@ export class EditorWidget {
             onRestoreAsset: async (assetId, diagnostics) => await this._restoreAsset(assetId, diagnostics),
             onBulkRestoreAssets: async (assetIds, diagnostics) =>
                 await this._bulkRestoreAssets(assetIds, diagnostics),
-            onPermanentDeleteAsset: async (assetId, force, expectedUsageCount) =>
-                await this._permanentDeleteAsset(assetId, force, expectedUsageCount),
-            onBulkPermanentDeleteAssets: async (assetIds, force, expectedUsageCount) =>
-                await this._bulkPermanentDeleteAssets(assetIds, force, expectedUsageCount),
+            onPermanentDeleteAsset: async (assetId, force, confirmedUsageKeys) =>
+                await this._permanentDeleteAsset(assetId, force, confirmedUsageKeys),
+            onBulkPermanentDeleteAssets: async (assetIds, force, confirmedUsageKeys) =>
+                await this._bulkPermanentDeleteAssets(assetIds, force, confirmedUsageKeys),
             onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),
@@ -6126,18 +6126,20 @@ export class EditorWidget {
             "asset_permanent_delete", (diagnostics) => this._permanentDeleteAssetWithinGesture(diagnostics, ...args));
     }
 
-    // A permanent delete carries the usage count its dialog confirmed: the server
+    // A permanent delete carries the usage keys its dialog confirmed: the server
     // refuses, on every attempt, an asset no longer in Trash (`not_in_trash`) or used
-    // in more places (`usages_changed`), so the version-conflict retry is safe (write
-    // pipeline Phase 5). Only a code-less 409 is a usage question.
-    async _permanentDeleteAssetWithinGesture(diagnostics, assetId, force = false, expectedUsageCount = 0) {
+    // anywhere the dialog did not show (`usages_changed`), so the version-conflict
+    // retry is safe (write pipeline Phase 5; by key since Rollback Phase 3). Only a
+    // code-less 409 is a usage question. A missing list is left out of the body, so
+    // the server refuses it (`confirmed_set_required`) rather than read it as no uses.
+    async _permanentDeleteAssetWithinGesture(diagnostics, assetId, force = false, confirmedUsageKeys = null) {
         if (!this.projectDir || !assetId) return { status: "noop" };
         const dirName = this._projectDirName();
         const projectDir = this.projectDir;
         markProjectAssetMutation(dirName, "asset_permanent_delete");
         const payload = await this._runGalleryAssetWrite(dirName, "/assets/permanent", "POST", {
             asset_id: assetId, force: !!force,
-            expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
+            confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
         }, diagnostics);
         if (payload.status === "conflict") return payload;
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
@@ -6155,14 +6157,14 @@ export class EditorWidget {
             "asset_bulk_permanent_delete", (diagnostics) => this._bulkPermanentDeleteAssetsWithinGesture(diagnostics, ...args));
     }
 
-    async _bulkPermanentDeleteAssetsWithinGesture(diagnostics, assetIds, force = false, expectedUsageCount = 0) {
+    async _bulkPermanentDeleteAssetsWithinGesture(diagnostics, assetIds, force = false, confirmedUsageKeys = null) {
         if (!this.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         const dirName = this._projectDirName();
         const projectDir = this.projectDir;
         markProjectAssetMutation(dirName, "asset_bulk_permanent_delete");
         const payload = await this._runGalleryAssetWrite(dirName, "/assets/bulk-permanent-delete", "POST", {
             asset_ids: assetIds, force: !!force,
-            expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
+            confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
         }, diagnostics);
         if (payload.status === "conflict") return payload;
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
@@ -11702,6 +11704,22 @@ export class EditorWidget {
         return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
     }
 
+    /** The server removed the audio lane a dual drop added for audio that never
+     *  landed (`audio_dropped` or `take_restoration`, `removed_audio_lane: true`):
+     *  drop the painted one now, rather than when a deferred refresh adopts the
+     *  scene. Only while the painted lane is still the last one; a lane the server
+     *  kept is left alone. Returns whether it shrank. */
+    _shrinkDroppedAudioLane(removed, countField, laneIndex) {
+        const scene = this.activeScene;
+        if (removed !== true || !scene || scene[countField] !== laneIndex + 1) return false;
+        scene[countField] = laneIndex;
+        // With the id it was painted with: the next lane added must not adopt one
+        // the server has not got.
+        (scene.audio_lane_configs || []).splice(laneIndex);
+        this._buildTrackLayout();
+        return true;
+    }
+
     /** Remember what a drop painted, so its reply can tell a field edited
      *  since the paint (kept) from one the reply settles (`_adoptDropReply`). */
     _recordDropPaint(...rows) {
@@ -16642,20 +16660,23 @@ export class EditorWidget {
                     created: { clip: createdClip, audio: createdAudioTrack || null,
                         groupId: Object.hasOwn(clipResult || {}, "group_id") ? String(clipResult.group_id || "") : null },
                 });
-                // The server removed the audio lane this drop added for audio
-                // that never landed; drop the optimistic one now rather than
-                // when a deferred refresh adopts the scene.
-                if (clipResult?.take_restoration?.removed_audio_lane === true
-                        && this.activeScene[audioCountField] === targetAudioLane + 1) {
-                    this.activeScene[audioCountField] = targetAudioLane;
-                    // With the id it was painted with: the next lane added must not
-                    // adopt one the server has not got.
-                    (this.activeScene.audio_lane_configs || []).splice(targetAudioLane);
-                    this._buildTrackLayout();
-                }
+                // A dual drop whose audio could not be placed places the video only
+                // (`audio_dropped`, Rollback Phase 3); a take restore says the same
+                // in `take_restoration`. Either names whether the server removed
+                // the audio lane this drop added.
+                const audioDropped = clipResult?.audio_dropped || null;
+                this._shrinkDroppedAudioLane(
+                    audioDropped?.removed_audio_lane === true
+                        || clipResult?.take_restoration?.removed_audio_lane === true,
+                    audioCountField, targetAudioLane);
+                if (audioDropped) droppedVideoHasAudio = false;
                 this._renderSceneAfterLocalMutation();
                 this._reconcileActiveSceneFromMutation(
                     clipOutcome, { reason: "asset_drop_reconcile" });
+                if (audioDropped) {
+                    notifyWarning("The video was placed; its audio could not be extracted.",
+                        { source: "timeline-drop" });
+                }
                 for (const warning of clipResult?.take_restoration?.warnings || []) {
                     notifyWarning(warning, { source: "timeline-drop" });
                 }

@@ -231,19 +231,24 @@ def test_kept_read_writes_defer_and_a_stale_permanent_delete_deletes():
         const c = makeCard();
         replies.push([409, { code: 'project_version_conflict', actual_modified_at: 'v9' }]);
         replies.push([200, { deleted: true, asset_id: 't', usages_orphaned: 0 }]);
-        assert.equal((await c._permanentDeleteAsset('t', false, 0)).status, 'deleted');
+        assert.equal((await c._permanentDeleteAsset('t', false, [])).status, 'deleted');
         assert.deepEqual(writes().map((w) => w.body), [
-            { asset_id: 't', force: false, expected_usage_count: 0 },
-            { asset_id: 't', force: false, expected_usage_count: 0 }]);
+            { asset_id: 't', force: false, confirmed_usage_keys: [] },
+            { asset_id: 't', force: false, confirmed_usage_keys: [] }]);
         assert.equal(stateOf(writes()[1].rid), 'adopted', 'by the list read it deferred to');
         assert.ok(requests.findIndex((r) => r.method === 'GET') > 1, 'the read follows the write');
         assert.equal(summaryReads, 1);
         // Coded refusals are thrown with their code, never offered as a usage question.
         replies.push([409, { code: 'not_in_trash', asset_ids: ['t'], error: 'gone' }]);
-        await assert.rejects(c._permanentDeleteAsset('t', false, 0), (error) => error.code === 'not_in_trash');
-        replies.push([409, { code: 'usages_changed', usage_count: 3, error: 'more' }]);
-        await assert.rejects(c._bulkPermanentDeleteAssets(['t'], true, 1), (error) => error.code === 'usages_changed');
-        assert.deepEqual(writes().at(-1).body, { asset_ids: ['t'], force: true, expected_usage_count: 1 });
+        await assert.rejects(c._permanentDeleteAsset('t', false, []), (error) => error.code === 'not_in_trash');
+        replies.push([409, { code: 'usages_changed', usage_count: 3, error: 'more', usages: [{ usage_key: 'k' }] }]);
+        await assert.rejects(c._bulkPermanentDeleteAssets(['t'], true, ['k0']),
+            (error) => error.code === 'usages_changed' && error.payload.usages[0].usage_key === 'k');
+        assert.deepEqual(writes().at(-1).body, { asset_ids: ['t'], force: true, confirmed_usage_keys: ['k0'] });
+        // A list the gallery did not give is left out, so the server refuses it.
+        replies.push([400, { code: 'confirmed_set_required', error: 'confirm again' }]);
+        await assert.rejects(c._permanentDeleteAsset('t', true), (error) => error.code === 'confirmed_set_required');
+        assert.deepEqual(writes().at(-1).body, { asset_id: 't', force: true });
         replies.push([200, { deleted: ['t'], emptied: 1 }]);
         const before = reads().length;
         await c._emptyTrash(['t']);

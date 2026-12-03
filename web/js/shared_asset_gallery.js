@@ -4110,14 +4110,9 @@ export function mountSharedAssetGallery(container, options = {}) {
                 : `Permanently delete "${assetDisplayName(asset)}"? This cannot be undone.`;
             if (!confirm(message)) return;
 
-            // The usage count the dialog showed: the server refuses one used in
-            // more places, or no longer in Trash, on every attempt (write pipeline
-            // Phase 5).
-            const result = await enqueueAssetWrite(() => {
-                requireAcknowledgedTrash([asset.asset_id]);
-                return options.onPermanentDeleteAsset(asset.asset_id, usage?.usage_count > 0,
-                    Number(usage?.usage_count) || 0);
-            });
+            const result = await sendConfirmedPermanentDelete([asset.asset_id], usage,
+                `"${assetDisplayName(asset)}"`, false,
+                (force, keys) => options.onPermanentDeleteAsset(asset.asset_id, force, keys));
             if (result?.status === "conflict") {
                 throw Object.assign(new Error("Permanent delete unexpectedly reported a usage conflict."),
                     { status: 409 });
@@ -4159,11 +4154,8 @@ export function mountSharedAssetGallery(container, options = {}) {
                 : `Permanently delete ${ids.length} selected asset(s)? This cannot be undone.`;
             if (!confirm(message)) return;
 
-            const result = await enqueueAssetWrite(() => {
-                requireAcknowledgedTrash(ids);
-                return options.onBulkPermanentDeleteAssets(ids, usage?.usage_count > 0,
-                    Number(usage?.usage_count) || 0);
-            });
+            const result = await sendConfirmedPermanentDelete(ids, usage, "the selected assets", true,
+                (force, keys) => options.onBulkPermanentDeleteAssets(ids, force, keys));
             if (result?.status === "conflict") {
                 throw Object.assign(new Error("Bulk permanent delete unexpectedly reported a usage conflict."),
                     { status: 409 });
@@ -4177,6 +4169,63 @@ export function mountSharedAssetGallery(container, options = {}) {
         }
     }
 
+    /** The usage keys of the rows a dialog showed: what a permanent delete confirms. */
+    function usageKeysOf(usages) {
+        return (Array.isArray(usages) ? usages : [])
+            .map((usage) => usage?.usage_key)
+            .filter((key) => typeof key === "string");
+    }
+
+    /**
+     * Send a permanent delete with the uses its dialog showed, by key: the server
+     * refuses, on every attempt, an asset used anywhere those keys do not name, or
+     * one no longer in Trash (write pipeline Phase 5; by key since Rollback Phase 3).
+     * A `usages_changed` refusal names the new uses and asks once more; the resend
+     * carries the refusal's keys and its own `force`. Cancel, or a second refusal,
+     * throws the refusal on to `reportPermanentDeleteRefusal`, which warns only for
+     * the refusal (Cancel is the author's own choice; the list reloads either way).
+     */
+    async function sendConfirmedPermanentDelete(ids, usage, subject, plural, send) {
+        let rows = Array.isArray(usage?.usages) ? usage.usages : [];
+        let force = Number(usage?.usage_count) > 0;
+        for (let round = 0; ; round += 1) {
+            const keys = usageKeysOf(rows);
+            try {
+                return await enqueueAssetWrite(() => {
+                    requireAcknowledgedTrash(ids);
+                    return send(force, keys);
+                });
+            } catch (error) {
+                const current = error?.payload?.usages;
+                if (round > 0 || writeErrorCode(error) !== "usages_changed" || !Array.isArray(current)) {
+                    throw error;
+                }
+                if (!confirm(usagesChangedMessage(subject, plural, current, keys))) {
+                    // The author chose to keep it: no "Try again" warning, only the reload.
+                    throw Object.assign(error, { permanentDeleteCancelled: true });
+                }
+                rows = current;
+                force = Number(error.payload.usage_count) > 0 || current.length > 0;
+            }
+        }
+    }
+
+    /** The one re-ask after `usages_changed`: up to three uses the first dialog did
+     *  not show, as type · scene · position, and how many more. */
+    function usagesChangedMessage(subject, plural, current, confirmedKeys) {
+        const confirmed = new Set(confirmedKeys);
+        const added = current.filter((usage) => !confirmed.has(usage?.usage_key));
+        const lines = [`Since you confirmed, ${subject} ${plural ? "are" : "is"} also used in:`];
+        for (const usage of added.slice(0, 3)) {
+            const parts = [usageTypeLabel(usage?.type), usage?.scene_name, usagePositionLabel(usage)]
+                .filter((part) => part);
+            lines.push(`  ${parts.join(" · ")}`);
+        }
+        if (added.length > 3) lines.push(`  and ${added.length - 3} more`);
+        lines.push("", "Permanently delete anyway? Timeline and queue references will stay in place as missing placeholders. This cannot be undone.");
+        return lines.join("\n");
+    }
+
     /**
      * A permanent delete the server refused because it would act on something
      * the dialog did not confirm: said in words, and the list reloaded so the
@@ -4184,13 +4233,17 @@ export function mountSharedAssetGallery(container, options = {}) {
      */
     function reportPermanentDeleteRefusal(error, subject, { plural = false } = {}) {
         const code = writeErrorCode(error);
+        if (error?.permanentDeleteCancelled) {
+            void options.onRequestAssetListRefresh?.({ reason: `permanent_delete_${code}` });
+            return true;
+        }
         let message = "";
         if (code === "not_in_trash") {
             message = plural
                 ? "Not deleted: an asset was restored in another window."
                 : `Not deleted: ${subject} was restored in another window.`;
         } else if (code === "usages_changed") {
-            message = `Not deleted: ${subject} ${plural ? "are" : "is"} now used in more places. Try again.`;
+            message = `Not deleted: ${subject} ${plural ? "are" : "is"} now used in places you did not confirm. Try again.`;
         } else {
             return false;
         }

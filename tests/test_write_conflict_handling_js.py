@@ -82,13 +82,13 @@ def test_every_converted_fullscreen_write_heals_a_stale_version_once_and_lands()
         expectStaleOnceThenLanded('folder rename');
 
         replies.push(stale, [200, { deleted: true, asset_id: 'a', usages_orphaned: 0 }]);
-        assert.equal((await w._permanentDeleteAsset('a', false, 0)).status, 'deleted');
-        assert.deepEqual(requests.at(-1).body, { asset_id: 'a', force: false, expected_usage_count: 0 });
+        assert.equal((await w._permanentDeleteAsset('a', false, [])).status, 'deleted');
+        assert.deepEqual(requests.at(-1).body, { asset_id: 'a', force: false, confirmed_usage_keys: [] });
         expectStaleOnceThenLanded('permanent delete');
 
         replies.push(stale, [200, { deleted: ['a'], usages_orphaned: 0 }]);
-        assert.equal((await w._bulkPermanentDeleteAssets(['a'], true, 2)).status, 'deleted');
-        assert.deepEqual(requests.at(-1).body, { asset_ids: ['a'], force: true, expected_usage_count: 2 });
+        assert.equal((await w._bulkPermanentDeleteAssets(['a'], true, ['k1', 'k2', 3])).status, 'deleted');
+        assert.deepEqual(requests.at(-1).body, { asset_ids: ['a'], force: true, confirmed_usage_keys: ['k1', 'k2'] });
         expectStaleOnceThenLanded('bulk permanent delete');
 
         // The timeline label's rename: the metadata write, then the read the gallery needs.

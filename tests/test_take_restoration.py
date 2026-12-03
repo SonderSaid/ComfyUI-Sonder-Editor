@@ -8,12 +8,13 @@ again) is exercised as one batch.
 from _lane_evidence import with_evidence
 import copy
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 from server import project_manager as pm, project_storage as ps
-from server import routes
+from server import derived_media, routes
 from server.take_placement import restore_take_geometry, take_restoration_source
 from server.timeline_state import (
     Asset, ClipReference, AudioTrack, LaneConfig, Scene, TimelineProject, effective_scene_fps,
@@ -27,9 +28,30 @@ GEOMETRY_KEYS = ("source_in_frame", "source_out_frame", "total_source_frames",
 
 def _evidenced_batch(project, scene_id, operations):
     """A batch as the editor sends it: with the Phase 4 lane evidence of the scene it
-    is applied to, where the test set none (`_lane_evidence.with_evidence`)."""
-    return routes._apply_scene_mutation_batch(
-        project, scene_id, with_evidence(project.get_scene(scene_id), operations))
+    is applied to, where the test set none (`_lane_evidence.with_evidence`).
+
+    Inside a derived-media ledger, and cleaned up as `_apply_scene_mutations_sync`
+    does: against the batch's document when it succeeds, and against the document as
+    it was before the batch when it is refused (the route reloads it)."""
+    before = copy.deepcopy(project)
+    with derived_media.derived_media_ledger() as published:
+        committed = None
+        try:
+            result = routes._apply_scene_mutation_batch(
+                project, scene_id, with_evidence(project.get_scene(scene_id), operations))
+            committed = project
+            return result
+        finally:
+            routes._discard_unreferenced_files(
+                project.project_dir, [(entry.rel_path, entry.abs_path) for entry in published],
+                committed=committed or before)
+
+
+@pytest.fixture(autouse=True)
+def _ledger():
+    """Direct `_prepare_video_audio_asset` calls publish into a ledger, as the route does."""
+    with derived_media.derived_media_ledger() as published:
+        yield published
 
 def _params(case):
     base = case["params"]
@@ -408,38 +430,49 @@ def test_only_a_verified_sibling_is_the_takes_audio(take_project, spoil):
     assert calls["extract"] == 1
 
 
-def test_a_bound_extraction_never_reuses_an_unproven_sidecar(take_project, tmp_path):
+def _prepared(project, video):
+    """`_prepare_video_audio_asset` as a caller that places the track uses it."""
+    outcome = routes._prepare_video_audio_asset(project, video, 24.0)
+    if outcome.kind in {"reused", "extracted"}:
+        routes._add_derived_audio(project, outcome)
+    return outcome
+
+
+def test_extraction_reuses_only_its_own_name_family(take_project, tmp_path):
     project, calls = take_project
     video = project.get_asset("v1")
     (tmp_path / "media" / "v1_audio.wav").write_bytes(b"stale" * 1000)
-    stale = Asset(asset_id="old", name="old", asset_type="audio", path="media/v1_audio.wav",
-                  duration_sec=1.0)
-    project.assets.append(stale)
-    # The ordinary drop keeps its old reuse of the shared path.
-    assert routes._prepare_video_audio_asset(project, video) is stale
-    assert calls["extract"] == 0
-    bound = routes._prepare_video_audio_asset(project, video, bind_identity=True)
-    assert bound is not stale and bound.path.replace("\\", "/").startswith("media/v1_audio_")
+    legacy = Asset(asset_id="old", name="old", asset_type="audio", path="media/v1_audio.wav",
+                   duration_sec=1.0, media_probe_signature="matches-nothing")
+    project.assets.append(legacy)
+    first = _prepared(project, video)
+    assert first.kind == "extracted" and first.asset is not legacy
+    assert re.fullmatch(r"media/v1_audio_[0-9a-f]{8}-[0-9a-f]{8}\.wav",
+                        first.asset.path.replace("\\", "/"))
     assert (tmp_path / "media" / "v1_audio.wav").read_bytes() == b"stale" * 1000
-    assert routes._prepare_video_audio_asset(project, video, bind_identity=True) is bound
+    again = _prepared(project, video)
+    assert (again.kind, again.asset) == ("reused", first.asset)
     assert calls["extract"] == 1
     # A probe signature filled in later is not a new identity...
     video.media_probe_signature = "2000:2"
-    assert routes._prepare_video_audio_asset(project, video, bind_identity=True) is bound
-    # ...a different length is.
+    assert _prepared(project, video).asset is first.asset
+    # ...a different length is, and so is a replacement through Sonder (same id).
     video.frame_count = 41
-    assert routes._prepare_video_audio_asset(project, video, bind_identity=True) is not bound
-    assert calls["extract"] == 2
+    longer = _prepared(project, video)
+    assert longer.kind == "extracted" and longer.asset is not first.asset
+    video.media_replaced_at = "2026-12-03T00:00:00"
+    replaced = _prepared(project, video)
+    assert replaced.kind == "extracted" and replaced.asset is not longer.asset
+    assert calls["extract"] == 3
 
 
 def test_extracted_sidecars_carry_no_provenance(take_project):
     """Output Views reads `has_provenance` on audio as "a take's own audio"."""
     project, _calls = take_project
     video = project.get_asset("v1")
-    for bind in (False, True):
-        derived = routes._prepare_video_audio_asset(project, video, bind_identity=bind)
-        assert derived.generation_params == {}
-        assert routes._asset_payload(project, derived, lean=True)["has_provenance"] is False
+    derived = _prepared(project, video).asset
+    assert derived.generation_params == {}
+    assert routes._asset_payload(project, derived, lean=True)["has_provenance"] is False
 
 
 def test_an_unusable_extraction_leaves_no_asset_or_file(take_project, tmp_path, monkeypatch):
@@ -453,7 +486,15 @@ def test_an_unusable_extraction_leaves_no_asset_or_file(take_project, tmp_path, 
                                          _geometry([17, 30, 40, 20, 33]))
     assert payload["results"][-1]["take_restoration"]["audio_source"] == "failed"
     assert {asset.asset_id for asset in project.assets} == before
-    assert sorted(path.name for path in (tmp_path / "media").iterdir()) == ["take.mp4", "take_audio.wav"]
+    assert _media_files(tmp_path) == ["take.mp4", "take_audio.wav"]
+
+
+def _media_files(tmp_path):
+    """The files in `media/`, after checking upload staging (where extraction writes
+    before it publishes) holds nothing."""
+    staging = tmp_path / "media" / ".sonder_upload_staging"
+    assert not staging.exists() or not any(staging.iterdir())
+    return sorted(path.name for path in (tmp_path / "media").iterdir() if path.is_file())
 
 
 def test_a_dual_restore_without_embedded_audio_still_uses_the_takes_audio(take_project):

@@ -37,7 +37,7 @@ a fresh `[Unreleased]` block.
 - **Delete Lane and Items** deletes only the items its confirmation counted. If another window added an item to the lane meanwhile, nothing is deleted.
 - A ruler drop that failed while the connection was down no longer leaves extra lanes on the timeline after the connection returns, and the next drop can no longer save them.
 - Edits made right after another window's change no longer fail or vanish without a word. This covers creating a scene, saving a selection, moving assets or creating and renaming folders, **Add Frame to Guides**, and favorites, Trash, Restore and folders in the canvas gallery. Before, some of these did nothing and others said they failed.
-- **Delete Permanently** no longer deletes an asset that another window restored meanwhile. It is kept, and the gallery says so. An asset now used in more places than the confirmation showed is kept too, and you are asked to try again.
+- **Delete Permanently** no longer deletes an asset that another window restored meanwhile. It is kept, and the gallery says so. An asset now used somewhere the confirmation did not show is kept too, even if it is used in as many places as before: the gallery names the new uses and asks once more.
 - An asset in Trash from a folder you then renamed restores into the renamed folder, instead of bringing back the old name.
 - A run's notification now says what its save did. A run that only added files to the Asset Gallery (a Save Bridge, Save Video in Video mode, a PNG sequence) reads **Saved to Asset Gallery** instead of **Take landed on the timeline**. A run that placed a take and also saved files beside it adds *Also saved N to the Asset Gallery*. A View pane's **Run** that places a take now reads **Take landed on the timeline** instead of **Output ready**. The Sonder App reads the same way.
 - **Mount in Tab** no longer warns that the editor tab did not claim the session when the tab is simply slow to open: the tab takes over before it loads the project, and the canvas waits as long as the tab can still take over (30 s). If you close the tab before it takes over, the button comes back at once, without the warning. The mounted tab and the Sonder App also open sooner.
@@ -46,6 +46,8 @@ a fresh `[Unreleased]` block.
 - Muting or moving half of a linked clip you just split now mutes or moves its partner too.
 - Editing a prompt's text, Context or attached References no longer fails because another window changed its timing.
 - Attaching a Reference to a prompt section lands on the section you picked, even if another window adds or removes a section while the dialog is open.
+- Dropping a video whose audio can't be used (shorter than one frame, or gone from the file) places the video alone and says so, instead of leaving an empty audio lane. Dropping only such a video's audio is refused with a message instead of an error.
+- A drop or take restore that fails no longer leaves an extracted audio file in Media for the next media sync to turn into an asset. A WAV already in Media under a video's name is no longer taken for that video's audio: the audio is extracted again under a new name.
 
 ### Changed
 - In **Manage** → **Modes**, the choice or category you are editing is highlighted, each Control ticked **In this choice** is shaded as you tick it, and the choice's details sit on their own panel.
@@ -53,7 +55,7 @@ a fresh `[Unreleased]` block.
 - An editor page left open across a pack update is told to reload before its next lane, guide or prompt-section edit, instead of sending an edit the server can no longer check.
 - Moving several assets to a folder shows them there at once, without *Refreshing assets…*.
 - The canvas gallery saves favorites, names, folders, Trash and Restore without reloading its whole list after each one, so a second favorite right after the first is no longer held up.
-- Permanent deletes through the REST API now need the usage count their confirmation showed (`expected_usage_count`). A request without it is refused and deletes nothing.
+- Permanent deletes through the REST API now need the uses their confirmation showed, by key (`confirmed_usage_keys`, each usage row's `usage_key`; an empty list for an unused asset). A request without them is refused and deletes nothing.
 
 ### Removed
 - The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.

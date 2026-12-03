@@ -1382,6 +1382,28 @@ def _deterministic_reference_id(project_id: str, identity: str, seen: set[str]) 
         attempt += 1
 
 
+def mint_missing_row_ids(rows: list, raw_rows, key: str, seed: str, kind: str,
+                         seen: set[str] | None = None) -> None:
+    """Give each loaded row whose STORED id is absent, None or blank a deterministic id,
+    seeded by ``seed`` (a scene or project id) and the row's position, never colliding
+    with an id in ``seen`` (every stored id), which it extends. A row whose stored id is
+    a non-empty value keeps it. ``raw_rows`` is the stored list the rows were loaded
+    from, one row per entry; without it nothing is minted. A load repair, never a
+    rewrite at rest."""
+    if not isinstance(raw_rows, list):
+        return
+    seen = seen if seen is not None else {
+        str(row.get(key)) for row in raw_rows if isinstance(row, dict) and row.get(key)}
+    for index, row in enumerate(rows):
+        stored = raw_rows[index] if index < len(raw_rows) else None
+        value = stored.get(key) if isinstance(stored, dict) else None
+        if value is not None and str(value):
+            continue
+        minted = _deterministic_reference_id(seed, f"{kind}/{index}", seen)
+        seen.add(minted)
+        setattr(row, key, minted)
+
+
 def repair_reference_ids(project: "TimelineProject") -> None:
     """Repair blank/duplicate ids deterministically without performing a save."""
     seen_references: set[str] = set()
@@ -2332,6 +2354,23 @@ class Scene:
                 setattr(row, key, value)
                 taken.add(value)
 
+        # Clips and audio tracks stored without an id (absent or blank) get a
+        # deterministic one at load too, so a permanent delete's usage keys
+        # (`routes._usage_key`) name the same rows on every read. Only id-less rows:
+        # a stored id, even a repeated one, is kept as authored. Clip and track ids
+        # share one space (`routes._taken_media_row_ids`). In-memory load repair,
+        # never a rewrite at rest; retain it until no saved scene can lack one.
+        if isinstance(raw, dict):
+            scene_id = str(getattr(self, "scene_id", "") or "")
+            raw_media = {"clips": raw.get("clips"), "audio_tracks": raw.get("audio_tracks")}
+            seen_media = {str(row.get(key)) for field_name, key in (("clips", "clip_id"),
+                                                                     ("audio_tracks", "track_id"))
+                          for row in (raw_media[field_name] if isinstance(raw_media[field_name], list) else [])
+                          if isinstance(row, dict) and row.get(key)}
+            mint_missing_row_ids(self.clips, raw_media["clips"], "clip_id", scene_id, "clip", seen_media)
+            mint_missing_row_ids(self.audio_tracks, raw_media["audio_tracks"], "track_id", scene_id,
+                                 "audio", seen_media)
+
         seen_references = set()
         for item in self.reference_items:
             reference_item_id = str(getattr(item, "reference_item_id", "") or "")
@@ -3071,6 +3110,10 @@ class TimelineProject:
         project.generation_queue = [
             GenerationJob.from_dict(j) for j in data.get("generation_queue", [])
         ]
+        # A job stored without an id gets a deterministic one, as clips and tracks do
+        # (`Scene._ensure_stable_link_item_ids`); retain until no saved queue can lack one.
+        mint_missing_row_ids(project.generation_queue, data.get("generation_queue"), "job_id",
+                             str(data.get("project_id") or ""), "job")
         raw_receipts = data.get("_scene_restore_receipts", [])
         project._scene_restore_receipts = [
             copy.deepcopy(item) for item in raw_receipts

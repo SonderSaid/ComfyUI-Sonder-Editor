@@ -12,7 +12,8 @@ from aiohttp.test_utils import TestClient, TestServer
 import server
 from server import routes
 from server import upload_streaming
-from server.project_manager import ProjectVersionConflict, load_project, save_project
+from server.project_manager import (ProjectVersionConflict, allow_project_lock_on_loop, load_project,
+                                    save_project)
 from server.timeline_state import Asset, TimelineProject
 
 
@@ -406,7 +407,7 @@ def test_sequential_imports_advertise_committed_versions(tmp_path, monkeypatch):
             version = ""
             observations = []
             for index in range(8):
-                before = load_project(project.project_dir).modified_at
+                before = _read_on_loop(project.project_dir).modified_at
                 form = FormData()
                 form.add_field("file", b"video", filename=f"clip-{index}.mp4")
                 response = await client.post(
@@ -415,15 +416,22 @@ def test_sequential_imports_advertise_committed_versions(tmp_path, monkeypatch):
                 )
                 await response.read()
                 header = response.headers.get("X-Sonder-Project-Modified-At")
-                after = load_project(project.project_dir).modified_at
+                after = _read_on_loop(project.project_dir).modified_at
                 observations.append((response.status, before, header, after))
                 assert header, observations
                 version = max(version, header)
             assert [row[0] for row in observations] == [201] * 8, observations
             assert all(header == after for _, _, header, after in observations), observations
-            assert len(load_project(project.project_dir).assets) == 8
+            assert len(_read_on_loop(project.project_dir).assets) == 8
 
     asyncio.run(scenario())
+
+
+def _read_on_loop(project_dir):
+    """The test's own check of what committed, read from inside its `async def`; the
+    route under test still runs with the loop-lock check armed."""
+    with allow_project_lock_on_loop("the test reads what the route committed"):
+        return load_project(project_dir)
 
 
 @pytest.mark.parametrize("operation", ["import", "replace"])
@@ -451,7 +459,7 @@ def test_streamed_routes_return_committed_header_with_stale_client(tmp_path, mon
             response = await client.post(path.replace("{project_id}", "project").replace("{asset_id}", "asset-1"),
                                          data=form, headers={"If-Match": "2000-01-01T00:00:00" if stale else before})
             assert response.status == (201 if operation == "import" else 200), await response.text()
-            saved = load_project(project.project_dir)
+            saved = _read_on_loop(project.project_dir)
             assert saved.modified_at != before
             assert response.headers["X-Sonder-Project-Modified-At"] == saved.modified_at
             assert response.headers["X-Sonder-Project-Id"] == saved.project_id

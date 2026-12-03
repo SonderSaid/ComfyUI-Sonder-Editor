@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import server
 import server.routes as routes
-from server import minimax_h3, prompt_context
+from server import derived_media, minimax_h3, prompt_context
 from _lane_evidence import with_evidence
 from server.timeline_state import (
     Asset,
@@ -595,13 +595,11 @@ def test_audio_track_post_rejects_audio_asset_with_invalid_duration(tmp_path, mo
     assert save_calls == []
 
 
-def test_prepare_video_audio_asset_dedupes_existing_asset_with_mixed_slashes(tmp_path, monkeypatch):
+def test_prepare_video_audio_asset_dedupes_its_family_with_mixed_slashes(tmp_path, monkeypatch):
     route_module = _load_route_module(monkeypatch)
     project_dir = tmp_path / "project"
     media_dir = project_dir / "media"
     media_dir.mkdir(parents=True)
-    audio_path = media_dir / "asset-1_audio.wav"
-    audio_path.write_bytes(b"a" * 2048)
     video_asset = Asset(
         asset_id="asset-1",
         name="with-audio.mp4",
@@ -609,12 +607,18 @@ def test_prepare_video_audio_asset_dedupes_existing_asset_with_mixed_slashes(tmp
         path=os.path.join("media", "with-audio.mp4"),
         has_audio=True,
     )
+    (media_dir / "with-audio.mp4").write_bytes(b"video")
+    digest = route_module._derived_audio_digest(
+        video_asset, route_module._media_probe_signature(str(media_dir / "with-audio.mp4")))
+    audio_path = media_dir / f"asset-1_audio_{digest}-0123abcd.wav"
+    audio_path.write_bytes(b"a" * 2048)
     audio_asset = Asset(
         asset_id="audio-1",
         name="with-audio.mp4 (audio)",
         asset_type="audio",
-        path="media\\asset-1_audio.wav",
-        duration_sec=0.0,
+        path=f"media\\asset-1_audio_{digest}-0123abcd.wav",
+        duration_sec=1.5,
+        media_probe_signature=route_module._media_probe_signature(str(audio_path)),
     )
     project = TimelineProject(project_dir=str(project_dir), name="Project")
     project.assets = [video_asset, audio_asset]
@@ -624,14 +628,12 @@ def test_prepare_video_audio_asset_dedupes_existing_asset_with_mixed_slashes(tmp
         "_extract_audio_from_video",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("existing audio should be reused")),
     )
-    monkeypatch.setattr(route_module, "_get_audio_duration", lambda *_args, **_kwargs: 1.5)
-    monkeypatch.setattr(route_module, "ensure_thumbnail", lambda *args, **kwargs: None)
 
-    result = route_module._prepare_video_audio_asset(project, video_asset)
+    with derived_media.derived_media_ledger() as published:
+        result = route_module._prepare_video_audio_asset(project, video_asset, 24.0)
 
-    assert result is audio_asset
-    assert result.duration_sec == 1.5
-    assert result.duration_checked is True
+    assert (result.kind, result.asset) == ("reused", audio_asset)
+    assert published == []
     assert len([asset for asset in project.assets if asset.asset_type == "audio"]) == 1
 
 

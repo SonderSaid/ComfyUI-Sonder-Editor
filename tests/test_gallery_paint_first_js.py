@@ -25,6 +25,9 @@ _WRITE_FUNCTIONS = (
     "handleAssetRestore", "handleBulkRestore", "restoreAssetsWithGesture",
     "handleOverlayAssetDelete", "handleFolderDelete", "handleFolderDeleteWithinGesture",
     "handleAssetPermanentDelete", "handleBulkPermanentDelete", "reportPermanentDeleteRefusal",
+    # The permanent delete's confirmed usage keys and its one re-ask (Rollback Phase 3).
+    "usageKeysOf", "sendConfirmedPermanentDelete", "usagesChangedMessage",
+    "usageTypeLabel", "usagePositionLabel",
     "handleEmptyTrash", "moveAssetsToFolder", "handleBulkMove", "renameFolderLocally", "renameFolderPath",
     "foldCommittedPlacements", "promptRenameFolder",
     # The confirmed-set helpers Empty Trash and folder delete use (write pipeline 1b).
@@ -946,13 +949,15 @@ def test_a_folder_drop_keeps_its_selection_and_shares_the_move():
     """)
 
 
-def test_a_permanent_delete_sends_the_usage_count_it_confirmed():
+def test_a_permanent_delete_sends_the_usage_keys_it_confirmed():
     _run("""
         data.assets = [asset('a', { trashed_at: 'T' }), asset('b', { trashed_at: 'T' })];
-        getBulkUsagePayload = async () => ({ usages: [{}, {}], usage_count: 2 });
+        // Every row the dialog counted, by key; a row without one is not confirmed.
+        getBulkUsagePayload = async () => ({ usages: [{ usage_key: 'k1' }, { usage_key: 'k2' }, {}],
+            usage_count: 3 });
         let done = handleAssetPermanentDelete(shown('a'));
         await settleTurns();
-        assert.deepEqual(calls.at(-1).args, ['a', true, 2]);
+        assert.deepEqual(calls.at(-1).args, ['a', true, ['k1', 'k2']]);
         await answer({ status: 'deleted' });
         await done;
         options.onBulkPermanentDeleteAssets = hostCall('bulkPermanent');
@@ -961,7 +966,7 @@ def test_a_permanent_delete_sends_the_usage_count_it_confirmed():
         getBulkUsagePayload = async () => ({ usages: [], usage_count: 0 });
         done = handleBulkPermanentDelete(['b', 'c']);
         await settleTurns();
-        assert.deepEqual(calls.at(-1).args, [['b', 'c'], false, 0]);
+        assert.deepEqual(calls.at(-1).args, [['b', 'c'], false, []]);
         await answer({ status: 'deleted' });
         await done;
     """)
@@ -984,9 +989,93 @@ def test_a_refused_permanent_delete_says_what_changed_and_reloads_the_list():
         await settleTurns();
         await fail(coded('usages_changed'));
         await done;
-        assert.ok(toasts.some((t) => t.message === 'Not deleted: "Clip A" is now used in more places. Try again.'),
+        assert.ok(toasts.some((t) => t.message === 'Not deleted: "Clip A" is now used in places you did not confirm. Try again.'),
             JSON.stringify(toasts));
         assert.ok(!toasts.some((t) => t.message.includes('Failed to permanently delete')), JSON.stringify(toasts));
+    """)
+
+
+_USES_CHANGED = """
+        const use = (key, extra = {}) => ({ usage_key: key, type: 'clip', scene_name: 'Opening',
+            track_index: 1, start_frame: 0, end_frame: 24, ...extra });
+        const usesChanged = (usages) => Object.assign(new Error('refused'), { status: 409, code: 'usages_changed',
+            payload: { code: 'usages_changed', error: 'refused', usages, usage_count: usages.length } });
+        const asked = [];
+        confirm = (message) => { asked.push(message); return true; };
+"""
+
+
+def test_a_use_added_since_the_dialog_is_named_and_asked_once_then_sent_with_force():
+    _run(_USES_CHANGED + r"""
+        data.assets = [asset('a', { name: 'Clip A', trashed_at: 'T' })];
+        // A zero-use dialog: sent without force.
+        const done = handleAssetPermanentDelete(shown('a'));
+        await settleTurns();
+        assert.deepEqual(calls.at(-1).args, ['a', false, []]);
+        // Another window used it meanwhile: the refusal names it, the resend forces.
+        await fail(usesChanged([use('k1', { start_frame: 12, end_frame: 36 })]));
+        assert.equal(asked.length, 2, 'the dialog, then one re-ask');
+        assert.equal(asked[1], 'Since you confirmed, "Clip A" is also used in:\n'
+            + '  Clip \u00b7 Opening \u00b7 Track 1 | 12-36\n\n'
+            + 'Permanently delete anyway? Timeline and queue references will stay in place as missing placeholders. This cannot be undone.');
+        assert.deepEqual(calls.at(-1).args, ['a', true, ['k1']]);
+        await answer({ status: 'deleted' });
+        await done;
+        assert.equal(shown('a'), undefined);
+        assert.deepEqual(toasts, []);
+    """)
+
+
+def test_the_re_ask_names_only_new_uses_three_at_most():
+    _run(_USES_CHANGED + r"""
+        data.assets = [asset('a', { trashed_at: 'T' }), asset('b', { trashed_at: 'T' })];
+        options.onBulkPermanentDeleteAssets = hostCall('bulkPermanent');
+        getBulkUsagePayload = async () => ({ usages: [use('old')], usage_count: 1 });
+        const done = handleBulkPermanentDelete(['a', 'b']);
+        await settleTurns();
+        assert.deepEqual(calls.at(-1).args, [['a', 'b'], true, ['old']]);
+        await fail(usesChanged([use('old'), use('n1', { type: 'guide_frame', frame_index: 4 }),
+            use('n2', { type: 'reference_member', scene_name: '', reference_name: 'Hero' }),
+            use('n3'), use('n4'), use('n5')]));
+        const lines = asked[1].split('\n');
+        assert.equal(lines[0], 'Since you confirmed, the selected assets are also used in:');
+        assert.deepEqual(lines.slice(1, 5), ['  Guide Frame \u00b7 Opening \u00b7 Frame 4',
+            '  Reference Member \u00b7 Hero', '  Clip \u00b7 Opening \u00b7 Track 1 | 0-24', '  and 2 more']);
+        assert.deepEqual(calls.at(-1).args, [['a', 'b'], true, ['old', 'n1', 'n2', 'n3', 'n4', 'n5']]);
+        await answer({ status: 'deleted' });
+        await done;
+    """)
+
+
+def test_a_second_refusal_or_cancel_keeps_the_asset():
+    _run(_USES_CHANGED + """
+        data.assets = [asset('a', { name: 'Clip A', trashed_at: 'T' })];
+        let done = handleAssetPermanentDelete(shown('a'));
+        await settleTurns();
+        await fail(usesChanged([use('k1')]));
+        await fail(usesChanged([use('k1'), use('k2')]));
+        await done;
+        assert.equal(asked.length, 2, 'asked once, never twice');
+        assert.equal(calls.length, 2);
+        assert.ok(shown('a'));
+        assert.ok(toasts.some((t) => t.message === 'Not deleted: "Clip A" is now used in places you did not confirm. Try again.'),
+            JSON.stringify(toasts));
+        assert.deepEqual(refreshes.at(-1), { reason: 'permanent_delete_usages_changed' });
+
+        // Cancel at the re-ask is the author's choice: kept, the list reloads, and no
+        // "Try again" warning (found in the live check).
+        confirm = (message) => { asked.push(message); return asked.length < 4; };
+        toasts.length = 0;
+        refreshes.length = 0;
+        done = handleAssetPermanentDelete(shown('a'));
+        await settleTurns();
+        await fail(usesChanged([use('k1')]));
+        await done;
+        assert.equal(asked.length, 4, 'the dialog, then the re-ask');
+        assert.equal(calls.length, 3, 'Cancel sends nothing more');
+        assert.ok(shown('a'));
+        assert.deepEqual(toasts, []);
+        assert.deepEqual(refreshes, [{ reason: 'permanent_delete_usages_changed' }]);
     """)
 
 

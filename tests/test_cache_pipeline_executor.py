@@ -105,10 +105,16 @@ def _run(mode: str) -> dict:
         out = Path(folder) / f"{mode}.json"
         helper_mode, extra_env = HELPER_MODE.get(mode, (mode, {}))
         only = [",".join(CASES_BY_MODE[mode])] if mode in HELPER_MODE else []
+        # The loop-lock check (tests/conftest.py) guards the aiohttp loop. The helper
+        # has none: it runs ComfyUI's executor on worker threads, as prompt_worker
+        # does, and builds its fixture projects on its own main-thread loop, which
+        # the check would refuse.
+        env = {key: value for key, value in os.environ.items()
+               if key != "SONDER_ASSERT_LOCK_OFF_LOOP"}
         completed = subprocess.run(
             [sys.executable, str(HELPER), str(comfy_root), str(REPO_ROOT), helper_mode, str(out), *only],
             cwd=str(comfy_root), capture_output=True, text=True, timeout=1800,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **extra_env},
+            env={**env, "PYTHONDONTWRITEBYTECODE": "1", **extra_env},
         )
         assert out.is_file(), (completed.stdout[-2000:], completed.stderr[-4000:])
         _RESULTS[mode] = json.loads(out.read_text(encoding="utf-8"))

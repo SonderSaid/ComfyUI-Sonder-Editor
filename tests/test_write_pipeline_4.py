@@ -95,8 +95,9 @@ def _project(scene=None) -> TimelineProject:
 @pytest.fixture(autouse=True)
 def _no_ffmpeg(monkeypatch):
     """A dual drop extracts the video's audio; here it is a registered asset already."""
-    def prepare(project, asset, **_kwargs):
-        return next(candidate for candidate in project.assets if candidate.asset_id == "audio")
+    def prepare(project, asset, *_args, **_kwargs):
+        return routes.DerivedAudio(
+            "reused", next(candidate for candidate in project.assets if candidate.asset_id == "audio"))
     monkeypatch.setattr(routes, "_prepare_video_audio_asset", prepare)
 
 
@@ -525,7 +526,8 @@ def test_a_failure_on_operation_two_commits_nothing(tmp_path, monkeypatch):
     project = _project()
     saves = []
     monkeypatch.setattr(route_module, "_prepare_video_audio_asset",
-                        lambda project, asset, **_k: project.assets[1])
+                        lambda project, asset, *_a, **_k: route_module.DerivedAudio(
+                            "reused", project.assets[1]))
     monkeypatch.setattr(route_module, "_load_project_from_request",
                         lambda request, **_k: copy.deepcopy(project))
     monkeypatch.setattr(route_module, "save_project", lambda *a, **k: saves.append(a))

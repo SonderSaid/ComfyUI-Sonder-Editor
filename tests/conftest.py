@@ -1,8 +1,36 @@
-"""Keep unit-test libraries independent of the installed pack's starter files."""
+"""Keep unit-test libraries independent of the installed pack's starter files, and
+arm the check that the event loop thread never takes the project write lock."""
 
+import os
 import sys
 
 import pytest
+
+# Rollback Phase 3: a route that reaches storage on the aiohttp loop raises in its test
+# (`project_manager._assert_lock_off_loop`). Set before any test module imports.
+_LOCK_OFF_LOOP_ENV = "SONDER_ASSERT_LOCK_OFF_LOOP"
+os.environ[_LOCK_OFF_LOOP_ENV] = "1"
+
+
+def pytest_sessionfinish(session, exitstatus):
+    # A test that cleared the variable for good would have disarmed the check for
+    # every test after it; say so rather than pass on a silent suite.
+    if os.environ.get(_LOCK_OFF_LOOP_ENV) != "1":
+        session.exitstatus = 1
+        print(f"\n{_LOCK_OFF_LOOP_ENV} was unset during the session: the loop-lock check was off.")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    # Checked as the test body ends, before fixture teardown: a test-scoped
+    # `monkeypatch.setenv`/`delenv` is undone by then, so the session-end check never
+    # sees it, yet the check was off for that whole test (implementation audit).
+    result = yield
+    if os.environ.get(_LOCK_OFF_LOOP_ENV) != "1":
+        os.environ[_LOCK_OFF_LOOP_ENV] = "1"
+        pytest.fail(f"{item.nodeid} turned {_LOCK_OFF_LOOP_ENV} off, which disarms the "
+                    "loop-lock check", pytrace=False)
+    return result
 
 
 @pytest.fixture(autouse=True)

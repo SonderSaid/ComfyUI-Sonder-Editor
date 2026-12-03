@@ -469,8 +469,9 @@ def test_a_cancelled_request_leaves_the_worker_to_finish_and_clean_up(stage, tmp
             await task
         release.set()
         for _ in range(200):
-            if not upload_streaming._ACTIVE_PATHS and not _staged_files(project_dir) and any(
-                    a.name == "Frame 2" for a in pm.load_project(project_dir).assets):
+            with pm.allow_project_lock_on_loop("the test polls what the cancelled route committed"):
+                landed = any(a.name == "Frame 2" for a in pm.load_project(project_dir).assets)
+            if not upload_streaming._ACTIVE_PATHS and not _staged_files(project_dir) and landed:
                 break
             await asyncio.sleep(0.05)
 

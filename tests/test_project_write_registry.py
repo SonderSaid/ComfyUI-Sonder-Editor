@@ -688,10 +688,10 @@ _ROUTE_CASES = {
         body={"expected": {"name": "Drop", "start": 10, "end": 20}},
         applied=lambda p: [s["name"] for s in p.get_scene("s1").saved_selections] == ["Keep"]),
     f"POST {P}/assets/permanent": dict(
-        body={"asset_id": "gone-1", "expected_usage_count": 0},
+        body={"asset_id": "gone-1", "confirmed_usage_keys": []},
         applied=lambda p: p.get_asset("gone-1") is None),
     f"POST {P}/assets/bulk-permanent-delete": dict(
-        body={"asset_ids": ["gone-1", "gone-2"], "expected_usage_count": 0},
+        body={"asset_ids": ["gone-1", "gone-2"], "confirmed_usage_keys": []},
         applied=lambda p: p.get_asset("gone-1") is None and p.get_asset("gone-2") is None),
     f"POST {P}/assets/empty-trash": dict(
         body={"asset_ids": ["gone-1", "gone-2"]},

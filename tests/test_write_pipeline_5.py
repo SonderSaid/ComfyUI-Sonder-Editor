@@ -2,7 +2,7 @@
 
 The browser now retries a version conflict once on every gallery write. The server side
 of that: a retried permanent delete acts only on what its dialog confirmed (still in
-Trash, no more usages than counted), bulk move and folder rename answer with the
+Trash, used nowhere its dialog did not show), bulk move and folder rename answer with the
 committed records the galleries fold in instead of re-reading, Add Frame to Guides codes
 a conflict raised after its image was published (never retried), and the two queue
 DELETE routes are gone.
@@ -41,10 +41,16 @@ def _use_as_guide(asset_id, frame=4):
 
 
 _PERMANENT = [
-    (f"POST {P}/assets/permanent", lambda count: {"asset_id": "gone-1", "expected_usage_count": count}),
+    (f"POST {P}/assets/permanent", lambda keys: {"asset_id": "gone-1", "confirmed_usage_keys": keys}),
     (f"POST {P}/assets/bulk-permanent-delete",
-     lambda count: {"asset_ids": ["gone-1", "gone-2"], "expected_usage_count": count}),
+     lambda keys: {"asset_ids": ["gone-1", "gone-2"], "confirmed_usage_keys": keys}),
 ]
+
+
+def _usage_keys(routes, project_dir, asset_id="gone-1"):
+    """The keys a dialog for `asset_id` would show now (Rollback Phase 3)."""
+    project = pm.load_project(project_dir)
+    return [row["usage_key"] for row in routes._find_asset_usages(project, project.get_asset(asset_id))["usages"]]
 
 
 # -- permanent delete acts on what was confirmed --------------------------------------
@@ -57,7 +63,7 @@ def test_a_permanent_delete_re_applied_after_another_window_restored_the_asset_d
     # The first attempt conflicts with the restore and re-applies on its document.
     _arm(monkeypatch, routes, project_dir, mutate=_restore("gone-1"))
 
-    response = _run(routes, key, _post(dir_name, body(0)))
+    response = _run(routes, key, _post(dir_name, body([])))
 
     assert response.status == 409
     payload = _payload(response)
@@ -73,31 +79,32 @@ def test_a_permanent_delete_of_an_asset_already_out_of_trash_is_refused(key, bod
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
     _write_concurrently(project_dir, "restored", _restore("gone-1"))
 
-    response = _run(routes, key, _post(dir_name, body(0)))
+    response = _run(routes, key, _post(dir_name, body([])))
 
     assert response.status == 409 and _payload(response)["code"] == "not_in_trash"
     assert pm.load_project(project_dir).get_asset("gone-1") is not None
 
 
 @pytest.mark.parametrize("key, body", _PERMANENT)
-def test_more_usages_than_confirmed_is_refused_and_keeps_the_asset(key, body, tmp_path, monkeypatch):
+def test_a_use_the_dialog_did_not_show_is_refused_and_keeps_the_asset(key, body, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
     _arm(monkeypatch, routes, project_dir, mutate=_use_as_guide("gone-1"))
 
-    response = _run(routes, key, _post(dir_name, body(0)))
+    response = _run(routes, key, _post(dir_name, {**body([]), "force": True}))
 
     assert response.status == 409
     payload = _payload(response)
     assert payload["code"] == "usages_changed" and payload["usage_count"] == 1
+    assert [row["usage_key"] for row in payload["usages"]] == _usage_keys(routes, project_dir)
     assert pm.load_project(project_dir).get_asset("gone-1") is not None
 
 
 @pytest.mark.parametrize("key, body", _PERMANENT)
-def test_as_many_usages_as_confirmed_deletes_with_force(key, body, tmp_path, monkeypatch):
+def test_the_confirmed_uses_delete_with_force(key, body, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
     _write_concurrently(project_dir, "used", _use_as_guide("gone-1"))
 
-    response = _run(routes, key, _post(dir_name, {**body(1), "force": True}))
+    response = _run(routes, key, _post(dir_name, {**body(_usage_keys(routes, project_dir)), "force": True}))
 
     assert response.status == 200, _payload(response)
     assert pm.load_project(project_dir).get_asset("gone-1") is None
@@ -107,21 +114,22 @@ def test_as_many_usages_as_confirmed_deletes_with_force(key, body, tmp_path, mon
 def test_fewer_usages_than_confirmed_pass(key, body, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
 
-    response = _run(routes, key, _post(dir_name, {**body(2), "force": True}))
+    response = _run(routes, key, _post(dir_name, {**body(['["clip","gone-1","s1","gone"]']), "force": True}))
 
     assert response.status == 200, _payload(response)
     assert pm.load_project(project_dir).get_asset("gone-1") is None
 
 
 @pytest.mark.parametrize("key, body", _PERMANENT)
-@pytest.mark.parametrize("count", [None, True, -1, "0"])
-def test_a_permanent_delete_without_its_confirmed_count_is_refused(key, body, count, tmp_path, monkeypatch):
+@pytest.mark.parametrize("keys", [None, 0, "[]", [1], [None], {"k": 1}])
+def test_a_permanent_delete_without_its_confirmed_keys_is_refused(key, body, keys, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
-    request_body = body(0)
-    if count is None:
-        request_body.pop("expected_usage_count")
+    request_body = body([])
+    if keys is None:
+        request_body.pop("confirmed_usage_keys")
+        request_body["expected_usage_count"] = 0  # the Phase 5 body is not read
     else:
-        request_body["expected_usage_count"] = count
+        request_body["confirmed_usage_keys"] = keys
 
     response = _run(routes, key, _post(dir_name, request_body))
 
@@ -135,7 +143,8 @@ def test_a_usage_refusal_without_a_code_still_asks_for_confirmation(tmp_path, mo
     _write_concurrently(project_dir, "used", _use_as_guide("gone-1"))
 
     response = _run(routes, f"POST {P}/assets/permanent",
-                    _post(dir_name, {"asset_id": "gone-1", "expected_usage_count": 1}))
+                    _post(dir_name, {"asset_id": "gone-1",
+                                     "confirmed_usage_keys": _usage_keys(routes, project_dir)}))
 
     assert response.status == 409 and "code" not in _payload(response)
 

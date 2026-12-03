@@ -11,6 +11,7 @@ import shutil
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
@@ -175,6 +176,7 @@ from . import prompt_payload
 from . import scene_history_delta
 from . import scene_mutation_addressing
 from . import change_certificates
+from . import derived_media
 from . import write_request
 from . import project_write_registry
 from . import project_repair
@@ -5962,28 +5964,21 @@ def _original_take_audio(project: TimelineProject, video: Asset, source: dict,
 
 def _restored_take_audio(project: TimelineProject, video: Asset, source: dict,
                          geometry: dict, fps: float) -> tuple[Asset | None, str]:
-    """``(audio asset, "original" | "extracted")``, or ``(None, "failed")``."""
+    """``(audio asset, "original" | "extracted")``, or ``(None, "failed")``.
+
+    An extracted candidate is added to the project only when it is returned. One
+    extracted but unusable here is never added, and the derived-media cleanup removes
+    its file. Only "no audio" fails quietly; a refusal or a publish error propagates.
+    """
     original = _original_take_audio(project, video, source, geometry, fps)
     if original is not None:
         return original, "original"
     if video.asset_type == "video" and video.has_audio:
-        known = {candidate.asset_id for candidate in project.assets}
-        try:
-            derived = _prepare_video_audio_asset(project, video, bind_identity=True)
-        except Exception as exc:
-            logger.warning("Take audio extraction failed for %s: %s", video.asset_id, exc)
-            derived = None
-        if derived is not None and media_timeline_frames(derived, fps) > geometry["source_in_frame"]:
-            return derived, "extracted"
-        if derived is not None and derived.asset_id not in known:
-            # Extracted but unusable here: leave neither an asset nor a file behind.
-            project.assets = [candidate for candidate in project.assets if candidate is not derived]
-            derived_path = _asset_abspath(project, derived)
-            try:
-                if derived_path and os.path.isfile(derived_path):
-                    os.remove(derived_path)
-            except OSError:
-                logger.warning("Could not remove unused take audio %s", derived_path)
+        derived = _prepare_video_audio_asset(project, video, fps)
+        if (derived.kind in {"reused", "extracted"}
+                and media_timeline_frames(derived.asset, fps) > geometry["source_in_frame"]):
+            _add_derived_audio(project, derived)
+            return derived.asset, "extracted"
     return None, "failed"
 
 
@@ -6128,17 +6123,19 @@ def _apply_create_clip(
 
     audio_track = None
     audio_asset = None
-    if dual_drop:
-        # Extraction failure remains non-fatal: the video clip is still a valid
-        # drop and the returned canonical scene records that only it landed.
-        # Only extraction and the track build are inside the `try`: the link
-        # below must not have a refusal swallowed (its id was checked above).
-        try:
-            audio_asset = _prepare_video_audio_asset(project, asset)
-            if audio_asset:
-                if (_valid_audio_duration_frames(
-                        audio_asset, effective_scene_fps(project, scene)) <= 0):
-                    raise ValueError("Extracted audio has invalid duration metadata")
+    info = None
+    if fields.get("dual_drop"):
+        # Audio that cannot be placed is not a refusal: the video is still a valid
+        # drop. It places the video only, commits no derived asset, removes the
+        # audio lane this batch added for it, and says so (`audio_dropped`). Only
+        # "no audio" and a duration with no whole frame land here; a refusal or a
+        # publish error from the extraction propagates.
+        reason = "no_audio"
+        if dual_drop:
+            derived = _prepare_video_audio_asset(project, asset, effective_scene_fps(project, scene))
+            if derived.kind in {"reused", "extracted"}:
+                _add_derived_audio(project, derived)
+                audio_asset = derived.asset
                 audio_track = AudioTrack(
                     source_path=audio_asset.path,
                     timeline_start_frame=start_frame,
@@ -6149,17 +6146,21 @@ def _apply_create_clip(
                 if track_id:
                     audio_track.track_id = track_id
                 scene.audio_tracks.append(audio_track)
-        except Exception as exc:
-            logger.warning("Dual drop audio extraction failed: %s", exc)
-            audio_track = None
-        if audio_track is not None and fields.get("linked") is not False and fields.get(
-                "link_video_audio", True):
+            elif derived.kind == "invalid_duration":
+                reason = "invalid_duration"
+        if audio_track is None:
+            info = {"audio_dropped": {
+                "reason": reason,
+                "removed_audio_lane": _remove_batch_created_audio_lane(
+                    scene, audio_lane_idx, batch_start),
+            }}
+        elif fields.get("linked") is not False and fields.get("link_video_audio", True):
             _add_link_group(scene, [
                 {"type": "clip", "id": clip.clip_id},
                 {"type": "audio", "id": audio_track.track_id},
             ], group_id or None)
 
-    return clip, audio_track, audio_asset, None
+    return clip, audio_track, audio_asset, info
 
 
 def _require_restored_clip_lanes(scene: Scene, fields: dict, expected_lanes) -> tuple[int, int, bool]:
@@ -6310,16 +6311,19 @@ def _apply_create_audio_track(
         return track, (audio if audio is not asset else None), info
 
     derived_audio_asset = None
+    derived = None
     if asset.asset_type == "video":
         if not asset.has_audio:
             _mutation_error("Video has no embedded audio", 400, "no_embedded_audio")
-        try:
-            derived_audio_asset = _prepare_video_audio_asset(project, asset)
-        except Exception as exc:
-            logger.warning("Audio-only drop extraction failed for %s: %s", asset_id, exc)
-        if not derived_audio_asset:
-            _mutation_error("Failed to extract audio from video", 500,
+        # A definite refusal when nothing could be extracted (422, not a 500 the
+        # client reads as an unknown outcome). A sub-frame extraction is refused
+        # below as `invalid_media_duration`; the derived-media cleanup removes its
+        # file. A refusal or a publish error from the extraction propagates.
+        derived = _prepare_video_audio_asset(project, asset, effective_scene_fps(project, scene))
+        if derived.kind == "no_audio":
+            _mutation_error("Failed to extract audio from video", 422,
                             "audio_extraction_failed")
+        derived_audio_asset = derived.asset
         asset = derived_audio_asset
 
     start_frame = _mutation_int(fields.get("timeline_start_frame", 0), "timeline_start_frame")
@@ -6339,6 +6343,8 @@ def _apply_create_audio_track(
     if track_id:
         track.track_id = track_id
     scene.audio_tracks.append(track)
+    if derived is not None:
+        _add_derived_audio(project, derived)
     return track, derived_audio_asset, None
 
 
@@ -6486,7 +6492,10 @@ def _apply_scene_mutation_operation(project: TimelineProject, scene: Scene, op: 
             "audio_track": audio_track.to_dict() if audio_track else None,
             "audio_asset": audio_asset.to_dict() if audio_asset else None,
         }
-        if restoration is not None:
+        if restoration is not None and "audio_dropped" in restoration:
+            # A dual drop whose audio could not be placed: the video only.
+            result["audio_dropped"] = restoration["audio_dropped"]
+        elif restoration is not None:
             result["take_restoration"] = restoration
         return result
     if op_type == "create_audio_track":
@@ -6832,13 +6841,36 @@ def _apply_scene_mutations_sync(request: web.Request, scene_id: str, operations:
         evidence.clear()
         return _apply_scene_mutation_batch(project, scene_id, operations, evidence=evidence)
 
-    return _commit_registered_write(
-        request,
-        "POST /sonder-editor/project/{project_id}/scenes/{scene_id}/mutations",
-        apply,
-        body={"operations": operations},
-        change_evidence=lambda: evidence.get("flags"),
-    )
+    # Derived audio is published before the commit (`_prepare_video_audio_asset`); every
+    # file published here that the commit does not reference -- a refusal, a version
+    # conflict, an exception, an attempt whose choice a retry replaced -- is removed.
+    with derived_media.derived_media_ledger() as published:
+        committed_project = None
+        try:
+            project, payload = _commit_registered_write(
+                request,
+                "POST /sonder-editor/project/{project_id}/scenes/{scene_id}/mutations",
+                apply,
+                body={"operations": operations},
+                change_evidence=lambda: evidence.get("flags"),
+            )
+            committed_project = project
+        finally:
+            if published:
+                _discard_unreferenced_files(
+                    published[0].project_dir,
+                    [(entry.rel_path, entry.abs_path) for entry in published],
+                    committed=committed_project)
+        thumbnails = []
+        for entry in published:
+            derived = _project_asset_for_source_path(project, entry.rel_path)
+            if derived is not None:
+                thumbnails.append((derived.asset_id, entry.abs_path, entry.signature))
+        if thumbnails:
+            # The handler pops this before the reply and writes each thumbnail after
+            # the commit; absolute paths never reach the JSON.
+            payload[DERIVED_THUMBNAILS_KEY] = thumbnails
+    return project, payload
 
 
 def _apply_scene_mutation_batch(project: TimelineProject, scene_id: str,
@@ -9687,105 +9719,248 @@ def _extract_audio_from_video(video_path: str, output_path: str) -> bool:
 
 
 def _extraction_identity(video: Asset) -> dict:
-    """The video media a bound sidecar is extracted from, named into its path.
+    """The video media a derived audio file is extracted from, named into its path.
 
     Stable fields only: Save Video registers a take before its probe signature
     is known, and sync fills that in later. A replacement, or a sync that sees a
-    different frame count, marks the video replaced and so ends restoration.
+    different frame count, marks the video replaced and so ends restoration;
+    `_derived_audio_digest` adds `media_replaced_at`, so a video replaced through
+    Sonder (which keeps its `asset_id`) names a new family.
     """
     return {"asset_id": video.asset_id, "path": str(video.path or "").replace("\\", "/"),
             "frame_count": int(getattr(video, "frame_count", 0) or 0),
             "duration_sec": float(getattr(video, "duration_sec", 0.0) or 0.0)}
 
 
-def _prepare_video_audio_asset(project: TimelineProject, asset: Asset, *,
-                               bind_identity: bool = False) -> Asset | None:
-    """Extract a video asset's embedded audio into a derived audio asset.
+def _derived_audio_digest(video: Asset, video_signature: str) -> str:
+    """The name family's digest: the video's identity, `media_replaced_at`, and the
+    video FILE's signature as it is on disk now (``video_signature``, read at
+    extraction time, never the recorded field). A file overwritten outside Sonder at
+    the same length keeps every recorded field, so only the live signature tells its
+    audio apart; such a video is extracted again, once."""
+    identity = {**_extraction_identity(video),
+                "media_replaced_at": str(getattr(video, "media_replaced_at", "") or ""),
+                "video_signature": str(video_signature or "")}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()[:8]
 
-    Shared by dual-drop clip creation and audio-only video drops. Reuses the
-    derived ``media/{asset_id}_audio.wav`` path so repeated drops of the same
-    video dedupe to one audio asset. Returns the audio Asset, or None when the
-    video has no usable audio. Blocking (ffmpeg/ffprobe/thumbnail) — never call it
-    from a route handler directly.
 
-    It reaches this function through the scene mutations batch, so in practice it
-    runs on the PROJECT pool rather than the default one: its result feeds the same
+@dataclass(frozen=True)
+class DerivedAudio:
+    """What `_prepare_video_audio_asset` made of a video's embedded audio.
+
+    ``kind`` is one of:
+
+    - ``"reused"``: ``asset`` is an audio asset already in the project, from this
+      video's name family, whose file still matches its record;
+    - ``"extracted"``: ``asset`` is a new candidate, not yet added to the project;
+      its file is published and in the ledger;
+    - ``"invalid_duration"``: ``asset`` (reused or a new candidate) has no whole
+      timeline frame at the scene's rate; a new candidate's file is in the ledger,
+      so the cleanup removes it;
+    - ``"no_audio"``: nothing could be extracted (no stream, ffmpeg or the probe
+      failed, or the video file is missing); ``asset`` is None.
+    """
+    kind: str
+    asset: Asset | None = None
+
+
+def _derived_audio_family(asset_key: str, digest: str):
+    """`media/{key}_audio_{digest}-{8 hex}.wav`, compared after `normcase`."""
+    prefix = os.path.normcase(f"media/{asset_key}_audio_{digest}-")
+    suffix = os.path.normcase(".wav")
+    return re.compile(re.escape(prefix) + "[0-9a-f]{8}" + re.escape(suffix))
+
+
+def _reusable_derived_audio(project: TimelineProject, asset_key: str, digest: str) -> Asset | None:
+    """The first audio asset of this video's name family whose file is on disk with the
+    non-empty signature its record holds, in sorted path order. Nothing outside the
+    family is ever reused: media sync turns any file in `media/` into a record carrying
+    the file's current signature, so "a record at the path" proves nothing about what
+    produced it."""
+    family = _derived_audio_family(asset_key, digest)
+    candidates = []
+    for candidate in project.assets:
+        if candidate.asset_type != "audio" or getattr(candidate, "trashed_at", ""):
+            continue
+        normalized = os.path.normcase(_normalize_project_relpath(getattr(candidate, "path", "") or ""))
+        if family.fullmatch(normalized):
+            candidates.append((normalized, candidate))
+    for _normalized, candidate in sorted(candidates, key=lambda entry: entry[0]):
+        recorded = str(getattr(candidate, "media_probe_signature", "") or "")
+        path = _asset_abspath(project, candidate)
+        if recorded and path and os.path.isfile(path) and _media_probe_signature(path) == recorded:
+            return candidate
+    return None
+
+
+def _derived_audio_destination(project: TimelineProject, asset_key: str,
+                               digest: str) -> tuple[str, str]:
+    """A fresh name in the family: free in the loaded project and on disk
+    (`_unique_import_destination`'s rule)."""
+    known = {os.path.normcase(_normalize_project_relpath(getattr(asset, "path", "") or ""))
+             for asset in project.assets}
+    for _attempt in range(128):
+        rel_path = os.path.join("media", f"{asset_key}_audio_{digest}-{uuid.uuid4().hex[:8]}.wav")
+        abs_path = resolve_project_path(project, rel_path, purpose="derived audio path")
+        if (abs_path and os.path.normcase(_normalize_project_relpath(rel_path)) not in known
+                and not os.path.lexists(abs_path)):
+            return rel_path, abs_path
+    raise RuntimeError("Could not allocate a unique derived audio path")
+
+
+def _prepare_video_audio_asset(project: TimelineProject, asset: Asset, fps: float) -> DerivedAudio:
+    """A video asset's embedded audio as a derived audio asset (`DerivedAudio`).
+
+    Shared by dual-drop clip creation, audio-only video drops and take restoration.
+    It never adds the asset: each caller adds an ``"extracted"`` candidate only when
+    it places a track. Blocking (ffmpeg/ffprobe) -- never call it from a route handler.
+
+    1. Reuse: only this video's name family, ``media/{key}_audio_{digest}-{8 hex}.wav``,
+       whose digest covers the source identity (`_derived_audio_digest`), and only a
+       file that still matches its record (`_reusable_derived_audio`). A legacy
+       ``{key}_audio.wav`` or an unsuffixed bound name is never reused, so a video
+       extracted under one is extracted again, once.
+    2. Otherwise extract into an upload-staging file (`owned_staging_file`: media sync
+       skips it, the stale-part sweep leaves it alone, it is removed however this
+       ends), probe the duration there, check the video did not change meanwhile
+       (409 `source_changed`), then publish with `atomic_replace` under a fresh name
+       in the family and record the file in the derived-media ledger.
+
+    The ledger (`derived_media`) is checked before any work: there is none outside
+    `_apply_scene_mutations_sync`, and a publish nobody cleans up is a bug, so this
+    raises `RuntimeError`. Only ffmpeg, probe and missing-file failures become
+    ``"no_audio"``; a refusal or a `RuntimeError` propagates, and no caller swallows
+    it. A staging or publish `OSError` or `UploadRequestError` becomes the coded,
+    path-free `500 derived_audio_publish_failed` (nothing was committed), never a
+    `FileNotFoundError` the handler would answer as a 404 carrying absolute paths.
+
+    Runs on the PROJECT pool, inside the batch's apply: its result feeds the same
     compare-and-swap, so it cannot be split off without splitting the commit. That is
     the one place project threads carry ffmpeg work, and `durable_rules` bounds it to
-    one media-I/O create per batch — which is what keeps the pool's sizing reasoning
+    one media-I/O create per batch -- which is what keeps the pool's sizing reasoning
     about lock contention rather than encode time.
 
-    ``bind_identity`` (take restoration) never reads the shared path: whatever
-    sits there -- a sidecar from before a replacement, or an export take's own
-    audio -- says nothing provable about this media. It uses a path named for
-    the media identity instead, which only a bound extraction writes, so a file
-    there was extracted from exactly this media.
+    Residuals: a crash between the publish and the commit leaves a suffixed, unowned
+    file that the next sync adopts (its content is the right audio, from this code).
+    A sync that scanned the published file before the cleanup unlinked it records an
+    asset that then reads as Missing: neither side holds the lock across its check and
+    its unlink, the same as `_commit_derived_image`.
     """
-    video_path = _asset_abspath(project, asset)
+    published = derived_media.current_ledger()
     asset_key = _asset_storage_key(project, asset, purpose="derived audio asset id")
     if not asset_key:
-        return None
-    def sidecar(filename):
-        rel_path = os.path.join("media", filename)
-        abs_path = resolve_project_path(project, rel_path, purpose="derived audio path")
-        rel_norm = _normalize_project_relpath(rel_path)
-        existing = next((a for a in project.assets
-                         if _normalize_project_relpath(getattr(a, "path", "") or "") == rel_norm), None)
-        return rel_path, abs_path, existing
+        return DerivedAudio("no_audio")
+    video_path = _asset_abspath(project, asset)
+    if not video_path or not os.path.isfile(video_path):
+        return DerivedAudio("no_audio")
+    # The family is named for the video file as it is now (`_derived_audio_digest`).
+    source_signature = _media_probe_signature(video_path)
+    digest = _derived_audio_digest(asset, source_signature)
 
-    if bind_identity:
-        digest = hashlib.sha256(json.dumps(_extraction_identity(asset), sort_keys=True)
-                                .encode("utf-8")).hexdigest()[:8]
-        filename = f"{asset_key}_audio_{digest}.wav"
-    else:
-        filename = f"{asset_key}_audio.wav"
-    audio_rel_path, audio_abs_path, existing_audio_asset = sidecar(filename)
-    if not audio_abs_path:
-        return None
+    def classified(audio: Asset) -> str:
+        if _valid_audio_duration_frames(audio, fps) <= 0:
+            return "invalid_duration"
+        return "reused" if any(audio is existing for existing in project.assets) else "extracted"
 
-    extracted = True
-    if not os.path.isfile(audio_abs_path):
-        if not video_path or not os.path.isfile(video_path):
-            return None
-        extracted = _extract_audio_from_video(video_path, audio_abs_path)
+    reused = _reusable_derived_audio(project, asset_key, digest)
+    if reused is not None:
+        return DerivedAudio(classified(reused), reused)
 
-    audio_dur = 0.0
-    if (
-        extracted
-        and os.path.isfile(audio_abs_path)
-        and os.path.getsize(audio_abs_path) > 1024
-    ):
-        audio_dur = _get_audio_duration(audio_abs_path)
+    probe_path = resolve_project_path(project, os.path.join("media", f"{asset_key}_audio.wav"),
+                                      purpose="derived audio path")
+    if not probe_path:
+        return DerivedAudio("no_audio")
+    try:
+        return _extract_and_publish_derived_audio(
+            project, asset, fps, asset_key, digest, video_path, probe_path, source_signature,
+            published, classified)
+    except (OSError, UploadRequestError) as exc:
+        logger.warning("Could not save the audio extracted from %s: %s", asset.asset_id, exc)
+        _mutation_error("Could not save the audio extracted from the video, so nothing was "
+                        "changed. Try again.", 500, "derived_audio_publish_failed")
 
-    if audio_dur > 0:
-        audio_asset = existing_audio_asset
-        if audio_asset:
-            if audio_asset.duration_sec != audio_dur:
-                audio_asset.duration_sec = audio_dur
-            audio_asset.duration_checked = True
-            audio_asset.media_probe_signature = _media_probe_signature(audio_abs_path)
-        else:
-            audio_asset = Asset(
-                name=f"{asset.name} (audio)",
-                asset_type="audio",
-                path=audio_rel_path,
-                duration_sec=audio_dur,
-                duration_checked=True,
-                media_probe_signature=_media_probe_signature(audio_abs_path),
-            )
-            project.add_asset(audio_asset)
-            thumb_path = _asset_thumbnail_path(project, audio_asset)
-            if thumb_path:
-                ensure_thumbnail("audio", audio_abs_path, thumb_path)
-        return audio_asset
 
-    # Empty/failed extraction: clean up the orphan unless an asset references it
-    if os.path.isfile(audio_abs_path) and not existing_audio_asset:
+def _extract_and_publish_derived_audio(project, asset, fps, asset_key, digest, video_path,
+                                       probe_path, source_signature, published,
+                                       classified) -> DerivedAudio:
+    """`_prepare_video_audio_asset`'s step 2: extract into staging, probe, check the
+    source, publish under a fresh family name and record it in the ledger."""
+    with owned_staging_file(os.path.dirname(probe_path), f"{asset_key}_audio.wav") as staged_path:
+        if not _extract_audio_from_video(video_path, staged_path):
+            return DerivedAudio("no_audio")
+        if not os.path.isfile(staged_path) or os.path.getsize(staged_path) <= 1024:
+            return DerivedAudio("no_audio")
+        audio_dur = _get_audio_duration(staged_path)
+        if not audio_dur or audio_dur <= 0:
+            return DerivedAudio("no_audio")
+        if _media_probe_signature(video_path) != source_signature:
+            _mutation_error("The video changed while its audio was extracted. Try again.",
+                            409, "source_changed")
+        rel_path, abs_path = _derived_audio_destination(project, asset_key, digest)
+        atomic_replace(staged_path, abs_path)
+        signature = _media_probe_signature(abs_path)
+        published.append(derived_media.PublishedFile(
+            project_dir=str(project.project_dir or ""), rel_path=rel_path,
+            abs_path=abs_path, signature=signature))
+    candidate = Asset(
+        name=f"{asset.name} (audio)",
+        asset_type="audio",
+        path=rel_path,
+        duration_sec=audio_dur,
+        duration_checked=True,
+        media_probe_signature=signature,
+    )
+    return DerivedAudio(classified(candidate), candidate)
+
+
+def _add_derived_audio(project: TimelineProject, outcome: DerivedAudio) -> None:
+    """Add an extracted candidate the caller is placing; by identity, never `in`
+    (`Asset` equality hydrates provenance)."""
+    audio = outcome.asset
+    if audio is not None and not any(audio is existing for existing in project.assets):
+        project.add_asset(audio)
+
+
+# `_apply_scene_mutations_sync` returns the committed derived files' thumbnails to
+# write, `(asset_id, abs_path, signature)`, under this payload key; the handler pops
+# it before the reply.
+DERIVED_THUMBNAILS_KEY = "_derived_thumbnails"
+
+
+def _discard_unreferenced_files(project_dir: str, paths, *,
+                                committed: TimelineProject | None = None) -> None:
+    """Remove each published file, ``(rel_path, abs_path)``, that no asset references.
+
+    Decided by the PATH (`durable_rules`: media moved aside for a mutation): the
+    committed document (``committed``) answers when the commit succeeded, otherwise one
+    fresh `load_project`. "Referenced" is `_project_asset_for_source_path` (normcase
+    absolute), so a record under another spelling or case keeps its file. When the load
+    fails every file is kept and a warning logged: an orphan the next sync adopts is
+    recoverable, a deleted file the document names is not.
+
+    Used by the scene batch's derived-media ledger, `_commit_derived_image` and
+    `_streamed_import_commit`.
+    """
+    paths = [(rel_path, abs_path) for rel_path, abs_path in paths or () if abs_path]
+    if not paths:
+        return
+    project = committed
+    if project is None:
         try:
-            os.remove(audio_abs_path)
-        except OSError:
-            pass
-    return None
+            project = load_project(project_dir)
+        except Exception:
+            logger.warning("Could not check %d published file(s) against the project; kept",
+                           len(paths), exc_info=True)
+            return
+    for rel_path, abs_path in paths:
+        try:
+            if _project_asset_for_source_path(project, rel_path) is not None:
+                continue
+            if os.path.isfile(abs_path):
+                os.remove(abs_path)
+        except Exception:
+            logger.warning("Could not remove an unreferenced published file %s", abs_path,
+                           exc_info=True)
 
 
 def _media_probe_signature(filepath: str) -> str:
@@ -10871,26 +11046,27 @@ def _confirmed_asset_ids(body) -> set[str]:
     return set(raw)
 
 
-def _confirmed_usage_count(body) -> int:
-    """The usage count a permanent-delete confirmation showed the user
-    (`expected_usage_count`).
+def _confirmed_usage_keys(body) -> set[str]:
+    """The usages a permanent-delete confirmation showed the user, by key
+    (`confirmed_usage_keys`, each row's `usage_key`; an empty list is a zero-use delete).
 
-    Permanent deletion acts on what was confirmed (write pipeline Phase 5): an asset
-    that has gained usages since the dialog is refused rather than deleted out from
-    under them. A request without the count (an older page) is refused with nothing
-    changed, never trusted."""
-    raw = body.get("expected_usage_count") if isinstance(body, dict) else None
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-        _mutation_error("Confirm this again: the request does not say how many places the "
-                        "asset was used when you confirmed, so nothing was deleted. Reload "
-                        "the page if this repeats.", 400, "confirmed_set_required")
-    return raw
+    Permanent deletion acts on what was confirmed (Rollback Phase 3): an asset used
+    anywhere its dialog did not show is refused rather than deleted out from under that
+    use, so a use removed in one place and added in another is not a match. A request
+    without the list (an older page) is refused with nothing changed, never trusted."""
+    raw = body.get("confirmed_usage_keys") if isinstance(body, dict) else None
+    if not isinstance(raw, list) or not all(isinstance(value, str) for value in raw):
+        _mutation_error("Confirm this again: the request does not name the uses you "
+                        "confirmed, so nothing was deleted. Reload the page if this "
+                        "repeats.", 400, "confirmed_set_required")
+    return set(raw)
 
 
-# A permanent delete acts on what its dialog confirmed (write pipeline Phase 5). Both
-# checks run inside `apply_fn`, on every attempt's document, so a version-conflict
-# retry (the server's re-application or the browser's) never deletes an asset another
-# window restored meanwhile, nor one used in more places than the dialog counted. Both
+# A permanent delete acts on what its dialog confirmed (write pipeline Phase 5, by
+# usage key since Rollback Phase 3). Both checks run inside `apply_fn`, on every
+# attempt's document, so a version-conflict retry (the server's re-application or the
+# browser's) never deletes an asset another window restored meanwhile, nor one used
+# anywhere the dialog did not show. Both
 # refusals are coded, so no client retries them; their bodies are carried verbatim
 # (`_AssetDeleteRefused`) beside the usage refusals the gallery already reads.
 def _require_still_in_trash(assets: list[Asset]) -> None:
@@ -10904,11 +11080,13 @@ def _require_still_in_trash(assets: list[Asset]) -> None:
         })
 
 
-def _require_confirmed_usage_count(usage: dict, expected_usage_count: int) -> None:
-    """Fewer usages than confirmed pass: everything orphaned was confirmed."""
-    if usage["usage_count"] > expected_usage_count:
+def _require_confirmed_usages(usage: dict, confirmed: set[str]) -> None:
+    """Refuse when any current use's key is one the dialog did not show. Fewer uses
+    pass: everything orphaned was confirmed. The refusal carries the current rows, so
+    the gallery can name the new ones and ask again."""
+    if any(row.get("usage_key") not in confirmed for row in usage["usages"]):
         raise _AssetDeleteRefused({
-            "error": "Not deleted: the asset is now used in more places than when you confirmed.",
+            "error": "Not deleted: the asset is now used in places you did not confirm.",
             "code": "usages_changed",
             "usages": usage["usages"],
             "usage_count": usage["usage_count"],
@@ -10958,6 +11136,7 @@ def _usage_sort_key(project: TimelineProject, usage: dict) -> tuple:
     item_id = (
         usage.get("clip_id")
         or usage.get("track_id")
+        or usage.get("guide_id")
         or usage.get("job_id")
         or usage.get("member_id")
         or ""
@@ -11006,6 +11185,7 @@ def _find_asset_usages(project: TimelineProject, asset: Asset) -> dict:
                     "type": "guide_frame",
                     "scene_id": scene.scene_id,
                     "scene_name": scene.name,
+                    "guide_id": guide.guide_id,
                     "frame_index": guide.frame_index,
                     "strength": guide.strength,
                 })
@@ -11063,12 +11243,40 @@ def _find_asset_usages(project: TimelineProject, asset: Asset) -> dict:
                 "status": job.status,
             })
 
+    for usage in usages:
+        usage["usage_key"] = _usage_key(usage)
     usages.sort(key=lambda usage: _usage_sort_key(project, usage))
     return {
         "asset_id": asset.asset_id,
         "usages": usages,
         "usage_count": len(usages),
     }
+
+
+def _usage_key(usage: dict) -> str:
+    """One usage row's key: what a permanent delete's dialog confirms
+    (`confirmed_usage_keys`). Injective (a JSON array) and stable across loads: every
+    row it names has a stored or deterministically minted id (clips, audio tracks and
+    jobs: `timeline_state.mint_missing_row_ids`; guides: `_ensure_stable_link_item_ids`);
+    a Library member with a blank id keys by its Reference and order. The asset id is
+    part of it, because two assets can share a path and so the same clip."""
+    kind = str(usage.get("type") or "")
+    if kind == "clip":
+        item = usage.get("clip_id")
+    elif kind == "audio_track":
+        item = usage.get("track_id")
+    elif kind == "guide_frame":
+        item = usage.get("guide_id")
+    elif kind in {"generation_job", "queued_reference_input"}:
+        item = usage.get("job_id")
+    elif kind == "reference_member":
+        member_id = usage.get("member_id")
+        item = ([usage.get("reference_id"), member_id] if member_id
+                else [usage.get("reference_id"), None, usage.get("order")])
+    else:
+        item = None
+    return json.dumps([kind, str(usage.get("asset_id") or ""), str(usage.get("scene_id") or ""),
+                       item], separators=(",", ":"))
 
 
 def _has_pending_frozen_input_usage(usage: dict) -> bool:
@@ -12043,12 +12251,7 @@ def _streamed_import_commit(project_dir: str, staged_path: str, filename: str, f
             raise last_conflict
         raise RuntimeError("Import commit retry loop exhausted")
     except Exception:
-        try:
-            latest = load_project(project_dir)
-            if latest.asset_for_source_path(rel_path) is None and os.path.isfile(final_path):
-                os.remove(final_path)
-        except Exception:
-            logger.warning("Could not clean an unregistered streamed import", exc_info=True)
+        _discard_unreferenced_files(project_dir, [(rel_path, final_path)])
         raise
 
 
@@ -12134,19 +12337,15 @@ def _commit_derived_image(request: web.Request, route_key: str, route_project: T
         return project, asset_id, final_path, signature
     finally:
         if not committed:
-            try:
-                latest = load_project(project_dir)
-                if latest.asset_for_source_path(rel_path) is None and os.path.isfile(final_path):
-                    os.remove(final_path)
-            except Exception:
-                logger.warning("Could not clean an unregistered derived image", exc_info=True)
+            _discard_unreferenced_files(project_dir, [(rel_path, final_path)])
 
 
 def _write_derived_thumbnail(project: TimelineProject, asset_id: str, source_path: str,
-                             signature: str) -> None:
-    """The committed image's thumbnail, from the file and signature just published: a
-    temp file renamed into place, no project reloads. Best effort: the thumbnail route
-    regenerates a missing one on demand."""
+                             signature: str, asset_type: str = "image") -> None:
+    """The committed derived file's thumbnail (an image's, or an audio file's waveform),
+    from the file and signature just published: a temp file renamed into place, no
+    project reloads. Best effort: the thumbnail route regenerates a missing one on
+    demand."""
     asset = project.get_asset(asset_id)
     thumb_path = _asset_thumbnail_path(project, asset) if asset else ""
     if not thumb_path or os.path.isfile(thumb_path):
@@ -12154,7 +12353,7 @@ def _write_derived_thumbnail(project: TimelineProject, asset_id: str, source_pat
     os.makedirs(os.path.dirname(thumb_path), exist_ok=True)
     temp_path = f"{thumb_path}.{uuid.uuid4().hex}.tmp.png"
     try:
-        if not ensure_thumbnail("image", source_path, temp_path):
+        if not ensure_thumbnail(asset_type, source_path, temp_path):
             return
         if _media_probe_signature(source_path) != signature:
             return
@@ -12168,13 +12367,15 @@ def _write_derived_thumbnail(project: TimelineProject, asset_id: str, source_pat
 
 
 async def _write_derived_thumbnail_best_effort(project: TimelineProject, asset_id: str,
-                                               source_path: str, signature: str) -> None:
+                                               source_path: str, signature: str,
+                                               asset_type: str = "image") -> None:
     """After the commit: a thumbnail failure is logged, never the request's failure."""
     try:
-        await asyncio.to_thread(_write_derived_thumbnail, project, asset_id, source_path, signature)
+        await asyncio.to_thread(_write_derived_thumbnail, project, asset_id, source_path,
+                                signature, asset_type)
     except Exception:
-        logger.warning("Could not write a new image's thumbnail; it is regenerated on demand",
-                       exc_info=True)
+        logger.warning("Could not write a new %s asset's thumbnail; it is regenerated on demand",
+                       asset_type, exc_info=True)
 
 
 def _is_reparse_entry(path: str) -> bool:
@@ -14852,7 +15053,7 @@ if routes is not None:
             return _json_error("asset_id is required", 400)
         force = bool(body.get("force", False))
         try:
-            expected_usage_count = _confirmed_usage_count(body)
+            confirmed_usage_keys = _confirmed_usage_keys(body)
         except ProjectMutationRequestError as e:
             return _mutation_json_error(e)
 
@@ -14870,7 +15071,7 @@ if routes is not None:
                     "usages": usage["usages"],
                     "usage_count": usage["usage_count"],
                 })
-            _require_confirmed_usage_count(usage, expected_usage_count)
+            _require_confirmed_usages(usage, confirmed_usage_keys)
             if usage["usage_count"] > 0 and not force:
                 raise _AssetDeleteRefused({
                     "error": "Asset is in use",
@@ -14918,7 +15119,7 @@ if routes is not None:
         asset_ids = body.get("asset_ids", [])
         force = bool(body.get("force", False))
         try:
-            expected_usage_count = _confirmed_usage_count(body)
+            confirmed_usage_keys = _confirmed_usage_keys(body)
         except ProjectMutationRequestError as e:
             return _mutation_json_error(e)
 
@@ -14933,7 +15134,7 @@ if routes is not None:
                     "usages": usage["usages"],
                     "usage_count": usage["usage_count"],
                 })
-            _require_confirmed_usage_count(usage, expected_usage_count)
+            _require_confirmed_usages(usage, confirmed_usage_keys)
             if usage["usage_count"] > 0 and not force:
                 raise _AssetDeleteRefused({
                     "error": "One or more assets are still in use",
@@ -15802,6 +16003,10 @@ if routes is not None:
         except ProjectMutationRequestError as exc:
             return _mutation_json_error(exc)
 
+        # Derived audio's waveform thumbnails, after the commit (best effort).
+        for asset_id, source_path, signature in payload.pop(DERIVED_THUMBNAILS_KEY, None) or ():
+            await _write_derived_thumbnail_best_effort(project, asset_id, source_path,
+                                                       signature, "audio")
         _remember_request_project(request, project)
         response = web.json_response(payload)
         certificate = _request_change_certificate(request)

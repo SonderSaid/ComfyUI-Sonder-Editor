@@ -993,7 +993,8 @@ def test_a_busy_project_answers_503_with_the_editor_headers(held, monkeypatch):
     routes = _load_route_module(monkeypatch)
 
     async def handler(_request):
-        pm.save_project(pm.load_project(held[0]), notify=False, lock_wait=0)
+        with pm.allow_project_lock_on_loop("a stand-in handler raises busy through the middleware"):
+            pm.save_project(pm.load_project(held[0]), notify=False, lock_wait=0)
 
     request = make_mocked_request("PUT", "/sonder-editor/project/Shared")
     response = asyncio.run(routes._project_error_middleware(request, handler))

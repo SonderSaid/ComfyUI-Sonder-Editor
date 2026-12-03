@@ -3799,27 +3799,29 @@ export class EditorNodeController {
         return { status: "trashed", ...payload };
     }
 
-    // Permanent deletes carry the usage count their dialog confirmed: the server
-    // refuses an asset no longer in Trash (`not_in_trash`) or used in more places
-    // (`usages_changed`), on every attempt, so the retry is safe. Only a code-less
-    // 409 is a usage question.
-    async _permanentDeleteAsset(assetId, force = false, expectedUsageCount = 0) {
+    // Permanent deletes carry the usage keys their dialog confirmed: the server
+    // refuses an asset no longer in Trash (`not_in_trash`) or used anywhere the dialog
+    // did not show (`usages_changed`), on every attempt, so the retry is safe. Only a
+    // code-less 409 is a usage question. A missing list is left out of the body, so
+    // the server refuses it rather than read it as no uses.
+    async _permanentDeleteAsset(assetId, force = false, confirmedUsageKeys = null) {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_permanent_delete");
         const { payload, requestId } = await this._runDormantAssetWrite("/assets/permanent", "POST", {
-            asset_id: assetId, force: !!force, expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
+            asset_id: assetId, force: !!force,
+            confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
         });
         if (payload.status === "conflict") return payload;
         await this._refreshAfterDeletingAssets(requestId, "asset_permanent_delete_complete");
         return { status: "deleted", ...payload };
     }
 
-    async _bulkPermanentDeleteAssets(assetIds, force = false, expectedUsageCount = 0) {
+    async _bulkPermanentDeleteAssets(assetIds, force = false, confirmedUsageKeys = null) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_permanent_delete");
         const { payload, requestId } = await this._runDormantAssetWrite("/assets/bulk-permanent-delete", "POST", {
             asset_ids: assetIds, force: !!force,
-            expected_usage_count: Math.max(0, Number(expectedUsageCount) || 0),
+            confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
         });
         if (payload.status === "conflict") return payload;
         await this._refreshAfterDeletingAssets(requestId, "asset_bulk_permanent_delete_complete");
@@ -4066,10 +4068,10 @@ export class EditorNodeController {
             onBulkDeleteAssets: async (assetIds, force) => await this._bulkDeleteAssets(assetIds, force),
             onRestoreAsset: async (assetId) => await this._restoreAsset(assetId),
             onBulkRestoreAssets: async (assetIds) => await this._bulkRestoreAssets(assetIds),
-            onPermanentDeleteAsset: async (assetId, force, expectedUsageCount) =>
-                await this._permanentDeleteAsset(assetId, force, expectedUsageCount),
-            onBulkPermanentDeleteAssets: async (assetIds, force, expectedUsageCount) =>
-                await this._bulkPermanentDeleteAssets(assetIds, force, expectedUsageCount),
+            onPermanentDeleteAsset: async (assetId, force, confirmedUsageKeys) =>
+                await this._permanentDeleteAsset(assetId, force, confirmedUsageKeys),
+            onBulkPermanentDeleteAssets: async (assetIds, force, confirmedUsageKeys) =>
+                await this._bulkPermanentDeleteAssets(assetIds, force, confirmedUsageKeys),
             onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),

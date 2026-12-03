@@ -24,6 +24,7 @@ from server.path_security import (
 )
 from server.timeline_state import Asset, TimelineProject
 import server.routes as routes
+from server import derived_media
 from server.timeline_renderer import _resolve_project_media_path
 
 
@@ -254,7 +255,9 @@ def test_prepare_video_audio_asset_skips_hostile_asset_id_destination(tmp_path, 
     monkeypatch.setattr(routes, "_extract_audio_from_video", lambda *_args, **_kwargs: pytest.fail("extraction should be skipped"))
     monkeypatch.setattr(routes, "_get_audio_duration", lambda *_args, **_kwargs: 0.0)
 
-    assert routes._prepare_video_audio_asset(project, asset) is None
+    with derived_media.derived_media_ledger() as published:
+        assert routes._prepare_video_audio_asset(project, asset, 24.0).kind == "no_audio"
+    assert published == []
     assert external_audio.exists()
 
 

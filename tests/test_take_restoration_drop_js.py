@@ -117,7 +117,8 @@ class Harness {{
       const length = this.dragged.timeline_end_frame - this.dragged.timeline_start_frame;
       this.dragged.timeline_start_frame = this.c.dragTo;
       this.dragged.timeline_end_frame = this.c.dragTo + length; }}
-    if (this.c.refuse) throw Object.assign(new Error(this.c.refuse), {{status: 409, payload: {{code: "id_conflict"}}}});
+    if (this.c.refuse) throw Object.assign(new Error(this.c.refuse), {{status: this.c.refuseStatus || 409,
+      code: this.c.refuseCode || "id_conflict", payload: {{code: this.c.refuseCode || "id_conflict"}}}});
     // The reply echoes the ids the create sent, as the server does, unless the
     // case says otherwise (an older backend that re-mints, an extraction failure).
     const f = create.fields;
@@ -130,7 +131,8 @@ class Harness {{
       clip: {{...f, clip_id: this.c.replyClipId || f.clip_id || "created",
         timeline_end_frame: (f.timeline_start_frame || 0) + (this.c.replyLength || 40)}}, audio_track: audio, group_id: group,
       take_restoration: this.c.warnings ? {{warnings: this.c.warnings,
-        ...(this.c.removedLane ? {{removed_audio_lane: true}} : {{}})}} : undefined}}]}}}};
+        ...(this.c.removedLane ? {{removed_audio_lane: true}} : {{}})}} : undefined,
+      ...(this.c.audioDropped ? {{audio_dropped: this.c.audioDropped}} : {{}})}}]}}}};
   }}
 }}
 const cases = {json.dumps(cases)};
@@ -296,3 +298,42 @@ assert.equal(s.normalizeEditorSettings({{ timelineBehavior: {{ restoreTakePlacem
     panel = (ROOT / "web/js/editor_settings_panel.js").read_text(encoding="utf-8")
     reset = panel[panel.index('"Reset Timeline Section"'):]
     assert "timelineBehavior: DEFAULT_EDITOR_SETTINGS.timelineBehavior" in reset[:400]
+
+
+# Rollback Phase 3: a dual drop whose audio could not be placed places the video only.
+AUDIO_DROPPED_NOTICE = ["warning", "The video was placed; its audio could not be extracted."]
+
+
+def test_a_dual_drop_without_audio_keeps_the_video_and_shrinks_only_a_removed_lane():
+    ordinary = {"params": TAKE, "payloadProvenance": True, "setting": False, "replyNoAudio": True}
+    [removed, kept] = _run([
+        {**ordinary, "audioDropped": {"reason": "no_audio", "removed_audio_lane": True}},
+        {**ordinary, "audioDropped": {"reason": "invalid_duration", "removed_audio_lane": False}},
+    ])
+    for result in (removed, kept):
+        create = _create(result)
+        assert create["fields"]["dual_drop"] is True
+        # Painted as a linked pair, settled to the video alone.
+        assert len(result["painted"]["audio"]) == 1 and len(result["painted"]["groups"]) == 1
+        assert [clip["clip_id"] for clip in result["clips"]] == [create["fields"]["clip_id"]]
+        assert result["audio"] == [] and result["groups"] == []
+        assert result["notices"].count(AUDIO_DROPPED_NOTICE) == 1
+        assert "dual_drop_asset_refresh" not in result["refreshes"]
+    assert removed["audioLanes"] == 1 and removed["audioConfigs"] == [{"name": "A", "lane_id": "lane-a"}]
+    assert kept["audioLanes"] == 2
+
+
+def test_a_dual_drop_with_its_audio_says_nothing_about_audio():
+    [result] = _run([{"params": TAKE, "payloadProvenance": True, "setting": False}])
+    assert AUDIO_DROPPED_NOTICE not in result["notices"]
+    assert len(result["audio"]) == 1 and result["audioLanes"] == 2
+
+
+def test_an_audio_only_drop_refused_422_removes_its_row_at_once():
+    [result] = _run([{"params": TAKE, "payloadProvenance": True, "setting": False, "lane": "audio",
+                      "rawY": 20, "refuse": "Failed to extract audio from video",
+                      "refuseStatus": 422, "refuseCode": "audio_extraction_failed"}])
+    assert _create(result)["type"] == "create_audio_track"
+    assert len(result["painted"]["audio"]) == 1
+    assert result["audio"] == []
+    assert ["error", "Failed to extract audio from video"] in result["notices"]
