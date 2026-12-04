@@ -49,6 +49,7 @@ a fresh `[Unreleased]` block.
 - Dropping a video whose audio can't be used (shorter than one frame, or gone from the file) places the video alone and says so, instead of leaving an empty audio lane. Dropping only such a video's audio is refused with a message instead of an error.
 - A drop or take restore that fails no longer leaves an extracted audio file in Media for the next media sync to turn into an asset. A WAV already in Media under a video's name is no longer taken for that video's audio: the audio is extracted again under a new name.
 - A timeline edit whose reply is lost, for example to a dropped connection, keeps its Undo step when it saved. When the editor can't tell whether it saved (for example after a server restart), it says so once and refreshes the timeline from the project.
+- Undo after creating a prompt format removes only that format. Before, it also removed formats created in another window since. When such an Undo is refused, for example because a scene now uses the format, pressing Undo again skips it.
 
 ### Changed
 - In **Manage** → **Modes**, the choice or category you are editing is highlighted, each Control ticked **In this choice** is shaded as you tick it, and the choice's details sit on their own panel.

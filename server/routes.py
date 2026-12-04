@@ -9002,6 +9002,14 @@ def _apply_delete_prompt_context_profile(project: TimelineProject, operation: di
     for field in required:
         if not _expected_matches(current.get(field), expected.get(field)):
             _mutation_error("Prompt format identity mismatch", 409, "identity_mismatch")
+    # Optional: the three fields above do not tell a format apart from one deleted
+    # and re-created elsewhere under the same id, version and name with another
+    # definition. Undo of a create sends the hash its create reply held, so it
+    # deletes only the definition it made. Compared against the same normalized
+    # profile (normalization is idempotent, so the hash survives a save and load).
+    if "content_hash" in expected and not _expected_matches(
+            current.get("content_hash"), expected.get("content_hash")):
+        _mutation_error("Prompt format identity mismatch", 409, "identity_mismatch")
     usages = _prompt_context_profile_usages(project, key)
     if usages:
         exc = ProjectMutationRequestError(
@@ -13999,6 +14007,11 @@ if routes is not None:
         # when a guarded value differs; any other body always saves.
         def update_project(project: TimelineProject) -> tuple[bool, None]:
             normalized_profile_update = None
+            # Whole-list profile write. Retained for compatibility only: since Rollback
+            # Phase 4b no frontend in this repository sends it (a format step deletes
+            # or re-creates one format by name). Remove once no supported frontend
+            # sends it; 0.9.4's Undo of a new prompt format is the last sender. While
+            # it exists its in-use refusal stays authoritative.
             if "prompt_context_profiles" in body:
                 try:
                     normalized_profile_update = _normalize_prompt_context_profile_update(

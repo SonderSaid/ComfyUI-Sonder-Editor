@@ -197,7 +197,8 @@ def test_a_pending_edit_withdraws_the_offer_when_it_commits():
 
 
 @pytest.mark.parametrize("push", [
-    "w._pushProjectDependencyUndo('x',{})", "w._pushPromptIdentityUndo('x',{},{})",
+    "w._pushPromptProfileUndo('x',{action:'delete',identity:{},create:{}})",
+    "w._pushPromptIdentityUndo('x',{},{})",
     "w._pushReferenceUndo('x',[],[])"])
 def test_every_kind_of_edit_withdraws_the_offer(push):
     _run("undo", """
@@ -426,33 +427,25 @@ LISTS = {
 @BOTH
 @pytest.mark.parametrize("wrote", LISTS)
 @pytest.mark.parametrize("below", [True, False])
-def test_a_step_over_a_whole_list_step_is_skipped_only_if_it_wrote_no_list(operation, wrote, below):
-    """`project_dependencies` puts back every Subject as it was before its own step, so it
-    must never run while a later step that wrote Subjects is still applied."""
-    held = below and wrote != "nothing"
+def test_a_step_over_a_format_step_is_skipped_whatever_it_wrote(operation, wrote, below):
+    """Rollback Phase 4b: no step puts back whole project lists any more (a format
+    step deletes or re-creates one format by name), so the order guard that held a
+    Subject-writing step over a whole-list step is gone: a refused step is skipped
+    whatever lies below it."""
     _run(operation, """
         w._applyReferenceHistoryOperations=async()=>{}; w._applyPromptIdentityChange=async()=>{};
         w._fetchReferences=async()=>true;
         w._promptSemanticUnits=[{semantic_unit_id:'u1',name:'',handle:'u',order:0}];
         own().push(step('mute'));
-        if(""" + str(below).lower() + """) own().push(step('edit Subject',{kind:'project_dependencies'}));
+        if(""" + str(below).lower() + """) own().push(step('create prompt format',{kind:'prompt_profile',
+            action:op==='undo'?'delete':'create',identity:{profile_id:'f',version:'1',name:'F',content_hash:'h'},
+            create:{profile_id:'f',version:'1',name:'F',definition:{}}}));
         own().push(step('apply',""" + LISTS[wrote] + """));
         answers.apply=[conflict()];
-        const held=""" + str(held).lower() + """;
         await press();
-        assert.equal(offered(),!held);
+        assert.equal(offered(),true);
         await press();
-        assert.equal(own().at(-1).label==='apply',held);
-    """)
-
-
-def test_a_whole_list_step_on_the_other_stack_holds_nothing():
-    _run("undo", """
-        own().push(step('apply',{promptIdentityCreateIntents:[{type:'t',unit:{semantic_unit_id:'u1'}}]}));
-        answers.apply=[conflict()];
-        w._redoStack.push(step('edit Subject',{kind:'project_dependencies'}));
-        await press(); await press();
-        assert.deepEqual(labels(own()),[]);
+        assert.notEqual(own().at(-1).label,'apply');
     """)
 
 
@@ -556,12 +549,15 @@ def test_a_redo_that_only_reused_identities_is_skippable():
 
 
 @BOTH
-@pytest.mark.parametrize("kind", ["project_dependencies", "prompt_identity", "reference_change"])
+@pytest.mark.parametrize("kind", ["prompt_identity", "reference_change"])
 def test_the_steps_that_never_reach_the_merge_are_unchanged(operation, kind):
+    """The typed kinds 4b leaves alone still put themselves back and pin the stack
+    (out of scope, stated in the 4b plan and the durable rule). The prompt-format
+    kind has its own skip rule (`test_prompt_profile_history_js.py`)."""
     _run(operation, """
         const refuse=async()=>{const e=new Error('no');e.code='scene_merge_conflict';throw e;};
-        w._restoreProjectDependencies=refuse; w._applyPromptIdentityChange=refuse;
-        w._applyReferenceHistoryOperations=refuse; w._captureProjectDependencies=()=>({});
+        w._applyPromptIdentityChange=refuse;
+        w._applyReferenceHistoryOperations=refuse;
         own().push(step('x',{kind:""" + repr(kind) + """,change:{},inverseChange:{},
             operations:[],inverseOperations:[]}));
         for(let i=0;i<3;i++) await press();

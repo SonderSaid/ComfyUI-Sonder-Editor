@@ -3402,7 +3402,7 @@ console.log(JSON.stringify({{calls,recovery,failedError,changedRecovery,changedE
 
 def test_composite_scene_undo_restores_identity_dependencies_in_one_step():
     widget = _source("web/js/editor_widget.js")
-    push = _method(widget, "_pushUndo", "_captureProjectDependencies")
+    push = _method(widget, "_pushUndo", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     result = _run_node(f"""
@@ -3642,7 +3642,7 @@ console.log(JSON.stringify({{calls:h.calls,undo:h._undoStack,active:h.activeScen
 
 def test_failed_scene_commit_can_discard_its_exact_interleaved_undo_entry():
     widget = _source("web/js/editor_widget.js")
-    push = _method(widget, "_pushUndo", "_captureProjectDependencies")
+    push = _method(widget, "_pushUndo", "_promptProfileHistoryIdentity")
     discard = _method(widget, "_discardUndoEntry", "_trimLocalLaneConfigs")
     result = _run_node(f"""
 class Harness {{
@@ -3738,7 +3738,7 @@ def test_pending_scene_history_cannot_be_consumed_by_undo():
     pending_helper = _method(
         widget, "_hasPendingHistoryCommit", "_historyIsBusy")
     push = _method(widget, "_pushUndo", "_commitUndoEntry")
-    commit_entry = _method(widget, "_commitUndoEntry", "_captureProjectDependencies")
+    commit_entry = _method(widget, "_commitUndoEntry", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     result = _run_node(f"""
@@ -3807,7 +3807,7 @@ console.log(JSON.stringify({{whilePending,whileBuried,afterCommit:{{undo:h._undo
 def test_refused_pending_transaction_preserves_unrelated_redo_history():
     widget = _source("web/js/editor_widget.js")
     push = _method(widget, "_pushUndo", "_commitUndoEntry")
-    trim = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    trim = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     discard = _method(widget, "_discardUndoEntry", "_trimLocalLaneConfigs")
     result = _run_node(f"""
 class Harness {{
@@ -4101,7 +4101,7 @@ console.log(JSON.stringify({{reserved,starts,after:{{undo:h._undoStack.length,
 
 def test_queued_history_alternates_directions_without_dropping_or_misrouting_actions():
     widget = _source("web/js/editor_widget.js")
-    reservations = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    reservations = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
@@ -4164,7 +4164,7 @@ console.log(JSON.stringify({{during,restores:h.restores,undo:h._undoStack.length
 
 def test_new_edit_during_undo_restore_prevents_invalid_redo_materialization():
     widget = _source("web/js/editor_widget.js")
-    reservations = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    reservations = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     clear_redo = _method(widget, "_clearRedoForNewEdit", "_recordHistoryRefusal")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
@@ -4212,7 +4212,7 @@ console.log(JSON.stringify({{afterEdit,undo:h._undoStack.length,redo:h._redoStac
 
 def test_alternating_history_queue_does_not_discard_viable_actions_at_undo_depth_limit():
     widget = _source("web/js/editor_widget.js")
-    reservations = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    reservations = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
@@ -4265,7 +4265,7 @@ console.log(JSON.stringify({{during,outcomes,warnings,undo:h._undoStack.length,
 
 def test_trim_preserves_claimed_history_entry_at_depth_limit():
     widget = _source("web/js/editor_widget.js")
-    trim = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    trim = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     result = _run_node(f"""
 class Harness {{
 {trim}
@@ -4285,7 +4285,7 @@ console.log(JSON.stringify({{depth:h._undoStack.length,claimedRetained:h._undoSt
 
 def test_redo_materialization_reapplies_undo_depth_limit_after_future_reservations():
     widget = _source("web/js/editor_widget.js")
-    reservations = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    reservations = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     redo = _method(widget, "_redo", "_restoreScene")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
@@ -4337,7 +4337,7 @@ console.log(JSON.stringify({{during,depth:h._undoStack.length,
 
 def test_failed_downstream_undo_retrims_materialized_future_entry():
     widget = _source("web/js/editor_widget.js")
-    reservations = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    reservations = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
@@ -4534,7 +4534,7 @@ console.log(JSON.stringify({{results,notices}}));
 
 def test_history_claim_and_apply_refusals_have_parity_and_runtime_diagnostics():
     widget = _source("web/js/editor_widget.js")
-    reservations = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    reservations = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     clear_redo = _method(widget, "_clearRedoForNewEdit", "_recordHistoryRefusal")
@@ -4651,9 +4651,11 @@ def test_history_apply_refusals_emit_entry_and_gesture_diagnostics_at_runtime():
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     refusal = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
+    branch = _method(widget, "_runPromptProfileHistoryBranch", "_undo")
     result = _run_node(f"""
 globalThis.document={{activeElement:null}};globalThis.describeKeyboardDebugElement=()=>({{}});
 globalThis.notifyInfo=()=>{{}};globalThis.notifyWarning=()=>{{}};
+globalThis.isUnknownWriteOutcome=(error)=>!Number.isInteger(error?.status);
 const records=[];globalThis.sessionDiagRecord=(kind,payload)=>{{
   if(kind==="history_operation_refused")records.push(payload);
 }};
@@ -4661,12 +4663,16 @@ class Harness {{
 {undo}
 {redo}
 {refusal}
+{branch}
   constructor(mode,operation){{this.mode=mode;this.operation=operation;
     this.activeSceneId="active-scene";this.activeScene={{scene_id:"active-scene"}};
     this._undoStack=[];this._redoStack=[];this._editorFocused=false;}}
   _keyboardDebug(){{}}
-  _captureProjectDependencies(){{return {{}};}}
-  async _restoreProjectDependencies(){{throw new Error("project dependencies refused");}}
+  async _applyPromptProfileHistoryStep(){{
+    const error=new Error("prompt format refused");
+    if(this.mode==="prompt_profile_refused"){{error.status=409;
+      error.payload={{code:"prompt_context_profile_in_use"}};}}
+    throw error;}}
   async _applyPromptIdentityChange(){{throw new Error("prompt identity refused");}}
   async _applyReferenceHistoryOperations(){{throw new Error("reference refused");}}
   async _restoreScene(){{const error=new Error("scene refused");
@@ -4675,7 +4681,8 @@ class Harness {{
 }}
 const entryFor=(mode)=>{{
   const base={{sceneId:"entry-scene",label:mode,snapshot:{{scene_id:"entry-scene"}}}};
-  if(mode==="project_dependencies_restore_failed")return{{...base,kind:"project_dependencies"}};
+  if(mode.startsWith("prompt_profile_"))return{{...base,kind:"prompt_profile",action:"delete",
+    identity:{{}},create:{{}}}};
   if(mode==="prompt_identity_restore_failed")return{{...base,kind:"prompt_identity",
     change:{{}},inverseChange:{{}}}};
   if(mode==="reference_restore_failed")return{{...base,kind:"reference_change",
@@ -4684,7 +4691,7 @@ const entryFor=(mode)=>{{
   return{{...base,postSnapshot:{{scene_id:"entry-scene"}}}};
 }};
 for(const operation of ["undo","redo"]){{
-  for(const mode of ["project_dependencies_restore_failed","prompt_identity_restore_failed",
+  for(const mode of ["prompt_profile_refused","prompt_profile_unknown","prompt_identity_restore_failed",
     "reference_restore_failed","missing_post_snapshot","restore_ambiguous","restore_failed"]){{
     const h=new Harness(mode,operation);const entry=entryFor(mode);
     (operation==="undo"?h._undoStack:h._redoStack).push(entry);
@@ -4695,22 +4702,25 @@ for(const operation of ["undo","redo"]){{
 }}
 console.log(JSON.stringify(records));
 """)
-    gates = [
-        "project_dependencies_restore_failed",
-        "prompt_identity_restore_failed",
-        "reference_restore_failed",
-        "missing_post_snapshot",
-        "restore_ambiguous",
-        "restore_failed",
+    # A prompt-format step (Rollback Phase 4b): an answered refusal is reported
+    # through the skip rule (`restore_failed`); an unknown outcome is ambiguous.
+    modes = [
+        ("prompt_profile_refused", "restore_failed"),
+        ("prompt_profile_unknown", "restore_ambiguous"),
+        ("prompt_identity_restore_failed", "prompt_identity_restore_failed"),
+        ("reference_restore_failed", "reference_restore_failed"),
+        ("missing_post_snapshot", "missing_post_snapshot"),
+        ("restore_ambiguous", "restore_ambiguous"),
+        ("restore_failed", "restore_failed"),
     ]
-    assert len(result) == 12
+    assert len(result) == 14
     for operation_index, operation in enumerate(("undo", "redo")):
-        rows = result[operation_index * 6:(operation_index + 1) * 6]
-        assert [row["gate"] for row in rows] == gates
+        rows = result[operation_index * 7:(operation_index + 1) * 7]
+        assert [row["gate"] for row in rows] == [gate for _mode, gate in modes]
         assert all(row["operation"] == operation for row in rows)
         assert all(row["scene_id"] == "entry-scene" for row in rows)
         assert [row["gesture_id"] for row in rows] == [
-            f"g-{operation}-{gate}" for gate in gates]
+            f"g-{operation}-{mode}" for mode, _gate in modes]
 
 
 def test_missing_post_snapshot_is_consumed_once_for_direct_and_reserved_history():
@@ -4737,8 +4747,6 @@ class Harness {{
   _materializeHistoryOpposite(stack,reservation,opposite){{
     const index=stack.indexOf(reservation);if(index<0)return false;
     stack.splice(index,1,opposite);return true;}}
-  async _restoreProjectDependencies(){{}}
-  _captureProjectDependencies(){{return {{}};}}
   async _applyPromptIdentityChange(){{}}
   async _applyReferenceHistoryOperations(){{}}
 }}
@@ -4807,7 +4815,7 @@ def test_queued_missing_post_snapshot_releases_its_opposite_reservation():
     redo = _method(widget, "_redo", "_restoreScene")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
     reservations = _method(widget, "_reserveHistoryOpposite", "_beginHistoryOrderContext")
-    contexts = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    contexts = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     result = _run_node(f"""
 const {{ProjectMutationQueue}}=await import({json.dumps(queue_url)});
@@ -5118,7 +5126,7 @@ def test_busy_undo_keeps_reserved_entry_stampable_until_queued_apply():
     widget = _source("web/js/editor_widget.js")
     push_and_stamp = _method(widget, "_pushUndo", "_commitUndoEntry")
     commit_and_trim = _method(
-        widget, "_commitUndoEntry", "_captureProjectDependencies")
+        widget, "_commitUndoEntry", "_promptProfileHistoryIdentity")
     queue_mutation = _method(widget, "_queueProjectMutation", "_runSceneMutation")
     undo = _method(widget, "_undo", "_redo")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
@@ -5195,7 +5203,7 @@ def test_edits_after_queued_history_use_physical_order_for_snapshots_and_validit
     widget = _source("web/js/editor_widget.js")
     push_and_stamp = _method(widget, "_pushUndo", "_commitUndoEntry")
     commit_and_helpers = _method(
-        widget, "_commitUndoEntry", "_captureProjectDependencies")
+        widget, "_commitUndoEntry", "_promptProfileHistoryIdentity")
     queue_mutation = _method(widget, "_queueProjectMutation", "_runSceneMutation")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
@@ -5529,7 +5537,7 @@ def test_production_media_drops_rebase_behind_history_and_stamp_batch_scene():
         (_method(widget, "_historyExpectedProjection", "_queueProjectMutation")
         + _method(widget, "_promptSectionIndexById", "_notifyStalePromptEntry")),
         _method(widget, "_queueProjectMutation", "_runSceneMutation"),
-        _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies"),
+        _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity"),
         _method(widget, "_discardUndoEntry", "_compactEmptyMediaLaneLocal"),
         _method(widget, "_newLaneIds", "_applyLocalMoveLane"),
         _method(widget, "_defaultLaneConfig", "_defaultReferenceLaneRecipe"),
@@ -6019,7 +6027,7 @@ console.log(JSON.stringify(out));
 
 def test_history_order_context_keeps_live_publishers_and_receipt_owners():
     widget = _source("web/js/editor_widget.js")
-    contexts = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    contexts = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     cleanup = _method(widget, "_discardAmbiguousHistoryReservation", "_materializeHistoryOpposite")
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     result = _run_node(f"""
@@ -6063,7 +6071,7 @@ def test_history_order_context_chain_prunes_empty_settled_links_without_losing_l
     deeper still blocks resolution.
     """
     widget = _source("web/js/editor_widget.js")
-    contexts = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    contexts = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     result = _run_node(f"""
 class Harness {{
 {contexts}
@@ -6105,7 +6113,7 @@ def test_permanently_missing_receipt_clears_the_ambiguity_instead_of_wedging():
     """
     widget = _source("web/js/editor_widget.js")
     resolve = _method(
-        widget, "_resolveHistoryOrderContextScene", "_captureProjectDependencies")
+        widget, "_resolveHistoryOrderContextScene", "_promptProfileHistoryIdentity")
     result = _run_node(f"""
 globalThis.api={{apiURL:(value)=>value}};
 globalThis.rememberProjectVersionFromResponse=()=>{{}};
@@ -6329,7 +6337,7 @@ def test_response_lost_write_cannot_be_absorbed_into_next_history_entry():
     widget = _source("web/js/editor_widget.js")
     methods = "\n".join([
         _method(widget, "_queueProjectMutation", "_runSceneMutation"),
-        _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies"),
+        _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity"),
         _method(widget, "_discardUndoEntry", "_trimLocalLaneConfigs"),
     ])
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
@@ -6480,7 +6488,7 @@ console.log(JSON.stringify({{rebased,original:intent,refusals,unnamed}}));
 
 def test_parent_history_ambiguity_dominates_descendant_scene_and_history_apply_waits():
     widget = _source("web/js/editor_widget.js")
-    contexts = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    contexts = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     queue_undo = _method(widget, "_runUndo", "_runUndoWithinGesture")
     queue_redo = _method(widget, "_runRedo", "_runRedoWithinGesture")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
@@ -6651,7 +6659,7 @@ console.log(JSON.stringify({{parent:parent.scenes.get("scene")||null,
 
 def test_committed_ambiguous_history_receipt_consumes_exact_source_entry():
     widget = _source("web/js/editor_widget.js")
-    history_context = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    history_context = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     result = _run_node(f"""
 globalThis.api={{apiURL:(value)=>value}};globalThis.notifyInfo=()=>{{}};
 globalThis.rememberProjectVersionFromResponse=()=>{{}};
@@ -6709,7 +6717,7 @@ def test_unresolved_history_context_survives_queue_idle_until_receipt_resolution
     reach idle.
     """
     widget = _source("web/js/editor_widget.js")
-    history_context = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    history_context = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     on_idle = _on_idle_closure(widget)
     queue_url = (ROOT / "web/js/project_mutation_queue.js").as_uri()
     result = _run_node(f"""
@@ -6745,7 +6753,7 @@ console.log(JSON.stringify({{survivedWhileAmbiguous,clearedWhenResolved}}));
 
 def test_committed_ambiguous_redo_materializes_undo_before_later_edit():
     widget = _source("web/js/editor_widget.js")
-    history_context = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    history_context = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     push = _method(widget, "_pushUndo", "_claimHistoryPostSnapshotCapture")
     clear_redo = _method(widget, "_clearRedoForNewEdit", "_recordHistoryRefusal")
     result = _run_node(f"""
@@ -6859,7 +6867,7 @@ console.log(JSON.stringify({{calls,restored,base:h._historyBaseForRestoredScene(
 
 def test_refused_ambiguous_receipt_compensates_auxiliary_state_before_later_edit():
     widget = _source("web/js/editor_widget.js")
-    history_context = _method(widget, "_beginHistoryOrderContext", "_captureProjectDependencies")
+    history_context = _method(widget, "_beginHistoryOrderContext", "_promptProfileHistoryIdentity")
     push = _method(widget, "_pushUndo", "_claimHistoryPostSnapshotCapture")
     clear_redo = _method(widget, "_clearRedoForNewEdit", "_recordHistoryRefusal")
     result = _run_node(f"""
@@ -6911,7 +6919,7 @@ console.log(JSON.stringify({{scene,calls:h.calls,undo:h._undoStack.length,
 
 def test_direct_retry_replaces_retained_ambiguous_future_reservation():
     widget = _source("web/js/editor_widget.js")
-    reservations = _method(widget, "_trimUndoStack", "_captureProjectDependencies")
+    reservations = _method(widget, "_trimUndoStack", "_promptProfileHistoryIdentity")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     helpers = _method(widget, "_recordHistoryRefusal", "_setWidgetValue")
@@ -7422,7 +7430,7 @@ def test_remote_scene_state_defers_before_host_write_during_history():
     apply_state = _method(widget, "applyWidgetState", "_flushDeferredDragState")
     flush_drag = _method(
         widget, "_flushDeferredDragState", "_shouldDeferSceneRefresh")
-    commit_entry = _method(widget, "_commitUndoEntry", "_captureProjectDependencies")
+    commit_entry = _method(widget, "_commitUndoEntry", "_promptProfileHistoryIdentity")
     finish_history = _method(widget, "_finishHistoryOperation", "_runUndo")
     result = _run_node(f"""
 globalThis.sessionDiagRecord=()=>{{}};
@@ -7653,7 +7661,7 @@ console.log(JSON.stringify({{deferred,immediate,finalized,
 def test_standalone_reference_recovery_history_undoes_and_redoes_target_change():
     widget = _source("web/js/editor_widget.js")
     push_reference = _method(
-        widget, "_pushReferenceUndo", "_restoreProjectDependencies")
+        widget, "_pushReferenceUndo", "_promptProfileHistoryRefusal")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
     result = _run_node(f"""
@@ -7685,43 +7693,49 @@ console.log(JSON.stringify({{calls:h.calls,undo:h._undoStack.length,redo:h._redo
     assert result == {"calls": ["", "Portrait"], "undo": 1, "redo": 0}
 
 
-def test_project_dependency_history_restore_failure_keeps_source_entry():
+def test_prompt_profile_history_failure_keeps_source_entry():
+    """Rollback Phase 4b: a refused prompt-format step stays where it was, and
+    a refusal no skip code names is told once, without a skip offer."""
     widget = _source("web/js/editor_widget.js")
     undo = _method(widget, "_undo", "_redo")
     redo = _method(widget, "_redo", "_restoreScene")
+    branch = _method(widget, "_runPromptProfileHistoryBranch", "_undo")
     result = _run_node(f"""
 globalThis.document={{activeElement:null}};
 globalThis.describeKeyboardDebugElement=()=>({{}});
+globalThis.isUnknownWriteOutcome=(error)=>!Number.isInteger(error?.status);
 const warnings=[]; globalThis.notifyWarning=(message)=>warnings.push(message);
 class Harness {{
 {undo}
 {redo}
+{branch}
   constructor() {{
     this.activeSceneId="scene"; this.activeScene={{}}; this._editorFocused=false;
     this._undoStack=[]; this._redoStack=[];
   }}
   _keyboardDebug() {{}}
-  _captureProjectDependencies() {{ return {{value:"current"}}; }}
-  async _restoreProjectDependencies() {{ throw new Error("dependency restore refused"); }}
+  async _applyPromptProfileHistoryStep() {{
+    const error=new Error("format refused"); error.status=409;
+    error.payload={{code:"project_version_conflict"}}; throw error; }}
   async _restoreScene() {{}}
   async _mutateReferences() {{}}
 }}
+const step=(action)=>({{kind:"prompt_profile",sceneId:"scene",action,label:"create prompt format",
+  identity:{{profile_id:"f",version:"1",name:"F",content_hash:"h"}},
+  create:{{profile_id:"f",version:"1",name:"F",definition:{{}}}}}});
 const undoHarness=new Harness();
-undoHarness._undoStack.push({{kind:"project_dependencies",sceneId:"scene",
-  snapshot:{{value:"before"}},label:"identity edit"}});
+undoHarness._undoStack.push(step("delete"));
 await undoHarness._undo();
 const undoState={{undo:undoHarness._undoStack.length,redo:undoHarness._redoStack.length}};
 const redoHarness=new Harness();
-redoHarness._redoStack.push({{kind:"project_dependencies",sceneId:"scene",
-  snapshot:{{value:"after"}},label:"identity edit"}});
+redoHarness._redoStack.push(step("create"));
 await redoHarness._redo();
 console.log(JSON.stringify({{undoState,redoState:{{undo:redoHarness._undoStack.length,
   redo:redoHarness._redoStack.length}},warnings}}));
 """)
     assert result["undoState"] == {"undo": 1, "redo": 0}
     assert result["redoState"] == {"undo": 0, "redo": 1}
-    assert result["warnings"] == [
-        "dependency restore refused", "dependency restore refused"]
+    assert result["warnings"] == ["format refused", "format refused"]
 
 
 def test_composite_history_compensation_failure_keeps_retryable_entry():

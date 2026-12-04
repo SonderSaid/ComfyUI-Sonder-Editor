@@ -1,6 +1,7 @@
 """Server-owned Prompt catalog and atomic MiniMax H3 population tests."""
 
 import copy
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -406,6 +407,62 @@ def test_targeted_profile_delete_refuses_stale_missing_builtin_and_in_use():
         "expected": _expected_for(doomed),
     }])
     assert project.prompt_context_profiles == []
+
+
+def _create_body(profile_id="undoable", name="Undoable", *, writing_aids=None):
+    definition = prompt_context.profile_fork_seed(
+        prompt_context.BUILTIN_PROFILES["generic@1"])
+    if writing_aids is not None:
+        definition = {**definition, "writing_aids": writing_aids}
+    return {"profile_id": profile_id, "version": "1", "name": name,
+            "definition": definition}
+
+
+def test_profile_delete_compares_the_content_hash_only_when_expected_carries_it():
+    """Rollback Phase 4b: Undo of a create names the definition it made.
+
+    A format deleted and re-created elsewhere under the same id, version and
+    name, with another definition, passes the three-field check; the optional
+    hash refuses it. Without the hash (the Prompt panel's Delete) the check is
+    what it was.
+    """
+    project = TimelineProject(project_id="project", scenes=[Scene(scene_id="scene")])
+    created = routes._create_prompt_context_profile(project, _create_body())[-1]
+    # Re-created elsewhere: same identity, another definition.
+    other = routes._normalize_prompt_context_profile_create(
+        project, _create_body(writing_aids=[]))
+    assert other["content_hash"] != created["content_hash"]
+    project.prompt_context_profiles = [other]
+    stale = {**_expected_for(created), "content_hash": created["content_hash"]}
+    with pytest.raises(routes.ProjectMutationRequestError) as exc:
+        routes._apply_reference_mutation_operations(project, [{
+            "type": "delete_prompt_context_profile", "profile_key": "undoable@1",
+            "expected": stale}])
+    assert exc.value.code == "identity_mismatch"
+    assert project.prompt_context_profiles == [other]
+    # Without the hash: today's three-field check, so the delete goes through.
+    routes._apply_reference_mutation_operations(project, [{
+        "type": "delete_prompt_context_profile", "profile_key": "undoable@1",
+        "expected": _expected_for(other)}])
+    assert project.prompt_context_profiles == []
+
+
+def test_create_reply_hash_still_deletes_after_a_save_and_reload():
+    """The hash a create reply holds is the hash the delete computes later,
+    after the project went through `to_dict` and `from_dict` (JSON on disk):
+    normalization at load is idempotent. Mutation this must not survive:
+    hashing the stored raw profile instead of the normalized one."""
+    project = TimelineProject(project_id="project", scenes=[Scene(scene_id="scene")])
+    project.prompt_context_profiles = routes._create_prompt_context_profile(
+        project, _create_body())
+    created = project.prompt_context_profiles[-1]
+    reloaded = TimelineProject.from_dict(json.loads(json.dumps(project.to_dict())))
+    assert [value["content_hash"] for value in reloaded.prompt_context_profiles] == [
+        created["content_hash"]]
+    routes._apply_reference_mutation_operations(reloaded, [{
+        "type": "delete_prompt_context_profile", "profile_key": "undoable@1",
+        "expected": {**_expected_for(created), "content_hash": created["content_hash"]}}])
+    assert reloaded.prompt_context_profiles == []
 
 
 @pytest.mark.parametrize("definition,expected", [

@@ -70,6 +70,10 @@ function makeServer(units) {{
             }}
             if (body.prompt_semantic_units) server.units = structuredClone(body.prompt_semantic_units);
             if (body.prompt_context_profiles) server.profiles = structuredClone(body.prompt_context_profiles);
+            if (body.create_prompt_context_profile) {{
+                const {{ definition, ...identity }} = body.create_prompt_context_profile;
+                server.profiles = [...server.profiles, {{ ...identity, ...definition, content_hash: 'h' }}];
+            }}
             server.bump();
             return answer(200, projection());
         }}
@@ -189,7 +193,7 @@ def test_an_identity_edit_records_its_own_step_reserved_at_enqueue():
             expected: renamed });
         assert.deepEqual(entry.inverseChange, { type: 'upsert', value: renamed,
             expected: unit('a', 'Ranger', 0) });
-        assert.equal(w._undoStack.some((value) => value.kind === 'project_dependencies'), false);
+        assert.deepEqual(w._undoStack.map((value) => value.kind), ['prompt_identity']);
     """)
 
 
@@ -334,15 +338,21 @@ def test_a_lost_reply_whose_target_changed_elsewhere_says_so():
     """)
 
 
-def test_a_dependency_restore_puts_back_profiles_only():
+def test_a_format_step_re_creates_one_format_and_leaves_identities_alone():
+    """Rollback Phase 4b: a format step's Redo sends its own create body, never a
+    list, and no identity rides along."""
     _run("""
         const server = makeServer([unit('a', 'Ranger', 0)]);
         const w = makeWidget(server);
-        await w._restoreProjectDependencies({ prompt_context_profiles: [{ profile_id: 'q', version: '1' }],
-            prompt_semantic_units: [] });
+        const out = await w._applyPromptProfileHistoryStep({ kind: 'prompt_profile', action: 'create',
+            label: 'create prompt format', create: { profile_id: 'q', version: '1', name: 'Q', definition: {} } },
+            { operation: 'redo' });
         const [put] = server.requests.filter((r) => r.method === 'PUT');
-        assert.deepEqual(Object.keys(put.body), ['prompt_context_profiles']);
+        assert.deepEqual(Object.keys(put.body), ['create_prompt_context_profile']);
         assert.equal(names(server.units), 'a=Ranger');
+        assert.deepEqual(server.profiles.map((p) => p.profile_id), ['p', 'q']);
+        assert.equal(out.opposite.action, 'delete');
+        assert.deepEqual(out.opposite.identity, { profile_id: 'q', version: '1', name: 'Q', content_hash: 'h' });
     """)
 
 

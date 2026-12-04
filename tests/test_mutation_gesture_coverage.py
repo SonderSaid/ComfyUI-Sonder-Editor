@@ -35,6 +35,8 @@ EXEMPT = {
     "_queueUndoWithinGesture": "Existing FIFO history boundary.",
     "_queueRedoWithinGesture": "Existing FIFO history boundary.",
     "_restoreScene": "Threaded history restore/token requests; never a new gesture.",
+    "_applyPromptProfileHistoryStep": (
+        "History slot (Rollback Phase 4b); threads the history owner token and diagnostics."),
     "_getBulkAssetUsages": "Read-shaped POST.",
     "_requestPromptContextCompile": "Read-shaped POST.",
     "_requestPromptPreviewPair": "Read-shaped POST (the streamed paired preview compile).",

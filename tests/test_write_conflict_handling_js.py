@@ -158,15 +158,20 @@ def test_a_refused_scene_create_and_selection_add_say_so():
     """ % (ROOT / "web/js/editor_notifications.js").as_uri())
 
 
-def test_restoring_project_dependencies_carries_the_marker_and_is_never_retried():
+def test_a_format_re_create_carries_the_marker_and_is_retried_once():
+    """Rollback Phase 4b (R5): a format step's Redo is an identity write
+    (`create_prompt_context_profile`), so a version conflict is retried once,
+    where the whole-list restore it replaces was never resent."""
     _run_gesture_node(FULLSCREEN + """
         w._fetchReferences = async () => {};
-        replies.push(stale);
-        await assert.rejects(w._restoreProjectDependencies({ prompt_context_profiles: [] }),
+        replies.push(stale, stale);
+        await assert.rejects(w._applyPromptProfileHistoryStep({ kind: 'prompt_profile', action: 'create',
+            label: 'create prompt format', create: { profile_id: 'q', version: '1', name: 'Q', definition: {} } },
+            { operation: 'redo' }),
             (error) => error.code === 'project_version_conflict');
         const sent = projectWrites();
-        assert.equal(sent.length, 1, 'a positional whole-list write is not resent');
-        assert.equal(sent[0].marker, 'shared');
+        assert.equal(sent.length, 2, 'an identity write is retried once');
+        for (const r of sent) assert.equal(r.marker, 'shared');
     """)
 
 

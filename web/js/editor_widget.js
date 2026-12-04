@@ -624,6 +624,7 @@ import {
     deferWrite,
     fetchProjectJson,
     getProjectVersion,
+    isUnknownWriteOutcome,
     mutationRequestIdOf,
     postProjectJsonWithReconcile,
     projectErrorFromAnswer,
@@ -755,6 +756,18 @@ function mutationDiagnosticHeaders(diagnostics = {}) {
             Math.max(1, Number(diagnostics?.coalescedCount) || 1)),
     };
 }
+
+// A refused prompt-format history step is skipped by the second press only for
+// these route codes (Rollback Phase 4b, `_reportFailedHistoryStep`). Every other
+// answer keeps the entry: a version conflict after its retry, a superseded or
+// busy request, a missing identity, a code-less 4xx, a 5xx or no answer.
+// `prompt_profile_redo_mismatch` is the client's own code for a Redo whose
+// verify read found another definition under the key.
+const PROMPT_PROFILE_SKIPPABLE_CODES = Object.freeze({
+    undo: new Set(["prompt_context_profile_in_use", "identity_mismatch"]),
+    redo: new Set(["immutable_prompt_context_profile", "invalid_prompt_context_profile",
+        "reserved_prompt_context_profile_field", "prompt_profile_redo_mismatch"]),
+});
 
 function withMutationDiagnosticHeaders(init = {}, diagnostics = {}) {
     const headers = new Headers(init?.headers || {});
@@ -3450,15 +3463,13 @@ export class EditorWidget {
 
     async _createPromptContextProfileWithinGesture(profile) {
         if (!this.projectDir) return null;
-        let before;
         const dirName = this._projectDirName();
         let payload, recovered = false, written = null;
         const attempted = structuredClone(profile);
         try {
             ({ payload } = written = await this._queuePromptProjectWrite(
                 { create_prompt_context_profile: attempted }, { projectId: dirName,
-                    label: "create prompt format", retryOnConflict: false,
-                    beforeRun: () => { before = this._captureProjectDependencies(); } }));
+                    label: "create prompt format", retryOnConflict: false }));
         } catch (error) {
             // Read back with the SERVER's normalizer; a matching id alone is
             // not proof this definition was saved. Verification never writes.
@@ -3481,7 +3492,22 @@ export class EditorWidget {
         if (written) this._adoptOwnWrite(written);
         // An uncertain acknowledgment must not enroll another writer's
         // identical immutable definition into this client's deletion undo.
-        if (!recovered) this._pushProjectDependencyUndo("create prompt format", before);
+        // The step names the one format the reply holds under this create's
+        // identity (Rollback Phase 4b): Undo deletes it, guarded by its hash.
+        if (!recovered) {
+            const identity = this._promptProfileHistoryIdentity(
+                this._promptContextProfiles, attempted);
+            if (identity) {
+                this._pushPromptProfileUndo("create prompt format",
+                    { action: "delete", identity, create: attempted });
+            } else {
+                sessionDiagRecord("prompt_profile_undo_unrecorded", {
+                    profile_id: String(attempted?.profile_id || ""),
+                    version: String(attempted?.version || ""),
+                    source: "create",
+                });
+            }
+        }
         await this._fetchReferences({ ignoreMutationGate: true,
             reason: "prompt_context_profile_create", force: true });
         return this._promptContextProfiles;
@@ -29961,18 +29987,35 @@ export class EditorWidget {
         throw error;
     }
 
-    _captureProjectDependencies() {
+    /** The identity of the format a create body made, read from a list the
+     *  server returned: matched by its `profile_id` and `version` FIELDS, never a
+     *  joined key (`version` is free text and may contain `@`). The server trims
+     *  both on create. Null when the list does not hold it. */
+    _promptProfileHistoryIdentity(profiles, create) {
+        const profileId = String(create?.profile_id ?? "").trim();
+        const version = String(create?.version ?? "").trim();
+        const stored = (Array.isArray(profiles) ? profiles : []).find((value) =>
+            String(value?.profile_id ?? "") === profileId
+            && String(value?.version ?? "") === version);
+        if (!stored || !stored.content_hash) return null;
         return {
-            prompt_context_profiles: structuredClone(this._promptContextProfiles || []),
-            prompt_semantic_units: structuredClone(this._promptSemanticUnits || []),
+            profile_id: String(stored.profile_id),
+            version: String(stored.version),
+            name: String(stored.name ?? ""),
+            content_hash: String(stored.content_hash),
         };
     }
 
-    _pushProjectDependencyUndo(label, snapshot) {
+    /** A prompt-format history step (Rollback Phase 4b): it deletes or re-creates
+     *  exactly the one format it names. Each entry carries both the identity and
+     *  the create body, so its opposite is built without a read. */
+    _pushPromptProfileUndo(label, { action, identity, create }) {
         this._undoStack.push({
-            kind: "project_dependencies",
+            kind: "prompt_profile",
             sceneId: this.activeSceneId || "",
-            snapshot: structuredClone(snapshot || this._captureProjectDependencies()),
+            action,
+            identity: structuredClone(identity),
+            create: structuredClone(create),
             label,
         });
         this._trimUndoStack();
@@ -30018,40 +30061,227 @@ export class EditorWidget {
         }
     }
 
-    async _restoreProjectDependencies(snapshot, diagnostics = null) {
-        if (!this.projectDir) return;
+    /** An answered refusal of a prompt-format step, in words: the route's own
+     *  messages name codes and keys. Status, code and payload are kept, so the
+     *  skip decision (`_reportFailedHistoryStep`) reads them as before. */
+    _promptProfileHistoryRefusal(error, operation, entry) {
+        const verb = operation === "redo" ? "Redo" : "Undo";
+        const name = String(entry?.identity?.name || entry?.create?.name || "").trim();
+        const format = name ? `prompt format “${name}”` : "this prompt format";
+        const code = String(error?.payload?.code || "");
+        const text = {
+            prompt_context_profile_in_use: `${verb} was refused: ${format} is in use.`,
+            identity_mismatch: `${verb} was refused: ${format} changed elsewhere.`,
+            immutable_prompt_context_profile:
+                `${verb} was refused: another ${format} with this version already exists.`,
+            prompt_profile_redo_mismatch:
+                `${verb} was refused: another ${format} with this version already exists.`,
+            invalid_prompt_context_profile: `${verb} was refused: ${format} can no longer be created here.`,
+            reserved_prompt_context_profile_field:
+                `${verb} was refused: ${format} can no longer be created here.`,
+        }[code];
+        if (!text) return error;
+        const refusal = new Error(text);
+        refusal.status = error.status;
+        refusal.code = error.code;
+        refusal.payload = error.payload;
+        return refusal;
+    }
+
+    /** One forced Library read after the current queue slot settles, for a
+     *  format step whose answer applied no list: the queue's own error refresh
+     *  only marks a Library the sidebar is not showing, and the Prompt panel
+     *  reads the format list and catalog from the last applied Library payload. */
+    _healPromptProfileList(reason) {
+        this._deferredReferencesForce = true;
+        this._deferProjectBackedRefresh(["references"], reason);
+    }
+
+    /** Undo or Redo of one prompt-format step (Rollback Phase 4b). Returns
+     *  `{ opposite }`, or `{ opposite: null, outcome }` when no opposite step is
+     *  recorded: `"verified"` (a Redo confirmed only by the verify read, which
+     *  must not enroll a definition that may be another writer's), `"unrecorded"`
+     *  (the reply did not hold the format) or `"abandoned"` (the project changed
+     *  or the editor closed while it ran; the switch already cleared the stacks).
+     *  Throws the error that ended it; an answered refusal in words. */
+    async _applyPromptProfileHistoryStep(entry, {
+        operation, diagnostics = null, ownerToken = null, historyOrderContext = undefined,
+    } = {}) {
         const dirName = this._projectDirName();
-        // Profiles only. Identity edits record their own per-identity steps
-        // (`prompt_identity`, write pipeline Phase 3): putting back the whole units
-        // list here would revert every identity another window changed since, so
-        // the snapshot's `prompt_semantic_units` is not sent. The profile list is
-        // still put back whole (umbrella part 2).
-        const init = {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                prompt_context_profiles: snapshot?.prompt_context_profiles || [],
-            }),
-        };
-        const gestureInit = typeof this._withMutationDiagnosticHeaders === "function"
-            ? this._withMutationDiagnosticHeaders(init, diagnostics)
-            : init;
-        // Through the shared helper for its marker and owner, never retried: the
-        // profile list is a positional whole-list write (write pipeline Phase 5).
-        const { payload, requestId } = await postProjectJsonWithReconcile(
-            api.apiURL(`/sonder-editor/project/${encodeURIComponent(dirName)}`),
-            gestureInit,
-            { projectId: dirName, retryOnConflict: false, owner: diagnostics?.owner || this._writeOwner },
-        );
-        this._promptContextProfiles = Array.isArray(payload?.prompt_context_profiles)
-            ? payload.prompt_context_profiles : [];
-        this._promptSemanticUnits = Array.isArray(payload?.prompt_semantic_units)
-            ? payload.prompt_semantic_units : [];
-        // The reply's profiles and units are applied (write pipeline Phase 2).
-        if (this._projectDirName() === dirName) this._adoptOwnWrite(requestId);
+        const stale = () => this._destroyed || this._projectDirName() !== dirName;
+        const label = `${operation} ${entry?.label || "prompt format"}`;
+        const opposite = (action, identity) => ({
+            kind: "prompt_profile", sceneId: this.activeSceneId || "", label: entry.label,
+            action, identity: structuredClone(identity), create: structuredClone(entry.create),
+        });
+        if (entry?.action === "delete") {
+            const identity = entry.identity || {};
+            try {
+                // Applied by `_mutateReferences` from the route's reply (the
+                // catalog included), so no read follows. Retried once on a
+                // version conflict there. `null`: history tells the failure.
+                await this._mutateReferences([{
+                    type: "delete_prompt_context_profile",
+                    profile_key: `${identity.profile_id}@${identity.version}`,
+                    expected: structuredClone(identity),
+                }], label, diagnostics, ownerToken, historyOrderContext,
+                { failureMessage: () => null });
+            } catch (error) {
+                // The project this step belongs to is no longer shown: nothing to
+                // tell, and its history is gone with it.
+                if (stale()) return { opposite: null, outcome: "abandoned" };
+                // Already gone: the state this step wants holds (most likely an
+                // earlier attempt of ours committed with its reply lost), and
+                // nothing of anyone else's is touched. Only the route's code: a
+                // missing project folder answers a code-less 404.
+                if (!(error?.status === 404 && error?.payload?.code === "item_not_found")) {
+                    // Changed elsewhere: the list shown is no longer the project's.
+                    if (Number.isInteger(error?.status)
+                            && error?.payload?.code === "identity_mismatch") {
+                        this._healPromptProfileList("prompt_profile_changed_elsewhere");
+                    }
+                    throw this._promptProfileHistoryRefusal(error, operation, entry);
+                }
+                sessionDiagRecord("prompt_profile_history_already_gone", {
+                    operation, profile_id: String(identity.profile_id || ""),
+                    version: String(identity.version || ""),
+                });
+                // No reply was applied: the format list would keep showing what is
+                // gone.
+                this._healPromptProfileList("prompt_profile_already_gone");
+            }
+            if (stale()) return { opposite: null, outcome: "abandoned" };
+            return { opposite: opposite("create", identity) };
+        }
+        // Re-create from the create body. Inline in the history slot (never
+        // `_queuePromptProjectWrite`, which would queue behind this very slot);
+        // a create is an identity write, so a version-conflict retry is safe.
+        const path = `/sonder-editor/project/${encodeURIComponent(dirName)}`;
+        const send = (url, body) => this._runVersionedProjectMutation(url,
+            this._withMutationDiagnosticHeaders({
+                method: url === path ? "PUT" : "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+            }, diagnostics || {}),
+            { projectId: dirName, retryOnConflict: true, maxAttempts: 2,
+                owner: diagnostics?.owner || this._writeOwner });
+        let result;
+        try {
+            result = await send(path, { create_prompt_context_profile: entry.create });
+        } catch (error) {
+            if (stale()) return { opposite: null, outcome: "abandoned" };
+            if (isUnknownWriteOutcome(error)) {
+                // Only a read sent after this settles can say whether it
+                // committed: the same forced Library read a lost delete arms.
+                this._healPromptProfileList("prompt_profile_redo_unconfirmed");
+                throw error;
+            }
+            const keyExists = error?.status === 409
+                && error?.payload?.code === "immutable_prompt_context_profile";
+            if (!(keyExists && entry.outcomeUnknown)) {
+                // Another writer holds the key: show the list the project holds.
+                if (keyExists) this._healPromptProfileList("prompt_profile_key_taken");
+                throw this._promptProfileHistoryRefusal(error, operation, entry);
+            }
+            // The key exists after an attempt of THIS entry whose outcome was
+            // unknown: ask the read-only verify whether it holds this definition.
+            let verified;
+            try {
+                verified = await send(`${path}/prompt-context/profiles/verify`, entry.create);
+            } catch (verifyError) {
+                if (stale()) return { opposite: null, outcome: "abandoned" };
+                if (verifyError?.status === 400) {
+                    // The body no longer normalizes (its channel template is
+                    // gone): as the create's own 400, a skippable refusal.
+                    const gone = this._promptProfileHistoryRefusal({
+                        status: 400, code: verifyError.code,
+                        payload: { ...(verifyError.payload || {}),
+                            code: verifyError.payload?.code || "invalid_prompt_context_profile" },
+                    }, operation, entry);
+                    throw gone;
+                }
+                throw verifyError;
+            }
+            if (stale()) return { opposite: null, outcome: "abandoned" };
+            if (Array.isArray(verified?.payload?.prompt_context_profiles)) {
+                this._promptContextProfiles = verified.payload.prompt_context_profiles;
+            }
+            if (verified?.payload?.matches !== true) {
+                // The verify reply carries the list, not the catalog the panel reads.
+                this._healPromptProfileList("prompt_profile_key_taken");
+                throw this._promptProfileHistoryRefusal({
+                    status: 409, payload: { code: "prompt_profile_redo_mismatch" },
+                }, operation, entry);
+            }
+            await this._fetchReferences({ ignoreMutationGate: true,
+                reason: "prompt_profile_redo_verified", force: true });
+            return { opposite: null, outcome: "verified" };
+        }
+        if (stale()) return { opposite: null, outcome: "abandoned" };
+        const profiles = result?.payload?.prompt_context_profiles;
+        if (Array.isArray(profiles)) this._promptContextProfiles = profiles;
+        // The reply's profiles are applied (write pipeline Phase 2).
+        this._adoptOwnWrite(result);
+        const identity = this._promptProfileHistoryIdentity(profiles, entry.create);
+        // The project PUT replies without the catalog the Prompt panel reads.
         await this._fetchReferences({ ignoreMutationGate: true,
-            reason: "prompt_dependencies_history", force: true });
-        this._renderTimeline();
+            reason: "prompt_profile_redo", force: true });
+        if (!identity) {
+            sessionDiagRecord("prompt_profile_undo_unrecorded", {
+                profile_id: String(entry.create?.profile_id || ""),
+                version: String(entry.create?.version || ""), source: operation,
+            });
+            return { opposite: null, outcome: "unrecorded" };
+        }
+        return { opposite: opposite("delete", identity) };
+    }
+
+    /** The Undo/Redo branch of a prompt-format step: success materializes its
+     *  opposite (a Redo confirmed by verify records none, and its reservation
+     *  is discarded by the caller's settle); an unknown outcome keeps the entry
+     *  and marks it, so a later Redo refused because the key exists asks the
+     *  verify read; any other failure goes through the skip rule. */
+    async _runPromptProfileHistoryBranch(entry, {
+        operation, diagnostics, ownerToken, historyOrderContext, claimId, refusedBefore,
+        revisionAtStart, restoreEntryAfterFailure, consumeEntry, materializeOpposite,
+    }) {
+        const verb = operation === "redo" ? "Redo" : "Undo";
+        let outcome;
+        try {
+            outcome = await this._applyPromptProfileHistoryStep(entry,
+                { operation, diagnostics, ownerToken, historyOrderContext });
+        } catch (error) {
+            restoreEntryAfterFailure();
+            // Read after the await, as the scene path does: a scene switch while
+            // the step was out replaced the stacks, and a refusal then offers no
+            // skip (the step is not on the stack the next press reaches).
+            const stack = operation === "redo" ? this._redoStack : this._undoStack;
+            if (isUnknownWriteOutcome(error)) {
+                entry.outcomeUnknown = true;
+                this._recordHistoryRefusal?.(operation, "restore_ambiguous", diagnostics, {
+                    sceneId: entry.sceneId || "", label: entry.label || "",
+                    error: error?.message || String(error),
+                });
+                // "Try again" only while there is a step to try again; the Library
+                // heal read is armed either way.
+                if (stack.includes(entry)) {
+                    notifyWarning(`${verb} was sent and is still being confirmed. Try ${verb} again to reconcile it.`,
+                        { source: `${operation}-restore-ambiguous` });
+                }
+                return;
+            }
+            this._reportFailedHistoryStep({
+                operation, stack, entry, claimId, error, refusedBefore, revisionAtStart,
+                compensationErrors: [], diagnostics, legsLeft: false,
+            });
+            return;
+        }
+        if (outcome.outcome === "abandoned") return;
+        if (consumeEntry() && outcome.opposite) materializeOpposite(outcome.opposite);
+        if (outcome.outcome === "verified") {
+            notifyInfo(`${verb} of ${entry.label || "create prompt format"} was confirmed; it can no longer be undone here.`,
+                { source: `${operation}-prompt-profile-verified` });
+        }
     }
 
     async _undo({ repeat = false } = {}) {
@@ -30332,25 +30562,12 @@ export class EditorWidget {
             activeElement: describeKeyboardDebugElement(document.activeElement),
         });
 
-        if (entry.kind === "project_dependencies") {
-            const opposite = {
-                kind: "project_dependencies", sceneId: this.activeSceneId || "",
-                snapshot: this._captureProjectDependencies(), label: entry.label,
-            };
-            try {
-                await this._restoreProjectDependencies(entry.snapshot, diagnostics);
-            } catch (error) {
-                restoreEntryAfterFailure();
-                this._recordHistoryRefusal?.("undo", "project_dependencies_restore_failed",
-                    diagnostics, { sceneId: entry.sceneId || "", label: entry.label || "",
-                        error: error?.message || String(error) });
-                notifyWarning(error?.message || "Undo was refused.", { source: "undo-refused" });
-                return;
-            }
-            if (consumeEntry()) {
-                materializeOpposite(opposite);
-            }
-            return;
+        if (entry.kind === "prompt_profile") {
+            return this._runPromptProfileHistoryBranch(entry, {
+                operation: "undo", diagnostics, ownerToken, historyOrderContext, claimId,
+                refusedBefore, revisionAtStart, restoreEntryAfterFailure, consumeEntry,
+                materializeOpposite,
+            });
         }
 
         if (entry.kind === "prompt_identity") {
@@ -30643,18 +30860,15 @@ export class EditorWidget {
         const errorText = (value) => value?.message || String(value);
         // Only a refusal that wrote nothing, and leaves nothing written. Anything
         // else (a lost answer, a network failure, a leg that could not be taken
-        // back) still needs this entry to recover.
-        const conflict = !legsLeft
-            && ["scene_merge_conflict", "scene_merge_invalid"].includes(error?.code);
+        // back) still needs this entry to recover. A scene step's code is lifted
+        // onto `error.code`; a prompt-format step's is the route's, on the payload
+        // (`api_client.js` lifts only a version conflict), named per operation.
+        const conflict = !legsLeft && (entry?.kind === "prompt_profile"
+            ? Number.isInteger(error?.status)
+                && PROMPT_PROFILE_SKIPPABLE_CODES[operation]?.has(String(error?.payload?.code || "")) === true
+            : ["scene_merge_conflict", "scene_merge_invalid"].includes(error?.code));
         const index = stack.indexOf(entry);
-        // A `project_dependencies` step puts back whole project lists, so it is safe
-        // only once every step above it that wrote them has been reversed. Retire
-        // when that step reverses its own records by id.
-        const heldByOrder = !!(entry.referenceOperations?.length || entry.promptIdentityChange
-                || entry.promptIdentityCreateIntents?.length)
-            && stack.slice(0, Math.max(index, 0)).some(
-                (below) => below?.kind === "project_dependencies");
-        const skippable = conflict && index >= 0 && !heldByOrder
+        const skippable = conflict && index >= 0
             && (!claimId || entry.claimedBy === claimId);
         const skipped = skippable && refusedBefore;
         this._recordHistoryRefusal?.(operation, "restore_failed", diagnostics, {
@@ -30953,25 +31167,12 @@ export class EditorWidget {
             activeElement: describeKeyboardDebugElement(document.activeElement),
         });
 
-        if (entry.kind === "project_dependencies") {
-            const opposite = {
-                kind: "project_dependencies", sceneId: this.activeSceneId || "",
-                snapshot: this._captureProjectDependencies(), label: entry.label,
-            };
-            try {
-                await this._restoreProjectDependencies(entry.snapshot, diagnostics);
-            } catch (error) {
-                restoreEntryAfterFailure();
-                this._recordHistoryRefusal?.("redo", "project_dependencies_restore_failed",
-                    diagnostics, { sceneId: entry.sceneId || "", label: entry.label || "",
-                        error: error?.message || String(error) });
-                notifyWarning(error?.message || "Redo was refused.", { source: "redo-refused" });
-                return;
-            }
-            if (consumeEntry()) {
-                materializeOpposite(opposite);
-            }
-            return;
+        if (entry.kind === "prompt_profile") {
+            return this._runPromptProfileHistoryBranch(entry, {
+                operation: "redo", diagnostics, ownerToken, historyOrderContext, claimId,
+                refusedBefore, revisionAtStart, restoreEntryAfterFailure, consumeEntry,
+                materializeOpposite,
+            });
         }
 
         if (entry.kind === "prompt_identity") {

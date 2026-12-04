@@ -732,7 +732,7 @@ def test_widget_gesture_scope_coalescing_unscoped_and_nested_contracts():
     """)
 
 
-def test_project_dependency_history_writes_keep_one_gesture_and_fresh_request_ids():
+def test_prompt_profile_history_writes_keep_one_gesture_and_fresh_request_ids():
     widget_url = (ROOT / "web" / "js" / "editor_widget.js").as_uri()
     queue_url = (ROOT / "web" / "js" / "project_mutation_queue.js").as_uri()
     _run_node(f"""
@@ -753,7 +753,6 @@ def test_project_dependency_history_writes_keep_one_gesture_and_fresh_request_id
         widget.projectDir = 'project';
         widget._activeMutationGesture = null;
         widget._projectDirName = () => 'project';
-        widget._captureProjectDependencies = () => ({{}});
         widget._fetchReferences = async () => true;
         widget._renderTimeline = () => {{}};
         // An identity write is one queued turn (write pipeline Phase 3).
@@ -777,13 +776,18 @@ def test_project_dependency_history_writes_keep_one_gesture_and_fresh_request_id
                 attempt: headers.get('X-Sonder-Gesture-Attempt'),
             }});
             return new Response(JSON.stringify({{
-                prompt_context_profiles: [],
+                prompt_context_profiles: [{{ profile_id: 'p', version: '1', name: 'P',
+                    content_hash: 'h' }}],
                 prompt_semantic_units: [],
             }}), {{ status: 200 }});
         }};
 
         await widget._withMutationGesture('undo', async (diagnostics) => {{
-            await widget._restoreProjectDependencies({{}}, diagnostics);
+            // A format step's re-create (Rollback Phase 4b) is the profile write.
+            await widget._applyPromptProfileHistoryStep({{ kind: 'prompt_profile',
+                action: 'create', label: 'create prompt format',
+                create: {{ profile_id: 'p', version: '1', name: 'P', definition: {{}} }} }},
+                {{ operation: 'redo', diagnostics }});
             await widget._applyPromptIdentityChange({{ type: 'upsert', expected: null,
                 value: {{ semantic_unit_id: 'u', name: 'U' }} }}, 'history identity', {{
                 recordUndo: false,

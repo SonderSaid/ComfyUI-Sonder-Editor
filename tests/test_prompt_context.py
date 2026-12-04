@@ -993,9 +993,11 @@ def test_prompt_frontend_preserves_profile_aids_dependency_history_and_split_con
     assert 'makeBtn("Add writing aid"' in panel and "writingAids.splice(index, 1)" in panel
     assert "prompt-profile-immutable" in panel
     assert "delete semantic.attachment_id" in panel
-    assert "_pushProjectDependencyUndo" in widget
-    assert 'kind: "project_dependencies"' in widget
-    assert "_restoreProjectDependencies" in widget
+    # Rollback Phase 4b: a format step names one format, never the whole list.
+    assert "_pushPromptProfileUndo" in widget
+    assert 'kind: "prompt_profile"' in widget
+    assert "_applyPromptProfileHistoryStep" in widget
+    assert "project_dependencies" not in widget
     assert "Prompt parts and routing" in chips
     assert "capabilityRows" in chips
 

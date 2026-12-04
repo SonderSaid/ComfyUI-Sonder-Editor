@@ -174,7 +174,10 @@ ROLLBACK_SITES = {
     "editor_widget.js::_runRedoWithinGesture::_runSceneMutation::2": HISTORY,
     "editor_widget.js::_finalizeCommittedHistoryAmbiguityWithinGesture::_runSceneMutation::1": HISTORY,
     "editor_widget.js::_finalizeRefusedHistoryAmbiguityWithinGesture::_runSceneMutation::1": HISTORY,
-    "editor_widget.js::_restoreProjectDependencies::postProjectJsonWithReconcile::1": HISTORY,
+    # Rollback Phase 4b: one prompt-format step. The delete through the Library route;
+    # the re-create PUT and its verify read share one `send` call site.
+    "editor_widget.js::_applyPromptProfileHistoryStep::_mutateReferences::1": HISTORY,
+    "editor_widget.js::_applyPromptProfileHistoryStep::_runVersionedProjectMutation::1": HISTORY,
 
     # -- scenes, settings and background ------------------------------------------
     "editor_widget.js::_createSceneWithinGesture::_runVersionedProjectMutation::1": NO_PAINT,
