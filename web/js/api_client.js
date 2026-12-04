@@ -751,28 +751,67 @@ export async function fetchProjectJson(input, init = {}, { projectId: fallbackPr
         if (error && typeof error === "object") error.requestId = requestId;
         throw error;
     }
+    if (!response.ok) {
+        throw projectErrorFromAnswer(response.status, payload, requestId, projectId);
+    }
     if (payload && typeof payload === "object") {
         rememberProjectVersionFromPayload(payload, projectId);
     }
 
-    if (!response.ok) {
-        const message = payload && typeof payload === "object"
-            ? (payload.error || payload.message || `Request failed: ${response.status}`)
-            : (payload || `Request failed: ${response.status}`);
-        const error = new Error(message);
-        error.status = response.status;
-        error.payload = payload;
-        error.requestId = requestId;
-        if (response.status === 409 && payload?.code === "project_version_conflict") {
-            error.code = "project_version_conflict";
-            error.expectedModifiedAt = payload.expected_modified_at || "";
-            error.actualModifiedAt = payload.actual_modified_at || "";
-            error.project = payload.project || null;
-        }
-        throw error;
-    }
-
     return { response, payload, requestId };
+}
+
+/**
+ * The error a non-2xx project answer throws, from its status and body. Shared by
+ * `fetchProjectJson` and an answer learned later from a request receipt (Rollback
+ * Phase 4a), so both read the same: it records the version the body carries first,
+ * as an answer does, so a stored conflict heals the version map too.
+ */
+export function projectErrorFromAnswer(status, payload, requestId = "", projectId = "") {
+    if (payload && typeof payload === "object") {
+        rememberProjectVersionFromPayload(payload, projectId);
+    }
+    const message = payload && typeof payload === "object"
+        ? (payload.error || payload.message || `Request failed: ${status}`)
+        : (payload || `Request failed: ${status}`);
+    const error = new Error(message);
+    error.status = status;
+    error.payload = payload;
+    error.requestId = requestId;
+    if (status === 409 && payload?.code === "project_version_conflict") {
+        error.code = "project_version_conflict";
+        error.expectedModifiedAt = payload.expected_modified_at || "";
+        error.actualModifiedAt = payload.actual_modified_at || "";
+        error.project = payload.project || null;
+    }
+    return error;
+}
+
+/**
+ * Whether a failed write may have committed: no answer at all (no `status`), a 5xx
+ * other than the project-busy 503 (which publishes nothing), or the server's
+ * `request_superseded` 409, which says the request id was already seen.
+ */
+export function isUnknownWriteOutcome(error) {
+    if (!error || typeof error !== "object") return false;
+    const status = error.status;
+    if (!Number.isInteger(status)) return true;
+    if (status >= 500) return !(status === 503 && error.payload?.code === "project_busy");
+    return status === 409 && error.payload?.code === "request_superseded";
+}
+
+/**
+ * A commit learned from its request receipt instead of its lost reply: what the
+ * reply's headers would have recorded. The certificate first, then the ledger
+ * entry's version (it fills the version and moves no settled state), then the map.
+ */
+export function recordReceiptCommit(requestId, projectId, { version = "", certificate = null } = {}) {
+    const committed = String(version || "");
+    if (certificate && committed) {
+        registerChangeCertificate(certificate, { projectId, reportedVersion: committed });
+    }
+    if (requestId) writeLedger.replied(requestId, { ok: true, version: committed });
+    if (committed) rememberProjectVersion(projectId, committed);
 }
 
 // Versioned project write with immediate heal-and-retry from the 409 body.
@@ -784,10 +823,19 @@ export async function fetchProjectJson(input, init = {}, { projectId: fallbackPr
 // `requestId` of the attempt that answered: the id its consumer adopts.
 // `owner` (one editor surface, `createWriteOwner`) records every attempt in the
 // write ledger; a retry keeps it.
+// `resolveLostReply(error)` (opt-in, Rollback Phase 4a) is asked when an attempt
+// failed in a way that may have committed (`isUnknownWriteOutcome`) and names its
+// request id. It returns `{payload, version}` for a commit learned from the
+// request's receipt (the result is then `fromReceipt`), or throws: an answer
+// learned that way (a refusal) goes through the same retry decision as one that
+// arrived, and any other error ends the write.
 export async function postProjectJsonWithReconcile(
     url,
     init = {},
-    { projectId = "", retryOnConflict = true, maxAttempts = 2, owner = null } = {},
+    {
+        projectId = "", retryOnConflict = true, maxAttempts = 2, owner = null,
+        resolveLostReply = null,
+    } = {},
 ) {
     // A caller's own `If-Match` is the version its body was derived from. A
     // retry re-sends the same init, so it would send that version again and be
@@ -812,7 +860,23 @@ export async function postProjectJsonWithReconcile(
         try {
             const result = await fetchProjectJson(url, attemptInit, { projectId });
             return { ...result, attempts: attempt };
-        } catch (error) {
+        } catch (caught) {
+            let error = caught;
+            if (typeof resolveLostReply === "function" && error?.requestId
+                    && isUnknownWriteOutcome(error)) {
+                try {
+                    const learned = await resolveLostReply(error);
+                    return {
+                        payload: learned?.payload ?? null,
+                        requestId: error.requestId,
+                        version: String(learned?.version || ""),
+                        fromReceipt: true,
+                        attempts: attempt,
+                    };
+                } catch (resolved) {
+                    error = resolved;
+                }
+            }
             if (
                 retryOnConflict
                 && !callerIfMatch

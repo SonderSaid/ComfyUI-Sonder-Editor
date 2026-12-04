@@ -70,7 +70,7 @@ ROLLBACK_SITES = {
     "asset_refresh_coordinator.js::defaultRequest::postProjectJsonWithReconcile::1": _none(
         "explicit asset sync; the coordinator applies the reply"),
     "editor_widget.js::_runSceneMutation::_queueProjectMutation::1": HELPER_ITSELF,
-    "editor_widget.js::_runSceneMutation::_runVersionedProjectMutation::1": HELPER_ITSELF,
+    "editor_widget.js::_postSceneMutation::_runVersionedProjectMutation::1": HELPER_ITSELF,
     "editor_widget.js::_runQueueMutation::_queueProjectMutation::1": HELPER_ITSELF,
     "editor_widget.js::_runQueueMutation::_runVersionedProjectMutation::1": HELPER_ITSELF,
     "editor_widget.js::_queuePromptProjectWrite::_queueProjectMutation::1": HELPER_ITSELF,
@@ -102,7 +102,6 @@ ROLLBACK_SITES = {
     "editor_widget.js::_handleAssetDropWithinGesture::queueDropMutation::3": f"{PRE}, {HEAL}",
     # `queueDropMutation` itself: its callers above are classified.
     "editor_widget.js::_handleAssetDropWithinGesture::_queueProjectMutation::1": HELPER_ITSELF,
-    "editor_widget.js::_handleAssetDropWithinGesture::_runVersionedProjectMutation::1": HELPER_ITSELF,
     "editor_widget.js::_handleAssetDropWithinGesture::_runSceneMutation::1": f"{PRE}, {HEAL}",
     "editor_widget.js::_commitReferenceStageWithinGesture::_runSceneMutation::1": f"{PRE}, {HEAL}",
 

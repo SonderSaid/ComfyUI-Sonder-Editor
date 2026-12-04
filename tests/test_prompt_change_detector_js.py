@@ -409,8 +409,12 @@ def test_every_path_that_brings_a_server_scene_passes_the_change_detector():
         found[what] = owners
     # A scene mutation answer is noted where every one of them is sent.
     assert seam in methods["_runVersionedProjectMutation"]
+    # Both posters post through `_postSceneMutation` (Rollback Phase 4a), which
+    # sends through `_runVersionedProjectMutation`.
+    assert "_runVersionedProjectMutation(" in methods["_postSceneMutation"]
     for owner in found["a scene mutation answer"]:
-        assert "_runVersionedProjectMutation(" in methods[owner], (
+        assert ("_runVersionedProjectMutation(" in methods[owner]
+                or "this._postSceneMutation(" in methods[owner]), (
             f"{owner} posts scene mutations without _runVersionedProjectMutation")
     for what in ("the scenes read", "an Undo/Redo restore answer", "a restore receipt",
                  "the channel-template switch's scenes"):

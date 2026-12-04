@@ -4273,8 +4273,11 @@ Server value: ${serverValue}` : ""}`;
                     } else {
                         host._discardLastUndo?.(label);
                     }
-                    notifyWarning(error?.message || "Prompt Context change was refused.",
-                        { source: "prompt-context-refused" });
+                    // A reply-lost outcome the host's resolver told is told once.
+                    if (!host._replyLostTold?.(error)) {
+                        notifyWarning(error?.message || "Prompt Context change was refused.",
+                            { source: "prompt-context-refused" });
+                    }
                     return false;
                 }
                 host._commitUndoEntry?.(undoEntry);

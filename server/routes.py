@@ -178,6 +178,7 @@ from . import scene_mutation_addressing
 from . import change_certificates
 from . import derived_media
 from . import write_request
+from .request_receipts import RequestReceiptStore
 from . import project_write_registry
 from . import project_repair
 from . import proxy_media
@@ -190,6 +191,9 @@ logger = logging.getLogger("sonder_editor")
 _SESSION_DIAGNOSTICS_MESSAGE = "Session diagnostics are available on the ComfyUI machine only."
 _TIMELINE_EXPORTS = TimelineExportManager()
 _SCENE_RESTORE_RECEIPTS = SceneRestoreReceiptStore()
+# What became of each opted-in scene mutation, for a page that lost its reply
+# (`request_receipts`, Rollback Phase 4a).
+_REQUEST_RECEIPTS = RequestReceiptStore()
 # Deferred canvas-host departures; held so the loop cannot collect them early.
 _DEPARTURE_TASKS: set[asyncio.Task] = set()
 _ASSET_DERIVED_CACHE_HEADERS = {
@@ -337,12 +341,19 @@ def _describe_controls_body(raw: bytes) -> dict:
     return control_descriptors.json_safe(view)
 
 
-def _json_error(msg: str, status: int = 400) -> web.Response:
+def _json_error_payload(msg: str, status: int = 400) -> tuple[int, dict]:
+    """The status and body `_json_error` answers, for a caller that must also record
+    them (a request receipt), keeping the bad-request 404 -> 400 rewrite."""
     msg = str(msg)
     if status == 404 and msg.startswith(_BAD_PROJECT_REQUEST_PREFIX):
         msg = msg[len(_BAD_PROJECT_REQUEST_PREFIX):]
         status = 400
-    return web.json_response({"error": msg}, status=status)
+    return status, {"error": msg}
+
+
+def _json_error(msg: str, status: int = 400) -> web.Response:
+    status, payload = _json_error_payload(msg, status)
+    return web.json_response(payload, status=status)
 
 
 def _attach_project_version_headers(
@@ -528,6 +539,19 @@ def _middleware_project_id(request: web.Request) -> str:
         return ""
 
 
+def _version_conflict_payload(exc: ProjectVersionConflict) -> dict:
+    """The 409 body the error middleware answers for a version conflict, shared with
+    the request receipt that records it, so a page that lost the answer heals from
+    the same projection."""
+    return {
+        "error": "project_version_conflict",
+        "code": "project_version_conflict",
+        "expected_modified_at": exc.expected_modified_at,
+        "actual_modified_at": exc.actual_modified_at,
+        "project": _public_project_data(exc.current_data),
+    }
+
+
 @web.middleware
 async def _project_error_middleware(request: web.Request, handler):
     """Owns every project failure a handler signals by raising rather than returning.
@@ -561,14 +585,8 @@ async def _project_error_middleware(request: web.Request, handler):
             )
         except Exception:
             logger.debug("project_error_middleware failed to emit diag event", exc_info=True)
-        current = _public_project_data(exc.current_data)
-        payload = {
-            "error": "project_version_conflict",
-            "code": "project_version_conflict",
-            "expected_modified_at": exc.expected_modified_at,
-            "actual_modified_at": exc.actual_modified_at,
-            "project": current,
-        }
+        payload = _version_conflict_payload(exc)
+        current = payload["project"]
         response = web.json_response(payload, status=409)
         _attach_project_version_headers(
             response,
@@ -1010,11 +1028,15 @@ def _mutation_error(message: str, status: int = 400,
     raise ProjectMutationRequestError(message, status, code, details)
 
 
-def _mutation_json_error(exc: ProjectMutationRequestError) -> web.Response:
+def _mutation_error_payload(exc: ProjectMutationRequestError) -> dict:
     payload = {"error": exc.message, "code": exc.code}
     if exc.details is not None:
         payload["conflict"] = copy.deepcopy(exc.details)
-    return web.json_response(payload, status=exc.status)
+    return payload
+
+
+def _mutation_json_error(exc: ProjectMutationRequestError) -> web.Response:
+    return web.json_response(_mutation_error_payload(exc), status=exc.status)
 
 
 def _scene_attachment_total(scene, *, exclude_section=None, exclude_global=False) -> int:
@@ -6871,6 +6893,58 @@ def _apply_scene_mutations_sync(request: web.Request, scene_id: str, operations:
             # the commit; absolute paths never reach the JSON.
             payload[DERIVED_THUMBNAILS_KEY] = thumbnails
     return project, payload
+
+
+_REQUEST_SUPERSEDED_MESSAGE = "This request was already received or is no longer expected."
+
+
+def _apply_scene_mutations_with_receipt(request: web.Request, scene_id: str,
+                                        operations: list, request_id: str):
+    """The pool worker of an opted-in scene mutation: `_apply_scene_mutations_sync`
+    between the receipt's `start` and its finish (Rollback Phase 4a).
+
+    `start` fails when the handler gave up, or an asker abandoned the request, before
+    this ran: then nothing is applied. Every path finishes the receipt, and each error
+    is recorded as the answer the handler and the error middleware are about to give,
+    then re-raised for them to give it. The reply is serialized here, once, so the
+    receipt and the answer are the same bytes.
+
+    Returns ``(project, payload, thumbnails, body_bytes)``; the payload no longer holds
+    the private thumbnail key.
+    """
+    receipts = _REQUEST_RECEIPTS
+    if not receipts.start(request_id):
+        raise ProjectMutationRequestError(_REQUEST_SUPERSEDED_MESSAGE, 409, "request_superseded")
+    try:
+        try:
+            project, payload = _apply_scene_mutations_sync(request, scene_id, operations)
+        except ProjectMutationRequestError as exc:
+            receipts.finish_refused(request_id, exc.status, _mutation_error_payload(exc))
+            raise
+        except ProjectVersionConflict as exc:
+            receipts.finish_refused(request_id, 409, _version_conflict_payload(exc))
+            raise
+        except ProjectBusyError:
+            receipts.finish_refused(request_id, 503, {"error": PROJECT_BUSY_MESSAGE,
+                                                      "code": "project_busy"})
+            raise
+        except FileNotFoundError as exc:
+            status, body = _json_error_payload(str(exc), 404)
+            receipts.finish_refused(request_id, status, body)
+            raise
+        thumbnails = payload.pop(DERIVED_THUMBNAILS_KEY, None) or ()
+        # What `web.json_response` would send: `json.dumps`, UTF-8.
+        body_bytes = json.dumps(payload).encode("utf-8")
+        receipts.finish_committed(
+            request_id, body_bytes,
+            version=str(getattr(project, "modified_at", "") or ""),
+            certificate=_request_change_certificate(request))
+        return project, payload, thumbnails, body_bytes
+    except BaseException:
+        # Anything not recorded above: the outcome is unknown, so `failed`. A finish
+        # already recorded is kept (a second finish is ignored).
+        receipts.finish_failed(request_id)
+        raise
 
 
 def _apply_scene_mutation_batch(project: TimelineProject, scene_id: str,
@@ -15991,29 +16065,97 @@ if routes is not None:
         if not isinstance(operations, list):
             return _json_error("operations must be a list", 400)
 
+        # An opted-in request keeps a receipt of its outcome under its request id, for
+        # a page that loses the reply (Rollback Phase 4a). Begun here, on the loop, with
+        # nothing awaited before the pool submission; the worker finishes it.
+        project_id = str(request.match_info.get("project_id", "") or "")
+        scene_id = request.match_info["scene_id"]
+        receipt_id = ""
+        if str((getattr(request, "headers", None) or {}).get(write_request.RECEIPT_HEADER, "") or "") == "1":
+            receipt_id = write_request.current_request_id()
+        if receipt_id and not _REQUEST_RECEIPTS.begin(receipt_id, project_id, scene_id):
+            return web.json_response(
+                {"error": _REQUEST_SUPERSEDED_MESSAGE, "code": "request_superseded"}, status=409)
+
+        body_bytes = None
         try:
-            project, payload = await run_project_io(
-                _apply_scene_mutations_sync,
-                request,
-                request.match_info["scene_id"],
-                operations,
-            )
+            if receipt_id:
+                try:
+                    project, payload, thumbnails, body_bytes = await run_project_io(
+                        _apply_scene_mutations_with_receipt,
+                        request, scene_id, operations, receipt_id)
+                except BaseException:
+                    # Cancelled while queued, the pool stopped, or anything else that
+                    # ends this handler without the worker: a receipt the worker never
+                    # started is failed, so a late worker applies nothing. Harmless
+                    # after the worker's own finish.
+                    _REQUEST_RECEIPTS.abandon(receipt_id)
+                    raise
+            else:
+                project, payload = await run_project_io(
+                    _apply_scene_mutations_sync, request, scene_id, operations)
+                thumbnails = payload.pop(DERIVED_THUMBNAILS_KEY, None) or ()
         except FileNotFoundError as e:
             return _json_error(str(e), 404)
         except ProjectMutationRequestError as exc:
             return _mutation_json_error(exc)
 
         # Derived audio's waveform thumbnails, after the commit (best effort).
-        for asset_id, source_path, signature in payload.pop(DERIVED_THUMBNAILS_KEY, None) or ():
+        for asset_id, source_path, signature in thumbnails:
             await _write_derived_thumbnail_best_effort(project, asset_id, source_path,
                                                        signature, "audio")
         _remember_request_project(request, project)
-        response = web.json_response(payload)
+        if body_bytes is not None:
+            # The receipt's bytes, so a page that asks later reads the same answer.
+            response = web.Response(body=body_bytes, content_type="application/json",
+                                    charset="utf-8")
+        else:
+            response = web.json_response(payload)
         certificate = _request_change_certificate(request)
         if certificate is not None:
             response.headers[change_certificates.HEADER] = (
                 change_certificates.encode_header(certificate))
         return response
+
+    @routes.get("/sonder-editor/project/{project_id}/scenes/{scene_id}/mutation-receipts/{request_id}")
+    async def api_get_scene_mutation_receipt(request: web.Request) -> web.Response:
+        """What became of one opted-in scene mutation (Rollback Phase 4a).
+
+        Answered on the loop from memory, with no project read. Every answer is 200
+        and `no-store`; the page polls it. `?abandon=1` fails a request still queued,
+        for a page that stops waiting. An id never seen is tombstoned, so its answer
+        stays `unknown` and a late copy of that request is refused.
+        """
+        request_id = write_request.normalize_request_id(request.match_info.get("request_id", ""))
+        if not request_id:
+            return _json_error("request id must be a UUID", 400)
+        project_id = str(request.match_info.get("project_id", "") or "")
+        scene_id = str(request.match_info.get("scene_id", "") or "")
+        abandon = str(request.query.get("abandon", "") or "") == "1"
+        answer = _REQUEST_RECEIPTS.query(request_id, project_id, scene_id, abandon=abandon)
+        status = answer.get("status", "unknown")
+        try:
+            record_diag_event("scene_mutation_receipt", project_id=project_id,
+                              status=status, abandon=abandon)
+        except Exception:
+            logger.debug("scene mutation receipt diag event failed", exc_info=True)
+        headers = {"Cache-Control": "no-store"}
+        if status == "committed":
+            # The stored reply is spliced in as it was sent, not parsed and dumped again.
+            head = json.dumps({
+                "status": "committed",
+                "committed_version": answer.get("committed_version", ""),
+                "certificate": answer.get("certificate"),
+            })
+            body = head[:-1].encode("utf-8") + b', "reply": ' + (answer.get("body") or b"null") + b"}"
+            return web.Response(body=body, content_type="application/json", charset="utf-8",
+                                headers=headers)
+        if status == "refused":
+            payload = {"status": "refused", "answer_status": answer.get("answer_status", 0),
+                       "answer": answer.get("answer") or {}}
+        else:
+            payload = {"status": status}
+        return web.json_response(payload, headers=headers)
 
     @routes.delete("/sonder-editor/project/{project_id}/scenes/{scene_id}")
     async def api_delete_scene(request: web.Request) -> web.Response:

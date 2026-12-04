@@ -316,9 +316,30 @@ w._buildTrackLayout();
 const sceneReads = [];
 const json = (status, body) => new Response(JSON.stringify(body), { status,
   headers: { 'Content-Type': 'application/json' } });
+// The route's request receipts (Rollback Phase 4a), as the server keeps them: a
+// request it never received is `unknown`; one it answered holds that answer, even
+// when the answer never reached the client.
+const receipts = new Map();
+const requestIdOf = (init) => {
+  const headers = init.headers;
+  return String((headers instanceof Headers ? headers.get('X-Sonder-Request-Id')
+    : headers?.['X-Sonder-Request-Id']) || '');
+};
+const answered = (init, answer) => {
+  const id = requestIdOf(init);
+  if (!id) return;
+  receipts.set(id, answer.ok
+    ? { status: 'committed', reply: answer.payload, committed_version: '', certificate: null }
+    : { status: 'refused', answer_status: answer.status, answer: { error: answer.message,
+      code: answer.code, ...(answer.conflict != null ? { conflict: answer.conflict } : {}) } });
+};
 globalThis.fetch = async (url, init = {}) => {
   const path = String(url).split('?')[0];
   const method = String(init.method || 'GET').toUpperCase();
+  const receipt = /\/scenes\/[^/]+\/mutation-receipts\/([^/]+)$/.exec(path);
+  if (method === 'GET' && receipt) {
+    return json(200, receipts.get(decodeURIComponent(receipt[1])) || { status: 'unknown' });
+  }
   const mutation = /\/scenes\/([^/]+)\/mutations$/.exec(path);
   if (method === 'POST' && mutation) {
     const operations = JSON.parse(init.body).operations;
@@ -328,11 +349,12 @@ globalThis.fetch = async (url, init = {}) => {
     if (script?.kind === 'offline') throw new TypeError('Failed to fetch');
     if (script?.kind === 'lost') {
       // The route commits; the answer never reaches the client.
-      await ask({ sceneId: decodeURIComponent(mutation[1]), operations });
+      answered(init, await ask({ sceneId: decodeURIComponent(mutation[1]), operations }));
       throw new TypeError('Failed to fetch');
     }
     if (script?.kind === 'refuse') return json(script.status, { error: script.code, code: script.code });
     const answer = await ask({ sceneId: decodeURIComponent(mutation[1]), operations });
+    answered(init, answer);
     return answer.ok ? json(200, answer.payload)
       : json(answer.status, { error: answer.message, code: answer.code,
         ...(answer.conflict != null ? { conflict: answer.conflict } : {}) });
@@ -819,7 +841,10 @@ def test_delete_item_paints_at_once_and_a_failed_delete_puts_the_row_back_at_its
     # No answer means the delete may have committed, so a gated refresh is
     # armed -- and fails here, which is exactly when the local rollback matters.
     assert result["undo"] == 0 and result["gets"] == 1
-    assert result["toasts"] == ["The Reference item could not be deleted."]
+    # A write that never reached the server has no receipt there, so its outcome
+    # cannot be learned: one reply-lost warning instead of the refusal wording
+    # (Rollback Phase 4a).
+    assert result["toasts"] == ["A change may have saved, but its reply was lost, so Undo can't reverse it."]
 
 
 def test_an_accepted_delete_stays_deleted_and_owns_its_undo_step(tmp_path):
@@ -930,12 +955,16 @@ def test_a_project_switch_releases_an_in_flight_delete_hold(tmp_path):
     await release();
     await settle();
     return { holdsBefore, holdsAfter, oldRows: ids(oldScene), active: w.activeScene,
-      deferred: diag('reference_delete_rollback_deferred').map((e) => e.reason ?? e.payload?.reason ?? e.data?.reason) };
+      deferred: diag('reference_delete_rollback_deferred').map((e) => e.reason ?? e.payload?.reason ?? e.data?.reason),
+      receipts: diag('scene_mutation_receipt').map((e) => [e.outcome, e.queries]), gets: gets.length };
     """, tmp_path)
     assert result["holdsBefore"] == 1 and result["holdsAfter"] == 0
     assert result["oldRows"] == ["item-2", "item-4"]
     assert result["active"] is None
     assert result["deferred"] == ["scene_replaced"]
+    # The delete was authored for the old project: its lost reply is not waited on
+    # after the switch and heals nothing in the new one (Rollback Phase 4a).
+    assert result["receipts"] == [["closed", 0]] and result["gets"] == 0
 
 
 def test_the_stage_tail_keeps_its_diagnostics():
@@ -989,8 +1018,9 @@ def test_a_write_that_fails_after_a_scene_switch_still_rolls_back_the_scene_it_p
 
 
 def test_a_stage_whose_answer_was_lost_converges_on_what_the_server_committed(tmp_path):
-    """No answer: the bar is removed locally, and a gated refresh brings back the
-    row the server did commit."""
+    """No answer: the write's request receipt says the server committed it, so the
+    row stays, with no heal read (Rollback Phase 4a; before it, the bar was removed
+    and a gated refresh brought the row back)."""
     result = run_item_panel(_PANEL + """
     mount();
     w.playhead = 80;
@@ -1001,7 +1031,7 @@ def test_a_stage_whose_answer_was_lost_converges_on_what_the_server_committed(tm
     const staged = (scene) => scene.reference_items.filter((row) => row.start_frame === 80).length;
     return { local: staged(w.activeScene), server: staged(server), gets: gets.length };
     """, tmp_path)
-    assert result == {"local": 1, "server": 1, "gets": 1}
+    assert result == {"local": 1, "server": 1, "gets": 0}
 
 
 def test_a_delete_the_route_answers_item_not_found_is_not_put_back(tmp_path):
@@ -1525,7 +1555,7 @@ def test_a_failed_edit_in_a_focused_field_shows_the_saved_value_again(tmp_path):
     # (and fails here, the server being down), which is why the local rollback
     # is what the author sees.
     assert result == {"painted": 0.4, "row": 1.0, "shown": "1.00",
-                      "toasts": ["The Reference item change could not be saved."], "undo": 0,
+                      "toasts": ["A change may have saved, but its reply was lost, so Undo can't reverse it."], "undo": 0,
                       "gets": 1}
 
 

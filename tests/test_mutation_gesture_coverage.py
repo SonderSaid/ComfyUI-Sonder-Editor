@@ -26,6 +26,7 @@ EXEMPT = {
                           "module-facing writers, each inside its own gesture; modules never call it "
                           "(but `rollbackPromptPhysicalAttachment`, a compensation)."),
     "_runSceneMutation": "Serializes already-attributed intent.",
+    "_postSceneMutation": "Posts an already-attributed scene write and resolves a lost reply.",
     "_runQueueMutation": "Serializes already-attributed intent.",
     "_handleAssetDropWithinGesture": "Existing threaded asset-drop composite.",
     "_commitReferenceStageWithinGesture": (

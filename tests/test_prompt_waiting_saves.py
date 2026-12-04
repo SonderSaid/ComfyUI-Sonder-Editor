@@ -155,6 +155,7 @@ def _drain_class(extra=""):
 class Host {{
 {_method(widget, "_drainProjectMutations", "_runVersionedProjectMutation")}
 {_method(widget, "_promptDrafts", "_hasPendingHistoryCommit")}
+{_method(widget, "_closeSceneReceiptWaits", "_openSceneReceiptWaits")}
 {extra}
   constructor() {{ this._projectMutationQueue = new ProjectMutationQueue(); this._promptToolDrafts = drafts;
     this.projectDir = "p"; this.activeSceneId = "A"; this.replays = 0; this.isFullscreen = true; }}

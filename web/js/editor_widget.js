@@ -626,8 +626,10 @@ import {
     getProjectVersion,
     mutationRequestIdOf,
     postProjectJsonWithReconcile,
+    projectErrorFromAnswer,
     readApplied,
     readEnded,
+    recordReceiptCommit,
     rememberProjectVersion,
     rememberProjectVersionFromPayload,
     rememberProjectVersionFromResponse,
@@ -857,6 +859,21 @@ const SCENE_READ_TRANSPORT_FAILED = "transport_failed";
 // Backoff for a scene heal whose read failed for transport reasons: 2, 5, 10, 30 and
 // 60 s, then every 60 s, until a read lands or the editor, project or scene changes.
 const SCENE_HEAL_RETRY_DELAYS_MS = Object.freeze([2000, 5000, 10000, 30000, 60000]);
+// A scene edit whose reply was lost asks its request receipt what became of it
+// (`_resolveSceneMutationReceipt`, Rollback Phase 4a). Queries at these delays, then
+// every 2 s; it gives up after 15 s of consecutive failed queries (the short limit)
+// or 120 s of `pending` (the long limit), and says it is checking after 2 s.
+const SCENE_RECEIPT_QUERY_DELAYS_MS = Object.freeze([0, 250, 500, 1000, 2000]);
+const SCENE_RECEIPT_SHORT_LIMIT_MS = 15000;
+const SCENE_RECEIPT_LONG_LIMIT_MS = 120000;
+const SCENE_RECEIPT_PROGRESS_AFTER_MS = 2000;
+const SCENE_RECEIPT_HEADER = "X-Sonder-Receipt";
+// One receipt query that has not answered by then counts as a failed query, so a
+// hung request (a half-open socket) cannot hold the queue past the short limit.
+const SCENE_RECEIPT_QUERY_TIMEOUT_MS = 5000;
+// True whether or not the write had an Undo step, and names no gesture: the labels
+// are internal ("item property", "drop clip").
+const SCENE_REPLY_LOST_MESSAGE = "A change may have saved, but its reply was lost, so Undo can't reverse it.";
 // Which queued scene operations can change a field of a row that a gesture writes
 // paint-first and rolls back itself (`_rowFieldOperationMoves`, Rollback Phase 1).
 // Each kind lists what moves its fields and what cannot; a type in neither is
@@ -6713,17 +6730,225 @@ export class EditorWidget {
     // re-entry runs on the old editor and stays its write.
     async _runVersionedProjectMutation(path, init = {}, {
         projectId = "", retryOnConflict = true, maxAttempts = 2, owner = this._writeOwner,
+        resolveLostReply = null,
     } = {}) {
-        const result = await postProjectJsonWithReconcile(
-            api.apiURL(path), init, { projectId, retryOnConflict, maxAttempts, owner });
+        let result;
+        try {
+            result = await postProjectJsonWithReconcile(
+                api.apiURL(path), init, { projectId, retryOnConflict, maxAttempts, owner,
+                    resolveLostReply });
+        } catch (error) {
+            // Any answer means the server is reachable again (Rollback Phase 4a).
+            if (Number.isInteger(error?.status)) this._sceneReceiptRouteDown = false;
+            throw error;
+        }
+        if (!result?.fromReceipt) this._sceneReceiptRouteDown = false;
         // Every own scene-mutation answer, whoever sent it and whether or not its
-        // scene is applied: the change detector compares server copies only.
+        // scene is applied: the change detector compares server copies only. A
+        // result learned from a request receipt carries its version itself.
         if (/\/scenes\/[^/]+\/mutations$/.test(String(path)) && result?.payload?.scene) {
             this._noteServerScene(projectId, result.payload.scene, { own: true,
                 historyBefore: result.payload.history_before,
-                version: result.response?.headers?.get?.("X-Sonder-Project-Modified-At") || "" });
+                version: result.version
+                    || result.response?.headers?.get?.("X-Sonder-Project-Modified-At") || "" });
         }
         return result;
+    }
+
+    /** The one way a scene mutation is posted: both posters (`_runSceneMutation`'s
+     *  `run` and the drop's `queueDropMutation`) call it with the URL they build. It
+     *  asks for a request receipt and, when the reply is lost, resolves the write
+     *  from it (`_resolveSceneMutationReceipt`, Rollback Phase 4a). `replyLost` says
+     *  who tells an outcome that cannot be learned: `"warn"` (the resolver, once) or
+     *  `"caller"` (a write inside Undo or Redo, whose own wording already says the
+     *  outcome is unknown). */
+    _postSceneMutation(path, init = {}, {
+        projectId = "", retryOnConflict = false, maxAttempts = 1, replyLost = "warn",
+        projectDir = this.projectDir,
+    } = {}) {
+        const headers = init?.headers instanceof Headers
+            ? new Headers(init.headers) : { ...(init?.headers || {}) };
+        if (headers instanceof Headers) headers.set(SCENE_RECEIPT_HEADER, "1");
+        else headers[SCENE_RECEIPT_HEADER] = "1";
+        // The project the write was authored for (the queued intent's, which may
+        // run after a switch): a reply lost once another project is shown is not
+        // waited on, and heals nothing in the project shown now.
+        const postedFor = projectDir;
+        return this._runVersionedProjectMutation(path, { ...init, headers }, {
+            projectId, retryOnConflict, maxAttempts,
+            resolveLostReply: (error) => this._resolveSceneMutationReceipt(
+                path, projectId, error, { replyLost, projectDir: postedFor }),
+        });
+    }
+
+    /** Whether the reply-lost outcome of this error has already been told (by the
+     *  resolver's one warning), so a site that tells failures in its own words skips
+     *  it. */
+    _replyLostTold(error) {
+        return error?.replyLostTold === true;
+    }
+
+    /** Ask the request receipt what became of a scene mutation whose reply was lost
+     *  (Rollback Phase 4a). Returns `{payload, version}` for a commit; throws the
+     *  stored refusal as the error its answer would have been; otherwise rethrows
+     *  `error` as unresolved: no `status` (kept as `originalStatus`), so every check
+     *  that reads a status as a definite refusal reads it as unknown, and
+     *  `receiptUnresolved` set. An unresolved write always arms a scenes heal read.
+     *
+     *  Polls on a fixed schedule with one `AbortController`. It ends unresolved at
+     *  once while the waits are closed (Exit, a project switch, destroy), at the
+     *  short limit of consecutive failed queries (which marks the route unreachable,
+     *  so the next wait stops at its first failed query), at a 404 (a server without
+     *  the route), and at the long limit of `pending`, after one last query that
+     *  abandons a request still queued. */
+    async _resolveSceneMutationReceipt(path, projectId, error, {
+        replyLost = "warn", projectDir = this.projectDir,
+    } = {}) {
+        const requestId = String(error?.requestId || "");
+        if (!requestId) throw error;
+        const receiptPath = String(path).replace(
+            /\/mutations$/, `/mutation-receipts/${encodeURIComponent(requestId)}`);
+        const started = Date.now();
+        const controller = new AbortController();
+        const { signal } = controller;
+        const wait = { controller };
+        let queries = 0;
+        let outcome = "unresolved";
+        let progress = null;
+        let progressTimer = null;
+        const pause = (ms) => new Promise((resolve) => {
+            if (!(ms > 0) || signal.aborted) {
+                resolve();
+                return;
+            }
+            const timer = setTimeout(resolve, ms);
+            signal.addEventListener("abort", () => {
+                clearTimeout(timer);
+                resolve();
+            }, { once: true });
+        });
+        const unresolved = (reason) => {
+            outcome = reason;
+            if (Object.hasOwn(error, "status")) {
+                error.originalStatus = error.status;
+                delete error.status;
+            }
+            error.receiptUnresolved = true;
+            // A caller inside Undo or Redo tells it in its own words; the queue's
+            // generic failure notice skips it too.
+            if (replyLost === "caller") error.replyLostClaimed = true;
+            if (replyLost === "warn" && !error.replyLostTold) {
+                error.originalMessage = error.message;
+                try {
+                    error.message = SCENE_REPLY_LOST_MESSAGE;
+                } catch (_) {
+                    // A getter-only `message` (a DOMException) keeps its own text;
+                    // the warning below still says what happened.
+                }
+                error.replyLostTold = true;
+                notifyWarning(SCENE_REPLY_LOST_MESSAGE, {
+                    source: "scene-mutation-reply-lost", detail: error.originalMessage || null });
+            }
+            // The timeline heals by a read, whatever the write's own refresh policy.
+            if (!this._destroyed && this.projectDir === projectDir) {
+                this._deferProjectBackedRefresh(["scenes"], "scene_mutation_reply_lost");
+            }
+            return error;
+        };
+        try {
+            if (this._sceneReceiptWaitsClosed || this._destroyed
+                    || this.projectDir !== projectDir) throw unresolved("closed");
+            this._sceneReceiptWaits ||= new Set();
+            this._sceneReceiptWaits.add(wait);
+            progressTimer = setTimeout(() => {
+                if (signal.aborted) return;
+                progress = notifyProgress({ verb: "Checking", progress: null,
+                    message: "Checking whether a change saved…",
+                    source: "scene-mutation-reply-checking" });
+            }, SCENE_RECEIPT_PROGRESS_AFTER_MS);
+            let failingSince = 0;
+            for (let index = 0; ; index += 1) {
+                await pause(SCENE_RECEIPT_QUERY_DELAYS_MS[
+                    Math.min(index, SCENE_RECEIPT_QUERY_DELAYS_MS.length - 1)]);
+                if (signal.aborted || this._destroyed
+                        || this.projectDir !== projectDir) throw unresolved("closed");
+                const last = Date.now() - started >= SCENE_RECEIPT_LONG_LIMIT_MS;
+                let answer = null;
+                const query = new AbortController();
+                const endQuery = () => query.abort();
+                signal.addEventListener("abort", endQuery, { once: true });
+                const queryTimer = setTimeout(endQuery, SCENE_RECEIPT_QUERY_TIMEOUT_MS);
+                const queryStarted = Date.now();
+                try {
+                    queries += 1;
+                    const response = await fetch(
+                        api.apiURL(`${receiptPath}${last ? "?abandon=1" : ""}`),
+                        { cache: "no-store", signal: query.signal });
+                    // A server without the route (an older server under this page).
+                    if (response.status === 404) throw unresolved("no_route");
+                    if (!response.ok) throw new Error(`Receipt query failed: ${response.status}`);
+                    answer = await response.json();
+                } catch (queryError) {
+                    if (queryError === error) throw queryError;
+                    if (signal.aborted || this._destroyed) throw unresolved("closed");
+                    if (this._sceneReceiptRouteDown) throw unresolved("unreachable");
+                    // Counted from when the failing query was sent, so a query cut
+                    // at its timeout spends its own time inside the short limit.
+                    failingSince ||= queryStarted;
+                    if (Date.now() - failingSince >= SCENE_RECEIPT_SHORT_LIMIT_MS) {
+                        this._sceneReceiptRouteDown = true;
+                        throw unresolved("unreachable");
+                    }
+                    if (last) throw unresolved("long_limit");
+                    continue;
+                } finally {
+                    clearTimeout(queryTimer);
+                    signal.removeEventListener("abort", endQuery);
+                }
+                failingSince = 0;
+                this._sceneReceiptRouteDown = false;
+                const status = String(answer?.status || "");
+                if (status === "committed") {
+                    outcome = "committed";
+                    const version = String(answer.committed_version || "");
+                    recordReceiptCommit(requestId, projectId,
+                        { version, certificate: answer.certificate || null });
+                    return { payload: answer.reply ?? null, version };
+                }
+                if (status === "refused") {
+                    outcome = "refused";
+                    throw projectErrorFromAnswer(Number(answer.answer_status) || 0,
+                        answer.answer ?? null, requestId, projectId);
+                }
+                if (status === "pending" && !last) continue;
+                throw unresolved(status === "pending" ? "long_limit" : (status || "unknown"));
+            }
+        } finally {
+            clearTimeout(progressTimer);
+            progress?.dismiss?.();
+            this._sceneReceiptWaits?.delete(wait);
+            sessionDiagRecord("scene_mutation_receipt", {
+                outcome, waited_ms: Date.now() - started, queries });
+        }
+    }
+
+    /** Exit, a project switch and destroy never wait on a lost reply: every wait ends
+     *  unresolved now, and one that starts while closed ends at once (Exit's own
+     *  loop flushes prompt saves after this). */
+    _closeSceneReceiptWaits(_reason = "") {
+        this._sceneReceiptWaitsClosed = true;
+        for (const wait of [...(this._sceneReceiptWaits || [])]) {
+            try {
+                wait.controller.abort();
+            } catch (_) {
+                // An abort never fails a close.
+            }
+        }
+    }
+
+    /** Fullscreen entry and a project load open the waits again. */
+    _openSceneReceiptWaits() {
+        this._sceneReceiptWaitsClosed = false;
     }
 
     _historyExpectedProjection(expected, current) {
@@ -7436,9 +7661,14 @@ export class EditorWidget {
                     if (queuedValue?.stampHistory !== false) {
                         this._recordHistoryOrderedScene?.(
                             queuedValue?.historyOrderContext, result?.payload?.scene);
+                        // A result learned from its request receipt (Rollback Phase
+                        // 4a) has no response: its version comes with it.
                         this._stampHistoryPostSnapshot(
                             queuedHistoryEntry, result?.payload?.scene, result?.response,
-                            result?.payload?.history_before);
+                            result?.payload?.history_before,
+                            result?.fromReceipt
+                                ? { version: result.version || null, source: "acknowledged_receipt" }
+                                : undefined);
                     }
                     return result;
                 } catch (mutationError) {
@@ -7507,9 +7737,13 @@ export class EditorWidget {
                 // because then it is the only visible failure signal.
                 const panelOwnsPromptConflict = error?.payload?.code === "prompt_edit_conflict"
                     && this._promptPanelHandle?.isMounted?.();
+                // A reply-lost outcome the resolver already told, or a caller claimed
+                // to tell in its own words (Rollback Phase 4a), is told once; the
+                // resolver arms its heal read either way.
+                const replyLostTold = this._replyLostTold(error) || error?.replyLostClaimed === true;
                 // A `failureMessage` function returning null: the caller has
                 // already said it, or a sibling write of the same gesture has.
-                if (!panelOwnsPromptConflict && message !== null)
+                if (!panelOwnsPromptConflict && !replyLostTold && message !== null)
                     notify(message, { source: "project-mutation-failed", detail: detail || null });
                 if (Array.isArray(refreshKeysOnError) && refreshKeysOnError.length) {
                     this._deferProjectBackedRefresh(refreshKeysOnError, `${label || key}_error`);
@@ -7550,6 +7784,10 @@ export class EditorWidget {
         historyOrderContext = undefined,
         stampHistory = true,
         historyFailureOwnedByCaller = false,
+        // Who tells a write whose reply was lost and whose outcome cannot be learned
+        // (`_postSceneMutation`): the resolver ("warn"), or a caller inside Undo or
+        // Redo whose own notice already says the outcome is unknown ("caller").
+        replyLost = "warn",
     } = {}) {
         const context = this._snapshotProjectMutationContext();
         if (!context) return Promise.resolve(null);
@@ -7597,7 +7835,7 @@ export class EditorWidget {
                 this._refuseOperationsMissingEvidence(queuedIntent.operations, label);
                 const retry = (retryOnConflict === false || !!expectedModifiedAt)
                     ? false : deriveRetryOnConflict(queuedIntent.operations);
-                return await this._runVersionedProjectMutation(
+                return await this._postSceneMutation(
                     `/sonder-editor/project/${encodeURIComponent(queuedIntent.projectId)}/scenes/${encodeURIComponent(queuedIntent.sceneId)}/mutations`,
                     {
                         method: "POST",
@@ -7611,8 +7849,8 @@ export class EditorWidget {
                                 ? { "If-Match": expectedModifiedAt } : {}) },
                         body: JSON.stringify({ operations: queuedIntent.operations }),
                     },
-                    { projectId: queuedIntent.projectId,
-                        retryOnConflict: retry, maxAttempts: retry ? 2 : 1 }
+                    { projectId: queuedIntent.projectId, projectDir: queuedIntent.projectDir,
+                        retryOnConflict: retry, maxAttempts: retry ? 2 : 1, replyLost }
                 );
             },
         });
@@ -9045,7 +9283,9 @@ export class EditorWidget {
             // Field names only, never values (`durable_rules.md`, diagnostics).
             sessionDiagRecord("row_field_rollback", { kind, fields: [...rowRun.fields], result: said });
         }
-        if (here && failedRun && label && !(error && typeof worded === "function" && worded(error))) {
+        // A reply-lost outcome the resolver already told is told once (Rollback 4a).
+        if (here && failedRun && label && !this._replyLostTold(error)
+                && !(error && typeof worded === "function" && worded(error))) {
             if (said === "unknown") {
                 notifyWarning(`${label} may not have saved — checking the project.`,
                     { source: "row-field-rollback" });
@@ -16144,17 +16384,20 @@ export class EditorWidget {
                     const operations = orderedIntent?.operations || [];
                     this._refuseOperationsMissingEvidence(operations, label);
                     const retry = deriveRetryOnConflict(operations);
-                    const result = await this._runVersionedProjectMutation(
+                    const result = await this._postSceneMutation(
                         `/sonder-editor/project/${encodeURIComponent(dropContext.projectId)}/scenes/${encodeURIComponent(dropContext.sceneId)}/mutations`,
                         this._withMutationDiagnosticHeaders({
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify({ operations }),
                         }, queuedDiagnostics),
-                        { projectId: dropContext.projectId,
+                        { projectId: dropContext.projectId, projectDir: dropContext.projectDir,
                             retryOnConflict: retry, maxAttempts: retry ? 2 : 1 });
                     // `requestId`: the drop's reconcile adopts this commit (write pipeline Phase 2).
-                    return { ok: true, payload: result?.payload, requestId: result?.requestId || "" };
+                    // `fromReceipt`: its step is stamped as learned from the request
+                    // receipt; it still carries no version (Rollback Phase 4a).
+                    return { ok: true, payload: result?.payload, requestId: result?.requestId || "",
+                        fromReceipt: result?.fromReceipt === true };
                 } catch (error) {
                     // This handler owns drop failure presentation and rollback,
                     // so resolve a sentinel to avoid the queue's generic toast.
@@ -16267,7 +16510,7 @@ export class EditorWidget {
                     const message = error?.message
                         || `Driver clip creation failed: ${error?.status || ""}`;
                     console.warn("[Sonder] Driver clip creation failed:", error?.status, message);
-                    notifyError(message, { source: "timeline-drop" });
+                    if (!this._replyLostTold(error)) notifyError(message, { source: "timeline-drop" });
                     this._discardUnstampableUndoEntry(driverUndoEntry);
                     this._settleOptimisticLanePaint({ error, preImage: driverPreImage,
                         rows: [{ listField: "clips", idField: "clip_id", id: driverClipId }],
@@ -16636,7 +16879,7 @@ export class EditorWidget {
                     const error = clipOutcome?.error;
                     const message = error?.message || `Clip creation failed: ${error?.status || ""}`;
                     console.warn("[Sonder] Clip creation failed:", error?.status, message);
-                    notifyError(message, { source: "timeline-drop" });
+                    if (!this._replyLostTold(error)) notifyError(message, { source: "timeline-drop" });
                     this._discardUnstampableUndoEntry(assetUndoEntry);
                     if (restored) this._deferProjectBackedRefresh(["assets"], "take_restore_refused");
                     this._settleOptimisticLanePaint({ error, preImage: dropPreImage, rows: [
@@ -16722,7 +16965,7 @@ export class EditorWidget {
                     const error = audioOutcome?.error;
                     const message = error?.message || `Audio track creation failed: ${error?.status || ""}`;
                     console.warn("[Sonder] Audio track creation failed:", error?.status, message);
-                    notifyError(message, { source: "timeline-drop" });
+                    if (!this._replyLostTold(error)) notifyError(message, { source: "timeline-drop" });
                     this._discardUnstampableUndoEntry(assetUndoEntry);
                     if (restored) this._deferProjectBackedRefresh(["assets"], "take_restore_refused");
                     this._settleOptimisticLanePaint({ error, preImage: dropPreImage, rows: [
@@ -18592,7 +18835,7 @@ export class EditorWidget {
                 + "now points at the other lane — its numbers are workflow-authored and are not rewritten.",
                 { source: "reference-lane-moved" });
         } catch (error) {
-            notifyWarning(error?.message || "The Reference lane move was refused.",
+            if (!this._replyLostTold(error)) notifyWarning(error?.message || "The Reference lane move was refused.",
                 { source: "reference-lane-move-refused" });
             // Its own read (`refreshScenes: false`, so the queue arms none), which
             // the deferred-refresh owner retries when the network refused it.
@@ -19508,7 +19751,7 @@ export class EditorWidget {
             // The refetch removes the chip that named it, so nothing is left
             // to retry the create for.
             this._settlePromptIdentityCreateIntents(identityCreateIntents, { drop: true });
-            notifyWarning(e?.message || "Prompt section was refused.", { source: "prompt-create-refused" });
+            if (!this._replyLostTold(e)) notifyWarning(e?.message || "Prompt section was refused.", { source: "prompt-create-refused" });
             await this._fetchScenes({ ignoreMutationGate: true, reason: "add_prompt_error" });
             if (identityCreateIntents.length) {
                 await this._fetchReferences({ ignoreMutationGate: true,
@@ -21944,6 +22187,10 @@ export class EditorWidget {
                 // lifecycle. A rejected transport is not terminal until that
                 // caller proves refusal or commitment; do not erase its gate.
                 historyFailureOwnedByCaller: identityCreateIntents.length > 0,
+                // Identity Apply reconciles its own outcome by reading the identities
+                // and sections it created, and says what it found; the resolver's
+                // "Undo can't reverse it" would contradict a step that read keeps.
+                replyLost: identityCreateIntents.length > 0 ? "caller" : "warn",
                 // No explicit `If-Match`: Apply is last-writer-wins by decision
                 // (write pipeline Phase 3). The queue is FIFO and every completed
                 // mutation bumps `modified_at`, so a version captured when the
@@ -21981,13 +22228,16 @@ export class EditorWidget {
                 // records whether the Apply is known to have landed.
                 settleDuration({}, reconciled.applied ? "ok" : "unknown");
                 if (reconciled.applied) return reconciled;
+                // A reply-lost outcome the resolver told is told once (Rollback
+                // Phase 4a); the four notices below skip it.
+                const told = this._replyLostTold(e);
                 if (reconciled.outcome_unknown && !knownRefusal) {
-                    notifyWarning("Apply may have completed, but its outcome could not be verified. Prompt history and the draft were preserved for reconciliation.",
+                    if (!told) notifyWarning("Apply may have completed, but its outcome could not be verified. Prompt history and the draft were preserved for reconciliation.",
                         { source: "prompt-apply-outcome-unknown" });
                     return reconciled;
                 }
                 this._discardUndoEntry(undoEntry);
-                notifyWarning(e?.message || "Apply prompt setup was refused.",
+                if (!told) notifyWarning(e?.message || "Apply prompt setup was refused.",
                     { source: "prompt-apply-refused" });
                 return reconciled;
             }
@@ -22026,12 +22276,12 @@ export class EditorWidget {
                 // painting never reached it.
                 if (deferred) this._deferProjectBackedRefresh(["scenes"], "apply_prompt_rollback_deferred");
                 const refusal = e?.message || "Apply prompt setup was refused.";
-                notifyWarning(`${refusal}${deferred ? " Refreshing from the project."
+                if (!this._replyLostTold(e)) notifyWarning(`${refusal}${deferred ? " Refreshing from the project."
                     : (restored ? " The timeline was restored." : "")}`,
                     { source: "prompt-apply-refused" });
             } else {
                 settleDuration({ error: e }, "unknown");
-                notifyWarning("Apply may not have saved — checking the project.",
+                if (!this._replyLostTold(e)) notifyWarning("Apply may not have saved — checking the project.",
                     { source: "prompt-apply-refused" });
             }
             this._discardUndoEntry(undoEntry);
@@ -22408,7 +22658,7 @@ export class EditorWidget {
         } catch (error) {
             // As for a new section: the refetch removes the chip.
             this._settlePromptIdentityCreateIntents(identityCreateIntents, { drop: true });
-            notifyWarning(error?.message || "Linked Context edit conflicted with newer state.", {
+            if (!this._replyLostTold(error)) notifyWarning(error?.message || "Linked Context edit conflicted with newer state.", {
                 source: "prompt-linked-edit-refused",
             });
             await this._fetchScenes({ ignoreMutationGate: true,
@@ -22495,7 +22745,7 @@ export class EditorWidget {
             );
             return true;
         } catch (e) {
-            notifyWarning(e?.message || "Prompt delete was refused.", { source: "prompt-delete-refused" });
+            if (!this._replyLostTold(e)) notifyWarning(e?.message || "Prompt delete was refused.", { source: "prompt-delete-refused" });
             // Healed by the queue's gated read (`refreshScenes`), with heal retry.
             console.warn("[Sonder] Failed to delete prompt section:", e);
             return false;
@@ -24529,7 +24779,7 @@ export class EditorWidget {
                 this._renderTimeline();
             } catch (e) {
                 console.warn("[Sonder] Failed to move items:", e);
-                notifyWarning(e?.message || "Move was refused — timeline restored.", { source: "timeline-move-refused" });
+                if (!this._replyLostTold(e)) notifyWarning(e?.message || "Move was refused — timeline restored.", { source: "timeline-move-refused" });
                 // Healed through the gated owner, never an ungated read that would replace
                 // a queued write's paint; it retries a read the network refused.
                 this._deferProjectBackedRefresh(["scenes"], "moveItem_error");
@@ -24628,7 +24878,7 @@ export class EditorWidget {
                 this._renderTimeline();
             } catch (e) {
                 console.warn("[Sonder] Failed to commit trim:", e);
-                notifyWarning(e?.message || "Trim was refused — timeline restored.", { source: "timeline-trim-refused" });
+                if (!this._replyLostTold(e)) notifyWarning(e?.message || "Trim was refused — timeline restored.", { source: "timeline-trim-refused" });
                 // Healed through the gated owner, never an ungated read that would replace
                 // a queued write's paint; it retries a read the network refused.
                 this._deferProjectBackedRefresh(["scenes"], "trim_error");
@@ -26964,6 +27214,7 @@ export class EditorWidget {
     _enterFullscreen() {
         // Module-level guard: only one fullscreen at a time
         if (EditorWidget._activeFullscreen && EditorWidget._activeFullscreen !== this) return;
+        this._openSceneReceiptWaits();
 
         this._createFullscreenOverlay();
         const savedSidebarWidth = this._readFullscreenPersistValue("sidebar-width");
@@ -27058,6 +27309,9 @@ export class EditorWidget {
             return this._projectMutationCloseInProgress;
         }
         this._projectMutationCloseInProgress = (async () => {
+            // Exit never waits on a lost reply: every receipt wait ends now, and
+            // the saves this loop flushes end at once if theirs is lost too.
+            this._closeSceneReceiptWaits("fullscreen_exit");
             this._stopPlayback();
             // Said only when the wait is long enough to look like nothing
             // happened, and only while prompt text is what it waits for.
@@ -29098,7 +29352,7 @@ export class EditorWidget {
         return entry;
     }
 
-    _stampHistoryPostSnapshot(entry, scene, response = null, historyBefore = null) {
+    _stampHistoryPostSnapshot(entry, scene, response = null, historyBefore = null, receipt = undefined) {
         if (!entry || entry.kind || entry.postSnapshot || !scene?.scene_id
                 || !this._undoStack.includes(entry)
                 || String(entry.sceneId || "") !== String(scene.scene_id)) {
@@ -29119,6 +29373,14 @@ export class EditorWidget {
             || entry.snapshot;
         // Bind the version to this exact response. A newer GET can advance the
         // shared version map while response.json() is still being awaited.
+        // A commit learned from its request receipt (Rollback Phase 4a) passes
+        // `{version, source}`: the receipt's committed version, from the server's
+        // record of this same commit, never from a read.
+        if (receipt && typeof receipt === "object") {
+            entry.postSnapshotProjectVersion = receipt.version || null;
+            entry.postSnapshotVersionSource = receipt.source || "acknowledged_receipt";
+            return true;
+        }
         entry.postSnapshotProjectVersion = response?.headers?.get("X-Sonder-Project-Modified-At") || null;
         entry.postSnapshotVersionSource = "acknowledged_scene";
         return true;
@@ -29347,6 +29609,7 @@ export class EditorWidget {
                         diagnostics,
                         ownerToken,
                         historyOrderContext,
+                        replyLost: "caller",
                     }) : null;
                 if (cleanupResult) { this._adoptPromptIdentitiesFromMutation(cleanupResult); this._adoptOwnWrite(cleanupResult); }
             } catch (_cleanupError) {
@@ -29431,6 +29694,7 @@ export class EditorWidget {
                         diagnostics,
                         ownerToken,
                         historyOrderContext,
+                        replyLost: "caller",
                     }) : null;
                 if (cleanupResult) { this._adoptPromptIdentitiesFromMutation(cleanupResult); this._adoptOwnWrite(cleanupResult); }
                 state.promptIdentityCreatesApplied = [];
@@ -30238,6 +30502,7 @@ export class EditorWidget {
                         diagnostics,
                         ownerToken,
                         historyOrderContext,
+                        replyLost: "caller",
                     }) : null;
                     if (cleanupResult) { this._adoptPromptIdentitiesFromMutation(cleanupResult); this._adoptOwnWrite(cleanupResult); }
                     const retained = (cleanupResult?.payload?.results || []).filter(
@@ -30851,6 +31116,7 @@ export class EditorWidget {
                         diagnostics,
                         ownerToken,
                         historyOrderContext,
+                        replyLost: "caller",
                     }) : null;
                 if (createResult) {
                     this._adoptPromptIdentitiesFromMutation(createResult);
@@ -30942,6 +31208,7 @@ export class EditorWidget {
                             diagnostics,
                             ownerToken,
                             historyOrderContext,
+                            replyLost: "caller",
                         });
                     this._adoptPromptIdentitiesFromMutation(cleanupResult);
                     this._adoptOwnWrite(cleanupResult);
@@ -31715,6 +31982,8 @@ export class EditorWidget {
     // ── Public API ─────────────────────────────────────────────────────
     updateProject(projectDir) {
         if (projectDir === this.projectDir) return;
+        // The last project's receipt waits end unresolved; the new project's open.
+        this._closeSceneReceiptWaits("project_switch");
         this._controlsPickerSources?.contextChanged();
         this._closeViewInspect();
         // Holds and results belong to the project's runs: they end before its sync goes.
@@ -31785,6 +32054,7 @@ export class EditorWidget {
 
         // Fetch project settings (fps, resolution)
         this._fetchProjectSettings();
+        this._openSceneReceiptWaits();
 
         this._renderQueue = [];
         this._renderQueueKnown = false;
@@ -33431,6 +33701,7 @@ export class EditorWidget {
         this._destroyed = true;
         this._resetPromptChangeDetector();
         this._clearSceneHealRetry();
+        this._closeSceneReceiptWaits("destroy");
         this._unsubscribeProxyStore?.();
         this._proxyMaintenanceDialog?.close();
         this._proxyMaintenanceDialog = null;

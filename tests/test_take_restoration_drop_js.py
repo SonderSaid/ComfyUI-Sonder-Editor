@@ -49,6 +49,9 @@ def _run(cases):
         _method(widget, "_sceneObjectCurrent", "_referenceItemRowLive"),
         # Rollback Phase 2: the drop mints, paints and adopts durable ids.
         _method(widget, "_newLocalItemId", "_linkableItemTypes"),
+        # Rollback Phase 4a: the drop posts through the receipt-asking poster.
+        _method(widget, "_postSceneMutation", "_replyLostTold"),
+        _method(widget, "_replyLostTold", "_resolveSceneMutationReceipt"),
     ])
     addressing = (ROOT / "web/js/scene_mutation_addressing.js").as_uri()
     lanes = (ROOT / "web/js/lane_registry.js").as_uri()
@@ -62,6 +65,7 @@ const {{editedLinkGroups}} = await import({json.dumps(links)});
 const {{canonicalJson}} = await import({json.dumps(geometry)});
 const diag = [];
 globalThis.LANE_STILL_SAVING = "This lane is still being saved. Try again in a moment.";
+globalThis.SCENE_RECEIPT_HEADER = "X-Sonder-Receipt";
 globalThis.sessionDiagRecord = (kind, data) => diag.push([kind, data]);
 const {{restoreTakeGeometry, takeAudioCovers, takeRestorationSource, TAKE_RESTORATION_REASONS}} =
   await import({json.dumps(restoration)});
@@ -105,8 +109,28 @@ class Harness {{
   _deferProjectBackedRefresh(kinds, reason) {{ this.refreshes.push(reason); }}
   _showToast(message) {{ notices.push(["toast", message]); }}
   async _fetchScenes() {{ return true; }}
-  async _queueProjectMutation(options) {{ return options.run(options.intent, null); }}
-  async _runVersionedProjectMutation(path, init) {{
+  async _queueProjectMutation(options) {{ this.runResult = await options.run(options.intent, null); return this.runResult; }}
+  // The resolver's two ends, as `_resolveSceneMutationReceipt` gives them (Rollback 4a).
+  async _resolveSceneMutationReceipt(path, projectId, error, {{replyLost}}) {{
+    this.resolverAsked = [path.endsWith("/mutations"), projectId, replyLost];
+    if (this.c.lostReply === "committed") return {{payload: this.lostPayload, version: "v2"}};
+    error.originalStatus = error.status; delete error.status;
+    error.receiptUnresolved = true; error.replyLostTold = true;
+    notices.push(["warning", "reply-lost"]);
+    throw error;
+  }}
+  async _runVersionedProjectMutation(path, init, options = {{}}) {{
+    if (this.c.lostReply) {{
+      this.sentHeaders = init.headers;
+      const lost = Object.assign(new TypeError("Failed to fetch"), {{requestId: "rid"}});
+      const reply = await this._replyFor(path, init);
+      this.lostPayload = reply.payload;
+      const learned = await options.resolveLostReply(lost);
+      return {{payload: learned.payload, requestId: "rid", version: learned.version, fromReceipt: true}};
+    }}
+    return this._replyFor(path, init);
+  }}
+  async _replyFor(path, init) {{
     this.painted = structuredClone({{clips: this.activeScene.clips, audio: this.activeScene.audio_tracks,
       groups: this.activeScene.linked_item_groups}});
     const body = JSON.parse(init.body);
@@ -150,7 +174,9 @@ for (const c of cases) {{
     ...(c.payloadProvenance ? {{_provenance: {{revision: "rev", params: c.params}}}} : {{}})}};
   diag.length = 0;
   await h._handleAssetDropWithinGesture(asset, c.cursor ?? 100, c.rawY ?? 0, "seq", null);
-  out.push({{sent: h.sent, painted: h.painted, notices: [...notices], detailCalls, refreshes: h.refreshes,
+  out.push({{fromReceipt: h.runResult?.fromReceipt ?? null, resolverAsked: h.resolverAsked || null,
+    receiptHeader: h.sentHeaders?.["X-Sonder-Receipt"] ?? null,
+    sent: h.sent, painted: h.painted, notices: [...notices], detailCalls, refreshes: h.refreshes,
     clips: h.activeScene.clips, audio: h.activeScene.audio_tracks, groups: h.activeScene.linked_item_groups,
     diag: [...diag], keptDraggedObject: h.dragged ? h.activeScene.clips[0] === h.dragged : null,
     audioLanes: h.activeScene.audio_lane_count, audioConfigs: h.activeScene.audio_lane_configs}});
@@ -337,3 +363,25 @@ def test_an_audio_only_drop_refused_422_removes_its_row_at_once():
     assert len(result["painted"]["audio"]) == 1
     assert result["audio"] == []
     assert ["error", "Failed to extract audio from video"] in result["notices"]
+
+
+# ---------------------------------------------------------------------------
+# Rollback Phase 4a: a drop whose reply is lost
+# ---------------------------------------------------------------------------
+
+def test_a_drop_whose_reply_was_lost_and_saved_finishes_as_answered():
+    [result] = _run([{"params": TAKE, "payloadProvenance": True, "lostReply": "committed"}])
+    assert result["receiptHeader"] == "1"
+    assert result["resolverAsked"] == [True, "project", "warn"]
+    # The drop's run says the result came from the receipt; its step is stamped so.
+    assert result["fromReceipt"] is True
+    assert result["notices"] == []
+    assert result["clips"][0]["clip_id"] == _create(result)["fields"]["clip_id"]
+
+
+def test_a_drop_whose_reply_was_lost_unresolved_is_told_once_and_kept_painted():
+    [result] = _run([{"params": TAKE, "payloadProvenance": True, "lostReply": "unresolved"}])
+    # Only the resolver's warning; the drop's own "creation failed" is skipped.
+    assert result["notices"] == [["warning", "reply-lost"]]
+    # An unknown outcome retracts nothing; a read decides.
+    assert len(result["clips"]) == 1 and len(result["audio"]) == 1

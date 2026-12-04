@@ -67,6 +67,24 @@ def _run_node(script: str):
         script = "globalThis.mutationRequestIdOf = () => \"\";\n" + script
         for host in ("Harness", "Host"):
             script = script.replace("class " + host + " {", "class " + host + " {" + stubs, 1)
+    if "this._postSceneMutation(" in script and "_postSceneMutation(path" not in script:
+        # Rollback Phase 4a: both scene-mutation posters post through
+        # `_postSceneMutation`, which asks for a request receipt. Lifted as shipped;
+        # the receipt resolver is inert here (an unknown outcome stays unknown, as
+        # before 4a) and is covered by test_scene_mutation_receipt_js.py. First in
+        # the class, so a harness's own stub still wins.
+        widget = _source("web/js/editor_widget.js")
+        poster = _method(widget, "_postSceneMutation", "_replyLostTold")
+        header = next(row for row in widget.splitlines()
+                      if row.startswith("const SCENE_RECEIPT_HEADER ="))
+        script = header + chr(10) + script
+        inert = chr(10) + "  async _resolveSceneMutationReceipt(_path, _projectId, error){throw error;}" + chr(10)
+        script = re.sub(r"class (\w*Harness|Host) \{",
+                        lambda m: m.group(0) + inert + poster, script)
+    if "this._replyLostTold(" in script and "_replyLostTold(error) {" not in script:
+        # Rollback Phase 4a: the one guard a failure notice tests. First in the class.
+        guard = chr(10) + "  _replyLostTold(error){return error?.replyLostTold === true;}" + chr(10)
+        script = re.sub(r"class (\w*Harness|Host) \{", lambda m: m.group(0) + guard, script)
     if "this._noteServerScene(" in script:
         # Write pipeline Phase 3: the prompt change detector's seam. The detector is
         # covered by test_prompt_change_detector_js.py; inert here, first in the class.

@@ -13,12 +13,22 @@ version it carries. So the editor now decides by *which request* caused the comm
 * The page's per-editor write ledger knows which ids it sent and whether the editor
   applied the answer, so an event naming an id the editor adopted refreshes nothing.
 
-**Trust statement.** The id is not authority over anything. It only lets a page skip a
+**Trust statement.** The id is not authority over anything. It lets a page skip a
 refresh for a commit it already shows. A forged or replayed id can at most suppress one
 refresh in the page that sent it: suppression also needs that page's own ledger entry
 for the id, adopted at the same committed version. Another page, or the same page's
-other editor, has no such entry and refreshes. A server never reads the id back for
-any decision.
+other editor, has no such entry and refreshes.
+
+The server reads the id back for exactly two things, and only for scene mutations that
+opt in with ``X-Sonder-Receipt: 1`` on this process (`request_receipts`, Rollback Phase
+4a): admitting the request (a duplicate or tombstoned id is refused, and nothing is
+done), and answering that request's outcome to a page that lost the reply. A forged id
+can at most read one receipt for a request that already answered its caller, holding
+only the scene that caller could read; make a not-yet-received request with that id
+refuse; or abandon one still-queued request. Each needs the UUID first. The outcome
+query is a GET with a side effect (it tombstones an unseen id, or abandons a queued
+one), which the cross-origin check does not cover, since it guards mutating methods
+only; without the UUID it can do nothing. Another server answers ``unknown``.
 
 **What is never tagged.** A save nobody armed carries ``""``: node, generated, export
 and other-process saves, `assets/sync`'s phases, loader repairs, `repair_storage`,
@@ -35,6 +45,9 @@ import re
 
 HEADER = "X-Sonder-Request-Id"
 EVENT_KEY = "request_id"
+# Sent as "1" beside the id by a scene mutation that wants a receipt of its outcome
+# (`request_receipts`, Rollback Phase 4a).
+RECEIPT_HEADER = "X-Sonder-Receipt"
 
 # Lower-cased RFC 4122 shape, versions 1-8. Anything else binds nothing.
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
