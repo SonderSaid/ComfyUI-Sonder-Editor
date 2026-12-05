@@ -650,6 +650,7 @@ import {
     restoreTakeGeometry, takeAudioCovers, takeRestorationSource, TAKE_RESTORATION_REASONS,
 } from "./take_restoration.js";
 import { ProjectMutationQueue } from "./project_mutation_queue.js";
+import { SceneActionQueue, SCENE_RELATIVE_FIELDS, mergeRemoteValues, sceneActionNotice } from "./scene_action_queue.js";
 import { createPromptCompileCoordinator } from "./prompt_compile_coordinator.js";
 import {
     pendingPromptWorkAnswers, promptCompileSemanticKey, promptResultAnswers,
@@ -1315,6 +1316,10 @@ export class EditorWidget {
                     this._latestHistoryOrderContext = null;
                 }
                 this._replayDeferredProjectBackedRefresh();
+                // One macrotask later: the last writer's caller commits its
+                // entry first (the gap Undo allows), and a pending entry that
+                // is still pending then is a stalled Apply (Rollback Phase 4c, R6).
+                this._scheduleSceneActionWake?.();
             },
         });
         this._projectMutationCloseInProgress = null;
@@ -1626,18 +1631,20 @@ export class EditorWidget {
         this._setWidgetValue(name, value);
     }
 
+    /** A remote state waits (behind history, or in the drag buffer): the
+     *  controller then passes every accepted field, not only changed ones. */
     hasDeferredWidgetState() {
-        return !!(this._pendingHistoryWidgetState || this._pendingApplyWidgetState);
+        return !!(this._sceneActions?.hasRemote() || this._pendingApplyWidgetState);
     }
 
-    /** The prompt draft registry, with the one listener that releases a scene
-     *  change deferred behind a waiting save. Every surface takes it from here. */
+    /** The prompt draft registry, with the one listener that releases scene
+     *  actions waiting behind a save. Every surface takes it from here. */
     _promptDrafts() {
         if (!this._promptToolDrafts) {
             this._promptToolDrafts = new Map();
             addPromptSaveProgressListener(this._promptToolDrafts, () => {
-                if (!this._destroyed && this._pendingHistoryWidgetState) {
-                    this._replayDeferredHistoryWidgetStateIfIdle?.();
+                if (!this._destroyed && this._sceneActionsWaiting?.()) {
+                    this._runWaitingSceneActions?.();
                 }
             });
         }
@@ -1696,22 +1703,13 @@ export class EditorWidget {
             || (leavesScene && this._hasWaitingPromptSave?.()));
     }
 
-    _beginSceneHistoryLifecycle(label = "scene change", { allowSceneSwitch = false } = {}) {
-        if (allowSceneSwitch) this._commitOpenPromptBar?.();
-        if (this._historyIsBusy({ leavesScene: allowSceneSwitch })) {
-            notifyInfo("Another scene change is still finishing. Try again in a moment.",
-                { source: "scene-history-lifecycle-pending" });
-            return null;
-        }
-        const token = { label, allowSceneSwitch: Boolean(allowSceneSwitch) };
-        this._sceneHistoryLifecycleOwner = token;
-        return token;
-    }
-
+    /** Ends a token `_awaitSceneLifecycle` granted, the only way to take one:
+     *  Rollback Phase 4c removed the refusing `_beginSceneHistoryLifecycle`,
+     *  which no caller used any more (audit L7). */
     _endSceneHistoryLifecycle(token) {
         if (!token || this._sceneHistoryLifecycleOwner !== token) return false;
         this._sceneHistoryLifecycleOwner = null;
-        this._replayDeferredHistoryWidgetStateIfIdle?.();
+        this._runWaitingSceneActions?.();
         if (this._pendingScenesRefresh) {
             this._pendingScenesRefresh = false;
             this._fetchScenes?.({ reason: "scene_history_lifecycle_replay" });
@@ -1721,47 +1719,60 @@ export class EditorWidget {
 
     applyWidgetState(values = {}) {
         if (!values || typeof values !== "object") return;
-        let nextValues = values;
-        const carriesScene = Object.prototype.hasOwnProperty.call(nextValues, "scene_id");
-        if (carriesScene && String(nextValues.scene_id || "") !== String(this.activeSceneId || "")) {
+        const carriesScene = Object.prototype.hasOwnProperty.call(values, "scene_id");
+        if (carriesScene && String(values.scene_id || "") !== String(this.activeSceneId || "")) {
             this._commitOpenPromptBar?.();
         }
-        if (this._historyIsBusy() && Object.keys(nextValues).length > 0) {
+        if (Object.keys(values).length > 0
+                && (this._historyIsBusy() || this._sceneActionsWaiting?.())) {
             // Remote widget updates may carry scene-relative selection fields
-            // beside scene_id. Defer the whole payload so none of B's state is
-            // written into A while A still owns an Undo/Redo transaction.
-            const pendingBase = {
-                ...(this._pendingApplyWidgetState || {}),
-                ...(this._pendingHistoryWidgetState || {}),
-            };
-            const hasPendingScene = Object.prototype.hasOwnProperty.call(
-                pendingBase, "scene_id");
-            const pendingSceneId = String(pendingBase.scene_id || "");
-            const requestedSceneId = String(nextValues.scene_id || "");
-            if (carriesScene && hasPendingScene
-                    && requestedSceneId !== pendingSceneId) {
-                for (const name of [
-                    "selection_start", "selection_end",
-                    "pre_context_frames", "post_context_frames",
-                    "mask_pre_offset", "mask_post_offset",
-                ]) {
-                    delete pendingBase[name];
-                }
-            }
-            this._pendingHistoryWidgetState = { ...pendingBase, ...nextValues };
-            // A drag buffer can only predate the first history-scene payload:
-            // once history buffering exists, every later payload enters it at
-            // this earlier branch. Transfer the older state exactly once so a
-            // mouseup replay cannot overwrite the newer scene-relative fields.
-            this._pendingApplyWidgetState = null;
-            sessionDiagRecord("widget_state_history_deferred", {
-                active_scene_id: this.activeSceneId || "",
-                requested_scene_id: String(nextValues.scene_id || ""),
-            });
+            // beside scene_id. The whole payload waits, in order with the
+            // author's own scene actions, so none of B's state is written into A
+            // while A still owns an Undo/Redo transaction (Rollback Phase 4c).
+            this._queueRemoteWidgetState(values);
             return;
         }
+        this._applyWidgetStateNow(values);
+    }
+
+    /** A remote payload enters the scene-action queue. The drag buffer, which
+     *  only fills while nothing waits, is older than anything queued: it is
+     *  transferred ahead of it exactly once, so a mouseup replay cannot
+     *  overwrite the newer scene-relative fields. */
+    _queueRemoteWidgetState(values) {
+        const queue = this._sceneActionQueue();
+        if (this._pendingApplyWidgetState) {
+            queue.pushRemote(this._pendingApplyWidgetState, { older: true });
+            this._pendingApplyWidgetState = null;
+        }
+        const { droppedNavigations } = queue.pushRemote(values);
+        sessionDiagRecord("widget_state_history_deferred", {
+            active_scene_id: this.activeSceneId || "",
+            requested_scene_id: String(values.scene_id || ""),
+            dropped_navigations: droppedNavigations.length,
+        });
+        if (droppedNavigations.length) {
+            // The remote's scene is the newer intent. Its own scene_id reaches
+            // the host when it applies, so nothing is written back here.
+            notifyInfo("Another window changed the scene; your switch was not made.",
+                { source: "scene-switch-superseded", transient: true });
+        }
+        this._refreshSceneActionNotice();
+        this._runWaitingSceneActions();
+    }
+
+    /** Apply a remote payload now: what `applyWidgetState` does once nothing
+     *  holds it back. Never queues it again. `quietRefusal` is for the drain and
+     *  Exit, where a refused scene switch is put back or left, not told.
+     *  `closing` is Exit's: the editor is leaving, so a drag in progress does not
+     *  buffer the payload; it reaches the host now. Answers `{ sceneRefused }`
+     *  so the drain can put a payload whose switch was refused back. */
+    _applyWidgetStateNow(values = {}, { quietRefusal = false, closing = false } = {}) {
+        if (!values || typeof values !== "object") return { sceneRefused: false };
+        let sceneRefused = false;
+        let nextValues = values;
         const fieldNames = Object.keys(nextValues);
-        if (this.isDragging && fieldNames.length > 0) {
+        if (this.isDragging && !closing && fieldNames.length > 0) {
             // #36 residual: remote widget_state_changed events can arrive while a
             // drag/trim owns editor object references and scalar selection state.
             // This ephemeral buffer is replayed after mouseup/commit and never
@@ -1774,7 +1785,7 @@ export class EditorWidget {
                 drag_type: this.dragType || "",
                 fields: fieldNames.sort(),
             });
-            return;
+            return { sceneRefused: false };
         }
         if (this._pendingApplyWidgetState) {
             // Mouseup clears isDragging before an async commit may flush the
@@ -1801,7 +1812,7 @@ export class EditorWidget {
                 if (sceneId && sceneId !== this.activeSceneId) {
                     const scene = this.scenes.find(item => item.scene_id === sceneId);
                     if (scene) {
-                        this._setActiveScene(scene);
+                        if (this._setActiveScene(scene, { quietRefusal }) === false) sceneRefused = true;
                     } else {
                         // The matching scene payload may arrive on the next
                         // refresh. Scene-local snapshots must still stop being
@@ -1836,6 +1847,7 @@ export class EditorWidget {
             this._previewPromptContextCandidate({}, this._promptContextPreviewDelay(0));
         }
         this.onWidgetStateApplied?.(Object.fromEntries(orderedEntries));
+        return { sceneRefused };
     }
 
     _flushDeferredDragState(commitPromise = null) {
@@ -1849,12 +1861,19 @@ export class EditorWidget {
                 sessionDiagRecord("widget_state_replayed", {
                     fields: Object.keys(pendingWidgetState).sort(),
                 });
-                this.applyWidgetState(pendingWidgetState);
+                if (this._sceneActionsWaiting?.()) {
+                    // Older than everything that waits: it goes to the head.
+                    this._sceneActionQueue().pushRemote(pendingWidgetState, { older: true });
+                } else {
+                    this.applyWidgetState(pendingWidgetState);
+                }
             }
             if (pendingScenesRefresh) {
                 this._fetchScenes({ reason: "deferred_drag_replay" });
             }
             this._replayDeferredProjectBackedRefresh();
+            // A scene action held behind the drag is released now (R3).
+            this._runWaitingSceneActions?.();
         };
 
         if (commitPromise && typeof commitPromise.then === "function") {
@@ -2002,6 +2021,8 @@ export class EditorWidget {
             });
             if (this._timelineMutationDepth === 0) {
                 this._replayDeferredProjectBackedRefresh();
+                // A scene action held behind the commit is released now (R3).
+                this._runWaitingSceneActions?.();
             }
         }
     }
@@ -2422,9 +2443,15 @@ export class EditorWidget {
 
     async _createSceneWithinGesture(diagnostics) {
         if (!this.projectDir) return;
-        const lifecycleToken = this._beginSceneHistoryLifecycle(
-            "create scene", { allowSceneSwitch: true });
+        // Waits for history instead of refusing (Rollback Phase 4c); the name
+        // is computed when it runs.
+        const lifecycleToken = await this._awaitSceneLifecycle(
+            "create scene", { allowSceneSwitch: true, noticeLabel: "New scene" });
         if (!lifecycleToken) return;
+        if (!this.projectDir || this._destroyed) {
+            this._endSceneHistoryLifecycle(lifecycleToken);
+            return;
+        }
         const dirName = this._projectDirName();
         try {
             // A version conflict wrote nothing and is resent once (write pipeline
@@ -2458,7 +2485,12 @@ export class EditorWidget {
         }
     }
 
-    _setActiveScene(scene, { lifecycleToken = null, optimisticHistory = false } = {}) {
+    /** The one place the active scene changes. Its guard refuses only internal
+     *  callers (adoption, reads, history paint): a user switch waits in the
+     *  scene-action queue (`_requestSceneNavigation`) and reaches here only when
+     *  history is free. `quietRefusal` is that queue's and Exit's: a refusal
+     *  there is a defect (put back, with a diagnostic), not the author's news. */
+    _setActiveScene(scene, { lifecycleToken = null, optimisticHistory = false, quietRefusal = false } = {}) {
         this._razorHoverFrame = null; // a frame of the scene being left
         const lifecycleOwnsSwitch = !!(lifecycleToken
             && this._sceneHistoryLifecycleOwner === lifecycleToken
@@ -2467,8 +2499,10 @@ export class EditorWidget {
             && String(scene?.scene_id || "") !== String(this.activeSceneId);
         if (changesScene) this._commitOpenPromptBar?.();
         if (this._historyIsBusy() && !lifecycleOwnsSwitch && changesScene) {
-            notifyInfo("Finish saving, Undo, or Redo before switching scenes.",
-                { source: "scene-switch-history-pending" });
+            if (!quietRefusal) {
+                notifyInfo("Finish saving, Undo, or Redo before switching scenes.",
+                    { source: "scene-switch-history-pending" });
+            }
             return false;
         }
         const pendingHistorySelection = this._pendingHistorySelection;
@@ -2847,19 +2881,10 @@ export class EditorWidget {
         return null;
     }
 
+    /** Previous / Next. Waits for history instead of refusing (Rollback Phase
+     *  4c); two presses while it waits move two scenes. */
     _cycleScene(dir) {
-        this._commitOpenPromptBar?.();
-        if (this._historyIsBusy()) {
-            notifyInfo("Finish saving, Undo, or Redo before switching scenes.",
-                { source: "scene-switch-history-pending" });
-            return;
-        }
-        if (this.scenes.length === 0) return;
-        const idx = this.scenes.findIndex(s => s.scene_id === this.activeSceneId);
-        let newIdx = idx + dir;
-        if (newIdx < 0) newIdx = this.scenes.length - 1;
-        if (newIdx >= this.scenes.length) newIdx = 0;
-        this._setActiveScene(this.scenes[newIdx]);
+        return this._requestSceneNavigation({ step: dir });
     }
 
     async _renameScene(...args) {
@@ -3018,17 +3043,31 @@ export class EditorWidget {
         const scene = targetScene || this.activeScene;
         if (!scene || !this.projectDir) return;
         const deletesActive = scene.scene_id === this.activeSceneId;
-        const lifecycleToken = deletesActive ? this._beginSceneHistoryLifecycle(
-            "delete active scene", { allowSceneSwitch: true }) : null;
-        if (deletesActive && !lifecycleToken) return;
+        // The alert and the confirm come first, at the click; the delete of the
+        // active scene then waits for history instead of refusing (Rollback
+        // Phase 4c). A non-active delete takes no lifecycle and runs now.
         if (this.scenes.length <= 1) {
             alert("Cannot delete the last scene.");
-            this._endSceneHistoryLifecycle(lifecycleToken);
             return;
         }
-        if (!confirm(`Delete scene "${scene.name}"? This cannot be undone.`)) {
-            this._endSceneHistoryLifecycle(lifecycleToken);
-            return;
+        if (!confirm(`Delete scene "${scene.name}"? This cannot be undone.`)) return;
+        const pressedDir = this._projectDirName();
+        const lifecycleToken = deletesActive ? await this._awaitSceneLifecycle(
+            "delete active scene", { allowSceneSwitch: true,
+                noticeLabel: `Delete “${scene.name || "Untitled Scene"}”` }) : null;
+        if (deletesActive) {
+            if (!lifecycleToken) return;
+            // Worked out again when it runs: the author confirmed this scene by
+            // name, so it is deleted whether or not it is still the active one.
+            const stillThere = (this.scenes || []).some((item) => item?.scene_id === scene.scene_id);
+            const refusal = this._destroyed || this._projectDirName() !== pressedDir ? ""
+                : !stillThere ? `Delete “${scene.name || "Untitled Scene"}” was cancelled: the scene is already gone.`
+                    : this.scenes.length <= 1 ? "Cannot delete the last scene." : null;
+            if (refusal !== null) {
+                if (refusal) notifyWarning(refusal, { source: "scene-delete-dropped", transient: true });
+                this._endSceneHistoryLifecycle(lifecycleToken);
+                return;
+            }
         }
 
         const dirName = this.projectDir.split(/[/\\]/).pop();
@@ -3082,10 +3121,28 @@ export class EditorWidget {
     async _duplicateSceneWithinGesture(diagnostics, targetScene = null) {
         const scene = targetScene || this.activeScene;
         if (!scene || !this.projectDir) return;
-        const isActive = scene.scene_id === this.activeSceneId;
-        const lifecycleToken = isActive ? this._beginSceneHistoryLifecycle(
-            "duplicate active scene", { allowSceneSwitch: true }) : null;
-        if (isActive && !lifecycleToken) return;
+        const pressedActive = scene.scene_id === this.activeSceneId;
+        const pressedDir = this._projectDirName();
+        // The active scene's duplicate waits for history instead of refusing
+        // (Rollback Phase 4c); its target is held by id. A non-active duplicate
+        // takes no lifecycle and runs now.
+        const lifecycleToken = pressedActive ? await this._awaitSceneLifecycle(
+            "duplicate active scene", { allowSceneSwitch: true,
+                noticeLabel: `Duplicate “${scene.name || "Untitled Scene"}”` }) : null;
+        if (pressedActive) {
+            if (!lifecycleToken) return;
+            const stillThere = (this.scenes || []).some((item) => item?.scene_id === scene.scene_id);
+            if (this._destroyed || this._projectDirName() !== pressedDir || !stillThere) {
+                if (!this._destroyed && this._projectDirName() === pressedDir) {
+                    notifyWarning(`Duplicate “${scene.name || "Untitled Scene"}” was cancelled: the scene is gone.`,
+                        { source: "scene-duplicate-dropped", transient: true });
+                }
+                this._endSceneHistoryLifecycle(lifecycleToken);
+                return;
+            }
+        }
+        // It jumps to the copy only if the target is still the active scene.
+        const isActive = pressedActive && scene.scene_id === this.activeSceneId;
         const dirName = this.projectDir.split(/[/\\]/).pop();
 
         let newScene = null;
@@ -6882,7 +6939,7 @@ export class EditorWidget {
             return error;
         };
         try {
-            if (this._sceneReceiptWaitsClosed || this._destroyed
+            if (this._editorWaitsClosed || this._destroyed
                     || this.projectDir !== projectDir) throw unresolved("closed");
             this._sceneReceiptWaits ||= new Set();
             this._sceneReceiptWaits.add(wait);
@@ -6958,11 +7015,16 @@ export class EditorWidget {
         }
     }
 
-    /** Exit, a project switch and destroy never wait on a lost reply: every wait ends
-     *  unresolved now, and one that starts while closed ends at once (Exit's own
-     *  loop flushes prompt saves after this). */
-    _closeSceneReceiptWaits(_reason = "") {
-        this._sceneReceiptWaitsClosed = true;
+    /** The one latch for "the editor is closing": Exit, a project switch and
+     *  destroy. No receipt wait outlives it: every wait ends unresolved now, and
+     *  one that starts while closed ends at once (Exit's own loop flushes prompt
+     *  saves after this). It also cancels the scene actions waiting for history
+     *  (Rollback Phase 4c): Exit cancels the author's and keeps a remote state,
+     *  which it applies before it closes; a project switch and destroy drop
+     *  every one. While closed, a user scene action that would have to wait is
+     *  refused; one that can run at once runs. */
+    _closeEditorWaits(reason = "") {
+        this._editorWaitsClosed = true;
         for (const wait of [...(this._sceneReceiptWaits || [])]) {
             try {
                 wait.controller.abort();
@@ -6970,11 +7032,12 @@ export class EditorWidget {
                 // An abort never fails a close.
             }
         }
+        this._cancelSceneActions?.(reason);
     }
 
     /** Fullscreen entry and a project load open the waits again. */
-    _openSceneReceiptWaits() {
-        this._sceneReceiptWaitsClosed = false;
+    _openEditorWaits() {
+        this._editorWaitsClosed = false;
     }
 
     _historyExpectedProjection(expected, current) {
@@ -8236,7 +8299,7 @@ export class EditorWidget {
         // Undo/Redo retain object references in claimedPendingEntries. Leaving
         // it pending would block a later history action after this write failed.
         target.pending = false;
-        this._replayDeferredHistoryWidgetStateIfIdle?.();
+        this._runWaitingSceneActions?.();
         return true;
     }
 
@@ -21900,24 +21963,34 @@ export class EditorWidget {
     async _refreshAndReconcilePromptSetupIdentityCreates(
         entry, intents, expectedSections,
     ) {
-        const scenesRefreshed = await this._fetchScenes({
-            ignoreMutationGate: true, reason: "apply_prompt_identity_reconcile",
-        });
-        const referencesPayload = await this._fetchReferences({
-            ignoreMutationGate: true,
-            reason: "apply_prompt_identity_reconcile", force: true,
-        });
-        if (!scenesRefreshed || !referencesPayload) {
-            return {
-                applied: false,
-                outcome_unknown: true,
-                adopted_prompt_semantic_unit_ids: [],
-                conflicting_prompt_semantic_unit_ids: [],
-                sections_match: false,
-            };
+        // Its entry stays pending while these reads run with the project queue
+        // idle: it is being reconciled, not stalled, so a waiting scene action
+        // is not refused meanwhile (Rollback Phase 4c, R6). The caller commits
+        // or discards it after; a wake one macrotask later finds either.
+        if (entry) entry.reconciling = true;
+        try {
+            const scenesRefreshed = await this._fetchScenes({
+                ignoreMutationGate: true, reason: "apply_prompt_identity_reconcile",
+            });
+            const referencesPayload = await this._fetchReferences({
+                ignoreMutationGate: true,
+                reason: "apply_prompt_identity_reconcile", force: true,
+            });
+            if (!scenesRefreshed || !referencesPayload) {
+                return {
+                    applied: false,
+                    outcome_unknown: true,
+                    adopted_prompt_semantic_unit_ids: [],
+                    conflicting_prompt_semantic_unit_ids: [],
+                    sections_match: false,
+                };
+            }
+            return this._reconcilePromptSetupIdentityCreates(
+                entry, intents, expectedSections);
+        } finally {
+            if (entry) delete entry.reconciling;
+            this._scheduleSceneActionWake?.();
         }
-        return this._reconcilePromptSetupIdentityCreates(
-            entry, intents, expectedSections);
     }
 
     /** Replace the scene's prompt state with a history entry / template:
@@ -26492,7 +26565,9 @@ export class EditorWidget {
             const isActive = scene.scene_id === this.activeSceneId;
             return {
                 label: `${isActive ? "✓ " : " "}${scene.name || "Untitled Scene"}`,
-                action: () => { if (scene.scene_id !== this.activeSceneId) this._setActiveScene(scene); },
+                // No same-scene guard: choosing the scene on screen replaces a
+                // waiting switch, and is a no-op when it runs (Rollback Phase 4c).
+                action: () => this._requestSceneNavigation({ target: scene }),
                 onContextMenu: (event) => this._showSceneRowMenu(event, scene),
             };
         });
@@ -27240,7 +27315,7 @@ export class EditorWidget {
     _enterFullscreen() {
         // Module-level guard: only one fullscreen at a time
         if (EditorWidget._activeFullscreen && EditorWidget._activeFullscreen !== this) return;
-        this._openSceneReceiptWaits();
+        this._openEditorWaits();
 
         this._createFullscreenOverlay();
         const savedSidebarWidth = this._readFullscreenPersistValue("sidebar-width");
@@ -27337,7 +27412,7 @@ export class EditorWidget {
         this._projectMutationCloseInProgress = (async () => {
             // Exit never waits on a lost reply: every receipt wait ends now, and
             // the saves this loop flushes end at once if theirs is lost too.
-            this._closeSceneReceiptWaits("fullscreen_exit");
+            this._closeEditorWaits("fullscreen_exit");
             this._stopPlayback();
             // Said only when the wait is long enough to look like nothing
             // happened, and only while prompt text is what it waits for.
@@ -27372,6 +27447,9 @@ export class EditorWidget {
                 notice?.dismiss?.();
             }
             if (!this._destroyed && this.isFullscreen) {
+                // A remote state that waited behind history reaches the host
+                // values now, before the editor closes (Rollback Phase 4c, R8).
+                this._applyWaitingRemoteStates?.();
                 this._exitFullscreen();
             }
         })();
@@ -29442,7 +29520,7 @@ export class EditorWidget {
                 }
             }
         }
-        this._replayDeferredHistoryWidgetStateIfIdle?.();
+        this._runWaitingSceneActions?.();
         return true;
     }
 
@@ -30295,23 +30373,545 @@ export class EditorWidget {
         this._historyOperationInFlight =
             (Number(this._queuedHistoryOperationCount) || 0) > 0;
         if (!this._historyOperationInFlight && !this._destroyed) {
-            this._replayDeferredHistoryWidgetStateIfIdle();
+            this._runWaitingSceneActions();
         }
     }
 
-    _replayDeferredHistoryWidgetStateIfIdle() {
-        if (this._historyIsBusy?.()) return false;
-        const pending = this._pendingHistoryWidgetState;
-        this._pendingHistoryWidgetState = null;
-        if (pending) {
+    // ── Scene actions that wait for history (Rollback Phase 4c) ──────────────
+    // A scene switch, Previous/Next, create, duplicate or delete of the active
+    // scene, the Prompt panel's Format commit and Attach, and a remote widget
+    // state wait in one FIFO (`scene_action_queue.js`) while history is busy,
+    // and run in the order pressed when it is free. Refusal is kept for
+    // terminal states only: a stalled Prompt Apply, a target that is gone, the
+    // last scene, the editor closing. The queue's wake is this method; every
+    // point where history can become free calls it.
+
+    _sceneActionQueue() {
+        if (!this._sceneActions) {
+            this._sceneActions = new SceneActionQueue({
+                onBound: () => this._dropExpiredSceneNavigations(),
+            });
+        }
+        return this._sceneActions;
+    }
+
+    _sceneActionsWaiting() {
+        return !!this._sceneActions && !this._sceneActions.isEmpty();
+    }
+
+    /** The wake. One drain at a time (R10): a wake raised from inside a
+     *  callback (a bar commit announcing its save, `_setActiveScene`'s own bar
+     *  commit) only asks for another pass, and the head and the busy state are
+     *  read again after every callback. `stallCheck` is the delayed wake that
+     *  may refuse for a stalled Prompt Apply (R6). */
+    _runWaitingSceneActions({ stallCheck = false } = {}) {
+        if (this._destroyed) return false;
+        const queue = this._sceneActions;
+        if (!queue || queue.isEmpty()) {
+            this._refreshSceneActionNotice();
+            return true;
+        }
+        if (this._sceneActionsDraining) {
+            this._sceneActionsWakeAgain = true;
+            return false;
+        }
+        this._sceneActionsDraining = true;
+        try {
+            let passes = 0;
+            do {
+                this._sceneActionsWakeAgain = false;
+                this._drainSceneActions({ stallCheck });
+                stallCheck = false;
+                passes += 1;
+            } while (this._sceneActionsWakeAgain && !this._destroyed && passes < 50);
+        } catch (error) {
+            // The bar commit or the focus flush before a released action threw:
+            // the head stays and the next wake retries. Never thrown into the
+            // caller that woke the queue (4c audit L1).
+            console.error("[Sonder] Waiting scene actions could not run:", error);
+            sessionDiagRecord("scene_action_failed", { kind: "drain",
+                message: String(error?.message || error) });
+        } finally {
+            this._sceneActionsDraining = false;
+            this._refreshSceneActionNotice();
+        }
+        return queue.isEmpty();
+    }
+
+    _drainSceneActions({ stallCheck = false } = {}) {
+        const queue = this._sceneActions;
+        // Each pass removes the head or stops; the bound is only a backstop.
+        for (let step = 0; step < 1000 && !this._destroyed; step += 1) {
+            const head = queue.head();
+            if (!head) return;
+            // R3: released only outside a drag, a timeline commit and a drag
+            // buffer still to replay; the mouseup replay and the outermost
+            // commit's end wake the queue again.
+            if (this._sceneActionsHeld()) return;
+            const leavesScene = head.kind === "lifecycle" ? head.leavesScene : true;
+            if (this._historyIsBusy({ leavesScene })) {
+                if (this._hasStalledHistoryCommit()) {
+                    if (stallCheck) this._refuseSceneActionsForStalledApply();
+                    else this._scheduleSceneActionWake({ stallCheck: true });
+                }
+                return;
+            }
+            if (this._sceneActionLeavesScene(head)) {
+                // About to leave: the bar's own commit and a focused field are
+                // sent first, so the scene they were typed in receives them
+                // (R11). The save or write they start is then waited for: the
+                // head and the busy state are read again.
+                this._commitOpenPromptBar?.();
+                this._flushFocusBeforeLeaving();
+                if (queue.head() !== head) continue;
+                if (this._sceneActionsHeld() || this._historyIsBusy({ leavesScene })) continue;
+            }
+            queue.remove(head);
+            if (this._runSceneActionContained(head) === "stop") return;
+        }
+    }
+
+    /** One released action, its failure kept here (4c audit L1): the drain is
+     *  woken from history's and the timeline's own `finally` blocks, which a
+     *  throw would otherwise reach. The action is dropped with a notice; a
+     *  lifecycle waiter is settled with null, so its gesture ends. */
+    _runSceneActionContained(item) {
+        try {
+            return this._runSceneAction(item);
+        } catch (error) {
+            console.error("[Sonder] A waiting scene action failed:", error);
+            sessionDiagRecord("scene_action_failed", { kind: item?.kind || "",
+                message: String(error?.message || error) });
+            if (item?.kind === "lifecycle") SceneActionQueue.settle(item, null);
+            if (item?.kind === "navigate") this._restoreHostSceneAfterDroppedNavigations([item]);
+            const what = item?.kind === "navigate" ? "The scene switch"
+                : item?.kind === "lifecycle" ? (item.noticeLabel || item.label) : "The scene change";
+            notifyWarning(`${what} could not run: ${error?.message || "an error occurred"}.`,
+                { source: "scene-action-failed", transient: true });
+            return "next";
+        }
+    }
+
+    _sceneActionsHeld() {
+        return !!(this.isDragging || (Number(this._timelineMutationDepth) || 0) > 0
+            || this._pendingApplyWidgetState);
+    }
+
+    _sceneActionLeavesScene(item) {
+        if (item?.kind === "lifecycle") return !!item.leavesScene;
+        if (item?.kind === "remote") {
+            return Object.prototype.hasOwnProperty.call(item.values || {}, "scene_id")
+                && String(item.values.scene_id || "") !== String(this.activeSceneId || "");
+        }
+        if (item?.kind === "navigate") {
+            const { scene } = this._resolveSceneNavigation(item);
+            return !!scene && scene.scene_id !== this.activeSceneId;
+        }
+        return false;
+    }
+
+    /** A navigation's target, resolved now: a switcher row's scene by id, or
+     *  Previous/Next counted from the active scene (wrapping, as it always has). */
+    _resolveSceneNavigation(item) {
+        const scenes = Array.isArray(this.scenes) ? this.scenes : [];
+        if (!scenes.length) return { scene: null, name: "" };
+        let index;
+        if (item?.base) {
+            index = scenes.findIndex((scene) => scene?.scene_id === item.base);
+            if (index < 0) return { scene: null, name: "", gone: true };
+        } else {
+            index = scenes.findIndex((scene) => scene?.scene_id === this.activeSceneId);
+            if (index < 0) index = (Number(item?.step) || 0) > 0 ? -1 : scenes.length;
+        }
+        const count = scenes.length;
+        const target = (((index + (Number(item?.step) || 0)) % count) + count) % count;
+        const scene = scenes[target] || null;
+        return { scene, name: scene?.name || "Untitled Scene" };
+    }
+
+    /** R11. A released action comes with no click to blur the field being
+     *  typed in, and leaving the scene removes the item editor without a flush:
+     *  blur it (its change handler commits) and flush the Prompt panel's box. */
+    _flushFocusBeforeLeaving() {
+        if (typeof document !== "undefined") {
+            const active = document.activeElement;
+            const roots = [this._fullscreenOverlay, this.container].filter(Boolean);
+            const editable = active && (active.isContentEditable
+                || /^(INPUT|TEXTAREA|SELECT)$/.test(String(active.tagName || "")));
+            if (editable && active !== document.body
+                    && roots.some((root) => root.contains?.(active))) {
+                active.blur?.();
+            }
+        }
+        this._promptPanelHandle?.flushFocused?.();
+    }
+
+    /** Run one item taken off the head. "stop" ends this pass. */
+    _runSceneAction(item) {
+        if (item.kind === "navigate") {
+            const { scene, name } = this._resolveSceneNavigation(item);
+            if (!scene) {
+                if (item.base) {
+                    notifyWarning("Didn't switch scenes: that scene is gone.",
+                        { source: "scene-switch-target-gone", transient: true });
+                }
+                this._restoreHostSceneAfterDroppedNavigations([item]);
+                return "next";
+            }
+            if (scene.scene_id === this.activeSceneId) {
+                this._restoreHostSceneAfterDroppedNavigations([item]);
+                return "next";
+            }
+            const applied = this._setActiveScene(scene, { quietRefusal: true });
+            if (applied === false) {
+                // R12: the drain checked history first, so this is a defect, not
+                // a refusal. Put it back silently; the next wake retries.
+                this._sceneActions.putBack(item);
+                sessionDiagRecord("scene_action_refused_internal", {
+                    kind: "navigate", target_scene_id: scene.scene_id, name,
+                });
+                return "stop";
+            }
+            return "next";
+        }
+        if (item.kind === "remote") {
+            let applied = null;
             try {
-                this.applyWidgetState(pending);
+                applied = this._applyWidgetStateNow(item.values, { quietRefusal: true });
             } catch (error) {
                 notifyWarning(error?.message || "Deferred scene state could not be applied.",
                     { source: "history-widget-state-replay-failed" });
             }
+            if (applied?.sceneRefused) {
+                // As R12 for a navigation (4c audit L2): the drain checked
+                // history first, so this is a defect. The payload goes back;
+                // applying it again on the next wake is idempotent.
+                this._sceneActions.putBack(item);
+                sessionDiagRecord("scene_action_refused_internal", {
+                    kind: "remote", target_scene_id: String(item.values?.scene_id || ""),
+                });
+                return "stop";
+            }
+            return "next";
+        }
+        if (item.kind === "lifecycle") {
+            // R7: a scene-bound prompt action was built against the scene shown
+            // at the press; an earlier action that changed the scene drops it.
+            if (item.sceneId !== null && item.sceneId !== String(this.activeSceneId || "")) {
+                this._dropSceneBoundAction(item);
+                SceneActionQueue.settle(item, null);
+                return "next";
+            }
+            const token = { label: item.label, allowSceneSwitch: !!item.leavesScene };
+            this._sceneHistoryLifecycleOwner = token;
+            SceneActionQueue.settle(item, token);
+            // History is busy now; the lifecycle's end wakes the queue.
+            return "stop";
+        }
+        return "next";
+    }
+
+    /** R7: a scene-bound prompt action built against a scene no longer shown. */
+    _dropSceneBoundAction({ label = "", noticeLabel = "", dropNotice = true } = {}) {
+        if (dropNotice) {
+            notifyWarning(`${noticeLabel || label} cancelled: the scene changed.`,
+                { source: "scene-action-scene-changed", transient: true });
+        }
+        sessionDiagRecord("scene_action_dropped", { kind: "lifecycle", label,
+            reason: "scene_changed" });
+    }
+
+    /** R6. Busy only because of a pending history commit, with no queue work,
+     *  no history operation, no lifecycle and no waiting save: the state Undo
+     *  treats as terminal. An entry whose caller is still reconciling it (a
+     *  Writing Apply's reads, `entry.reconciling`) is not stalled. */
+    _hasStalledHistoryCommit() {
+        if (this._sceneHistoryLifecycleOwner || this._historyOperationInFlight) return false;
+        if (this._hasWaitingPromptSave?.()) return false;
+        if (this._hasPendingProjectMutations?.() === true) return false;
+        return !!this._undoStack?.some((entry) => entry?.pending
+            && entry.kind !== "prompt_identity" && !entry.reconciling);
+    }
+
+    /** One wake a macrotask later, after the callers of the last answered
+     *  writes have committed or discarded their entries. */
+    _scheduleSceneActionWake({ stallCheck = false } = {}) {
+        if (this._destroyed || !this._sceneActionsWaiting()) return;
+        if (stallCheck) this._sceneActionWakeStall = true;
+        if (this._sceneActionWakeTimer) return;
+        this._sceneActionWakeTimer = setTimeout(() => {
+            const stall = !!this._sceneActionWakeStall;
+            this._sceneActionWakeTimer = null;
+            this._sceneActionWakeStall = false;
+            if (!this._destroyed) this._runWaitingSceneActions({ stallCheck: stall });
+        }, 0);
+    }
+
+    _sceneActionLabel(item) {
+        return item?.kind === "navigate" ? "Switching scenes" : (item?.noticeLabel || item?.label || "A scene action");
+    }
+
+    /** Undo's wording for the stalled Apply, naming what was refused. */
+    _stalledApplyMessage(what, { plural = false } = {}) {
+        return `${what} ${plural ? "are" : "is"} waiting on an unresolved Prompt Apply. Reopen Apply and save or discard that draft first.`;
+    }
+
+    _refuseSceneActionsForStalledApply() {
+        const refused = this._sceneActions?.take((item) => item.kind !== "remote") || [];
+        if (!refused.length) return;
+        for (const item of refused) SceneActionQueue.settle(item, null);
+        this._restoreHostSceneAfterDroppedNavigations(refused);
+        sessionDiagRecord("scene_actions_refused", { reason: "stalled_prompt_apply",
+            kinds: refused.map((item) => item.kind) });
+        const message = refused.length === 1
+            ? this._stalledApplyMessage(this._sceneActionLabel(refused[0]))
+            : this._stalledApplyMessage(`${refused.length} scene actions`, { plural: true });
+        notifyWarning(message, { source: "scene-actions-stalled-pending", transient: true });
+        this._refreshSceneActionNotice();
+    }
+
+    /** A user navigation that took a remote's scene and is then dropped leaves
+     *  a mounted tab's host on the remote's scene (it applied the values first):
+     *  write the active scene back to it (audit 11). */
+    _restoreHostSceneAfterDroppedNavigations(items) {
+        if (this._destroyed || !this.activeSceneId) return;
+        if (!(items || []).some((item) => item?.strippedRemote)) return;
+        this._setHostValueLocal("scene_id", this.activeSceneId);
+    }
+
+    /** What the waiting actions wait for, in the notice's words. */
+    _sceneActionWaitCause() {
+        if (this._historyOperationInFlight) {
+            const operation = [...(this._queuedHistoryWaits || [])]
+                .find((token) => token?.active)?.operation;
+            return operation === "redo" ? "Redo" : "Undo";
+        }
+        if (this._sceneHistoryLifecycleOwner) return "the current scene change";
+        if (this._hasPendingHistoryCommit?.()) return "the change being saved";
+        if (this._hasWaitingPromptSave?.()) return "the prompt text";
+        return "the current edit";
+    }
+
+    /** A user switch: Previous/Next (`step`) or a switcher row (`target`).
+     *  Runs at once when nothing waits and history is idle; else waits. */
+    _requestSceneNavigation({ target = null, step = 0 } = {}) {
+        if (this._destroyed) return false;
+        this._commitOpenPromptBar?.();
+        const targetId = target ? String(target.scene_id || target || "") : null;
+        const queue = this._sceneActionQueue();
+        if (queue.isEmpty() && !this._historyIsBusy()) {
+            const { scene } = this._resolveSceneNavigation(
+                { base: targetId, step: targetId ? 0 : step });
+            if (!scene || scene.scene_id === this.activeSceneId) return true;
+            return this._setActiveScene(scene) !== false;
+        }
+        if (this._hasStalledHistoryCommit()) {
+            notifyWarning(this._stalledApplyMessage("Switching scenes"),
+                { source: "scene-actions-stalled-pending", transient: true });
+            return false;
+        }
+        if (this._editorWaitsClosed) {
+            sessionDiagRecord("scene_action_refused_closed", { kind: "navigate" });
+            return false;
+        }
+        this._sceneActionPresses = (this._sceneActionPresses || 0) + 1;
+        const { item, merged, stripped } = queue.pushNavigation({ target: targetId, step });
+        sessionDiagRecord("scene_action_queued", { kind: "navigate", merged,
+            step: item.step, target_scene_id: item.base || "", stripped_remote: !!stripped });
+        this._refreshSceneActionNotice();
+        this._runWaitingSceneActions();
+        return null;
+    }
+
+    /** The one way to take the scene-history lifecycle token (user gestures).
+     *  Resolves with the token once history is free (granted at once, the same
+     *  synchronous token, when nothing waits and history is idle); with `null`
+     *  when refused for a stalled Apply (said), cancelled (silent but for R9's
+     *  notice of a lifecycle action) or, for a lifecycle action, refused while
+     *  the editor is closing (said). `sceneBound` work is dropped if the scene changed while
+     *  it waited (R7); `sceneId` names the scene its author saw (a dialog that
+     *  stayed open while a waiting switch ran behind it), checked on both paths,
+     *  else the scene active at the press. */
+    _awaitSceneLifecycle(label = "scene change", {
+        allowSceneSwitch = false, sceneBound = false, noticeLabel = "", dropNotice = true,
+        sceneId = null,
+    } = {}) {
+        if (this._destroyed) return Promise.resolve(null);
+        if (allowSceneSwitch) this._commitOpenPromptBar?.();
+        const what = noticeLabel || label;
+        const boundScene = sceneBound
+            ? String(sceneId ?? this.activeSceneId ?? "") : null;
+        if (boundScene !== null && boundScene !== String(this.activeSceneId || "")) {
+            this._dropSceneBoundAction({ label, noticeLabel: what, dropNotice });
+            return Promise.resolve(null);
+        }
+        const queue = this._sceneActionQueue();
+        if (queue.isEmpty() && !this._historyIsBusy({ leavesScene: allowSceneSwitch })) {
+            const token = { label, allowSceneSwitch: Boolean(allowSceneSwitch) };
+            this._sceneHistoryLifecycleOwner = token;
+            return Promise.resolve(token);
+        }
+        if (this._hasStalledHistoryCommit()) {
+            notifyWarning(this._stalledApplyMessage(what),
+                { source: "scene-actions-stalled-pending", transient: true });
+            return Promise.resolve(null);
+        }
+        if (this._editorWaitsClosed) {
+            // Exit's drain can last seconds with editing still possible: a
+            // confirmed action refused in it is told, as R9 tells one it
+            // cancels (4c audit L3). A switch is refused silently, as R9's are.
+            sessionDiagRecord("scene_action_refused_closed", { kind: "lifecycle", label });
+            notifyWarning(`${what} was cancelled: the editor closed.`,
+                { source: "scene-actions-cancelled", transient: true });
+            return Promise.resolve(null);
+        }
+        this._sceneActionPresses = (this._sceneActionPresses || 0) + 1;
+        return new Promise((resolve) => {
+            queue.pushLifecycle({
+                label, noticeLabel: what, leavesScene: allowSceneSwitch,
+                sceneId: boundScene,
+                dropNotice, resolve,
+            });
+            sessionDiagRecord("scene_action_queued", { kind: "lifecycle", label });
+            this._refreshSceneActionNotice();
+            this._runWaitingSceneActions();
+        });
+    }
+
+    /** **Stay here**: cancel the waiting navigations. A remote state is not the
+     *  author's to cancel, and lifecycle actions keep their place. */
+    _stayOnCurrentScene() {
+        const dropped = this._sceneActions?.take((item) => item.kind === "navigate") || [];
+        if (!dropped.length) return;
+        this._restoreHostSceneAfterDroppedNavigations(dropped);
+        sessionDiagRecord("scene_actions_cancelled", { reason: "stay_here", kinds: ["navigate"] });
+        this._refreshSceneActionNotice();
+    }
+
+    /** The bound: a navigation still waiting 60 s after its latest press. */
+    _dropExpiredSceneNavigations() {
+        const queue = this._sceneActions;
+        if (!queue || this._destroyed) return;
+        const expired = queue.expiredNavigations();
+        if (!expired.length) return;
+        const cause = this._sceneActionWaitCause();
+        const names = expired.map((item) => this._resolveSceneNavigation(item).name || "another scene");
+        queue.take((item) => expired.includes(item));
+        this._restoreHostSceneAfterDroppedNavigations(expired);
+        sessionDiagRecord("scene_actions_cancelled", { reason: "bound", kinds: ["navigate"] });
+        notifyWarning(`Didn't switch to “${names[names.length - 1]}”: ${cause} is still running.`,
+            { source: "scene-switch-bound", transient: true });
+        this._refreshSceneActionNotice();
+    }
+
+    /** The latch's half (R9): Exit cancels the author's actions and keeps a
+     *  remote state; a project switch and destroy drop every one. Silent, with
+     *  a diagnostic, except one notice naming a cancelled lifecycle action. */
+    _cancelSceneActions(reason = "") {
+        const queue = this._sceneActions;
+        if (!queue) return;
+        const keepRemote = reason === "fullscreen_exit";
+        const cancelled = queue.take((item) => !(keepRemote && item.kind === "remote"));
+        if (reason === "destroy") {
+            queue.dispose();
+            clearTimeout(this._sceneActionWakeTimer);
+            this._sceneActionWakeTimer = null;
+        }
+        if (!cancelled.length) {
+            this._refreshSceneActionNotice();
+            return;
+        }
+        const lifecycles = cancelled.filter((item) => item.kind === "lifecycle");
+        for (const item of lifecycles) SceneActionQueue.settle(item, null);
+        if (keepRemote) this._restoreHostSceneAfterDroppedNavigations(cancelled);
+        sessionDiagRecord("scene_actions_cancelled", { reason: String(reason || ""),
+            kinds: cancelled.map((item) => item.kind) });
+        if (lifecycles.length) {
+            const why = reason === "project_switch" ? "the project changed" : "the editor closed";
+            const message = lifecycles.length === 1
+                ? `${lifecycles[0].noticeLabel || lifecycles[0].label} was cancelled: ${why}.`
+                : `${lifecycles.length} scene actions were cancelled: ${why}.`;
+            notifyWarning(message, { source: "scene-actions-cancelled", transient: true });
+        }
+        this._refreshSceneActionNotice();
+    }
+
+    /** Exit (R8): a remote state still waiting reaches the host values before
+     *  the editor closes, even if its scene switch is then refused. Not left to
+     *  the wake, whose order against Exit's drain is a few microtasks. */
+    _applyWaitingRemoteStates() {
+        const remotes = this._sceneActions?.take((item) => item.kind === "remote") || [];
+        let values = null;
+        for (const item of remotes) values = mergeRemoteValues(values, item.values);
+        if (this._pendingApplyWidgetState) {
+            values = mergeRemoteValues(this._pendingApplyWidgetState, values || {});
+            this._pendingApplyWidgetState = null;
+        }
+        if (!values || !Object.keys(values).length) return false;
+        try {
+            this._applyWidgetStateNow(values, { quietRefusal: true, closing: true });
+        } catch (error) {
+            notifyWarning(error?.message || "Deferred scene state could not be applied.",
+                { source: "history-widget-state-replay-failed" });
         }
         return true;
+    }
+
+    /** One progress notice while something the author pressed waits, shown
+     *  once it has waited QUEUED_HISTORY_NOTICE_DELAY_MS. Not
+     *  `_beginQueuedHistoryWait`: that count keeps history busy. */
+    _refreshSceneActionNotice() {
+        const queue = this._sceneActions;
+        const pressed = queue && !this._destroyed ? queue.userItems() : [];
+        if (!pressed.length) {
+            clearTimeout(this._sceneActionNoticeTimer);
+            this._sceneActionNoticeTimer = null;
+            this._sceneActionNoticeDue = false;
+            this._sceneActionNotification?.dismiss?.();
+            this._sceneActionNotification = null;
+            this._sceneActionNoticeText = "";
+            this._sceneActionNoticeClosedAt = null;
+            return;
+        }
+        if (!this._sceneActionNoticeDue) {
+            if (!this._sceneActionNoticeTimer) {
+                this._sceneActionNoticeTimer = setTimeout(() => {
+                    this._sceneActionNoticeTimer = null;
+                    this._sceneActionNoticeDue = true;
+                    this._refreshSceneActionNotice();
+                }, QUEUED_HISTORY_NOTICE_DELAY_MS);
+            }
+            return;
+        }
+        const notice = sceneActionNotice(queue.items(), {
+            cause: this._sceneActionWaitCause(),
+            targetName: (item) => this._resolveSceneNavigation(item).name,
+        });
+        if (!notice) return;
+        const options = { verb: "Waiting", message: notice.message, detail: notice.detail };
+        const text = JSON.stringify([options, notice.navigates]);
+        const presses = this._sceneActionPresses || 0;
+        if (this._sceneActionNotification?.alive?.() === false) {
+            // Closed by the author: not reopened for what it showed, only for a
+            // press made after it (4c audit L5), until the queue empties.
+            this._sceneActionNotification = null;
+            this._sceneActionNoticeClosedAt = this._sceneActionNoticeShownPresses ?? presses;
+        }
+        if (!this._sceneActionNotification && this._sceneActionNoticeClosedAt != null
+                && presses <= this._sceneActionNoticeClosedAt) return;
+        this._sceneActionNoticeShownPresses = presses;
+        if (this._sceneActionNotification && text === this._sceneActionNoticeText) return;
+        this._sceneActionNoticeText = text;
+        const actions = notice.navigates
+            ? [{ label: "Stay here", fn: () => { if (!this._destroyed) this._stayOnCurrentScene(); } }]
+            : null;
+        if (this._sceneActionNotification) {
+            this._sceneActionNotification.update({ ...options, actions, progress: null });
+        } else {
+            this._sceneActionNotification = notifyProgress({
+                ...options, actions, progress: null, source: "scene-actions-waiting",
+            });
+        }
     }
 
     async _runUndo({ repeat = false } = {}) {
@@ -32184,7 +32784,7 @@ export class EditorWidget {
     updateProject(projectDir) {
         if (projectDir === this.projectDir) return;
         // The last project's receipt waits end unresolved; the new project's open.
-        this._closeSceneReceiptWaits("project_switch");
+        this._closeEditorWaits("project_switch");
         this._controlsPickerSources?.contextChanged();
         this._closeViewInspect();
         // Holds and results belong to the project's runs: they end before its sync goes.
@@ -32255,7 +32855,7 @@ export class EditorWidget {
 
         // Fetch project settings (fps, resolution)
         this._fetchProjectSettings();
-        this._openSceneReceiptWaits();
+        this._openEditorWaits();
 
         this._renderQueue = [];
         this._renderQueueKnown = false;
@@ -33902,7 +34502,7 @@ export class EditorWidget {
         this._destroyed = true;
         this._resetPromptChangeDetector();
         this._clearSceneHealRetry();
-        this._closeSceneReceiptWaits("destroy");
+        this._closeEditorWaits("destroy");
         this._unsubscribeProxyStore?.();
         this._proxyMaintenanceDialog?.close();
         this._proxyMaintenanceDialog = null;

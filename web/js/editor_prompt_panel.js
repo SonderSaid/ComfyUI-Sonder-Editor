@@ -4105,7 +4105,7 @@ Server value: ${serverValue}` : ""}`;
                     });
                     const selected = await commit([{ type: "update_scene_fields", fields: {
                         prompt_context_profile_id: collisionKey,
-                    } }], "select custom prompt profile");
+                    } }], "select custom prompt profile", {}, null, { dropNotice: false });
                     if (!selected) notifyWarning(
                         "The custom format was saved, but could not be selected. Select the saved format from the Format menu.",
                         { source: "prompt-profile-selection-refused" });
@@ -4250,11 +4250,16 @@ Server value: ${serverValue}` : ""}`;
         menuWrap.appendChild(menuButton);
         actionRow.append(profileRow, saveAs, createNew, menuWrap);
         card.insertBefore(actionRow, card.firstChild);
-        const commit = async (operations, label, history = {}, lifecycleToken = null) => {
-            const supportsLifecycle = typeof host._beginSceneHistoryLifecycle === "function";
+        // Waits for the editor's history instead of refusing (Rollback Phase 4c);
+        // dropped if the scene changed while it waited, since the operations were
+        // built against the scene shown now. `dropNotice: false` for a caller
+        // that words its own outcome.
+        const commit = async (operations, label, history = {}, lifecycleToken = null,
+            { dropNotice = true } = {}) => {
             const ownsLifecycle = !lifecycleToken;
-            const token = lifecycleToken || host._beginSceneHistoryLifecycle?.(label);
-            if (supportsLifecycle && !token) return false;
+            const token = lifecycleToken || await host._awaitSceneLifecycle(label,
+                { sceneBound: true, sceneId: scene?.scene_id, noticeLabel: "Prompt format change", dropNotice });
+            if (!token) return false;
             try {
                 const undoEntry = host._pushUndo?.(label, { ...history, pending: true });
                 try {
@@ -4350,9 +4355,14 @@ Server value: ${serverValue}` : ""}`;
                     { source: "prompt-reference-attach-refused" });
                 return false;
             }
-            const supportsLifecycle = typeof host._beginSceneHistoryLifecycle === "function";
-            const lifecycleToken = host._beginSceneHistoryLifecycle?.("attach prompt Reference");
-            if (supportsLifecycle && !lifecycleToken) return false;
+            // Taken before anything is materialized, so nothing is written while
+            // it waits for the editor's history (Rollback Phase 4c); dropped if
+            // the scene changed meanwhile.
+            // `sceneId` is the scene this dialog was opened on: a waiting switch
+            // can run behind an open dialog (4c audit M1).
+            const lifecycleToken = await host._awaitSceneLifecycle("attach prompt Reference",
+                { sceneBound: true, sceneId: scene?.scene_id, noticeLabel: "Attach" });
+            if (!lifecycleToken) return false;
             try {
                 // The dialog names the section by `prompt_id`; its index is
                 // resolved now, through the editor's one id resolver.

@@ -188,8 +188,8 @@ class Host {{
   _renderCacheMaxBytes() {{ return this._settings.render.maxRenderCacheSizeBytes; }}
   _syncSettingsPanelControls() {{ this.paints++; }}
   _clearStaleReplayState() {{}}
-  _closeSceneReceiptWaits() {{}}
-  _openSceneReceiptWaits() {{}}
+  _closeEditorWaits() {{}}
+  _openEditorWaits() {{}}
   _updateSceneIdentity() {{}}
   _updateProjectIdentity() {{}}
   _closeViewInspect() {{}}

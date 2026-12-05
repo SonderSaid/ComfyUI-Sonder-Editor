@@ -372,7 +372,7 @@ promise.catch(() => {});
 // Let the first queries run, then Exit closes the waits.
 for (let i = 0; i < 20; i += 1) await tick();
 const t0 = now;
-w._closeSceneReceiptWaits('fullscreen_exit');
+w._closeEditorWaits('fullscreen_exit');
 let caught = null;
 try { await settle(promise); } catch (e) { caught = e; }
 out.waited = now - t0;
@@ -386,7 +386,7 @@ try { await settle(send(w, pushEntry(w))); } catch (e) { caught = e; }
 out.closedQueries = server.queries.length - queriesBefore;
 out.closedUnresolved = caught.receiptUnresolved;
 // Fullscreen entry opens them again.
-w._openSceneReceiptWaits();
+w._openEditorWaits();
 reset();
 server.receipt = async () => committed('v4');
 const result = await settle(send(w, pushEntry(w)));

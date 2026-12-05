@@ -104,7 +104,6 @@ def test_every_converted_fullscreen_write_heals_a_stale_version_once_and_lands()
 def test_scene_create_and_saved_selection_add_heal_a_stale_version_once():
     _run_gesture_node(FULLSCREEN + """
         w.scenes = [{ scene_id: 'scene' }];
-        w._beginSceneHistoryLifecycle = () => ({ token: 1 });
         w._endSceneHistoryLifecycle = () => {};
         w._defaultNewSceneDuration = () => 48;
         w._promptSavesSentBeforeLeaving = async () => {};
@@ -133,7 +132,6 @@ def test_a_refused_scene_create_and_selection_add_say_so():
         let shown = [];
         subscribe((list) => { shown = list.map((item) => item.message); });
         w.scenes = [{ scene_id: 'scene' }];
-        w._beginSceneHistoryLifecycle = () => ({ token: 1 });
         w._endSceneHistoryLifecycle = () => {};
         w._defaultNewSceneDuration = () => 48;
         replies.push(stale, stale);

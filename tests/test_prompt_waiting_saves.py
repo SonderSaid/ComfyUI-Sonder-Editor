@@ -16,6 +16,7 @@ from test_prompt_authoring_ux import ROOT, _method, _run_node, _source
 
 INTENT = json.dumps((ROOT / "web/js/prompt_edit_intent.js").as_uri())
 QUEUE = json.dumps((ROOT / "web/js/project_mutation_queue.js").as_uri())
+SCENE_ACTIONS = json.dumps((ROOT / "web/js/scene_action_queue.js").as_uri())
 
 _ROW = f"""
 const I = await import({INTENT});
@@ -155,7 +156,7 @@ def _drain_class(extra=""):
 class Host {{
 {_method(widget, "_drainProjectMutations", "_runVersionedProjectMutation")}
 {_method(widget, "_promptDrafts", "_hasPendingHistoryCommit")}
-{_method(widget, "_closeSceneReceiptWaits", "_openSceneReceiptWaits")}
+{_method(widget, "_closeEditorWaits", "_openEditorWaits")}
 {extra}
   constructor() {{ this._projectMutationQueue = new ProjectMutationQueue(); this._promptToolDrafts = drafts;
     this.projectDir = "p"; this.activeSceneId = "A"; this.replays = 0; this.isFullscreen = true; }}
@@ -285,15 +286,19 @@ console.log(JSON.stringify({ notices, left: host.isFullscreen }));
 
 
 def _guard_class():
+    """The real guard, the real scene-action queue and its wake (Rollback Phase 4c)."""
     widget = _source("web/js/editor_widget.js")
     return f"""
+const {{ SceneActionQueue, mergeRemoteValues, sceneActionNotice }} = await import({SCENE_ACTIONS});
 globalThis.sessionDiagRecord = () => {{}}; globalThis.coerceBoolean = Boolean;
 const notices = []; globalThis.notifyInfo = (message) => notices.push(message); globalThis.notifyWarning = (message) => notices.push(message);
+globalThis.notifyProgress = () => ({{ update() {{}}, dismiss() {{}}, alive: () => true }});
 class Host {{
 {_method(widget, "_promptDrafts", "applyWidgetState")}
 {_method(widget, "applyWidgetState", "_flushDeferredDragState")}
 {_method(widget, "_cycleScene", "_renameScene")}
-{_method(widget, "_replayDeferredHistoryWidgetStateIfIdle", "_runUndo")}
+{_method(widget, "_sceneActionQueue", "_runUndo")}
+  _hasPendingProjectMutations() {{ return false; }}
   constructor() {{ this.activeSceneId = "A"; this.activeScene = {{ scene_id: "A" }}; this.scenes = [{{ scene_id: "A" }}, {{ scene_id: "B" }}];
     this._undoStack = []; this._redoStack = []; this.projectDir = "p"; this.selectionStart = 0; this.selectionEnd = 9; this.playhead = 0; this.totalFrames = 9; }}
   _setActiveScene(scene) {{ this.activeSceneId = scene.scene_id; this.activeScene = scene; }}
@@ -307,6 +312,8 @@ const put = (value) => touchPromptDraft(registry, key, {{ documents: {{ visual: 
 
 
 def test_only_a_waiting_save_holds_the_scene():
+    """A switch and a lifecycle pressed while a save waits wait for it, then run
+    in the order pressed (Rollback Phase 4c; they used to be refused)."""
     result = _run_node(_ROW + _HOST + _guard_class() + """
 put("A"); const first = savePromptDraft(registry, key, save);
 const inFlight = host._historyIsBusy();
@@ -314,18 +321,21 @@ host._cycleScene(1); const movedInFlight = host.activeSceneId; host._setActiveSc
 put("B"); const second = savePromptDraft(registry, key, save);
 const waiting = host._historyIsBusy();
 host._cycleScene(1); const heldCycle = host.activeSceneId;
-const lifecycle = host._beginSceneHistoryLifecycle("duplicate active scene", { allowSceneSwitch: true });
+let granted = null;
+host._awaitSceneLifecycle("duplicate active scene", { allowSceneSwitch: true }).then((token) => { granted = token; });
+await tick(); const heldLifecycle = granted;
 gates[0].open(true); await tick();                      // the waiting save is now sent
+const movedAfter = host.activeSceneId, owner = granted?.label ?? null;
+host._endSceneHistoryLifecycle(granted);
 const afterSent = host._historyIsBusy();
-host._cycleScene(1); const movedAfter = host.activeSceneId;
 gates[1].open(true); await Promise.all([first, second]);
-console.log(JSON.stringify({ inFlight, movedInFlight, waiting, heldCycle, lifecycle, afterSent, movedAfter, notices }));
+console.log(JSON.stringify({ inFlight, movedInFlight, waiting, heldCycle, heldLifecycle, movedAfter, owner, afterSent, notices }));
 """)
     assert result["inFlight"] is False and result["movedInFlight"] == "B"
-    assert result["waiting"] is True and result["heldCycle"] == "A" and result["lifecycle"] is None
-    assert result["afterSent"] is False and result["movedAfter"] == "B"
-    assert result["notices"] == ["Finish saving, Undo, or Redo before switching scenes.",
-                                 "Another scene change is still finishing. Try again in a moment."]
+    assert result["waiting"] is True and result["heldCycle"] == "A" and result["heldLifecycle"] is None
+    assert result["movedAfter"] == "B" and result["owner"] == "duplicate active scene"
+    assert result["afterSent"] is False
+    assert result["notices"] == []
 
 
 def test_work_that_stays_on_the_scene_is_not_held_and_commits_nothing():
@@ -335,7 +345,7 @@ def test_work_that_stays_on_the_scene_is_not_held_and_commits_nothing():
 put("A"); const first = savePromptDraft(registry, key, save);
 put("B"); const second = savePromptDraft(registry, key, save);
 let commits = 0; host._promptEditorCommit = () => { commits += 1; };
-const token = host._beginSceneHistoryLifecycle("attach prompt Reference");
+const token = await host._awaitSceneLifecycle("attach prompt Reference", { sceneBound: true });
 const taken = !!token; host._endSceneHistoryLifecycle(token);
 gates[0].open(true); await tick(); gates[1].open(true); await Promise.all([first, second]);
 console.log(JSON.stringify({ taken, commits, notices }));
@@ -365,6 +375,7 @@ const record = async (edit) => { sentOn.push(host.activeSceneId); return await s
 const create = host._createSceneWithinGesture();
 put("A"); void savePromptDraft(registry, key, record);          // while the POST runs
 put("B"); void savePromptDraft(registry, key, record);          // waits
+await tick();                                                  // the lifecycle is granted a microtask later
 answer(); await tick();
 const held = host.activeSceneId;
 gates[0].open(true); await tick();
@@ -406,15 +417,15 @@ const held = host.activeSceneId;
 gates[0].open({json.dumps(first_ok)}); await tick();
 const applied = [host.activeSceneId, host.selectionStart];
 gates[1].open(true); await Promise.all([first, second]);
-console.log(JSON.stringify({{ held, applied, left: host._pendingHistoryWidgetState || null }}));
+console.log(JSON.stringify({{ held, applied, left: !!host._sceneActions?.hasRemote() }}));
 """)
-    assert result == {"held": "A", "applied": ["B", 3], "left": None}
+    assert result == {"held": "A", "applied": ["B", 3], "left": False}
 
 
 @pytest.mark.parametrize("leave", [
     "host._cycleScene(1);",
     'host.applyWidgetState({ scene_id: "B" });',
-    'host._beginSceneHistoryLifecycle("create scene", { allowSceneSwitch: true });',
+    'void host._awaitSceneLifecycle("create scene", { allowSceneSwitch: true });',
 ])
 def test_an_open_dirty_bar_is_committed_before_the_guard_is_read(leave):
     """`_setActiveScene` hides the bar after the guard, so a commit made there
@@ -431,7 +442,9 @@ console.log(JSON.stringify({ held, calls }));
     assert result["calls"] == [["base", "A"], ["A", "B"]]
 
 
-def test_the_real_scene_switch_commits_the_bar_and_is_refused():
+def test_an_internal_scene_switch_still_commits_the_bar_and_is_refused():
+    """`_setActiveScene`'s guard stays for internal callers (adoption, reads,
+    history paint); a user switch waits instead (Rollback Phase 4c)."""
     widget = _source("web/js/editor_widget.js")
     set_scene = _method(widget, "_setActiveScene", "_refreshDurationInput")
     result = _run_node(_ROW + _HOST + _guard_class().replace(

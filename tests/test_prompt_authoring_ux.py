@@ -1044,8 +1044,10 @@ console.log(JSON.stringify({{physical, identity}}));
     }]
     panel = _source("web/js/editor_prompt_panel.js")
     widget = _source("web/js/editor_widget.js")
+    # Rollback Phase 4c: the lifecycle is awaited (it waits for history), still
+    # before anything is materialized, so nothing is written while it waits.
     lifecycle = panel.index(
-        'host._beginSceneHistoryLifecycle?.("attach prompt Reference")')
+        'await host._awaitSceneLifecycle("attach prompt Reference"')
     materialize = panel.index("_materializeReferenceMemberHandle", lifecycle)
     scene_commit = panel.index(
         "const committed = await commit(operations, label, history, lifecycleToken)",
@@ -3668,10 +3670,10 @@ console.log(JSON.stringify({{removed,labels:h._undoStack.map((entry)=>entry.labe
 def test_post_commit_refresh_failure_cannot_trigger_durable_compensation():
     panel = _source("web/js/editor_prompt_panel.js")
     start = panel.index(
-        "const commit = async (operations, label, history = {}, lifecycleToken = null)")
+        "const commit = async (operations, label, history = {}, lifecycleToken = null,")
     end = panel.index('profile.addEventListener("change"', start)
     commit = panel[start:end]
-    reserved = commit.index("host._beginSceneHistoryLifecycle")
+    reserved = commit.index("await host._awaitSceneLifecycle")
     mutation = commit.index("await host._runSceneMutation")
     refused = commit.index("prompt-context-refused")
     committed = commit.index("host._commitUndoEntry")
@@ -3688,16 +3690,20 @@ def test_post_commit_refresh_failure_cannot_trigger_durable_compensation():
 def test_prompt_commit_lifecycle_reservation_releases_only_owned_tokens():
     panel = _source("web/js/editor_prompt_panel.js")
     start = panel.index(
-        "const commit = async (operations, label, history = {}, lifecycleToken = null)")
+        "const commit = async (operations, label, history = {}, lifecycleToken = null,")
     end = panel.index('profile.addEventListener("change"', start)
     commit = panel[start:end]
+    # Rollback Phase 4c: the panel awaits the host's waiting lifecycle; this
+    # host grants or refuses at once, which is all the release rule needs.
     result = _run_node(f"""
 const warnings=[]; globalThis.notifyWarning=(message)=>warnings.push(message);
 const render=()=>{{host.renders += 1;}};
+const scene={{scene_id:"A"}};
 const host={{owner:null,begins:0,ends:0,renders:0,mutations:0,commits:0,discards:0,
   failMutation:false,failRefresh:false,
-  _beginSceneHistoryLifecycle(label){{if(this.owner)return null;
+  _grantLifecycle(label){{if(this.owner)return null;
     this.begins += 1; this.owner={{label}}; return this.owner;}},
+  async _awaitSceneLifecycle(label){{return this._grantLifecycle(label);}},
   _endSceneHistoryLifecycle(token){{if(this.owner!==token)return false;
     this.ends += 1; this.owner=null; return true;}},
   _pushUndo(){{return {{pending:true}};}},
@@ -3713,7 +3719,7 @@ const host={{owner:null,begins:0,ends:0,renders:0,mutations:0,commits:0,discards
 }};
 {commit}
 const success=await commit([],"save");
-const outer=host._beginSceneHistoryLifecycle("attach");
+const outer=host._grantLifecycle("attach");
 const borrowed=await commit([],"attach",{{}},outer);
 const retained=host.owner===outer;
 host._endSceneHistoryLifecycle(outer);
@@ -6975,121 +6981,98 @@ console.log(JSON.stringify({{undo:await run("undo"),redo:await run("redo")}}));
 
 
 def test_scene_navigation_cannot_clear_history_while_undo_or_redo_is_in_flight():
+    """Rollback Phase 4c: a switch, create, duplicate or delete pressed while an
+    Undo is in flight, or while a history commit is pending, waits. No stack is
+    cleared and no refusal is told; the actions run, in order, once history is
+    free. `_setActiveScene` still refuses its internal callers (and a borrowed
+    permission that is not the owner's token)."""
+    from test_scene_action_queue_js import _editor
     widget = _source("web/js/editor_widget.js")
-    history_busy = _method(widget, "_hasPendingHistoryCommit", "applyWidgetState")
-    create_scene = _method(widget, "_createScene", "_setActiveScene")
     set_scene = _method(widget, "_setActiveScene", "_refreshDurationInput")
     assert set_scene.index('_setWidgetValue("scene_id"') < set_scene.index(
         '_setWidgetValue("selection_start"')
-    cycle = _method(widget, "_cycleScene", "_renameScene")
-    delete_scene = _method(widget, "_deleteScene", "_duplicateScene")
-    duplicate_scene = _method(widget, "_duplicateScene", "_allProjectAssetsForGallery")
-    result = _run_node(f"""
-const notices=[]; globalThis.notifyInfo=(message)=>notices.push(message);
-class Harness {{
-{history_busy}
-{create_scene}
-{set_scene}
-{cycle}
-{delete_scene}
-{duplicate_scene}
-  constructor(inFlight,pending) {{ this._historyOperationInFlight=inFlight; this.activeSceneId="A";
-    this.activeScene={{scene_id:"A"}}; this.scenes=[this.activeScene,{{scene_id:"B"}}];
-    this._undoStack=[{{label:"older"}},...(pending?[{{label:"attach",pending:true}}]:[])];
-    this._redoStack=[{{label:"redo"}}]; this.projectDir="project"; }}
-}}
-    const activeOp=new Harness(true,false);
-    const activeDirect=activeOp._setActiveScene(activeOp.scenes[1]); activeOp._cycleScene(1);
-    activeOp._sceneHistoryLifecycleOwner={{allowSceneSwitch:true}};
-    const borrowedPermission=activeOp._setActiveScene(activeOp.scenes[1]);
-    const pendingCommit=new Harness(false,true);
-const pendingDirect=pendingCommit._setActiveScene(pendingCommit.scenes[1]);
-pendingCommit._cycleScene(1);
-await pendingCommit._createScene();
-await pendingCommit._deleteScene(pendingCommit.activeScene);
-await pendingCommit._duplicateScene(pendingCommit.activeScene);
-    console.log(JSON.stringify({{activeDirect,borrowedPermission,pendingDirect,
-  active:activeOp.activeSceneId,pendingActive:pendingCommit.activeSceneId,
-  activeUndo:activeOp._undoStack.map((entry)=>entry.label),
-  pendingUndo:pendingCommit._undoStack.map((entry)=>entry.label),
-  activeRedo:activeOp._redoStack.map((entry)=>entry.label),
-  pendingRedo:pendingCommit._redoStack.map((entry)=>entry.label),notices}}));
+    assert "notifyInfo(\"Finish saving, Undo, or Redo before switching scenes.\"" in set_scene
+    out = _editor("""
+const w = makeWidget(); w._undoStack = [{ label: "older" }]; w._redoStack = [{ label: "redo" }];
+const finish = beginUndo(w);
+w._cycleScene(1); w._requestSceneNavigation({ target: w.scenes[2] });
+out.undoDuring = { active: w.activeSceneId, undo: w._undoStack.map((e) => e.label),
+  redo: w._redoStack.map((e) => e.label) };
+finish(); await flush();
+out.undoAfter = w.activeSceneId;
+const p = makeWidget();
+const entry = { label: "attach", pending: true };
+p._undoStack = [{ label: "older" }, entry]; p._redoStack = [{ label: "redo" }];
+// A write is in flight, so the pending entry is not a stalled Apply.
+let release; void p._projectMutationQueue.enqueue({ key: "w", run: () => new Promise((r) => { release = r; }) });
+const posts = [];
+p._runVersionedProjectMutation = async (url) => { posts.push(url.split("/").slice(-2).join("/"));
+  return { payload: { scene_id: url.endsWith("/duplicate") ? "COPY" : "NEW", name: "n" }, requestId: "" }; };
+p._fetchScenes = async () => { p.scenes = p.scenes.filter((s) => !posts.some((x) => x === "scenes/" + s.scene_id)); return true; };
+p._notifyMutationRefusal = (e, label) => { posts.push("refused " + label); };
+const create = p._createScene(); const dup = p._duplicateScene(); const del = p._deleteScene(p.activeScene);
+await flush();
+out.pendingDuring = { active: p.activeSceneId, undo: p._undoStack.map((e) => e.label),
+  redo: p._redoStack.map((e) => e.label), posts: [...posts] };
+release(); await flush(); p._commitUndoEntry(entry);
+await create; await dup; await del; await flush();
+out.pendingAfter = { active: p.activeSceneId, posts, owner: p._sceneHistoryLifecycleOwner || null };
+out.refusals = said().filter((m) => REFUSALS.includes(m));
 """)
-    assert result == {
-        "activeDirect": False,
-        "borrowedPermission": False,
-        "pendingDirect": False,
-        "active": "A",
-        "pendingActive": "A",
-        "activeUndo": ["older"],
-        "pendingUndo": ["older", "attach"],
-        "activeRedo": ["redo"],
-        "pendingRedo": ["redo"],
-        "notices": [
-            "Finish saving, Undo, or Redo before switching scenes.",
-            "Finish saving, Undo, or Redo before switching scenes.",
-            "Finish saving, Undo, or Redo before switching scenes.",
-            "Finish saving, Undo, or Redo before switching scenes.",
-            "Finish saving, Undo, or Redo before switching scenes.",
-            "Another scene change is still finishing. Try again in a moment.",
-            "Another scene change is still finishing. Try again in a moment.",
-            "Another scene change is still finishing. Try again in a moment.",
-        ],
-    }
+    assert out["undoDuring"] == {"active": "A", "undo": ["older"], "redo": ["redo"]}
+    assert out["undoAfter"] == "C"
+    assert out["pendingDuring"] == {"active": "A", "undo": ["older", "attach"], "redo": ["redo"],
+                                    "posts": []}
+    # Create jumps to its scene; the duplicate's target is then no longer active,
+    # so it makes the copy without jumping; the delete removes the scene the
+    # author confirmed (A), wherever the author is now.
+    assert out["pendingAfter"] == {"active": "NEW", "owner": None,
+                                   "posts": ["p/scenes", "A/duplicate", "scenes/A"]}
+    assert out["refusals"] == []
 
 
 def test_active_scene_delete_holds_lifecycle_through_delayed_refresh():
-    widget = _source("web/js/editor_widget.js")
-    history_lifecycle = _method(widget, "_hasPendingHistoryCommit", "applyWidgetState")
-    delete_scene = _method(widget, "_deleteScene", "_duplicateScene")
-    result = _run_node(f"""
-const notices=[]; globalThis.notifyInfo=(message)=>notices.push(message);
-globalThis.confirm=()=>true; globalThis.api={{apiURL:(value)=>value}};
+    """The delete holds its lifecycle through its refresh; an Attach pressed
+    meanwhile waits for it instead of being refused (Rollback Phase 4c)."""
+    from test_scene_action_queue_js import _editor
+    out = _editor("""
+const w = makeWidget();
 let releaseDelete;
-class Harness {{
-{history_lifecycle}
-{delete_scene}
-  // The delete goes through the versioned client now, so the deferral this test
-  // measures hangs off that call rather than a bare fetch.
-  _runVersionedProjectMutation(){{return new Promise((resolve)=>{{
-    releaseDelete=()=>resolve({{payload:{{status:"deleted"}}}});}});}}
-  // Pushed into `notices` deliberately: the happy path must never refuse, so an
-  // unexpected call fails the assertion loudly instead of passing silently.
-  _notifyMutationRefusal(error,label){{notices.push("unexpected refusal: "+label);}}
-  constructor(){{this._historyOperationInFlight=false;this._undoStack=[];
-    this._redoStack=[];this._sceneHistoryLifecycleOwner=null;
-    this.activeSceneId="A";this.activeScene={{scene_id:"A",name:"A"}};
-    this.scenes=[this.activeScene,{{scene_id:"B",name:"B"}}];this.projectDir="project";
-    this.fetchOwner=null;this.fetchTokenMatched=false;this.switched=false;}}
-  async _fetchScenes(options){{this.fetchOwner=this._sceneHistoryLifecycleOwner;
-    this.fetchTokenMatched=options.sceneHistoryLifecycleToken===this.fetchOwner;
-    this.switched=!!(this.fetchOwner?.allowSceneSwitch && this.fetchTokenMatched);
-    if(this.switched)this.activeSceneId="B";}}
-}}
-const h=new Harness();
-const deletion=h._deleteScene(h.activeScene); await Promise.resolve();
-const ownerDuringDelete=h._sceneHistoryLifecycleOwner;
-const blockedAttach=h._beginSceneHistoryLifecycle("attach prompt Reference");
-releaseDelete(); await deletion;
-const ownerAfterDelete=h._sceneHistoryLifecycleOwner;
-const attachAfter=h._beginSceneHistoryLifecycle("attach prompt Reference");
-const attachAccepted=!!attachAfter; h._endSceneHistoryLifecycle(attachAfter);
-console.log(JSON.stringify({{ownerDuringDelete:!!ownerDuringDelete,blockedAttach,
-  fetchOwned:h.fetchOwner===ownerDuringDelete,fetchTokenMatched:h.fetchTokenMatched,
-  switched:h.switched,active:h.activeSceneId,ownerAfterDelete,attachAccepted,
-  finalOwner:h._sceneHistoryLifecycleOwner,notices}}));
+w._runVersionedProjectMutation = () => new Promise((resolve) => {
+  releaseDelete = () => resolve({ payload: { status: "deleted" } }); });
+w._notifyMutationRefusal = (error, label) => notices.push("unexpected refusal: " + label);
+const notices = [];
+let fetchOwner = null, fetchTokenMatched = false;
+w._fetchScenes = async (options) => { fetchOwner = w._sceneHistoryLifecycleOwner;
+  fetchTokenMatched = options.sceneHistoryLifecycleToken === fetchOwner;
+  w.scenes = w.scenes.filter((s) => s.scene_id !== "A");
+  if (fetchOwner?.allowSceneSwitch && fetchTokenMatched)
+    w._setActiveScene(w.scenes[0], { lifecycleToken: options.sceneHistoryLifecycleToken });
+  return true; };
+const deletion = w._deleteScene(w.activeScene); await flush();
+const ownerDuringDelete = w._sceneHistoryLifecycleOwner;
+let attach = "waiting";
+w._awaitSceneLifecycle("attach prompt Reference", { sceneBound: true, noticeLabel: "Attach" })
+  .then((token) => { attach = token; });
+await flush();
+const attachDuring = attach;
+releaseDelete(); await deletion; await flush();
+out.result = { ownerDuringDelete: ownerDuringDelete?.label, attachDuring,
+  fetchOwned: fetchOwner === ownerDuringDelete, fetchTokenMatched, active: w.activeSceneId,
+  // The Attach was bound to scene A, which the delete removed: it is dropped.
+  attachAfter: attach, finalOwner: w._sceneHistoryLifecycleOwner || null,
+  notices, warnings: said() };
 """)
-    assert result == {
-        "ownerDuringDelete": True,
-        "blockedAttach": None,
+    assert out["result"] == {
+        "ownerDuringDelete": "delete active scene",
+        "attachDuring": "waiting",
         "fetchOwned": True,
         "fetchTokenMatched": True,
-        "switched": True,
         "active": "B",
-        "ownerAfterDelete": None,
-        "attachAccepted": True,
+        "attachAfter": None,
         "finalOwner": None,
-        "notices": ["Another scene change is still finishing. Try again in a moment."],
+        "notices": [],
+        "warnings": ["Attach cancelled: the scene changed."],
     }
 
 
@@ -7431,12 +7414,21 @@ def test_remote_scene_state_defers_before_host_write_during_history():
     flush_drag = _method(
         widget, "_flushDeferredDragState", "_shouldDeferSceneRefresh")
     commit_entry = _method(widget, "_commitUndoEntry", "_promptProfileHistoryIdentity")
+    # Rollback Phase 4c: the wake and the scene-action queue come with it.
     finish_history = _method(widget, "_finishHistoryOperation", "_runUndo")
+    scene_actions = json.dumps((ROOT / "web/js/scene_action_queue.js").as_uri())
     result = _run_node(f"""
+const {{ SceneActionQueue, mergeRemoteValues, sceneActionNotice }} = await import({scene_actions});
 globalThis.sessionDiagRecord=()=>{{}};
 globalThis.coerceBoolean=(value)=>Boolean(value);
-globalThis.notifyWarning=()=>{{}};
+globalThis.notifyWarning=()=>{{}}; globalThis.notifyInfo=()=>{{}};
+globalThis.notifyProgress=()=>({{update(){{}},dismiss(){{}},alive:()=>true}});
 class Harness {{
+  // What waits, merged as it will apply: the old single pending state's view.
+  get _pendingHistoryWidgetState() {{
+    const remotes=(this._sceneActions?.items()||[]).filter((item)=>item.kind==="remote");
+    return remotes.length ? remotes.reduce((values,item)=>mergeRemoteValues(values,item.values),null) : null; }}
+  _hasPendingProjectMutations() {{ return true; }}
 {history_busy}
 {apply_state}
 {flush_drag}
