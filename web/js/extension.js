@@ -47,6 +47,8 @@ import {
 } from "./editor_graph_lifecycle.js";
 import { createEditorNodeSurface } from "./editor_node_surface.js";
 import { observeWidgetValue } from "./widget_value_observer.js";
+import { createBridgeFolderReads } from "./bridge_folder_reads.js";
+import { getProjectVersion } from "./api_client.js";
 
 injectSonderFontFaces();
 
@@ -189,16 +191,21 @@ function projectIdFromProjectValue(projectValue) {
     return value.split(/[/\\]/).pop();
 }
 
-async function listProjectAssetFolders(projectId) {
-    if (!projectId) return [];
+async function fetchProjectAssetFolders(projectId) {
     // Folders only: no asset payloads are built for a suggestion list.
     const resp = await fetch(api.apiURL(`/sonder-editor/project/${encodeURIComponent(projectId)}/assets/folders`));
     if (!resp.ok) {
         throw new Error(`Failed to list asset folders: ${resp.status}`);
     }
     const data = await resp.json();
-    return uniqueFolderValues(data?.folders || []).filter(Boolean);
+    return { folders: uniqueFolderValues(data?.folders || []).filter(Boolean), version: data?.modified_at };
 }
+
+// Every Save Bridge picker on the page shares one read per project.
+const listProjectAssetFolders = createBridgeFolderReads({
+    fetchFolders: fetchProjectAssetFolders,
+    getVersion: getProjectVersion,
+});
 
 function notifySourceWorkflow(message, tier = "warning") {
     console.info(`[Sonder] ${message}`);
@@ -934,7 +941,9 @@ function installBridgeFolderPicker(node) {
     const origOnConnectionsChange = node.onConnectionsChange;
     node.onConnectionsChange = function () {
         const result = origOnConnectionsChange?.apply(this, arguments);
-        void syncBridgeTargetFolderWidget(this);
+        // A graph load replays every link, possibly before the Editor holds its
+        // saved project; the restore after configure syncs once instead.
+        if (!app.configuringGraph) void syncBridgeTargetFolderWidget(this);
         return result;
     };
 

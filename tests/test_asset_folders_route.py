@@ -77,5 +77,6 @@ def test_folders_route_refuses_an_unknown_project(tmp_path, route_module):
 
 def test_the_folder_picker_reads_the_folders_route():
     source = (Path(__file__).resolve().parents[1] / "web" / "js" / "extension.js").read_text(encoding="utf-8")
-    picker = source.split("async function listProjectAssetFolders", 1)[1].split("\n}\n", 1)[0]
+    picker = source.split("async function fetchProjectAssetFolders", 1)[1].split("\n}\n", 1)[0]
     assert "/assets/folders`" in picker and "/assets/dormant" not in picker
+    assert "fetchFolders: fetchProjectAssetFolders," in source
