@@ -2,6 +2,8 @@
 import { AVAILABILITY_WRITE_DEBOUNCE_MS, createAvailabilityReader } from "./controls_availability_reader.js";
 import { freshWithin } from "./controls_fresh_view.js";
 import { NODE_PACKS_PATH, nodePackMappingsOnce } from "./node_pack_mappings.js";
+import { changesRun } from "./control_targets.js";
+import { getRunCutoff, HEADER_NOT_RUN_READ } from "./run_cutoff.js";
 
 const idle = () => ({ state: "idle", bindings: [], notes: [], error: null });
 // The Sonder App has no graph to add a Relay to: Manage adds app-only Controls.
@@ -88,10 +90,16 @@ export function createSdkControlsHost(owner) {
     const controlsPath = () =>
         owner._sessionPath("controls") +
         (manage.on ? `?manage=1&filter=${encodeURIComponent(manage.filter)}` : "");
-    const request = async (method, changes, templateId, expect = null) => {
+    const request = async (method, changes, templateId, expect = null, cutoffItem = null) => {
         const response = await owner._fetch(controlsPath(), {
             method,
-            headers: owner.headers(method !== "GET"),
+            // A run item opened at the gesture names this write (Run cutoff Part 1.4).
+            // A write with none that changes nothing a run reads (a label, note,
+            // arrangement or View) is not one a Generate waits for; any other gets
+            // the fetch patch's floor item.
+            headers: { ...owner.headers(method !== "GET"), ...(cutoffItem?.headers?.() || {}),
+                ...(method === "PUT" && !cutoffItem && !Object.keys(changes || {}).some(changesRun)
+                    ? { [HEADER_NOT_RUN_READ]: "1" } : {}) },
             // The template id binds the edit to its workflow; `expect` to what each target held.
             ...(changes ? { body: JSON.stringify({ changes, template_id: templateId,
                 ...(expect?.targets ? { expect: expect.targets } : {}) }) } : {}),
@@ -181,7 +189,16 @@ export function createSdkControlsHost(owner) {
                 return adoptions > before ? next : null;
             }, options);
         },
-        applyChanges(changes, { expect = null } = {}) {
+        // A Controls write a Generate reads: a session-scoped run item opened at
+        // the gesture (Run cutoff Part 1.4, R3). The server's Generate waits for
+        // it before it builds; the panel ends it when the write settles, unsent
+        // when it was refused before sending.
+        openRunWrite(label) {
+            if (destroyed) return null;
+            return getRunCutoff().open({ projectId: owner.projectId || "", label: label || "Controls change",
+                category: "controls", scope: "session" });
+        },
+        applyChanges(changes, { expect = null, cutoffItem = null } = {}) {
             const owned = { ...changes };
             // The workflow this edit was made on, whatever happens while it queues.
             const templateId = owner.templateId;
@@ -190,7 +207,7 @@ export function createSdkControlsHost(owner) {
                 if (destroyed || !owner.canWrite()) return failure(owned, "This session no longer owns the editor.");
                 epoch++;
                 try {
-                    const result = await request("PUT", owned, templateId, expect);
+                    const result = await request("PUT", owned, templateId, expect, cutoffItem);
                     if (destroyed) return failure(owned, "The editor has closed.");
                     if (result.ok) {
                         adopt(result.payload);

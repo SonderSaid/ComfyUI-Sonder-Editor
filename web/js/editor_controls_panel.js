@@ -19,7 +19,7 @@ import { renderPanelMarkdown, splitPanelMarkdownTitle } from "./panel_markdown.j
 import { createDisclosureMemory, createValueMemory } from "./disclosure_memory.js";
 import { CANVAS_INTEGER_CEILING, intStep, seedBounds, stepSeed } from "./controls_seed_step.js";
 import { register, PRIORITY, PRESERVE_DEFAULT } from "./keyboard_ownership.js";
-import { noteRunSave, registerControlsPanel } from "./controls_run_wait.js";
+import { noteRunSave, registerControlsPanel, withRunItem } from "./controls_run_wait.js";
 import { EDITOR_COLORS as COLORS, FONT, RADIUS, SPACE, TYPE, applyNativeControlTheme, setButtonDisabled, setButtonVariant } from "./editor_theme.js";
 
 let nextPanel = 0;
@@ -230,7 +230,8 @@ export function mountControlsPanel(container, host) {
                 || globalThis.confirm("Discard your unsaved Manage edits and switch workflows?")));
         }});
     // Modes above the Individual Controls; a choice applies through the host.
-    const modes = mountModes(host, {flushPending: () => flushPending(), track, notify: (reason, detail) => warning(reason, detail),
+    const modes = mountModes(host, {flushPending: () => flushPending(), track, runWrite: (label, build, options) => runWrite(label, build, options),
+        notify: (reason, detail) => warning(reason, detail),
         inform: message => host.inform?.(message),
         openManage: () => { setManage(true); manage?.revealModes(); }});
     header.append(headerTop);
@@ -239,6 +240,7 @@ export function mountControlsPanel(container, host) {
     workflowHeader.el.after(modes.el);
     modes.el.after(quietRow);
     const restore = mountRestore(host, {flushPending: () => flushPending(), track: work => track(work),
+        runWrite: (label, build, options) => runWrite(label, build, options),
         notify: reason => warning(reason), rebind: row => { setManage(true); manage?.setRebind(row); }});
     header.after(restore.el);
     const message = make("div");
@@ -480,6 +482,33 @@ export function mountControlsPanel(container, host) {
             row.input.value = String(value ?? "");
         }
     }
+    // One Controls write a run reads (Run Marks the Cutoff, Part 1.4). Its run item
+    // opens here, synchronously, at the gesture: a Sonder App Generate clicked
+    // before `host.applyChanges` runs (a base save, a flush, a fresh read) still
+    // seals it. `build(item)` makes the work and passes the item to
+    // `host.applyChanges(changes, {cutoffItem})`; the item ends when the work
+    // settles: a verified no-op (`isNoop`, the server already holds the result)
+    // ends `noop`, anything never sent ends unsent (refused). Only the Sonder App's
+    // host opens items (`openRunWrite`); on the canvas and the mounted tab the item
+    // is null and the work is Part 1.3's. `outcome(work)` is what the Run wait
+    // collects. Every run-blocking `track` goes through here (static test).
+    function runWrite(label, build, { blocksRun = true, isNoop = null, outcome = work => work } = {}) {
+        const item = blocksRun ? (host.openRunWrite?.(label) || null) : null;
+        let work;
+        try {
+            work = build(item);
+        } catch (error) {
+            item?.end();
+            throw error;
+        }
+        track(outcome(work), blocksRun);
+        if (item) {
+            Promise.resolve(work)
+                .then(result => { if (isNoop?.(result)) item.noop(); }, () => {})
+                .finally(() => item.end());
+        }
+        return work;
+    }
     function track(work, blocksRun = false) {
         pending.add(work);
         if (blocksRun) {
@@ -631,11 +660,15 @@ export function mountControlsPanel(container, host) {
             : Promise.resolve(save.prior);
         // The inputs are the ones the gesture saw, even when the send waits.
         const gestureSpec = row.spec;
+        return runWrite("Controls change", item => commitWork(row, target, value, before, {
+            token, optimisticKey, workflow, save, base, gestureSpec, item }), { blocksRun: changesRun(target) });
+    }
+    function commitWork(row, target, value, before, { token, optimisticKey, workflow, save, base, gestureSpec, item }) {
         const actual = base.then(prior => {
             save.prior = prior;
             const expected = expectationFor(gestureSpec, target, prior);
-            return host.applyChanges({ [target]: value },
-                expected ? { expect: { workflow, targets: { [target]: expected } } } : undefined);
+            return host.applyChanges({ [target]: value }, withRunItem(
+                expected ? { expect: { workflow, targets: { [target]: expected } } } : undefined, item));
         });
         save.settled = actual.catch(() => ({ ok: false })).then(result => { save.done = true; return result; });
         row.saves.set(target, save);
@@ -690,7 +723,7 @@ export function mountControlsPanel(container, host) {
             render();
             return !!result.ok;
         })();
-        return track(work, changesRun(target));
+        return work;
     }
     function commitValue(row) {
         if (row.suppress || !row.input || row.input.disabled) return Promise.resolve(true);
@@ -796,8 +829,8 @@ export function mountControlsPanel(container, host) {
         const affected = (host.getView().presets || []).filter(p => p.members.some(m => `binding:${m.binding_id}:remove` in changes)
             || (p.execution || []).some(m => `execution:${m.execution_id}:remove` in changes));
         if (button) button.disabled = true;
-        const work = Promise.resolve()
-            .then(() => host.applyChanges(changes))
+        return runWrite("Controls change", item => Promise.resolve()
+            .then(() => host.applyChanges(changes, withRunItem(undefined, item)))
             .catch(error => ({ ok: false, rejected: [{ reason: error?.message }] }))
             .then(result => {
                 if (destroyed) return false;
@@ -806,8 +839,7 @@ export function mountControlsPanel(container, host) {
                 else if (affected.length) warning(`Removed Control is still in these choices: ${affected.map(p => p.name).join(", ")}. Repair them in Manage.`);
                 render();
                 return !!result?.ok;
-            });
-        return track(work, Object.keys(changes).some(changesRun));
+            }), { blocksRun: Object.keys(changes).some(changesRun) });
     }
     function closeRename(row, save) {
         const input = row.renameInput;
@@ -1735,7 +1767,9 @@ export function mountControlsPanel(container, host) {
         setButtonVariant(manageButton, on ? "accentSoft" : "secondary", { padding: `2px ${SPACE.s2}px`, fontSize: `${TYPE.t11}px` });
         if (on) {
             manage = mountManageSection(host, { notify: warning, success: message => host.success?.(message), flushPending, changed: () => render(),
-                track: (work, changes) => track(work, Object.keys(changes).some(changesRun)) });
+                track: (work, changes) => track(work, Object.keys(changes).some(changesRun)),
+                // Expose, rebind and a choice's load open their run item at the gesture.
+                runWrite: (label, build, options) => runWrite(label, build, options) });
             restore.el.after(manage.el);
         } else {
             manage?.destroy();

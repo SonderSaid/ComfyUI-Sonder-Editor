@@ -547,3 +547,64 @@ def test_an_accepted_branch_reports_the_outputs_comfyui_skipped(world):
 
     result = asyncio.run(go())
     assert result["ok"] and result["skipped_nodes"] == ["7"]
+
+
+# ── Run cutoff Part 1.4: a branch waits like a Generate; the routes carry the cutoff ──
+
+def test_a_branch_waits_for_its_session_items_and_stamps_its_one_child(world, monkeypatch):
+    from server import sdk_runner
+    from test_sdk_runner import commit_item, sealed_page, until
+    import uuid
+
+    monkeypatch.setattr(sdk_runner, "CUTOFF_WAIT_POLL_SEC", 0.02)
+    item = str(uuid.uuid4())
+    page, sub = sealed_page(item)
+
+    async def go():
+        session = await world.open()
+        task = asyncio.create_task(branch(world, session, cutoff={"submission": sub, "pending": True}))
+        await until(lambda: bool(session.runs) and session.runs[0].waiting is not None)
+        posted = list(world.branch.bodies)
+        commit_item(page, item)
+        return session, posted, await task
+
+    session, posted, result = asyncio.run(go())
+    assert posted == [] and len(result["run_ids"]) == 1
+    editor = world.branch.bodies[0]["prompt"]["1"]
+    assert editor["_meta"]["sonder_cutoff"] == {"id": sub, "p": 1, "child": 1}
+    assert sdk_runs.cutoff_held(sub) == 0
+
+
+def test_the_generate_route_passes_the_cutoff_and_cancel_waiting_only_spares_submitted_takes(world, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from server import sdk_routes, sdk_runner
+    from test_sdk_runner import sealed_page, until
+    import uuid
+
+    monkeypatch.setattr(sdk_runner, "CUTOFF_WAIT_POLL_SEC", 0.02)
+    monkeypatch.setattr(sdk_routes, "get_runner", lambda *a, **kw: world.runner)
+    routes = web.RouteTableDef()
+    sdk_routes.register_sdk_routes(routes, resolve_project=world.resolve, remember_event_loop=lambda: None, projects_dir=lambda: "")
+    app = web.Application()
+    app.add_routes(routes)
+    _page, sub = sealed_page(str(uuid.uuid4()))
+
+    async def go():
+        session = await world.open()
+        mine = {sdk_routes.SECRET_HEADER: session.secret, sdk_routes.TAB_HEADER: "tab-1"}
+        base = f"/sonder-editor/sdk/session/{session.session_id}"
+        async with TestClient(TestServer(app)) as http:
+            done = await http.post(f"{base}/generate", headers=mine, json={"count": 1, "template_id": world.template_id})
+            submitted = (await done.json())["run_ids"]
+            waiting = asyncio.create_task(http.post(f"{base}/generate", headers=mine, json={
+                "count": 1, "template_id": world.template_id, "cutoff": {"submission": sub, "pending": True}}))
+            await until(lambda: any(run.waiting for run in session.runs))
+            cancel = await http.post(f"{base}/cancel", headers=mine, json={"waiting_only": True})
+            answer = await waiting
+            return session, submitted, await cancel.json(), answer.status, await answer.json()
+
+    session, submitted, cancel, status, body = asyncio.run(go())
+    assert cancel["ok"] is True and len(cancel["canceling"]) == 1 and cancel["canceling"][0] not in submitted
+    assert status == 409 and body["code"] == "canceled_before_submit"
+    assert [run.run_id for run in session.runs] == submitted and not session.runs[0].cancel_requested

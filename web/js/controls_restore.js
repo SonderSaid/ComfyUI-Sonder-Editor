@@ -15,7 +15,7 @@ export function restoreSummary(count, unmatched = []) {
         ? `. ${unmatched.length} need Rebind in Manage: ${labels}${unmatched.length > 5 ? "…" : ""}` : "");
 }
 
-export function mountRestore(host, {track = work => work, flushPending = async () => true,
+export function mountRestore(host, {track = work => work, runWrite = null, flushPending = async () => true,
     notify = () => {}, rebind = () => {}} = {}) {
     const el = make("section"), message = make("div"), button = make("button", "Restore Controls"), unmatched = make("div");
     el.dataset.controlsRestore = "true";
@@ -53,18 +53,21 @@ export function mountRestore(host, {track = work => work, flushPending = async (
         const plan = host.getView().restore;
         const changes = {"workflow:restore": {bindings: plan.restorable.map(row => row.binding_id)}};
         busy = true; render();
-        const work = (async () => {
+        const restoreWork = item => (async () => {
             try {
                 if (!await flushPending()) throw new Error("Finish the pending Control edit before restoring.");
                 if (destroyed) return false;
-                const result = await host.applyChanges(changes);
+                const result = await host.applyChanges(changes, item ? { cutoffItem: item } : undefined);
                 if (!result?.ok) throw new Error(result?.rejected?.[0]?.reason || "The Controls could not be restored.");
                 if (!destroyed) notify(restoreSummary(plan.restorable.length, plan.unmatched));
                 return true;
             } catch (error) { if (!destroyed) notify(error.message); return false; }
             finally { busy = false; if (!destroyed) render(); }
         })();
-        track(work, changes);
+        // Restore reconnects Controls a run reads: a run pressed after it waits for
+        // it (Run cutoff Part 1.4; closes Part 1.3's residual L4).
+        if (runWrite) runWrite("Controls restore", restoreWork);
+        else track(restoreWork(null), changes);
     });
     return {el, render, get busy() { return busy; }, destroy() { destroyed = true; el.remove(); }};
 }

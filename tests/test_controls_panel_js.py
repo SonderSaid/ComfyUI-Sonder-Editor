@@ -72,6 +72,9 @@ if(SCENARIO==='markdown'){
         setEditorSetting(k,v){settingWrites.push([k,v]);if(refuseSetting)throw Error('setting refused');const [s,n]=k.split('.');settings[s][n]=v;},notify:m=>notices.push(m),
         async applyChanges(changes,options){calls.push(changes);opts.push(options);if(defer)await new Promise(r=>resolveWrite=r);return unconfirmed?{ok:false,unconfirmed:true,rejected:[{reason:'The change could not be confirmed.'}]}:refuse?{ok:false,rejected:[{reason:'server refusal'}]}:{ok:true,rejected:[]};}};
     if(SCENARIO==='initial-error')view={...view,state:'error',error:'cached read failed'};
+    // Run cutoff Part 1.4: the Sonder App host opens a run item at each gesture.
+    const items=[];
+    if(SCENARIO==='sdk-run-items')host.openRunWrite=label=>{const item={label,ended:0,noop:0,end(){this.ended++;},noop(){this.noop++;},headers:()=>({})};items.push(item);return item;};
     // Lane and folder pickers (plans/bridge-selections-controls.md, D): the host's
     // picker sources stand in for controls_picker_sources.js.
     const pickerSubs=new Set();let pickerInterest=null;
@@ -221,6 +224,36 @@ if(SCENARIO==='markdown'){
         assert.equal(calls.length,sent,'Escape abandons the typed text');
         folderField.focus();folderField.value='root';folderField.dispatch('input');key('Enter');await settle();
         assert.deepEqual(calls.at(-1),{'binding:folder:value':''},'"Root" is the Root value, never a folder named Root');
+    }
+    if(SCENARIO==='sdk-run-items'){
+        // A Run's commit opens the item in the same task, before any write is sent.
+        const steps=()=>input('binding:steps:value');
+        steps().focus();steps().value='33';defer=true;
+        panel.commitForRun();
+        assert.deepEqual(items.map(i=>i.label),['Controls change'],'opened synchronously at the gesture');
+        await settle();
+        assert.equal(opts.at(-1).cutoffItem,items[0],'the write carries its item');
+        assert.equal(items[0].ended,0,'held while the write is in flight');
+        resolveWrite();defer=false;await settle();
+        assert.equal(items[0].ended,1);
+        // A refused write ends its item too (the server's outcome decides).
+        steps().value='34';refuse=true;steps().dispatch('change');await settle();refuse=false;
+        assert.equal(items.length,2);assert.equal(items[1].ended,1);
+        // An Advanced toggle does not change the run: written, with no item.
+        toggleManage();
+        const before=items.length,written=opts.length;
+        button(container,'Advanced').dispatch('click');await settle();
+        assert.ok(opts.length>written,'the Advanced toggle was written');
+        assert.equal(items.length,before,'an edit the run does not read opens no item');
+        assert.equal(opts.at(-1)?.cutoffItem,undefined,'and its write carries none');
+        toggleManage();
+        // Restore reconnects Controls a run reads: an item, ended when it settles.
+        publish({...view,relay:{status:'ok'},restore:{restorable:[{binding_id:'steps',path:'3',input:'steps'}],unmatched:[]}});
+        const notice=walk(container).find(n=>n.dataset.controlsRestore==='true');
+        button(notice,'Restore Controls').dispatch('click');
+        assert.equal(items.at(-1).label,'Controls restore');
+        await settle();
+        assert.equal(opts.at(-1)?.cutoffItem,items.at(-1));assert.equal(items.at(-1).ended,1);
     }
     if(SCENARIO==='restore-notice'){
         publish({...view,relay:{status:'ok'},restore:{restorable:[{binding_id:'steps',path:'3',input:'steps'}],
@@ -1242,7 +1275,7 @@ if(SCENARIO==='markdown'){
 console.log('ok');
 '''
 
-@pytest.mark.parametrize('scenario',['value-title','editor-reorder','restore-notice','restore-all','description','group-editor-name','editor-focus-refresh','normal-view','manage','manage-sdk','manage-flush','hide-flush','combo-select-focus','combo-focus-return','combo-capped-keyboard','combo-capped-exact','combo-capped-current','combo-capped-filter','combo-query','layout','layout-refusal','layout-stale','layout-editor','combo','combo-capped','combo-ime','markdown','grouping','focus','focus-after-change','focus-after-refusal','metadata','cancel','note-save','ime','refusal','timeout','initial-error','flush','mode','cross-target-refusal','removed-failure','removed-pending','truncated','refusal-then-generate','late-success','unconfirmed','expectations','note-refusal','problem-statuses','loading','note-then-value','batch-mirror','search','advanced','notes-hidden','advanced-refusal','hidden-pending','cards-scale','group-note','groups-manage','groups-cap','rows','rows-notice','rows-app','pickers','note-titles','switches','tooltips','run-commit','run-commit-rows','run-commit-pickers'])
+@pytest.mark.parametrize('scenario',['value-title','editor-reorder','restore-notice','restore-all','description','group-editor-name','editor-focus-refresh','normal-view','manage','manage-sdk','manage-flush','hide-flush','combo-select-focus','combo-focus-return','combo-capped-keyboard','combo-capped-exact','combo-capped-current','combo-capped-filter','combo-query','layout','layout-refusal','layout-stale','layout-editor','combo','combo-capped','combo-ime','markdown','grouping','focus','focus-after-change','focus-after-refusal','metadata','cancel','note-save','ime','refusal','timeout','initial-error','flush','mode','cross-target-refusal','removed-failure','removed-pending','truncated','refusal-then-generate','late-success','unconfirmed','expectations','note-refusal','problem-statuses','loading','note-then-value','batch-mirror','search','advanced','notes-hidden','advanced-refusal','hidden-pending','cards-scale','group-note','groups-manage','groups-cap','rows','rows-notice','rows-app','pickers','note-titles','switches','tooltips','run-commit','run-commit-rows','run-commit-pickers','sdk-run-items'])
 def test_controls_panel(scenario, tmp_path):
     node=shutil.which('node')
     if not node:pytest.skip('node required for Controls renderer boundary tests')

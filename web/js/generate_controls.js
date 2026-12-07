@@ -60,6 +60,12 @@ export function generateResultNotice(result, requested) {
     if (refused.length) return { tier: "error", message: "ComfyUI didn't accept the run.", detail: refused.join("\n") };
     if (code === "not_owner" || code === "session_ended") return null; // the page blocker says it
     if (code === "canceled_before_submit") return { tier: "info", message: "Canceled before it was sent." };
+    // An edit made before the click was not saved (Run cutoff Part 1.4): the
+    // server's sentence names it and says nothing was generated.
+    if (code === "controls_not_saved" || code === "edits_not_saved" || code === "edits_not_sealed") {
+        return { tier: "warning", message: typeof payload.error === "string" && payload.error
+            ? payload.error : "An edit made before this Generate was not saved, so nothing was generated." };
+    }
     if (code === "generate_refused") {
         const problems = Array.isArray(payload.problems) ? payload.problems : [];
         return { tier: "error", message: "This workflow can't generate yet.", detail: problems.join("\n") || null };
@@ -110,7 +116,6 @@ function notifyTier(notice, opts = {}) {
  * @param {Function} args.setVariant       (button, variant) restyles a button
  * @param {Function} args.makeStepButtons  top-chrome step factory (title, onStep(direction))
  * @param {object} args.buttonOptions      top-chrome BUTTON_OPTIONS
- * @param {Function} [args.beforeGenerate] awaited before each Generate (drains pending edits)
  * @param {Function} [args.renderCacheMaxBytes] current render-cache budget
  * @param {Function} [args.timecodeMode] "frames" | "timecode", for run receipts
  */
@@ -120,7 +125,6 @@ export function createGenerateControls({
     setVariant,
     makeStepButtons,
     buttonOptions,
-    beforeGenerate = null,
     renderCacheMaxBytes = () => 0,
     timecodeMode = () => "frames",
 }) {
@@ -226,7 +230,8 @@ export function createGenerateControls({
         const release = host.holdWorkflow?.();
         const templateId = host.templateId;
         try {
-            await beforeGenerate?.();
+            // Nothing is awaited before generate(): it seals the edits made before
+            // this click in this task, and the server waits for them (Run cutoff Part 1.4).
             const result = await host.generate(requested, { renderCacheMaxBytes: renderCacheMaxBytes(), signal: pendingGenerate.signal, templateId });
             notifyTier(generateResultNotice(result, requested));
         } catch (err) {
@@ -241,8 +246,8 @@ export function createGenerateControls({
 
     cancelButton.addEventListener("click", async () => {
         if (destroyed) return;
-        // Invalidate the click even when beforeGenerate has not yet entered
-        // host.generate. HTTP cancellation owns already dispatched requests.
+        // Invalidate a click whose request is not sent yet. HTTP cancellation
+        // owns dispatched requests, a Generate waiting on the server for edits included.
         pendingGenerate?.abort();
         // Cancel remains live while a Generate request is still sending.
         try {

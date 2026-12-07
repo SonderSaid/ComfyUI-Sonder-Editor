@@ -28,7 +28,7 @@ import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { mountNodeVideoPreview, unmountNodeVideoPreview } from "./node_video_preview.js";
 import { installRunRegistration, refuseBranchIntent } from "./run_registration.js";
 import { installControlsRunWait, noteGraphConfigured } from "./controls_run_wait.js";
-import { getRunCutoff, installRunCutoff } from "./run_cutoff.js";
+import { getRunCutoff, installOutcomeTeller, installRunCutoff, pageChannelUrl } from "./run_cutoff.js";
 import { applyRenderCacheSettingToNode, applyRenderCacheSettingToNodes } from "./render_cache_activation.js";
 import {
     logProjectResolutionDiagnostic,
@@ -1122,13 +1122,10 @@ function noteRegisteredRunPrompt(promptId) {
 // (run_registration.js); it wraps the shared api once, before any Run.
 // The page's run cutoff check (Run Marks the Cutoff, Part 1.2): its channel opens
 // now, so a Run has submission ids ready, and it is never torn down with an Editor.
-installRunCutoff({
-    url: () => {
-        const url = new URL(api.apiURL("/sonder-editor/ws?role=page"), window.location.href);
-        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-        return url.toString();
-    },
-});
+installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)) });
+// A refused or unknown edit no open editor shows (it closed with Exit, or moved to
+// another project) is told once (Part 1.4, R7).
+installOutcomeTeller(getRunCutoff(), (title, detail) => notifyWarning(title, { detail, source: "run-cutoff-told" }));
 installRunRegistration({ api, app, onRegistered: noteRegisteredRunPrompt });
 // A Run waits for the Controls changes made before it (Part 1.3): wraps
 // app.queuePrompt once, in front of ComfyUI's own queue, which it calls unchanged.

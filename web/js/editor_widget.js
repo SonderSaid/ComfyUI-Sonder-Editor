@@ -1236,6 +1236,9 @@ export class EditorWidget {
         // landing after Exit is someone else's change for the next editor.
         this._writeOwner = createWriteOwner(`editor:${options.hostMode || "node"}`);
         this.onFullscreenExit = options.onFullscreenExit || null;
+        // Awaited after Exit's own drain, before fullscreen closes, while the page
+        // is intact: the Sonder App waits there for its run items (Run cutoff Part 1.4).
+        this.beforeExitFullscreen = options.beforeExitFullscreen || null;
         this.onMountInTab = options.onMountInTab || null;
         // Opt-in: the mounted tab titles its page after the project. The canvas
         // never passes it, since ComfyUI owns that page's title.
@@ -1349,6 +1352,10 @@ export class EditorWidget {
             rowItems: (after) => {
                 if (this._promptToolDrafts) promptDraftCutoffItems(this._promptToolDrafts, after);
             },
+            // Whether this editor shows the project an item was for (Part 1.4): a
+            // refusal it shows is not told again by the page's teller.
+            openOn: (projectId) => !this._destroyed && this.isFullscreen
+                && (!projectId || projectId === this._projectDirName()),
         });
         this._projectMutationCloseInProgress = null;
         this._promptCompileCoordinator = createPromptCompileCoordinator(
@@ -27661,6 +27668,13 @@ export class EditorWidget {
             } finally {
                 clearInterval(noticeTimer);
                 notice?.dismiss?.();
+            }
+            if (!this._destroyed && this.isFullscreen && this.beforeExitFullscreen) {
+                try {
+                    await this.beforeExitFullscreen({ reason });
+                } catch (error) {
+                    console.warn("[Sonder] the host's Exit wait failed:", error);
+                }
             }
             if (!this._destroyed && this.isFullscreen) {
                 // A remote state that waited behind history reaches the host

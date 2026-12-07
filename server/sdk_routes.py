@@ -442,6 +442,9 @@ def register_sdk_routes(
             editor_values_seq=body.get("editor_values_seq"),
             render_cache_max_bytes=body.get("render_cache_max_bytes", 0),
             expected_template_id=body.get("template_id"),
+            # What the page sealed at the click (Run Marks the Cutoff, Part 1.4): a
+            # Generate with pending edits waits for the session's before it builds.
+            cutoff=body.get("cutoff"),
         )
         return web.json_response(result, status=202 if result.get("run_ids") else 502)
 
@@ -459,6 +462,7 @@ def register_sdk_routes(
             editor_values_seq=body.get("editor_values_seq"),
             render_cache_max_bytes=body.get("render_cache_max_bytes", 0),
             expected_template_id=body.get("template_id"),
+            cutoff=body.get("cutoff"),
         )
         return web.json_response(result, status=202 if result.get("run_ids") else 502)
 
@@ -531,4 +535,8 @@ def register_sdk_routes(
         if not _tab(request):
             return web.json_response(await runner.cancel_by_secret(request.match_info.get("session_id", ""), _secret(request)))
         session = await runner.authorized(request.match_info.get("session_id", ""), _secret(request), _tab(request))
+        body = await _json_body(request)
+        if body.get("waiting_only") is True:
+            # App Exit's Leave anyway: only the Generates still waiting for edits.
+            return web.json_response(await runner.cancel_waiting(session))
         return web.json_response(await runner.cancel(session))

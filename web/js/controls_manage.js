@@ -10,7 +10,7 @@ import { mountCleanup } from "./controls_cleanup.js";
 import { mountModesManage } from "./controls_modes_manage.js";
 import { mountViewsManage } from "./controls_views_manage.js";
 import { register, PRIORITY, PRESERVE_DEFAULT } from "./keyboard_ownership.js";
-import { groupNameError } from "./control_targets.js";
+import { changesRun, groupNameError } from "./control_targets.js";
 import { EDITOR_COLORS as COLORS, FONT, RADIUS, SPACE, TYPE, chromeInputCss, setButtonDisabled, setButtonVariant } from "./editor_theme.js";
 
 const ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
@@ -46,7 +46,7 @@ export const kindName = kind => KIND_NAMES[kind] || "";
 const switchLocator = c => (c.kind === "group" ? { kind: "group", group_id: c.group_id } : { kind: c.kind, path: c.path });
 
 export function mountManageSection(host, { notify = () => {}, success = () => {}, track = work => work, flushPending = async () => true,
-    changed = () => {} } = {}) {
+    changed = () => {}, runWrite = null } = {}) {
     const id = ++nextManage;
     let destroyed = false,
         rebind = null, // {binding_id | execution_id, label} while choosing a new target for a Control
@@ -104,7 +104,7 @@ export function mountManageSection(host, { notify = () => {}, success = () => {}
     noteBox.style.cssText = `display:none;flex-direction:column;gap:${SPACE.s1}px;`;
     footer.append(addSetting, addNote, addGroup);
     const description = mountWorkflowDescription(host, { track });
-    const modes = mountModesManage(host, {track, notify, success, flushPending, changed});
+    const modes = mountModesManage(host, {track, runWrite, notify, success, flushPending, changed});
     const views = mountViewsManage(host, {track, notify});
     const cleanup = mountCleanup(host, {track, notify, flushPending});
     // What Export (API) would leave out: settings and switches whose nodes are
@@ -117,10 +117,16 @@ export function mountManageSection(host, { notify = () => {}, success = () => {}
     // The note editor opens right under its button, above an open picker.
     el.append(description.el, readiness, modes.el, views.el, footer, noteBox, heading, filterInput, banner, list, cleanup.el);
 
+    // Expose and rebind open their run item at the click (the panel's runWrite,
+    // Run cutoff Part 1.4); without one they are tracked as before.
     function apply(changes, button) {
+        if (runWrite) {
+            return runWrite("Controls change", item => applyNow(changes, button, item),
+                { blocksRun: Object.keys(changes).some(changesRun) });
+        }
         return track(applyNow(changes, button), changes);
     }
-    async function applyNow(changes, button) {
+    async function applyNow(changes, button, item = null) {
         const affected = (host.getView().presets || []).filter(p => p.members.some(m => `binding:${m.binding_id}:rebind` in changes)
             || (p.execution || []).some(m => `execution:${m.execution_id}:rebind` in changes));
         if (busy || destroyed) return false;
@@ -128,7 +134,7 @@ export function mountManageSection(host, { notify = () => {}, success = () => {}
         if (button) setButtonDisabled(button, true);
         let result;
         try {
-            result = await host.applyChanges(changes);
+            result = await host.applyChanges(changes, item ? { cutoffItem: item } : undefined);
         } catch (error) {
             result = { ok: false, rejected: [{ reason: error?.message }] };
         }

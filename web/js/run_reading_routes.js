@@ -14,6 +14,8 @@
 const P = "/sonder-editor/project/{project_id}";
 const SCENE = `${P}/scenes/{scene_id}`;
 const SDK_SESSION = "/sonder-editor/sdk/session/{session_id}";
+// The App's `PUT values` category: an App Generate never seals these (its body carries the values).
+export const SDK_VALUES_CATEGORY = "editor values";
 
 export const RUN_READING_ROUTES = Object.freeze([
     ["POST", `${P}/control_changes`, "controls"],
@@ -38,8 +40,17 @@ export const RUN_READING_ROUTES = Object.freeze([
     ["POST", `${P}/queue/mutations`, "queue edit"],
     ["POST", `${SDK_SESSION}/workflow`, "workflow switch"],
     ["PUT", `${SDK_SESSION}/controls`, "controls"],
-    ["PUT", `${SDK_SESSION}/values`, "editor values"],
+    ["PUT", `${SDK_SESSION}/values`, SDK_VALUES_CATEGORY],
 ].map(([method, template, category]) => Object.freeze({ method, template, category })));
+
+// Sonder App session routes (Run cutoff Part 1.4 R3): the server reads them before
+// any prompt exists, so the App's Generate waits for them itself before it builds.
+// Their items are listed with `scope: "session"`. `PUT values` is not here: the
+// Generate body carries every value.
+export const SESSION_SCOPED = Object.freeze(new Set([
+    `POST ${SDK_SESSION}/workflow`,
+    `PUT ${SDK_SESSION}/controls`,
+]));
 
 // Run-reading routes the canvas page never seals, with why.
 export const CANVAS_EXCLUSIONS = Object.freeze({
@@ -76,7 +87,7 @@ export function sonderPath(url) {
 
 /**
  * The run-reading route a request names, or null: `{method, template, category,
- * key}`. With `canvas` (the default) the canvas exclusions answer null.
+ * key, scope}` (`scope` is "session" for the App's session routes). With `canvas` (the default) the canvas exclusions answer null.
  */
 export function matchRunReading(method, url, { canvas = true } = {}) {
     const verb = String(method || "GET").toUpperCase();
@@ -86,7 +97,8 @@ export function matchRunReading(method, url, { canvas = true } = {}) {
     for (const matcher of MATCHERS) {
         if (matcher.method !== verb || !matcher.pattern.test(path)) continue;
         if (canvas && CANVAS_EXCLUSIONS[matcher.key]) return null;
-        return { method: matcher.method, template: matcher.template, category: matcher.category, key: matcher.key };
+        return { method: matcher.method, template: matcher.template, category: matcher.category, key: matcher.key,
+            scope: SESSION_SCOPED.has(matcher.key) ? "session" : "" };
     }
     return null;
 }

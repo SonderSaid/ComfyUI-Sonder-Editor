@@ -41,6 +41,11 @@ assert.deepEqual(M.stageLine(rec('a', 1, 'running', {node_title: 'KSampler', cou
 assert.equal(M.stageLine(rec('a', 1, 'finishing')).verb, 'Finishing');
 // The App's own states lead where the record can't know them.
 assert.equal(M.stageLine(null, {state: 'submitting'}).verb, 'Sending');
+// Run cutoff Part 1.4: a Generate the server holds for the edits made before its click.
+assert.deepEqual(M.stageLine(null, {state: 'submitting', waiting: {left: 2, kinds: ['Controls change']}}),
+    {verb: 'Waiting for 2 edits to save', note: '', progress: null});
+assert.equal(M.stageLine(null, {state: 'submitting', waiting: {left: null, kinds: []}}).verb, 'Waiting for edits to save');
+assert.equal(M.stageLine(null, {state: 'submitting', waiting: {left: 1}, canceling: true}).verb, 'Canceling');
 assert.equal(M.stageLine(rec('a', 1, 'queued'), {state: 'queued', canceling: true}).verb, 'Canceling');
 assert.equal(M.stageLine(rec('a', 1, 'completed'), {state: 'finishing'}).verb, 'Finishing', 'the App still lands the take');
 

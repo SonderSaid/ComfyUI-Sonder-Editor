@@ -13,7 +13,7 @@ import { register, PRIORITY, PRESERVE_DEFAULT } from "./keyboard_ownership.js";
 import { EDITOR_COLORS as COLORS, RADIUS, SPACE, TYPE, chromeInputCss, setButtonVariant } from "./editor_theme.js";
 import { blankName, mintBindingId } from "./control_bindings.js";
 import { deriveModes } from "./controls_modes_model.js";
-import { applyChoice } from "./controls_choice_apply.js";
+import { applyChoice, choiceIsNoop } from "./controls_choice_apply.js";
 import { placeInOrder, setText } from "./controls_dom_order.js";
 
 let serial = 0;
@@ -47,7 +47,7 @@ const ORIGIN_TEXT = { app_copy: "App copy", app: "App only" };
 // A reason as the middle of a sentence: no closing stop of its own.
 const clause = text => String(text || "").trim().replace(/[.\s]+$/, "");
 
-export function mountModesManage(host, { track, notify, success = () => {}, flushPending = async () => true, changed = () => {} }) {
+export function mountModesManage(host, { track, runWrite = null, notify, success = () => {}, flushPending = async () => true, changed = () => {} }) {
     const el = make("section"), heading = make("div", "Modes"), list = make("div"), loose = make("div"),
         looseTitle = make("div", "Not in a category"), looseList = make("div"), addCategory = button("+ Category"),
         editor = make("div"), editorTitle = make("div"), loadLine = make("div"), name = make("input"), description = make("textarea"), counter = make("div"),
@@ -186,6 +186,9 @@ export function mountModesManage(host, { track, notify, success = () => {}, flus
             // fails leaves the Controls as they were, and says so. So it never
             // blocks the next selection's flush either.
             track: outcome => track(outcome.then(() => true), {[`preset:${id}:apply`]: true}),
+            // The Sonder App opens the load's run item at the selection (Run cutoff Part 1.4).
+            runWrite: runWrite && (build => runWrite("Mode choice", build,
+                { isNoop: choiceIsNoop, outcome: outcome => outcome.then(() => true) })),
             isCurrent: current,
             // Only a fresh view's match skips the write: a stale one might
             // show a match the Controls no longer hold. Skipping never

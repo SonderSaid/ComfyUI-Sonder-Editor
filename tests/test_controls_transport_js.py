@@ -40,17 +40,28 @@ if(SCENARIO.startsWith('sdk')){
     }});
     const host=owner.getControlsHost();host.setVisible(true);await settle();assert.equal(host.getView().bindings[0].value,'20');
     if(SCENARIO==='sdk-order'){
-        const save=host.applyChanges({'binding:n:value':'31'});await settle();assert.ok(resolveSave);
-        const generate=owner.generate(1);await settle();assert.equal(calls.some(c=>c.path.endsWith('/generate')),false);
-        resolveSave();assert.equal((await save).ok,true);const result=await generate;assert.equal(result.payload.observed,'31');
+        // Run cutoff Part 1.4: the write carries the run item opened at its gesture,
+        // and Generate is sent in the click task: the server waits for the item.
+        const item={headers:()=>({'X-Sonder-Edit-Id':'e1','X-Sonder-Page-Id':'p1'})};
+        const save=host.applyChanges({'binding:n:value':'31'},{cutoffItem:item});await settle();assert.ok(resolveSave);
+        const generate=owner.generate(1);assert.equal(calls.some(c=>c.path.endsWith('/generate')),true);
+        resolveSave();assert.equal((await save).ok,true);await generate;
         const put=calls.find(c=>c.method==='PUT');assert.equal(put.headers['X-Sonder-SDK-Session'],'secret');assert.equal(put.headers['X-Sonder-Tab-Session'],'tab');
+        assert.equal(put.headers['X-Sonder-Edit-Id'],'e1');assert.equal(put.headers['X-Sonder-Page-Id'],'p1');
+        assert.equal(put.headers['X-Sonder-Not-Run-Read'],undefined);
+        // Without a check installed (the stub), the host's run item carries no headers.
+        assert.equal(Object.keys(host.openRunWrite('x').headers()).length,0);
     }
     if(SCENARIO==='sdk-expect'){
         const expect={workflow:'',targets:{'binding:n:value':{targets:[['3','n']],prior:'30'}}};
         assert.equal((await host.applyChanges({'binding:n:value':'31'},{expect})).ok,true);
         const put=calls.findLast(c=>c.method==='PUT');assert.deepEqual(put.body.expect,expect.targets);
+        // Run cutoff Part 1.4 (audit finding 1): a value change with no run item keeps the
+        // fetch patch's floor item (no marker); a label change is marked as not run-reading.
+        assert.equal(put.headers['X-Sonder-Not-Run-Read'],undefined);
         assert.equal((await host.applyChanges({'binding:n:label':'N'})).ok,true);
         assert.equal('expect' in calls.findLast(c=>c.method==='PUT').body,false);
+        assert.equal(calls.findLast(c=>c.method==='PUT').headers['X-Sonder-Not-Run-Read'],'1');
     }
     if(SCENARIO==='sdk-refusal'){fail=true;assert.equal((await host.applyChanges({'binding:n:value':'bad'})).ok,false);
         // A settled refusal saved nothing; Generate runs the stored values instead
@@ -66,7 +77,15 @@ if(SCENARIO.startsWith('sdk')){
         host.setManage(false,'');await settle();assert.ok(calls.at(-1).path.endsWith('/controls'));
         assert.deepEqual(host.capabilities,{hide:true,removeAuthored:false,serverRows:true,exactIntegers:true});
     }
-    if(SCENARIO==='sdk-flush'){owner.flushControlsPanel=async()=>false;assert.equal((await owner.generate(1)).payload.code,'controls_not_saved');assert.equal(calls.some(c=>c.path.endsWith('/generate')),false);}
+    if(SCENARIO==='sdk-flush'){
+        // A panel whose run commit throws refuses the Generate before anything is sent (fail closed).
+        const {registerControlsPanel}=await import(new URL('controls_run_wait.js',SDK_URL).href);
+        const off=registerControlsPanel({commitForRun(){throw new Error('broken');}});
+        const warn=console.warn;console.warn=()=>{};
+        try{assert.equal((await owner.generate(1)).payload.code,'controls_not_saved');}finally{console.warn=warn;off();}
+        assert.equal(calls.some(c=>c.path.endsWith('/generate')),false);
+        // The old page-side flush is no longer consulted: the server waits instead.
+        owner.flushControlsPanel=async()=>false;assert.equal((await owner.generate(1)).ok,true);}
     if(SCENARIO==='sdk-switch'){
         // An edit made on A, still saving, when Workflow ▾ asks for B.
         const changes=[];owner.onWorkflowChanged(change=>changes.push(change));

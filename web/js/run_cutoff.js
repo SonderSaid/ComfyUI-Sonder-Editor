@@ -33,10 +33,20 @@
 // the queues' coalescing, take draft row items, collect every unsettled item on the
 // page whatever its project, and send them with a pool id in the same task. With
 // nothing unsettled it answers `{pending: false}` and the run is not stamped.
+// `seal({kind: "sdk"})` is a Sonder App Generate's (Part 1.4): its children bind
+// to the submission by index. An item opened with `scope: "session"` (an App
+// Controls write or workflow switch) is listed so; the App's Generate waits for
+// it on the server before building.
+//
+// **Exit and told once** (Part 1.4). `whenSettled()` waits for every item on the
+// page (App Exit). An item that settles refused or unknown while no open editor
+// shows its project is told once by `installOutcomeTeller` (canvas Exit, a
+// project switch, displacement); an open editor's own conflict handling tells
+// the rest.
 
 import { randomUuid } from "./session_ids.js";
 import { createCutoffChannel } from "./run_cutoff_channel.js";
-import { matchRunReading } from "./run_reading_routes.js";
+import { matchRunReading, SDK_VALUES_CATEGORY } from "./run_reading_routes.js";
 import { setRunCutoffHooks } from "./api_client.js";
 
 export const MAX_SEALED_ITEMS = 512;
@@ -54,15 +64,17 @@ export const HEADER_EDIT_ID = "X-Sonder-Edit-Id";
 export const HEADER_PAGE_ID = "X-Sonder-Page-Id";
 export const HEADER_EDIT_WRITE = "X-Sonder-Edit-Write";
 export const HEADER_EDIT_LAST = "X-Sonder-Edit-Last";
+// A write to a run-reading route that changes nothing a run reads (a Controls label,
+// note, arrangement or View: Part 1.4). The fetch patch opens no floor item for it.
+export const HEADER_NOT_RUN_READ = "X-Sonder-Not-Run-Read";
 
 export function cleanLabel(value, fallback = "edit") {
     const text = String(value || "").replace(LABEL_RE, "").replace(/\s+/g, " ").trim().slice(0, 48);
     return text || fallback;
 }
 
-// A stub for pages without the check (the mounted tab, the Sonder App until Part
-// 1.4, tests that do not install it): every call is a no-op and items carry no
-// headers.
+// A stub for pages without the check (the mounted tab until Phase 1b, tests that do
+// not install it): every call is a no-op and items carry no headers.
 const STUB_HANDLE = Object.freeze({
     id: "", unit: false, stub: true,
     ordinal: () => 0, headers: () => ({}), markSent() {}, reply() {}, hold() {}, release() {},
@@ -84,6 +96,10 @@ function createStub() {
         onWaiting: () => () => {},
         onFailed: () => () => {},
         onOutcome: () => () => {},
+        whenSettled: () => ({ promise: Promise.resolve([]), abandon: () => [], pending: () => [] }),
+        takeUntold: () => [],
+        markTold() {},
+        hostOpenOn: () => false,
         itemById: () => null,
         pageId: () => "",
         observeSend: () => null,
@@ -110,6 +126,16 @@ export function resetRunCutoffForTests() {
 }
 
 /** The page's one check: opens its channel and hooks the fetch patch and helper. */
+/**
+ * The page channel's address, `ws(s)://<origin><api base>/sonder-editor/ws?role=page`,
+ * for every page that installs the check (the canvas and the Sonder App).
+ */
+export function pageChannelUrl(apiURL = (path) => path, location = globalThis.window?.location) {
+    const url = new URL(apiURL("/sonder-editor/ws?role=page"), location?.href || "http://localhost/");
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    return url.toString();
+}
+
 export function installRunCutoff(options = {}) {
     if (singleton) return singleton;
     singleton = createRunCutoff(options);
@@ -132,7 +158,7 @@ export function createRunCutoff({
     const settledOrder = [];
     const hosts = new Set();
     const queues = new Set();
-    const listeners = { waiting: new Set(), failed: new Set(), outcome: new Set() };
+    const listeners = { waiting: new Set(), failed: new Set(), outcome: new Set(), change: new Set() };
     const estimates = new Map();   // projectId -> [ms]
     const reservations = new WeakMap(); // gesture -> handle
     const reservationsById = new Map(); // gestureId -> handle, while it is live
@@ -215,7 +241,8 @@ export function createRunCutoff({
             estimates.set(record.projectId, samples);
         }
         emit("outcome", { id: record.id, outcome, code: record.code, label: record.label,
-            projectId: record.projectId, owner: record.owner });
+            projectId: record.projectId, owner: record.owner, scope: record.scope });
+        emit("change", record);
         trimSettled();
     }
 
@@ -248,6 +275,9 @@ export function createRunCutoff({
         if (record.state === "ended") return;
         record.state = "ended";
         record.ended = how;
+        // A re-listed item has no server fact (`handleReady`): once its own request
+        // has ended, nothing can confirm it (Part 1.4, `whenSettled`).
+        queueMicrotask(() => emit("change", record));
         if (how === "noop") {
             // R5: the caller read the server and found the change held.
             if (record.known) report(record);
@@ -406,12 +436,19 @@ export function createRunCutoff({
         return handle;
     }
 
-    function open({ projectId = "", category = "", label = "", unit = false, owner = null } = {}) {
+    function open({ projectId = "", category = "", label = "", unit = false, owner = null, scope = "" } = {}) {
         const record = {
             id: mintId(),
             unit: !!unit,
             projectId: String(projectId || ""),
             category: String(category || ""),
+            // "session": a Sonder App session write its Generate waits for (Part 1.4).
+            scope: scope === "session" ? "session" : "",
+            told: false,
+            // Whether an open editor showed its project when it was made: only such an
+            // item is the teller's once that editor closes or moves (Part 1.4). A card
+            // or gallery write made with no editor open tells its own refusal.
+            openedInEditor: hostOpenOn(projectId),
             label: cleanLabel(label || category, unit ? "edit" : "edit"),
             owner,
             state: "open",
@@ -510,25 +547,29 @@ export function createRunCutoff({
 
     // ── the seal ───────────────────────────────────────────────────────────
 
-    function seal() {
+    function seal({ kind = "" } = {}) {
         // Items listed once and ended at once: a refused draft row still on screen.
         const endAfterListing = [];
         try {
-            return sealItems(endAfterListing);
+            return sealItems(endAfterListing, kind === "sdk" ? "sdk" : "");
         } finally {
             for (const handle of endAfterListing) handle.end();
         }
     }
 
-    function sealItems(endAfterListing) {
+    function sealItems(endAfterListing, kind) {
         // 1. Focused fields commit their text, without blurring (Drafts).
         for (const host of hosts) host.commitFocused?.();
         // 2. A later edit never merges into a write this Run waits for.
         for (const queue of queues) queue.sealCoalescing?.();
         // 3. Draft rows with text no save holds yet get a row item each.
         for (const host of hosts) host.rowItems?.(endAfterListing);
-        // 4. Every unsettled item on the page, whatever its project.
-        const sealed = [...items.values()].filter((record) => !record.settled);
+        // 4. Every unsettled item on the page, whatever its project. A Sonder App
+        // Generate leaves out the App's editor-values saves: its body carries every
+        // value (plan section 3), so a lost save must not hold or fail its takes.
+        // Exit still waits for them (`whenSettled`).
+        const sealed = [...items.values()].filter((record) => !record.settled
+            && !(kind === "sdk" && record.category === SDK_VALUES_CATEGORY));
         if (!sealed.length) return { submission: null, pending: false };
         if (sealed.length > MAX_SEALED_ITEMS) throw new Error(TOO_MANY_MESSAGE);
         // 6. An unconfirmed channel: the run is stamped with an id the server never
@@ -539,10 +580,16 @@ export function createRunCutoff({
         channel.send({
             type: "cutoff_items",
             submission,
+            // A Sonder App Generate's: its children bind by index, never `duplicate`.
+            ...(kind ? { kind } : {}),
             items: sealed.map((record) => {
                 const state = wireState(record);
                 const entry = { id: record.id, kind: record.unit ? "unit" : "write", label: record.label,
                     project: record.projectId, state };
+                if (record.scope) {
+                    entry.scope = record.scope;
+                    entry.category = record.category;
+                }
                 if (state === "sent_ended" && record.unit && writesOf(record) > 0) entry.writes = writesOf(record);
                 record.known = true;
                 record.reportedState = state;
@@ -594,8 +641,10 @@ export function createRunCutoff({
             return { record, ordinal, floor: false, changed };
         }
         if (headerOf(headers, "X-Sonder-Write-Path") === "shared") return null;
+        if (headerOf(headers, HEADER_NOT_RUN_READ) === "1") return null;
         floorCounts.patch += 1;
-        const handle = open({ projectId: projectIdOf(url), label: route.category });
+        const handle = open({ projectId: projectIdOf(url), label: route.category, category: route.category,
+            scope: route.scope || "" });
         try {
             for (const [name, value] of Object.entries(handle.headers())) headers.set(name, value);
         } catch (_error) {
@@ -621,7 +670,8 @@ export function createRunCutoff({
     function openFor(method, url) {
         const route = matchRunReading(method, url);
         if (!route) return null;
-        return open({ projectId: projectIdOf(url), label: route.category });
+        return open({ projectId: projectIdOf(url), label: route.category, category: route.category,
+            scope: route.scope || "" });
     }
 
     /** The helper's floor: one plain item for an untagged run-reading call (R10). */
@@ -629,7 +679,90 @@ export function createRunCutoff({
         const route = matchRunReading(method, url);
         if (!route) return null;
         floorCounts.helper += 1;
-        return open({ projectId: projectIdOf(url), label: route.category });
+        return open({ projectId: projectIdOf(url), label: route.category, category: route.category,
+            scope: route.scope || "" });
+    }
+
+    // ── Exit: waiting for the page's items, and telling failures once ─────
+
+    const failedOutcome = (record) => record.settled === "refused" || record.settled === "unknown";
+
+    /**
+     * Waits until every item on the page has settled, whatever its project or
+     * owner (App Exit). Settlement comes from an item's reply or the server's
+     * `cutoff_outcome`, so a lost reply counts. A re-listed item (sent under an
+     * identity the server lost) settles unknown once its own request has ended.
+     * `onProgress(left)` follows the count. Resolves to the items that settled
+     * refused or unknown during the wait and were not yet told, marking them told.
+     * `abandon()` stops waiting and resolves with what failed so far.
+     */
+    function whenSettled({ onProgress = null } = {}) {
+        const watched = new Set();
+        let done = false;
+        let resolvePromise;
+        const promise = new Promise((resolve) => { resolvePromise = resolve; });
+        const failed = () => [...watched].map((id) => items.get(id))
+            .filter((record) => record && failedOutcome(record) && !record.told);
+        // What this wait told: only its own watched items, never failures from before it.
+        let told = [];
+        const finish = () => {
+            if (done) return told;
+            done = true;
+            listeners.change.delete(check);
+            const list = failed();
+            for (const record of list) record.told = true;
+            told = list.map(describeTold);
+            resolvePromise(told);
+            return told;
+        };
+        let checking = false;
+        function check() {
+            // Settling a re-listed item below emits a change: one pass at a time.
+            if (done || checking) return;
+            checking = true;
+            try {
+                countLeft();
+            } finally {
+                checking = false;
+            }
+        }
+        function countLeft() {
+            let left = 0;
+            for (const record of [...items.values()]) {
+                if (record.settled) continue;
+                if (record.relist && record.state === "ended") {
+                    settle(record, "unknown", "server_restarted");
+                    continue;
+                }
+                watched.add(record.id);
+                left += 1;
+            }
+            try { onProgress?.(left); } catch (error) { log("progress listener failed", error?.message || error); }
+            if (!left) finish();
+        }
+        listeners.change.add(check);
+        check();
+        // `pending()`: the labels of the watched items still unsettled (Leave anyway).
+        const pending = () => [...watched].map((id) => items.get(id))
+            .filter((record) => record && !record.settled).map((record) => record.label || "edit");
+        // `abandon()` stops waiting and returns what the wait told (its watched failures).
+        return { promise, abandon: finish, pending };
+    }
+
+    /** Refused or unknown items not yet told, marked told (the subscriber's and Exit's). */
+    function takeUntold(filter = () => true) {
+        const list = [...items.values()].filter((record) => failedOutcome(record) && !record.told && filter(record));
+        for (const record of list) record.told = true;
+        return list.map(describeTold);
+    }
+
+    function hostOpenOn(projectId) {
+        for (const host of hosts) {
+            try {
+                if (host.openOn?.(projectId)) return true;
+            } catch (_error) { /* a host that cannot say is not open */ }
+        }
+        return false;
     }
 
     return {
@@ -664,6 +797,13 @@ export function createRunCutoff({
         onWaiting: (listener) => { listeners.waiting.add(listener); return () => listeners.waiting.delete(listener); },
         onFailed: (listener) => { listeners.failed.add(listener); return () => listeners.failed.delete(listener); },
         onOutcome: (listener) => { listeners.outcome.add(listener); return () => listeners.outcome.delete(listener); },
+        whenSettled,
+        takeUntold,
+        markTold(id) {
+            const record = items.get(String(id || ""));
+            if (record) record.told = true;
+        },
+        hostOpenOn,
         itemById: (id) => items.get(String(id || ""))?.handle || null,
         pageId: () => channel.pageId(),
         observeSend,
@@ -713,6 +853,40 @@ function writesOf(record) {
     let highest = 0;
     for (const ordinal of record.sentOrdinals) highest = Math.max(highest, ordinal);
     return highest;
+}
+
+function describeTold(record) {
+    return { id: record.id, label: record.label, outcome: record.settled, code: record.code,
+        projectId: record.projectId, scope: record.scope };
+}
+
+/** The words for an edit that did not save: "Scene create was refused". */
+export function toldText(entry) {
+    const label = String(entry?.label || "edit");
+    const what = label.charAt(0).toUpperCase() + label.slice(1);
+    return entry?.outcome === "refused" ? `${what} was not saved` : `${what} could not be confirmed`;
+}
+
+/**
+ * The page's one teller (Part 1.4): an item made while an editor showed its project
+ * that settles refused or unknown once no open editor shows it (it closed with Exit,
+ * switched project, or was displaced) is told once. Otherwise the open editor's own conflict handling tells
+ * it. `notify(title, detail)` draws it. Returns the unsubscribe.
+ */
+export function installOutcomeTeller(cutoff, notify) {
+    if (!cutoff?.onOutcome || cutoff.stub) return () => {};
+    return cutoff.onOutcome((event) => {
+        if (event.outcome !== "refused" && event.outcome !== "unknown") return;
+        // Microtask: an editor closing in the same task as the reply counts as closed.
+        queueMicrotask(() => {
+            if (cutoff.hostOpenOn(event.projectId)) return;
+            const told = cutoff.takeUntold((record) => record.id === event.id && record.openedInEditor);
+            if (!told.length) return;
+            try {
+                notify(toldText(told[0]), "It was made before the editor closed or moved to another project.");
+            } catch (_error) { /* the notice is best-effort */ }
+        });
+    });
 }
 
 function projectIdOf(url) {

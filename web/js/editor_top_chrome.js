@@ -699,11 +699,6 @@ export function buildEditorToolbar(widget) {
                 button, variant, BUTTON_OPTIONS[variant] || BUTTON_OPTIONS.secondary, "white-space:nowrap;"),
             makeStepButtons,
             buttonOptions: BUTTON_OPTIONS,
-            // Pending timeline edits must be saved before the run reads the project.
-            beforeGenerate: async () => {
-                if (widget._controlsPanelHandle && !await widget._controlsPanelHandle.flushPending()) throw new Error("A control edit was not saved.");
-                await widget._drainProjectMutations?.("sdk_generate");
-            },
             renderCacheMaxBytes: () => renderCacheMaxBytes(widget._settings || getEditorSettings()),
             // Run receipts word frames as the queue panel does.
             timecodeMode: () => (widget._settings || getEditorSettings())?.timelineBehavior?.timecodeMode || "frames",

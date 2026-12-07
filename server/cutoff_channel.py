@@ -24,7 +24,9 @@ the first identity's connection (into its grace) before it opens the new one.
   resume, ids, incarnation, outcomes, seq}``. A wrong resume secret starts a new page
   identity. ``seq`` is the last message acknowledged, so the page resends the rest.
 * ``cutoff_refill`` → ``cutoff_ids {ids}`` (16 at a time).
-* ``cutoff_items {submission, kind?, items: [{id, kind, label, project, state}]}``.
+* ``cutoff_items {submission, kind?, items: [{id, kind, label, project, state, scope?,
+  category?}]}``. ``kind: "sdk"`` is a Sonder App Generate's (its children bind by
+  index); ``scope: "session"`` marks an App session write its Generate waits for.
   Each item's ``project`` is resolved to a canonical project directory off the lock,
   by the routes' own resolver; an item that does not resolve holds every Editor of
   the submission. A list that cannot be taken whole (not a list, over 512 items, an
@@ -106,6 +108,11 @@ async def resolve_items(items: Any, resolve: Callable[[str], Awaitable[str | Non
         if "writes" in raw:
             # A unit listed `sent_ended` names its write count (R8); the store bounds it.
             entry["writes"] = raw.get("writes")
+        if raw.get("scope") == "session":
+            # A Sonder App session write (Controls, a workflow switch): its Generate
+            # waits for it before building (Part 1.4 R3). The node read is unchanged.
+            entry["scope"] = "session"
+            entry["category"] = raw.get("category")
         resolved.append(entry)
     return resolved
 

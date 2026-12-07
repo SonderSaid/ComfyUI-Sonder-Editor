@@ -679,3 +679,166 @@ const sealed = check.seal();
 out.push({ pending: sealed.pending, lists: sentOf("cutoff_items").length });
 """)
     assert result == {"pending": False, "lists": 0}
+
+
+# -- Part 1.4: the Sonder App's session items, Exit's wait and the teller -------------------
+
+def test_an_sdk_seal_lists_session_items_with_their_scope_and_category():
+    (listed,) = _run("""
+ready();
+check.open({ projectId: "Proj", label: "Controls change", category: "controls", scope: "session" });
+check.open({ projectId: "Proj", label: "clip move" });
+check.seal({ kind: "sdk" });
+const message = sentOf("cutoff_items")[0];
+out.push({ kind: message.kind, items: message.items.map((item) => [item.label, item.scope || "", item.category || ""]) });
+""")
+    assert listed == {"kind": "sdk", "items": [["Controls change", "session", "controls"], ["clip move", "", ""]]}
+
+
+def test_a_session_route_floor_item_is_session_scoped():
+    (sdk, canvas, exit_left) = _run("""
+ready();
+send("PUT", "/api/sonder-editor/sdk/session/abc/controls", {});
+send("PUT", "/api/sonder-editor/sdk/session/abc/values", {});
+check.seal({ kind: "sdk" });
+out.push(sentOf("cutoff_items")[0].items.map((item) => [item.label, item.scope || ""]));
+check.seal();
+out.push(sentOf("cutoff_items")[1].items.map((item) => item.label));
+let left = null;
+check.whenSettled({ onProgress: (n) => { left = n; } });
+out.push(left);
+""")
+    assert sdk == [["controls", "session"]]
+    # An App Generate never seals its values saves: its body carries every value, so a
+    # lost save cannot hold or fail its takes (audit finding 4). Exit still waits for it.
+    assert canvas == ["controls", "editor values"]
+    assert exit_left == 2
+
+
+def test_a_controls_write_marked_not_run_reading_opens_no_floor_item():
+    (tokens, listed) = _run("""
+ready();
+const quiet = send("PUT", "/api/sonder-editor/sdk/session/abc/controls", { [cut.HEADER_NOT_RUN_READ]: "1" });
+const loud = send("PUT", "/api/sonder-editor/sdk/session/abc/controls", {});
+out.push([quiet.token === null, loud.token !== null]);
+check.seal({ kind: "sdk" });
+out.push(sentOf("cutoff_items")[0].items.length);
+""")
+    assert tokens == [True, True]
+    assert listed == 1
+
+
+def test_when_settled_counts_down_resolves_with_the_failures_and_marks_them_told():
+    (progress, told, again) = _run("""
+ready();
+const progress = [];
+const ok = check.open({ projectId: "Proj", label: "clip move" });
+const bad = check.open({ projectId: "Proj", label: "scene delete" });
+ok.markSent(); bad.markSent(); ok.end(); bad.end();
+const watch = check.whenSettled({ onProgress: (left) => progress.push(left) });
+let result = null;
+watch.promise.then((list) => { result = list; });
+deliver({ type: "cutoff_outcome", id: ok.id, outcome: "committed", code: "" });
+await tick();
+deliver({ type: "cutoff_outcome", id: bad.id, outcome: "refused", code: "project_busy" });
+await tick();
+out.push(progress);
+out.push(result.map((entry) => [entry.label, entry.outcome, entry.code]));
+out.push(check.takeUntold().length);
+""")
+    assert progress[0] == 2 and progress[-1] == 0
+    assert told == [["scene delete", "refused", "project_busy"]]
+    assert again == 0  # told once
+
+
+def test_leave_anyway_abandons_the_wait_with_the_unsettled_labels():
+    (pending, resolved) = _run("""
+ready();
+const slow = check.open({ projectId: "Proj", label: "timeline edit" });
+slow.markSent();
+const watch = check.whenSettled();
+let resolved = null;
+watch.promise.then((list) => { resolved = list; });
+out.push(watch.pending());
+watch.abandon();
+await tick();
+out.push(resolved);
+""")
+    assert pending == ["timeline edit"] and resolved == []
+
+
+def test_abandon_returns_only_the_failures_of_its_own_wait():
+    (abandoned, still_untold) = _run("""
+ready();
+// A refusal from earlier in the session, never told (the editor was open).
+const earlier = check.open({ projectId: "Proj", label: "clip move" });
+earlier.markSent(); earlier.end();
+deliver({ type: "cutoff_outcome", id: earlier.id, outcome: "refused", code: "x" });
+await tick();
+// The Exit wait: one edit fails during it, one is still saving at Leave anyway.
+const during = check.open({ projectId: "Proj", label: "scene delete" });
+const slow = check.open({ projectId: "Proj", label: "timeline edit" });
+during.markSent(); during.end(); slow.markSent();
+const watch = check.whenSettled();
+deliver({ type: "cutoff_outcome", id: during.id, outcome: "refused", code: "y" });
+await tick();
+out.push(watch.abandon().map((entry) => entry.label));
+out.push(check.takeUntold().map((entry) => entry.label));
+""")
+    # Audit finding 2: Leave anyway names this Exit's edits, not the session's old failures.
+    assert abandoned == ["scene delete"]
+    assert still_untold == ["clip move"]
+
+
+def test_the_teller_tells_a_refusal_once_only_when_no_editor_shows_its_project():
+    (told,) = _run("""
+ready();
+const notes = [];
+let open = true;
+check.registerHost({ openOn: (project) => open && (!project || project === "Proj") });
+cut.installOutcomeTeller(check, (title, detail) => notes.push(title));
+const shown = check.open({ projectId: "Proj", label: "clip move" });
+shown.markSent(); shown.end();
+deliver({ type: "cutoff_outcome", id: shown.id, outcome: "refused", code: "x" });
+await tick();
+// Made while the editor was open, settled after it closed (Exit): told once.
+const after = check.open({ projectId: "Proj", label: "scene delete" });
+const trim = check.open({ projectId: "Proj", label: "clip trim" });
+after.markSent(); after.end(); trim.markSent(); trim.end();
+open = false;
+deliver({ type: "cutoff_outcome", id: after.id, outcome: "unknown", code: "page_gone" });
+await tick();
+deliver({ type: "cutoff_outcome", id: after.id, outcome: "unknown", code: "page_gone" });
+await tick();
+deliver({ type: "cutoff_outcome", id: trim.id, outcome: "committed", code: "" });
+await tick();
+out.push(notes);
+""")
+    assert told == ["Scene delete could not be confirmed"]
+
+
+def test_the_teller_leaves_a_write_made_with_no_editor_open_to_its_own_surface():
+    (told,) = _run("""
+ready();
+const notes = [];
+check.registerHost({ openOn: () => false });
+cut.installOutcomeTeller(check, (title) => notes.push(title));
+// A node card's gallery write on the canvas: the gallery tells its own refusal.
+const card = check.open({ projectId: "Proj", label: "asset delete" });
+card.markSent(); card.end();
+deliver({ type: "cutoff_outcome", id: card.id, outcome: "refused", code: "x" });
+await tick();
+out.push(notes);
+""")
+    # Audit finding 3: never told twice.
+    assert told == []
+
+
+def test_the_page_channel_url_follows_the_page_scheme():
+    (urls,) = _run("""
+out.push([
+    cut.pageChannelUrl((p) => `/api${p}`, { href: "http://127.0.0.1:8188/sonder-editor/tab/x" }),
+    cut.pageChannelUrl((p) => p, { href: "https://host.example/app" }),
+]);
+""")
+    assert urls == ["ws://127.0.0.1:8188/api/sonder-editor/ws?role=page", "wss://host.example/sonder-editor/ws?role=page"]

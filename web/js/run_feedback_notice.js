@@ -114,6 +114,9 @@ export function waitingLine(left, estimateMs = null) {
 export function stageLine(record, appRun = null, { estimateMs = null } = {}) {
     const branch = (appRun?.purpose || record?.purpose) === "branch";
     if (appRun?.canceling) return { verb: "Canceling", note: "Waiting for ComfyUI to stop it", progress: null };
+    // A Generate the server holds until the session's Controls and workflow edits
+    // made before its click are saved (Run cutoff Part 1.4).
+    if (appRun?.state === "submitting" && appRun?.waiting) return waitingLine(appRun.waiting.left ?? null, estimateMs);
     if (appRun?.state === "submitting" || appRun?.state === "unconfirmed") return { verb: "Sending", note: "", progress: null };
     // An App run's own state leads once the record has ended (the App still
     // lands the take), and before a record exists.

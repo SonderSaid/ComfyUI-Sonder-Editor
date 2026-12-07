@@ -219,7 +219,8 @@ out.generate_restore = {
     out.flush_refusals = { not_owner: afterRefusal, invalid_dropped: h2.hasUnsavedValues(), invalid_timers: t2.size };
 }
 {
-    // A save still in flight is answered before Generate is sent.
+    // Run cutoff Part 1.4: Generate does not wait for a values save in flight; its
+    // body carries every value, ordered by its sequence.
     let releasePut;
     const order = [];
     const { h, fire } = harness((call) => {
@@ -256,6 +257,7 @@ out.generate_restore = {
         ? new Promise(resolve => releases.push(resolve)) : { status: 202, body: { run_ids: ["r"] } });
     h.setValue("selection_start", 20); void h.flushValues();
     h.setValue("selection_start", 30); void h.flushValues();
+    // (Generate below is sent without waiting for these: Part 1.4.)
     await settle();
     releases[1]({status: 200, body: {stale: false}}); await settle();
     h.setValue("selection_start", 40);
@@ -439,17 +441,22 @@ out.clamp = [gc.clampGenerateCount(0), gc.clampGenerateCount(3.4), gc.clampGener
 }
 
 {
-    let release;
-    const { h, calls } = harness();
-    h.flushControlsPanel = () => new Promise(resolve => release = resolve);
+    // Run cutoff Part 1.4: the POST leaves in the click task, before any await; a
+    // Generate refused with nothing submitted lets its sealed submission go.
+    const { h, calls } = harness(call => call.url.endsWith("/generate")
+        ? { status: 409, body: { code: "controls_not_saved", error: "Controls change made before this Generate was not saved; nothing was generated." } }
+        : { status: 200, body: { ok: true } });
     h.setValue("selection_start", 42);
     const pending = h.generate(1);
-    await settle();
-    await h.cancelAll();
-    release(true);
+    const sync = calls.map(c => `${c.method} ${c.url.split("/").pop()}`);
     const result = await pending;
-    out.cancel_during_host_drain = {code:result.payload.code, methods:calls.map(c=>c.method),
-        generated:calls.some(c=>c.url.endsWith("/generate")), saved:calls.find(c=>c.method==="PUT")?.body.values.selection_start};
+    out.sync_send = { sync, body: calls[0]?.body?.editor_values?.selection_start, code: result.payload.code,
+        saved: !h.hasUnsavedValues(), inFlight: h.generateInFlight };
+    // A signal aborted before the method runs still sends nothing.
+    const aborted = new AbortController(); aborted.abort();
+    const before = calls.length;
+    const canceled = await h.generate(1, { signal: aborted.signal });
+    out.sync_abort = { code: canceled.payload.code, generated: calls.slice(before).some(c => c.url.endsWith("/generate")) };
 }
 
 // ── Generate controls: fake DOM ───────────────────────────────────────────
@@ -480,7 +487,6 @@ function mount(fake, order, before = null) {
         setVariant: (b, variant) => { b.dataset.variant = variant; },
         makeStepButtons: (title, onStep) => { const w = document.createElement("span"); w.onStep = onStep; return w; },
         buttonOptions: { primary: {}, secondary: {} },
-        beforeGenerate: before || (async () => { order.push("drain"); }),
         renderCacheMaxBytes: () => 123,
     });
 }
@@ -502,8 +508,8 @@ function mount(fake, order, before = null) {
     await settle();
     out.dom_generate = { order, generated: fake.generated };
     {
-        // Sonder App: the click holds its workflow through beforeGenerate and
-        // sends the one on screen at the click; a switch in flight disables it.
+        // Sonder App: the click holds its workflow and sends the one on screen at
+        // the click, with nothing awaited first (Part 1.4); a switch in flight disables it.
         const app = fakeGenerationHost();
         const events = [];
         Object.assign(app, {
@@ -586,16 +592,20 @@ function mount(fake, order, before = null) {
     controls.destroy();
 }
 {
+    // The click sends at once; Cancel then reaches the server's own cancel (which
+    // also stops a Generate waiting there for edits).
     let release;
-    const { h, calls } = harness();
+    const { h, calls } = harness(call => call.url.endsWith("/generate")
+        ? new Promise(resolve => release = resolve) : { status: 200, body: { ok: true, canceling: [] } });
     h.applyStatus({session_id:"sdk-1",seq:0,runs:[{run_id:"old",state:"running"}]});
     h.setValue("selection_start",43);
-    const controls = mount(h, [], () => new Promise(resolve => release = resolve));
+    const controls = mount(h, []);
     const [button, count, cancel] = controls.element.children;
     button.click(); await settle();
     cancel.click(); await settle();
-    release(); await settle();
-    out.cancel_before_host = {methods:calls.map(c=>c.method),generated:calls.some(c=>c.url.endsWith("/generate")),saved:calls.find(c=>c.method==="PUT")?.body.values.selection_start};
+    release({status: 409, body: {code: "canceled_before_submit"}}); await settle();
+    out.cancel_before_host = {calls:calls.map(c=>`${c.method} ${c.url.split("/").pop()}`),
+        values:calls.find(c=>c.url.endsWith("/generate"))?.body.editor_values.selection_start};
     controls.destroy();
 }
 {
@@ -846,9 +856,9 @@ def test_refusal_notices_put_the_sentence_in_message_and_the_reason_in_detail(re
 
 
 def test_generate_controls_drive_the_host(results):
-    assert results["dom_generate"] == {"order": ["drain"], "generated": [[3, {"renderCacheMaxBytes": 123}]]}
+    assert results["dom_generate"] == {"order": [], "generated": [[3, {"renderCacheMaxBytes": 123}]]}
     # The Sonder App's workflow is held from the click and sent as it was then.
-    assert results["dom_hold"] == ["hold", "before", ["generate", "A"], "release"]
+    assert results["dom_hold"] == ["hold", ["generate", "A"], "release"]
     assert results["dom_switching_disabled"] is True
     faces = results["dom_faces"]
     assert faces[0] == ["Generate", "primary", "×1"]
@@ -899,8 +909,8 @@ def test_a_refused_save_keeps_its_edits_unless_they_were_invalid(results):
 
 def test_an_older_save_lands_before_generate(results):
     order = results["inflight_order"]
-    assert order["beforeRelease"] == ["send PUT"]
-    assert order["after"] == ["send PUT", "put answered", "send POST"]
+    assert order["beforeRelease"] == ["send PUT", "send POST"]
+    assert order["after"] == ["send PUT", "send POST", "put answered"]
 
 
 def test_ownership_displaced_tab_never_claims_on_its_own(results):
@@ -1001,11 +1011,15 @@ def test_the_canvas_create_new_uses_the_shared_helper():
 
 
 def test_every_save_is_drained_and_sequence_protects_keepalive(results):
-    assert results["all_saves"] == {"before": ["PUT", "PUT"], "exitWaited": True,
+    assert results["all_saves"] == {"before": ["PUT", "PUT", "POST"], "exitWaited": True,
         "sequences": [1, 2, 3, 4], "keepalive": True, "unsaved": False}
     assert results["drain_timeout"] is False
     source = (ROOT / "web/js/tab_entry.js").read_text(encoding="utf-8")
-    assert "await host.drainSaves()" in source
+    # Run cutoff Part 1.4: App Exit waits for its run items (whenSettled) in the
+    # editor's beforeExitFullscreen hook, no longer for drainSaves.
+    assert "await host.drainSaves()" not in source
+    assert "beforeExitFullscreen: () => appExitWait()" in source
+    assert "getRunCutoff().whenSettled(" in source
 
 
 def test_failure_details_survive_newer_snapshots_and_fetch_once(results):
@@ -1024,8 +1038,11 @@ def test_generate_and_cancel_are_independent_with_capacity_feedback(results):
     assert results["canceled_notice"] == {"tier": "info", "message": "Canceled before it was sent."}
 
 
-def test_cancel_invalidates_generate_during_each_client_barrier(results):
-    assert results["cancel_during_host_drain"] == {"code": "canceled_before_submit", "methods": ["POST", "PUT"], "generated": False, "saved": 42}
-    assert results["cancel_before_host"] == {"methods": ["POST", "PUT"], "generated": False, "saved": 43}
+def test_generate_sends_in_the_click_task_and_cancel_reaches_the_server(results):
+    # Run cutoff Part 1.4: nothing is awaited before the POST.
+    assert results["sync_send"] == {"sync": ["POST generate"], "body": 42, "code": "controls_not_saved",
+                                    "saved": True, "inFlight": 0}
+    assert results["sync_abort"] == {"code": "canceled_before_submit", "generated": False}
+    assert results["cancel_before_host"] == {"calls": ["POST generate", "POST cancel"], "values": 43}
 
 

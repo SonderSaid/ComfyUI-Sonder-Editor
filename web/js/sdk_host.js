@@ -7,9 +7,16 @@
 // pending save is folded into the Generate call. Run status arrives as
 // `generation_status` snapshots, websocket or `GET …/status`, ordered by `seq`.
 //
+// Run cutoff Part 1.4: a Generate seals at the click, in the click task (the
+// panels commit, then the page's unsettled edits are listed for the server), and
+// the server waits for the session's Controls and workflow writes before it
+// builds. The page awaits nothing before the POST.
+//
 // No DOM here: tab_entry.js owns the page, generate_controls.js the toolbar.
 
 import { createSdkControlsHost } from "./controls_host_remote.js";
+import { commitPanelsForRun } from "./controls_run_wait.js";
+import { getRunCutoff } from "./run_cutoff.js";
 
 export const SDK_SECRET_KEY_PREFIX = "sonder-sdk-session:";
 export const SDK_EXIT_FLAG_KEY = "sonder-sdk-exit";
@@ -144,6 +151,8 @@ export class SdkWidgetHost {
         this._lastFeedbackRead = null;
         this._workflowListeners = new Set();
         this._generating = 0;
+        // Generate and branch requests sent and not answered (Exit, pagehide).
+        this._generateRequests = new Set();
         this._switching = false;
         this._controlsHost = null;
         this.flushControlsPanel = null;
@@ -456,12 +465,14 @@ export class SdkWidgetHost {
         // The workflow this click meant: from the click itself when the toolbar
         // captured it (holdWorkflow), otherwise before anything below can await.
         const templateId = clicked ?? this.templateId;
+        // The click's Controls commit, before any repaint below (or the toolbar's hold) can run.
+        const committed = this._takeClickCommit();
         if (this._switching) {
             return { ok: false, status: 409, payload: { code: "workflow_switching", error: "Wait for the workflow switch to finish, then Generate." } };
         }
         this._setGenerating(1);
         try {
-            return await this._generate(count, { renderCacheMaxBytes, signal, cancelEpoch, templateId });
+            return await this._generate(count, { renderCacheMaxBytes, signal, cancelEpoch, templateId, committed });
         } finally {
             this._setGenerating(-1);
         }
@@ -472,52 +483,119 @@ export class SdkWidgetHost {
     async runBranch(target, { renderCacheMaxBytes = 0, signal = null, templateId: clicked = null } = {}) {
         const cancelEpoch = this._cancelEpoch;
         const templateId = clicked ?? this.templateId;
+        const committed = this._takeClickCommit();
         if (this._switching) {
             return { ok: false, status: 409, payload: { code: "workflow_switching", error: "Wait for the workflow switch to finish." } };
         }
         this._setGenerating(1);
         try {
-            return await this._generate(1, { renderCacheMaxBytes, signal, cancelEpoch, templateId, branchTarget: String(target ?? "") });
+            return await this._generate(1, { renderCacheMaxBytes, signal, cancelEpoch, templateId, committed,
+                branchTarget: String(target ?? "") });
         } finally {
             this._setGenerating(-1);
         }
     }
 
-    async _generate(count, { renderCacheMaxBytes, signal, cancelEpoch, templateId, branchTarget = null }) {
-        if (this.flushControlsPanel && !await this.flushControlsPanel()) {
-            return { ok: false, status: 409, payload: { code: "controls_not_saved", error: "A control edit was not saved." } };
-        }
-        // The panel decided above whether a save refuses this run; this only
-        // keeps Generate from overtaking a Controls save still in flight.
-        await this._controlsHost?.flush();
-        const n = Math.max(1, Math.min(SDK_MAX_COUNT, Math.round(Number(count) || 1)));
-        // An older save still in flight must not land after this one.
-        await this.drainSaves();
-        // Cancel can reach the server before Generate when client edits are
-        // still draining. The click's signal also covers beforeGenerate in the
-        // toolbar, before this method is entered. Do not submit a new epoch.
-        if (signal?.aborted || cancelEpoch !== this._cancelEpoch) {
-            void this.flushValues();
-            await this.drainSaves();
-            return { ok: false, status: 409, payload: { code: "canceled_before_submit" } };
-        }
-        const dirty = this._takeDirty();
-        let result;
+    // Generate and branch requests not yet answered.
+    get generateInFlight() {
+        return this._generateRequests.size;
+    }
+
+    // Resolves once every Generate sent so far has its answer (App Exit).
+    async whenGeneratesAnswered() {
+        while (this._generateRequests.size) await Promise.allSettled([...this._generateRequests]);
+    }
+
+    // Leave anyway (App Exit): cancels the Generates waiting on the server for
+    // edits; runs already submitted are left alone (Part 1.4, R6).
+    async cancelWaiting({ keepalive = false } = {}) {
         try {
-            result = await readResponse(await this._fetch(this._sessionPath(branchTarget === null ? "generate" : "branch"), {
+            const result = await readResponse(await this._fetch(this._sessionPath("cancel"), {
                 method: "POST",
                 headers: this.headers(),
-                body: JSON.stringify({
-                    ...(branchTarget === null ? { count: n } : { target: branchTarget }),
-                    editor_values: { ...this.values },
-                    editor_values_seq: ++this._seq,
-                    template_id: templateId,
-                    // -1 is unlimited, 0 disables the cache (renderCacheMaxBytes).
-                    render_cache_max_bytes: Math.max(-1, Math.round(Number(renderCacheMaxBytes) || 0)),
-                }),
+                body: JSON.stringify({ waiting_only: true }),
+                ...(keepalive ? { keepalive: true } : {}),
             }));
+            return result;
+        } catch (err) {
+            return { ok: false, status: 0, payload: { code: "network", error: String(err?.message || err) } };
+        }
+    }
+
+    // Each Controls panel commits its focused field and waiting seed step, each
+    // opening its run item now; false when one threw. Taken from the toolbar's
+    // hold when the click already committed, so no repaint comes between the
+    // click and the commit (a repaint restores a field the panel thinks is idle).
+    _takeClickCommit() {
+        const committed = this._clickCommit ?? commitPanelsForRun();
+        this._clickCommit = null;
+        return committed;
+    }
+
+    // Everything up to the POST runs in the click task (Run cutoff Part 1.4): an
+    // edit made before the click is sealed with it, one made after is not.
+    async _generate(count, { renderCacheMaxBytes, signal, cancelEpoch, templateId, committed = true,
+        branchTarget = null }) {
+        // 1. The click's Controls commit (`_takeClickCommit`). A throw refuses the run (fail closed).
+        if (!committed) {
+            return { ok: false, status: 409, payload: { code: "controls_not_saved",
+                error: "A Controls edit could not be saved, so nothing was generated." } };
+        }
+        // 2. The page's unsettled edits are listed for the server with this
+        // Generate's submission id. A throw sends nothing.
+        let sealed;
+        try {
+            sealed = getRunCutoff().seal({ kind: "sdk" });
+        } catch (err) {
+            console.warn("[Sonder] Generate could not list its pending edits:", err);
+            return { ok: false, status: 409, payload: { code: "edits_not_sealed",
+                error: String(err?.message || err) || "This Generate's pending edits could not be listed." } };
+        }
+        const n = Math.max(1, Math.min(SDK_MAX_COUNT, Math.round(Number(count) || 1)));
+        // Cancel pressed before this method ran (the click's signal). Do not submit a new epoch.
+        if (signal?.aborted || cancelEpoch !== this._cancelEpoch) {
+            if (sealed.submission) getRunCutoff().release(sealed.submission);
+            void this.flushValues();
+            return { ok: false, status: 409, payload: { code: "canceled_before_submit" } };
+        }
+        // 3. The values on screen now; the body carries every one of them, so a
+        // values save still in flight changes nothing this run builds.
+        const dirty = this._takeDirty();
+        const body = JSON.stringify({
+            ...(branchTarget === null ? { count: n } : { target: branchTarget }),
+            editor_values: { ...this.values },
+            editor_values_seq: ++this._seq,
+            template_id: templateId,
+            // -1 is unlimited, 0 disables the cache (renderCacheMaxBytes).
+            render_cache_max_bytes: Math.max(-1, Math.round(Number(renderCacheMaxBytes) || 0)),
+            ...(sealed.submission ? { cutoff: { submission: sealed.submission, pending: !!sealed.pending } } : {}),
+        });
+        // 4. The POST, in the click task.
+        let request;
+        try {
+            request = this._fetch(this._sessionPath(branchTarget === null ? "generate" : "branch"), {
+                method: "POST",
+                headers: this.headers(),
+                body,
+            }).then(readResponse);
+        } catch (err) {
+            request = Promise.reject(err);
+        }
+        const answered = request.then(() => {}, () => {});
+        this._generateRequests.add(answered);
+        let result;
+        try {
+            result = await request;
         } catch (err) {
             result = { ok: false, status: 0, payload: { code: "network", error: String(err?.message || err) } };
+        } finally {
+            this._generateRequests.delete(answered);
+        }
+        // Refused with nothing submitted: the sealed submission is let go now
+        // (the server ignores this while a Generate of its own still holds it).
+        if (sealed.submission && !result.ok && result.status >= 400 && result.status < 500
+            && !(Array.isArray(result.payload?.run_ids) && result.payload.run_ids.length)) {
+            getRunCutoff().release(sealed.submission);
         }
         const saved = result.ok
             || result.payload.code === "generate_refused"
@@ -525,6 +603,9 @@ export class SdkWidgetHost {
             || result.payload.code === "branch_refused"
             || result.payload.code === "prompt_no_outputs"
             || result.payload.code === "canceled_before_submit"
+            // Refused after the server saved the position (it writes it before it waits).
+            || result.payload.code === "controls_not_saved"
+            || result.payload.code === "edits_not_saved"
             || Array.isArray(result.payload.run_ids);
         // Retried shortly unless another tab owns the session, it has ended, or
         // ComfyUI is unreachable (the next edit, Take over or Exit sends it).
@@ -551,11 +632,15 @@ export class SdkWidgetHost {
     // before calling generate(), and a switch then would run the click on the
     // new workflow. Returns the release.
     holdWorkflow() {
+        // The click's Controls commit comes before the repaint this hold causes.
+        this._clickCommit = commitPanelsForRun();
         this._setGenerating(1);
         let held = true;
         return () => {
             if (held) this._setGenerating(-1);
             held = false;
+            // Never carried to a later click (generate() takes it at once).
+            this._clickCommit = null;
         };
     }
 

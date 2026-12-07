@@ -26,12 +26,24 @@ const changedReason = (view, presetId) => {
     return `“${name}” changed after you clicked it, so nothing was applied. Click it again to apply it as it is now.`;
 };
 
-export function applyChoice(host, presetId, { flushPending, track, decide = () => true, isCurrent = () => true,
-    expect = choiceExpectation(host.getView?.(), presetId) }) {
+// `runWrite(build)` (the panel's, Run cutoff Part 1.4) opens the apply's run item at
+// the click and tracks the work; without it, `track(work)` tracks it as before.
+export function applyChoice(host, presetId, { flushPending, track, runWrite = null, decide = () => true,
+    isCurrent = () => true, expect = choiceExpectation(host.getView?.(), presetId) }) {
     // Before tracking: the panel's flush waits for tracked work, so tracking
     // first would make this apply wait for itself.
     const flushed = flushPending();
-    const work = (async () => {
+    if (runWrite) return runWrite(item => applyWork(host, presetId, { flushed, decide, isCurrent, expect, item }));
+    const work = applyWork(host, presetId, { flushed, decide, isCurrent, expect, item: null });
+    track(work);
+    return work;
+}
+
+// "already": the server already holds this choice, so nothing is written (a verified no-op).
+export const choiceIsNoop = result => result?.status === "already";
+
+function applyWork(host, presetId, { flushed, decide, isCurrent, expect, item }) {
+    return (async () => {
         let fresh = false;
         try {
             if (!await flushed) return { status: "flush_failed", fresh };
@@ -55,7 +67,9 @@ export function applyChoice(host, presetId, { flushPending, track, decide = () =
                 if (decision === true && !isCurrent()) return { status: "superseded", fresh };
             }
             if (decision !== true) return { ...decision, fresh };
-            const result = await host.applyChanges({ [`preset:${presetId}:apply`]: true }, expect ? { expect } : undefined);
+            const options = expect ? { expect } : undefined;
+            const result = await host.applyChanges({ [`preset:${presetId}:apply`]: true },
+                item ? { ...(options || {}), cutoffItem: item } : options);
             if (result?.ok) return { status: "applied", fresh };
             // A host that lost its answer (a mounted tab whose canvas reconnected)
             // can't say the apply failed, only that it isn't known.
@@ -64,6 +78,4 @@ export function applyChoice(host, presetId, { flushPending, track, decide = () =
             return { status: "refused", reason: "", detail: error?.message, fresh };
         }
     })();
-    track(work);
-    return work;
 }

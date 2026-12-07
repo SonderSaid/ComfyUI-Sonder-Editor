@@ -254,3 +254,63 @@ def test_a_save_the_seal_starts_paints_the_scene_on_the_next_frame():
     # One deferred paint (with the viewport, since one caller asked for it), then an
     # ordinary paint outside the seal runs at once.
     assert out["after"] == ["timeline", "viewport", "timeline"]
+
+
+# -- Part 1.4: the Sonder App ---------------------------------------------------------------
+
+def test_every_app_controls_write_site_goes_through_run_write():
+    """The panel's Controls writes open their item at the gesture (`runWrite`) when the
+    host can (the Sonder App's `openRunWrite`); the plain `track` path stays only as
+    the fallback for hosts and tests without one."""
+    panel = _source("editor_controls_panel.js")
+    for site in ('runWrite("Controls change", item => commitWork(', 'return runWrite("Controls change", item => Promise.resolve()'):
+        assert site in panel, site
+    for name, needle in (("controls_modes.js", 'runWrite("Mode choice"'), ("controls_modes_manage.js", 'runWrite("Mode choice"'),
+                         ("controls_manage.js", 'runWrite("Controls change"'), ("controls_restore.js", 'runWrite("Controls restore"')):
+        source = _source(name)
+        assert needle in source, name
+    assert _source("controls_choice_apply.js").count("if (runWrite) return runWrite(") == 1
+    # A Mode choice the server already held is a verified no-op (R5).
+    assert "isNoop: choiceIsNoop" in _source("controls_modes.js")
+    assert "isNoop: choiceIsNoop" in _source("controls_modes_manage.js")
+    remote = _source("controls_host_remote.js")
+    assert 'category: "controls", scope: "session"' in remote
+    assert "cutoffItem?.headers?.()" in remote
+
+
+def test_the_app_generate_seals_in_the_click_task():
+    body = _method_body(_source("sdk_host.js"), "_generate")
+    post = body.index("this._fetch(this._sessionPath(")
+    before = body[:post]
+    assert "await" not in before.replace("async _generate", ""), "nothing is awaited before the POST"
+    assert before.index("if (!committed)") < before.index('seal({ kind: "sdk" })') < before.index("this._takeDirty()")
+    # The click's Controls commit runs before any repaint the click causes (audit):
+    # generate() and runBranch() take it before `_setGenerating(1)`, and the toolbar's
+    # holdWorkflow() commits before its own `_setGenerating(1)`.
+    source = _source("sdk_host.js")
+    for name in ("generate", "runBranch", "holdWorkflow"):
+        method = _method_body(source, name)
+        first = "commitPanelsForRun()" if name == "holdWorkflow" else "this._takeClickCommit()"
+        assert method.index(first) < method.index("this._setGenerating(1)"), name
+    assert "this._clickCommit ?? commitPanelsForRun()" in _method_body(source, "_takeClickCommit")
+    assert "cutoff: { submission: sealed.submission" in before
+    for gone in ("flushControlsPanel", "drainSaves", "_controlsHost?.flush"):
+        assert gone not in body, gone
+    assert "await beforeGenerate" not in _source("generate_controls.js")
+    assert "beforeGenerate" not in _source("editor_top_chrome.js")
+
+
+def test_app_exit_waits_in_the_editors_hook_and_pagehide_keeps_a_waiting_generate():
+    widget = _source("editor_widget.js")
+    exit_body = _method_body(widget, "_requestExitFullscreen")
+    assert exit_body.index("_closeEditorWaits(") < exit_body.index("await this.beforeExitFullscreen(") \
+        < exit_body.index("this._exitFullscreen()")
+    assert "openOn: (projectId)" in widget
+    tab = _source("tab_entry.js")
+    sdk = tab[tab.index("async function runSdkTab()"):tab.index("async function main()")]
+    assert sdk.index("installProjectVersionFetchPatch();") < sdk.index("installRunCutoff(") < sdk.index("installOutcomeTeller(")
+    assert 'label: "Leave anyway"' in sdk and "host.cancelWaiting({ keepalive: true })" in sdk
+    assert "const generating = host.generateInFlight > 0;" in sdk
+    assert '|| savingValues || generating) return;' in sdk
+    assert "installOutcomeTeller(" in _source("extension.js")
+    assert "exitFlag?.notice?.title" in _source("sdk_landing.js")

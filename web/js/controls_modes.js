@@ -6,7 +6,7 @@
 // module owns its DOM and listeners and returns cleanup. Which choice shows is
 // derived from each view (controls_modes_model.js), never stored.
 import { ambiguityText, deriveModes, followNotice, includesText, rowOf } from "./controls_modes_model.js";
-import { CHOICE_FAILURES, applyChoice } from "./controls_choice_apply.js";
+import { CHOICE_FAILURES, applyChoice, choiceIsNoop } from "./controls_choice_apply.js";
 import { createHoverTip } from "./controls_hover_tip.js";
 import { needsOf, needsText, runSummary } from "./controls_modes_availability.js";
 import { SETUP_GUIDE_URL, asksForSetup } from "./docs_links.js";
@@ -54,7 +54,7 @@ const hiddenCss = VISUALLY_HIDDEN_CSS;
 // A key a button never uses: it goes on to the editor's shortcuts.
 const shortcutKey = e => !!(e.ctrlKey || e.metaKey || e.altKey) || e.key === "Escape";
 
-export function mountModes(host, { flushPending, track, notify, inform = () => {}, openManage = () => {} }) {
+export function mountModes(host, { flushPending, track, runWrite = null, notify, inform = () => {}, openManage = () => {} }) {
     const panel = ++serial;
     let nextId = 0;
     const domId = () => `cm${panel}.${++nextId}`;
@@ -314,6 +314,9 @@ export function mountModes(host, { flushPending, track, notify, inform = () => {
             // The click states what the run should use: a choice that didn't
             // apply refuses a run waiting on it.
             track: work => track(work.then(result => !CHOICE_FAILURES.has(result.status)), true),
+            // The Sonder App opens the choice's run item at the click (Run cutoff Part 1.4).
+            runWrite: runWrite && (build => runWrite("Mode choice", build, { isNoop: choiceIsNoop,
+                outcome: work => work.then(result => !CHOICE_FAILURES.has(result.status)) })),
             isCurrent: () => !destroyed,
             // A view that isn't fresh decides nothing: the click applies.
             decide: (read, fresh) => {

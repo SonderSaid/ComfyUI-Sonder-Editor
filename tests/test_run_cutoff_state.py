@@ -1161,3 +1161,146 @@ def test_the_channel_keeps_a_listed_units_write_count():
           "state": "open", "project": ""}], resolve))
     assert out[0]["writes"] == 3
     assert "writes" not in out[1]
+
+
+# -- Part 1.4: the Sonder App's Generate waits for its session items --------------------
+# Plan: `Memories/plans/run-cutoff-phase1-part4-2026-12.md`, sections 1-2.
+
+def session_item(item_id, category="controls", state="sent", label="Controls change"):
+    return {**item(item_id, state=state, label=label, project_dir="", project=""),
+            "scope": "session", "category": category}
+
+
+def test_session_state_waits_for_the_list_then_for_each_session_item(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    # Issued, no list yet: wait (left unknown).
+    assert runs.cutoff_session_state(sub) == {"state": "wait", "left": None, "kinds": []}
+    controls, project_edit = eid(), eid()
+    assert runs.cutoff_items(page, sub, [session_item(controls), item(project_edit)], kind="sdk") == "ok"
+    state = runs.cutoff_session_state(sub)
+    assert state["state"] == "wait" and state["left"] == 1 and state["kinds"] == ["Controls change"]
+    # Only the session item counts: the project item is each child's Editor's to wait for.
+    attempt(page, controls, 200, commit=True)
+    assert runs.cutoff_session_state(sub) == {"state": "ready"}
+
+
+def test_a_list_without_session_items_is_ready_at_once(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    assert runs.cutoff_items(page, sub, [item(eid())], kind="sdk") == "ok"
+    assert runs.cutoff_session_state(sub) == {"state": "ready"}
+
+
+@pytest.mark.parametrize("category, code", [("controls", "controls_not_saved"), ("workflow switch", "edits_not_saved")])
+def test_a_refused_session_item_fails_the_generate_naming_it(clock, category, code):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    refused = eid()
+    label = "Controls change" if category == "controls" else "workflow switch"
+    runs.cutoff_items(page, sub, [session_item(refused, category=category, label=label)], kind="sdk")
+    attempt(page, refused, 409, "not_owner")
+    runs.cutoff_item_state(page, refused, "sent_ended")
+    state = runs.cutoff_session_state(sub)
+    assert state["state"] == "fail" and state["code"] == code and state["label"] == label
+    assert state["message"].startswith(label[:1].upper() + label[1:] + " made before this Generate")
+    assert "nothing was generated" in state["message"]
+
+
+def test_a_session_item_never_sent_fails_as_not_saved(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    unsent = eid()
+    runs.cutoff_items(page, sub, [session_item(unsent, state="unsent_ended")], kind="sdk")
+    state = runs.cutoff_session_state(sub)
+    assert state["state"] == "fail" and state["reason"] == "not_sent"
+    assert state["message"].startswith("Controls change made before this Generate was not saved")
+
+
+@pytest.mark.parametrize("make", ["page_id", "never_issued", "released"])
+def test_an_id_that_is_not_live_fails_at_once(clock, make):
+    answer = hello()
+    page, ids = answer["page_id"], answer["ids"]
+    if make == "page_id":
+        sub = "page.0f0f"
+    elif make == "never_issued":
+        sub = ids[-1][:-6] + "999999"
+    else:
+        sub = ids[0]
+        runs.cutoff_items(page, sub, [], kind="sdk")
+        assert runs.cutoff_release_submission(page, sub)
+    state = runs.cutoff_session_state(sub)
+    assert state["state"] == "fail" and state["code"] == "edits_not_saved"
+    assert "nothing was generated" in state["message"]
+
+
+def test_a_page_gone_before_its_list_fails_the_wait(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    runs.cutoff_channel_closed(page, 1006, answer["conn"])
+    clock.advance(runs.CUTOFF_GRACE_SEC + 1)
+    state = runs.cutoff_session_state(sub)
+    assert state["state"] == "fail" and state["reason"] == "page_gone_before_list"
+
+
+def test_a_held_submission_survives_release_the_sweep_and_the_pages_release(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    runs.cutoff_items(page, sub, [item(eid())], kind="sdk")
+    assert runs.cutoff_hold(sub, 2) and runs.cutoff_held(sub) == 2
+    # The page's release of a refused post is ignored while a Generate holds it.
+    assert runs.cutoff_release_submission(page, sub) is False
+    # The unbound TTL and an abandoned page never drop it either.
+    runs.cutoff_channel_closed(page, 1006, answer["conn"])
+    clock.advance(runs.CUTOFF_GRACE_SEC + runs.CUTOFF_ABANDON_AFTER_GONE_SEC + 3600)
+    hello()
+    assert sub in runs._CUTOFF_SUBMISSIONS and sub not in runs._CUTOFF_TOMBSTONES
+    runs.cutoff_unhold(sub)
+    assert sub in runs._CUTOFF_SUBMISSIONS
+    # The last unhold releases a submission no prompt was bound to.
+    runs.cutoff_unhold(sub)
+    assert runs.cutoff_held(sub) == 0 and sub not in runs._CUTOFF_SUBMISSIONS
+
+
+def test_the_last_unhold_keeps_a_submission_a_child_was_bound_to(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    runs.cutoff_items(page, sub, [item(eid())], kind="sdk")
+    runs.cutoff_hold(sub, 2)
+    runs.bind_cutoff("app-1", stamped(sub, child=0), "")
+    runs.cutoff_unhold(sub, 2)
+    assert sub in runs._CUTOFF_SUBMISSIONS
+    assert runs.cutoff_binding("app-1", EDITOR)["verdict"] == "ok"
+
+
+def test_release_of_a_bound_prompt_waits_for_the_holds(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    runs.cutoff_items(page, sub, [item(eid())], kind="sdk")
+    runs.cutoff_hold(sub, 2)
+    runs.bind_cutoff("app-1", stamped(sub, child=0), "")
+    runs.release_cutoff_prompts(["app-1"])
+    # Child 2 may still be put: the submission stays.
+    assert sub in runs._CUTOFF_SUBMISSIONS
+
+
+def test_an_issued_id_never_sealed_is_released_on_the_last_unhold(clock):
+    answer = hello()
+    sub = answer["ids"][0]
+    runs.cutoff_hold(sub)
+    runs.cutoff_unhold(sub)
+    assert runs.cutoff_session_state(sub)["reason"] == "released"
+
+
+def test_wakers_hear_every_cutoff_change(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    woken = []
+    remove = runs.add_cutoff_waker(lambda: woken.append(1))
+    # A list holding only open items emits no outcome event, but wakes the waiters.
+    runs.cutoff_items(page, sub, [session_item(eid(), state="open")], kind="sdk")
+    assert woken
+    remove()
+    count = len(woken)
+    runs.cutoff_items(page, answer["ids"][1], [], kind="sdk")
+    assert len(woken) == count

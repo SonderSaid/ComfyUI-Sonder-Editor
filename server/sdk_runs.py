@@ -1216,6 +1216,14 @@ CUTOFF_INCARNATION = secrets.token_hex(6)
 _CUTOFF_ISSUED_COUNT = [0]
 _CUTOFF_CHANGED = threading.Condition(_LOCK)
 _CUTOFF_LISTENERS: list[Callable[[dict[str, Any]], None]] = []
+# Called under the lock on every cutoff change, as the condition is notified: a
+# waiter on an event loop (a Sonder App Generate) wakes without polling. A waker
+# must not block or take a lock: it only schedules a wake on its own loop.
+_CUTOFF_WAKERS: list[Callable[[], None]] = []
+# Sonder App Generates holding a submission (Part 1.4 R5): submission id -> count.
+# A held submission is never released, abandoned or aged out, so a child put after
+# an earlier child finished still binds to it.
+_CUTOFF_HOLDS: dict[str, int] = {}
 
 CUTOFF_ID_PREFIX = "c1"
 CUTOFF_ID_BATCH = 16
@@ -1512,6 +1520,32 @@ def add_cutoff_listener(listener: Callable[[dict[str, Any]], None]) -> Callable[
     return remove
 
 
+def add_cutoff_waker(waker: Callable[[], None]) -> Callable[[], None]:
+    """Call ``waker()`` (under the lock, from any thread) whenever cutoff state changes.
+
+    For a waiter on an event loop: the waker only hands a wake to that loop
+    (``loop.call_soon_threadsafe``). Returns a remover.
+    """
+    with _LOCK:
+        _CUTOFF_WAKERS.append(waker)
+
+    def remove() -> None:
+        with _LOCK:
+            if waker in _CUTOFF_WAKERS:
+                _CUTOFF_WAKERS.remove(waker)
+
+    return remove
+
+
+def _notify_changed_locked() -> None:
+    _CUTOFF_CHANGED.notify_all()
+    for waker in list(_CUTOFF_WAKERS):
+        try:
+            waker()
+        except Exception:
+            logger.debug("A cutoff waker failed", exc_info=True)
+
+
 def _emit(events: list[dict[str, Any]]) -> None:
     if not events:
         return
@@ -1547,7 +1581,7 @@ def _changed_locked(page: dict[str, Any] | None, edit_ids, now: float) -> list[d
                 sub = _CUTOFF_SUBMISSIONS.get(sub_id)
                 if sub is not None:
                     _settle_check_locked(sub, now)
-    _CUTOFF_CHANGED.notify_all()
+    _notify_changed_locked()
     return events
 
 
@@ -1791,6 +1825,9 @@ def _new_submission_locked(sub_id: str, page_id: str, kind: str, state: str, now
         "id": sub_id, "page_id": page_id, "kind": "sdk" if kind == "sdk" else "canvas", "state": state,
         "items_known": False, "labels": {}, "item_kinds": {}, "prompt_ids": set(),
         "children": {}, "settled": None, "capped": False, "created_at": now, "posted": None,
+        # Sonder App session items (Part 1.4 R3): item id -> category. Only the
+        # Generate waits for them by scope; the node read is unchanged.
+        "session_items": {}, "session_failures": [],
     }
     _CUTOFF_SUBMISSIONS[sub_id] = sub
     return sub
@@ -1844,7 +1881,7 @@ def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas")
             # go ahead without them. Every Editor of the submission fails (audit H-2).
             sub["items_known"] = True
             sub["settled"] = [("*", "", "", OUTCOME_UNKNOWN, "malformed_list")]
-            _CUTOFF_CHANGED.notify_all()
+            _notify_changed_locked()
             return "malformed"
         if sub["capped"]:
             sub["items_known"] = True
@@ -1870,11 +1907,15 @@ def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas")
                 directory = str(raw.get("project_dir") or "")
                 sub["labels"][item_id] = _clean_label(raw.get("label"))
                 sub["item_kinds"][item_id] = (directory, str(raw.get("project") or "")[:256])
+                if raw.get("scope") == "session":
+                    # A Sonder App session write (Controls, a workflow switch): its
+                    # Generate waits for it before building (Part 1.4 R3).
+                    sub["session_items"][item_id] = _code_text(raw.get("category"))
                 touched.append(item_id)
             sub["items_known"] = True
             events = _changed_locked(page, touched, now)
             _settle_check_locked(sub, now)
-            _CUTOFF_CHANGED.notify_all()
+            _notify_changed_locked()
     _emit(events)
     return "ok"
 
@@ -1922,14 +1963,17 @@ def cutoff_release_submission(page_id: Any, sub_id: Any) -> bool:
     page_id = _uuid(page_id)
     with _LOCK:
         sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is not None and sub["id"] in _CUTOFF_HOLDS:
+            # A Sonder App Generate still holds it (Part 1.4): its last unhold decides.
+            return False
         if sub is None or sub["page_id"] != page_id or sub["prompt_ids"]:
             if sub is None and _CUTOFF_ISSUED.get(str(sub_id or "")) == page_id:
                 _release_id_locked(str(sub_id), page_id)
-                _CUTOFF_CHANGED.notify_all()
+                _notify_changed_locked()
                 return True
             return False
         _release_submission_locked(sub)
-        _CUTOFF_CHANGED.notify_all()
+        _notify_changed_locked()
         return True
 
 
@@ -1942,6 +1986,134 @@ def cutoff_posted(page_id: Any, sub_id: Any, prompt_id: Any) -> bool:
             return False
         sub["posted"] = _key(prompt_id) or None
         return True
+
+
+# -- the Sonder App's Generate (Part 1.4) -----------------------------------------------
+
+def cutoff_hold(sub_id: Any, count: int = 1) -> bool:
+    """A Generate holds its submission until each of its children is put or definitely
+    not (R5): released ids, the unbound TTL and release at the last binding all skip
+    it. ``count`` holds at once, one per child. False for an id that is not a cutoff id."""
+    if not is_cutoff_id(sub_id) or count < 1:
+        return False
+    with _LOCK:
+        _CUTOFF_HOLDS[sub_id] = _CUTOFF_HOLDS.get(sub_id, 0) + int(count)
+    return True
+
+
+def cutoff_unhold(sub_id: Any, count: int = 1) -> None:
+    """Let go of ``count`` holds. On the last one, a submission no prompt is bound to is
+    released (its id joins the page's released ids), and so is an id issued but never
+    sealed into a submission."""
+    if not is_cutoff_id(sub_id) or count < 1:
+        return
+    with _LOCK:
+        held = _CUTOFF_HOLDS.get(sub_id, 0)
+        if held <= 0:
+            return
+        if held > count:
+            _CUTOFF_HOLDS[sub_id] = held - count
+            return
+        del _CUTOFF_HOLDS[sub_id]
+        sub = _CUTOFF_SUBMISSIONS.get(sub_id)
+        if sub is not None:
+            if not sub["prompt_ids"] and not any(b["submission"] == sub_id for b in _CUTOFF_BINDINGS.values()):
+                _release_submission_locked(sub)
+        elif (owner := _CUTOFF_ISSUED.get(sub_id)) is not None:
+            _release_id_locked(sub_id, owner)
+        _notify_changed_locked()
+
+
+def cutoff_held(sub_id: Any) -> int:
+    with _LOCK:
+        return _CUTOFF_HOLDS.get(str(sub_id or ""), 0)
+
+
+SESSION_READY, SESSION_WAIT, SESSION_FAIL = "ready", "wait", "fail"
+# What a Generate refuses with when a session item did not commit: a Controls change,
+# or anything else (a workflow switch, a submission that is not live).
+CODE_CONTROLS_NOT_SAVED, CODE_EDITS_NOT_SAVED = "controls_not_saved", "edits_not_saved"
+
+
+def _session_fail(failures: list[tuple[str, str, str, str]]) -> dict[str, Any]:
+    label, outcome, code, category = failures[0]
+    return {"state": SESSION_FAIL, "code": CODE_CONTROLS_NOT_SAVED if category == "controls" else CODE_EDITS_NOT_SAVED,
+            "label": label, "outcome": outcome, "reason": code,
+            "message": _generate_failure_message([(lab, out, cod) for lab, out, cod, _cat in failures])}
+
+
+def _not_live(code: str, words: str) -> dict[str, Any]:
+    return {"state": SESSION_FAIL, "code": CODE_EDITS_NOT_SAVED, "label": "", "outcome": OUTCOME_UNKNOWN,
+            "reason": code, "message": f"{words}; nothing was generated. Generate again."}
+
+
+def cutoff_session_state(sub_id: Any) -> dict[str, Any]:
+    """What a Sonder App Generate waits for before it builds: ``{"state", ...}``.
+
+    ``ready`` once every session item of the submission committed (the node read's own
+    rule: only committed lets it go on); ``fail`` at once for a session item refused or
+    unknown, or a submission that is not live (a page id the server never issued, one
+    expired, released, abandoned or capped, a damaged list, a page gone before its
+    list), with ``code``, ``label`` and a Generate ``message``; else ``wait`` with
+    ``left`` (None until the list arrives) and ``kinds``. A list with no session item is
+    ready: its project items are waited for in each child's Editor.
+    """
+    now = time.time()
+    sub_id = sub_id if isinstance(sub_id, str) else ""
+    if not is_cutoff_id(sub_id):
+        # The page sealed while its channel was unconfirmed (`page.` id), or sent no id.
+        return _not_live("not_issued", "This Generate's pending edits could not be recorded")
+    with _LOCK:
+        _cutoff_sweep_locked(now)
+        sub = _CUTOFF_SUBMISSIONS.get(sub_id)
+        if sub is None:
+            owner = _CUTOFF_ISSUED.get(sub_id)
+            if owner is not None:
+                page = _CUTOFF_PAGES.get(owner)
+                if page is None or _page_gone_locked(page, now):
+                    return _not_live("page_gone_before_list",
+                                     "This Generate's page closed before its edits were recorded")
+                return {"state": SESSION_WAIT, "left": None, "kinds": []}
+            if sub_id in _CUTOFF_RELEASED:
+                return _not_live("released", "This Generate's record of its edits was released")
+            if sub_id in _CUTOFF_TOMBSTONES:
+                return _not_live(VERDICT_ABANDONED, "This Generate's page closed before it was sent")
+            match = _CUTOFF_ID_RE.fullmatch(sub_id)
+            if match and (match.group(1) != CUTOFF_INCARNATION or int(match.group(2)) <= _CUTOFF_ISSUED_COUNT[0]):
+                return _not_live(VERDICT_EXPIRED, "This Generate's record of its pending edits has expired")
+            return _not_live(VERDICT_NEVER_ISSUED, "This Generate's pending edits were never recorded")
+        if sub["capped"]:
+            return _not_live(VERDICT_CAPPED, _VERDICT_WORDS[VERDICT_CAPPED])
+        if sub["settled"] is not None:
+            whole = [item for item in sub["settled"] if item[0] == "*"]
+            if whole:
+                _dir, _project, label, outcome, code = whole[0]
+                return _not_live(code, "This Generate's list of edits could not be read"
+                                 if code == "malformed_list" else
+                                 "This Generate's page closed before its edits were recorded")
+            if sub["session_failures"]:
+                return _session_fail(sub["session_failures"])
+            return {"state": SESSION_READY}
+        page = _CUTOFF_PAGES.get(sub["page_id"])
+        if not sub["items_known"]:
+            if page is None or _page_gone_locked(page, now):
+                return _not_live("page_gone_before_list", "This Generate's page closed before its edits were recorded")
+            return {"state": SESSION_WAIT, "left": None, "kinds": []}
+        waiting, failures = [], []
+        for item_id, category in sub["session_items"].items():
+            outcome, code = _outcome_locked(page, item_id, now)
+            if outcome == OUTCOME_COMMITTED:
+                continue
+            label = sub["labels"].get(item_id, "")
+            if outcome == OUTCOME_WAIT:
+                waiting.append(label)
+            else:
+                failures.append((label, outcome, code, category))
+        if failures:
+            return _session_fail(failures)
+        if waiting:
+            return {"state": SESSION_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
+        return {"state": SESSION_READY}
 
 
 # -- settling, release and the sweep ----------------------------------------------------
@@ -1960,14 +2132,18 @@ def _settle_check_locked(sub: dict[str, Any], now: float) -> None:
             sub["settled"] = [("*", "", "", OUTCOME_UNKNOWN, "page_gone_before_list")]
             _drop_item_refs_locked(sub)
         return
-    failures = []
+    failures, session_failures = [], []
     for item_id, (item_dir, item_project) in sub["item_kinds"].items():
         outcome, code = _outcome_locked(page, item_id, now)
         if outcome == OUTCOME_WAIT:
             return
         if outcome != OUTCOME_COMMITTED:
             failures.append((item_dir, item_project, sub["labels"].get(item_id, ""), outcome, code))
+            if item_id in sub["session_items"]:
+                session_failures.append((sub["labels"].get(item_id, ""), outcome, code,
+                                         sub["session_items"][item_id]))
     sub["settled"] = failures
+    sub["session_failures"] = session_failures
     _drop_item_refs_locked(sub)
 
 
@@ -2023,7 +2199,9 @@ def _cutoff_sweep_locked(now: float, force: bool = False) -> None:
     for sub in list(_CUTOFF_SUBMISSIONS.values()):
         page = _CUTOFF_PAGES.get(sub["page_id"])
         gone = page is None or _page_gone_locked(page, now)
-        if not sub["prompt_ids"] and sub["state"] == "sealed" and (
+        # A held submission is a Sonder App Generate's, waiting or putting its
+        # children: it is never abandoned, however long that takes (R5).
+        if not sub["prompt_ids"] and sub["state"] == "sealed" and sub["id"] not in _CUTOFF_HOLDS and (
                 (gone and (page is None or now - (page["gone_at"] or now) >= CUTOFF_ABANDON_AFTER_GONE_SEC))
                 or now - sub["created_at"] >= CUTOFF_UNBOUND_TTL_SEC):
             _abandon_submission_locked(sub)
@@ -2156,7 +2334,7 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
             for key, binding in _CUTOFF_BINDINGS.items():
                 if key[0] == prompt_id:
                     binding["verdict"] = VERDICT_DUPLICATE
-        _CUTOFF_CHANGED.notify_all()
+        _notify_changed_locked()
         return sum(1 for key in _CUTOFF_BINDINGS if key[0] == prompt_id)
 
 
@@ -2184,10 +2362,12 @@ def release_cutoff_prompts(prompt_ids) -> int:
             sub["prompt_ids"] -= wanted
             for prompt_id in wanted:
                 sub["children"].pop(prompt_id, None)
-            if not sub["prompt_ids"] and not any(b["submission"] == sub_id for b in _CUTOFF_BINDINGS.values()):
+            # A Generate still putting children holds it: a later child binds to it (R5).
+            if (not sub["prompt_ids"] and sub_id not in _CUTOFF_HOLDS
+                    and not any(b["submission"] == sub_id for b in _CUTOFF_BINDINGS.values())):
                 _release_submission_locked(sub)
         if released:
-            _CUTOFF_CHANGED.notify_all()
+            _notify_changed_locked()
         return released
 
 
@@ -2328,10 +2508,25 @@ def _failure_message(failures: list[tuple[str, str, str]]) -> str:
     return _with_more(head, failures)
 
 
-def _with_more(head: str, failures: list[tuple[str, str, str]]) -> str:
+def _with_more(head: str, failures: list[tuple[str, str, str]],
+               ending: str = "the Editor did not read the project") -> str:
     more = len(failures) - 1
     tail = f", and {more} more edit{'s' if more > 1 else ''} did not save" if more > 0 else ""
-    return f"{head}{tail}; the Editor did not read the project."
+    return f"{head}{tail}; {ending}."
+
+
+def _generate_failure_message(failures: list[tuple[str, str, str]]) -> str:
+    """A Sonder App Generate refused before building: names the session edit, as the
+    node read's message does, but nothing was read (Part 1.4, audit M5)."""
+    label, outcome, code = failures[0]
+    what = (label[:1].upper() + label[1:]) if label else "An edit"
+    if code == "not_sent":
+        head = f"{what} made before this Generate was not saved"
+    else:
+        reason = (_CODE_WORDS.get(code) or code.replace("_", " ")) if code else ""
+        head = f"{what} made before this Generate {_OUTCOME_WORDS.get(outcome, 'was not saved')}" + (
+            f" ({reason})" if reason else "")
+    return _with_more(head, failures, "nothing was generated")
 
 
 _VERDICT_WORDS = {
@@ -2368,5 +2563,7 @@ def reset_for_tests() -> None:
         _CUTOFF_ISSUED.clear()
         _CUTOFF_RELEASED.clear()
         _CUTOFF_TOMBSTONES.clear()
+        _CUTOFF_WAKERS.clear()
+        _CUTOFF_HOLDS.clear()
         _CUTOFF_ISSUED_COUNT[0] = 0
         _CUTOFF_LAST_SWEEP[0] = 0.0

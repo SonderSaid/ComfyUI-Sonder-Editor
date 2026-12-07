@@ -3,7 +3,7 @@
 import { installComfyApiShim } from './comfy_api_shim.js';
 import { injectSonderFontFaces, applyNativeControlTheme } from './editor_theme.js';
 import { mountToastStack } from './editor_toast_stack.js';
-import { configureNotifications, notifyError, notifySuccess } from './editor_notifications.js';
+import { configureNotifications, notifyError, notifySuccess, notifyWarning } from './editor_notifications.js';
 import { getEditorSettings, updateEditorSettings, notificationCoreConfig, subscribeEditorSettings } from './editor_settings.js';
 import { createSonderProject } from './project_create.js';
 import { SDK_SECRET_HEADER, readSdkSecret, storeSdkSecret, takeSdkExitFlag } from './sdk_host.js';
@@ -469,5 +469,7 @@ function boot() {
     window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload(); });
     window.addEventListener('pagehide', () => { active = false; clearTimeout(exitPollTimer); statusCheck.stop(); clearTimeout(listsSlowTimer); clearTimeout(thumbTimer); clearTimeout(thumbPollTimer); popup?.(); dialog?.(); offKeys(); unsubscribe(); removeStyle(); for (const view of views) view.cleanup(); }, { once: true });
     document.body.classList.add('ready'); render(); void run(async () => { await refresh(); if (exitFlag) void pollExitSession(); });
+    // Edits the Sonder App's Exit could not confirm (Run cutoff Part 1.4): said once; the flag is already taken.
+    if (exitFlag?.notice?.title) notifyWarning(String(exitFlag.notice.title), { detail: exitFlag.notice.detail || undefined, source: 'sdk-exit-notice' });
 }
 if (isLauncherPage()) boot();

@@ -1275,3 +1275,292 @@ def test_generate_names_nodes_missing_since_a_replace(world):
     error = asyncio.run(go())
     assert error.code == "missing_nodes" and error.details["missing_nodes"] == ["KSampler"]
     assert not world.client.submitted
+
+
+# ── Run cutoff Part 1.4: a Generate waits for the session edits made before it ──
+# Plan: `Memories/plans/run-cutoff-phase1-part4-2026-12.md`, sections 1-2 and 5.
+
+from server import write_request  # noqa: E402
+
+
+@pytest.fixture
+def quick_poll(monkeypatch):
+    monkeypatch.setattr(sdk_runner, "CUTOFF_WAIT_POLL_SEC", 0.02)
+
+
+def sealed_page(*session_items):
+    """A page channel with one sealed Sonder App submission listing ``session_items``
+    (ids, each a Controls write still in flight)."""
+    answer = sdk_runs.cutoff_hello("", "", ())
+    page, sub = answer["page_id"], answer["ids"][0]
+    listed = [{"id": item_id, "kind": "write", "label": "Controls change", "state": "sent", "project": "",
+               "project_dir": "", "scope": "session", "category": "controls"} for item_id in session_items]
+    assert sdk_runs.cutoff_items(page, sub, listed, kind="sdk") == "ok"
+    return page, sub
+
+
+def commit_item(page, item_id):
+    edit = write_request.parse_edit(item_id, page, None, None)
+    sdk_runs.record_edit_committed(edit)
+
+
+def refuse_item(page, item_id, code="not_owner"):
+    edit = write_request.parse_edit(item_id, page, None, None)
+    sdk_runs.cutoff_attempt_end(sdk_runs.cutoff_attempt_begin(edit), 409, code)
+    sdk_runs.cutoff_item_state(page, item_id, "sent_ended")
+
+
+async def until(predicate, timeout=2.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not reached")
+        await asyncio.sleep(0.01)
+
+
+def import_uuid():
+    import uuid
+    return str(uuid.uuid4())
+
+
+def test_a_generate_waits_for_its_session_items_then_submits_stamped_children(world, quick_poll):
+    item = import_uuid()
+    page, sub = sealed_page(item)
+
+    async def go():
+        session = await world.open()
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=2, editor_values=editor_values(), editor_values_seq=1,
+            cutoff={"submission": sub, "pending": True}))
+        await until(lambda: session.runs and session.runs[0].waiting == {"left": 1, "kinds": ["Controls change"]})
+        waiting = session.runs[0]
+        public = waiting.public()
+        # Reserved against the cap: the parent plus one more take.
+        state = (len(session.runs), session.reserved, public["state"], public["waiting"], list(world.client.submitted),
+                 sdk_runs.cutoff_held(sub))
+        # The position was written before the wait.
+        position = sdk_templates.read_editor_state(PROJECT)["selection_start"]
+        commit_item(page, item)
+        result = await task
+        return session, waiting, state, position, result
+
+    session, parent, state, position, result = asyncio.run(go())
+    assert state == (1, 1, "submitting", {"left": 1, "kinds": ["Controls change"]}, [], 2)
+    assert position == 40
+    assert result["run_ids"][0] == parent.run_id and len(result["run_ids"]) == 2
+    stamps = [graph["1"]["_meta"]["sonder_cutoff"] for graph in world.client.submitted]
+    assert stamps == [{"id": sub, "p": 1, "child": 1}, {"id": sub, "p": 1, "child": 2}]
+    assert parent.token and parent.waiting is None and "waiting" not in parent.public()
+    assert session.reserved == 0 and sdk_runs.cutoff_held(sub) == 0
+    assert [run.state for run in session.runs] == [QUEUED, QUEUED]
+
+
+@pytest.mark.parametrize("category, code", [("controls", "controls_not_saved"), ("workflow switch", "edits_not_saved")])
+def test_a_refused_session_item_refuses_the_generate_and_keeps_the_position(world, quick_poll, category, code):
+    item = import_uuid()
+    answer = sdk_runs.cutoff_hello("", "", ())
+    page, sub = answer["page_id"], answer["ids"][0]
+    sdk_runs.cutoff_items(page, sub, [{"id": item, "kind": "write", "label": "Mode choice" if category == "controls"
+                                       else "workflow switch", "state": "sent", "project": "", "project_dir": "",
+                                       "scope": "session", "category": category}], kind="sdk")
+
+    async def go():
+        session = await world.open()
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=1, editor_values=editor_values(), editor_values_seq=1,
+            cutoff={"submission": sub, "pending": True}))
+        await until(lambda: bool(session.runs))
+        refuse_item(page, item)
+        with pytest.raises(SdkError) as raised:
+            await task
+        return session, raised.value
+
+    session, error = asyncio.run(go())
+    assert error.code == code and error.status == 409
+    assert "made before this Generate" in str(error) and "nothing was generated" in str(error)
+    assert world.client.submitted == [] and session.runs == [] and session.reserved == 0
+    assert sdk_templates.read_editor_state(PROJECT)["selection_start"] == 40
+    # Nothing was bound: the last unhold released the submission.
+    assert sdk_runs.cutoff_held(sub) == 0 and sub not in sdk_runs._CUTOFF_SUBMISSIONS
+
+
+def test_a_generate_with_nothing_pending_does_not_wait_or_make_a_parent(world):
+    async def go():
+        session = await world.open()
+        return await world.runner.generate(session, tab_session_id="tab-1", count=1,
+                                           cutoff={"submission": None, "pending": False})
+
+    result = asyncio.run(go())
+    assert len(result["run_ids"]) == 1
+    assert "sonder_cutoff" not in world.client.submitted[0]["1"].get("_meta", {})
+
+
+def test_an_unconfirmed_channel_id_fails_at_once(world, quick_poll):
+    async def go():
+        session = await world.open()
+        with pytest.raises(SdkError) as raised:
+            await world.runner.generate(session, tab_session_id="tab-1", count=1,
+                                        cutoff={"submission": "page.0f0f", "pending": True})
+        return session, raised.value
+
+    session, error = asyncio.run(go())
+    assert error.code == "edits_not_saved" and session.runs == [] and world.client.submitted == []
+
+
+@pytest.mark.parametrize("how", ["waiting_only", "cancel_all", "cancel_run"])
+def test_cancel_ends_a_waiting_generate_before_it_is_sent(world, quick_poll, how):
+    item = import_uuid()
+    page, sub = sealed_page(item)
+
+    async def go():
+        session = await world.open()
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=3, cutoff={"submission": sub, "pending": True}))
+        await until(lambda: bool(session.runs))
+        if how == "waiting_only":
+            answer = await world.runner.cancel_waiting(session)
+        elif how == "cancel_all":
+            answer = await world.runner.cancel(session)
+        else:
+            answer = await world.runner.cancel_run(session, session.runs[0].run_id)
+        with pytest.raises(SdkError) as raised:
+            await task
+        return session, raised.value, answer
+
+    session, error, answer = asyncio.run(go())
+    assert error.code == "canceled_before_submit"
+    assert len(answer["canceling"]) == 1
+    assert world.client.submitted == [] and session.runs == [] and session.reserved == 0
+    assert sdk_runs.cutoff_held(sub) == 0
+
+
+def test_leave_anyway_after_the_wait_but_before_the_submit_sends_nothing(world, quick_poll):
+    """Audit finding 5: the wait has ended (`waiting` is None) but child 1 is not sent
+    yet; Leave anyway still cancels it."""
+    item = import_uuid()
+    page, sub = sealed_page(item)
+    seen = {}
+
+    async def go():
+        session = await world.open()
+        original = world.runner._ensure_proxy
+
+        async def leave_then_proxy():
+            # Between the wait and the submit: the parent no longer waits.
+            seen["waiting"] = session.runs[0].waiting
+            seen["answer"] = await world.runner.cancel_waiting(session)
+            return await original()
+
+        world.runner._ensure_proxy = leave_then_proxy
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=2, cutoff={"submission": sub, "pending": True}))
+        await until(lambda: bool(session.runs))
+        commit_item(page, item)
+        with pytest.raises(SdkError) as raised:
+            await task
+        return session, raised.value
+
+    session, error = asyncio.run(go())
+    assert seen["waiting"] is None and len(seen["answer"]["canceling"]) == 1
+    assert error.code == "canceled_before_submit"
+    assert world.client.submitted == [] and session.runs == [] and session.reserved == 0
+    assert sdk_runs.cutoff_held(sub) == 0
+
+
+def test_leave_anyway_leaves_submitted_takes_alone(world, quick_poll):
+    async def go():
+        session = await world.open()
+        await world.runner.generate(session, tab_session_id="tab-1", count=1)
+        answer = await world.runner.cancel_waiting(session)
+        return session, answer
+
+    session, answer = asyncio.run(go())
+    assert answer["canceling"] == [] and not session.runs[0].cancel_requested
+
+
+def test_another_tabs_claim_ends_the_wait_but_this_tabs_released_claim_does_not(world, quick_poll):
+    first, second = import_uuid(), import_uuid()
+    page, sub = sealed_page(first)
+    _page2, sub2 = sealed_page(second)
+
+    async def go():
+        session = await world.open()
+        # This tab's claim lapsed (Exit, pagehide): the wait goes on and submits.
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=1, cutoff={"submission": sub, "pending": True}))
+        await until(lambda: bool(session.runs))
+        world.owners[session.session_id] = {"session_id": "tab-1", "status": "orphaned"}
+        await asyncio.sleep(0.06)
+        world.owners.pop(session.session_id)
+        await asyncio.sleep(0.06)
+        commit_item(page, first)
+        survived = await task
+        # Another tab takes the session over while a Generate waits.
+        world.owners[session.session_id] = {"session_id": "tab-1", "status": "active"}
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=1, cutoff={"submission": sub2, "pending": True}))
+        await until(lambda: any(run.waiting for run in session.runs))
+        world.owners[session.session_id] = {"session_id": "tab-2", "status": "active"}
+        with pytest.raises(SdkError) as raised:
+            await task
+        return session, survived, raised.value
+
+    session, survived, error = asyncio.run(go())
+    assert len(survived["run_ids"]) == 1
+    assert error.code == "not_owner"
+    assert len(session.runs) == 1 and len(world.client.submitted) == 1
+
+
+def test_waiting_generates_reserve_their_takes_against_the_cap(world, quick_poll):
+    first, second = import_uuid(), import_uuid()
+    _page1, sub1 = sealed_page(first)
+    _page2, sub2 = sealed_page(second)
+
+    async def go():
+        session = await world.open()
+        tasks = [asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=8, cutoff={"submission": sub, "pending": True}))
+            for sub in (sub1, sub2)]
+        await until(lambda: len(session.runs) == 2)
+        with pytest.raises(SdkError) as raised:
+            await world.runner.generate(session, tab_session_id="tab-1", count=1)
+        await world.runner.cancel_waiting(session)
+        for task in tasks:
+            with pytest.raises(SdkError):
+                await task
+        return session, raised.value
+
+    session, error = asyncio.run(go())
+    assert error.code == "too_many_runs"
+    assert session.reserved == 0 and session.runs == []
+
+
+def test_a_workflow_switch_during_the_wait_refuses_the_generate(world, quick_poll):
+    item = import_uuid()
+    page, sub = sealed_page(item)
+
+    async def go():
+        session = await world.open()
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=1, expected_template_id=world.template_id,
+            cutoff={"submission": sub, "pending": True}))
+        await until(lambda: bool(session.runs))
+        session.template_id = "another-workflow"
+        with pytest.raises(SdkError) as raised:
+            await task
+        return session, raised.value
+
+    session, error = asyncio.run(go())
+    assert error.code == "workflow_changed" and session.runs == [] and world.client.submitted == []
+
+
+def test_comfyui_does_not_cancel_a_handler_whose_client_left():
+    """The wait outlives the page (Exit, pagehide): ComfyUI's AppRunner must keep
+    aiohttp's handler_cancellation off (its default) so the Generate is not cancelled."""
+    import pathlib
+    server_py = pathlib.Path(r"D:\Stability Matrix\Stability Data\Packages\ComfyUI Sonder Test\server.py")
+    if not server_py.exists():
+        pytest.skip("the ComfyUI test install is not on this machine")
+    text = server_py.read_text(encoding="utf-8", errors="replace")
+    assert "AppRunner(" in text
+    assert "handler_cancellation=True" not in text

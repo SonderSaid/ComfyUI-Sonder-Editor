@@ -100,6 +100,23 @@ const intentOf = args => (Array.isArray(args?.[2]) ? null : args?.[2]?.intent ||
 // Commits what the user typed in every panel. False when a commit threw: the run
 // is refused (fail closed, as the project seal does).
 function commitPanels() {
+    return commitPanelsForRun();
+}
+
+/**
+ * `host.applyChanges` options carrying a Controls write's run item (Part 1.4): the
+ * options unchanged when there is none (the canvas and mounted hosts open none).
+ */
+export function withRunItem(options, item) {
+    return item ? { ...(options || {}), cutoffItem: item } : options;
+}
+
+/**
+ * The same commit for the Sonder App's Generate (Run cutoff Part 1.4), which waits
+ * on the server instead of here: each panel's focused field and waiting seed step
+ * commit, and each opens its run item synchronously (`runWrite`). False when one threw.
+ */
+export function commitPanelsForRun() {
     let ok = true;
     for (const panel of [...panels]) {
         try {

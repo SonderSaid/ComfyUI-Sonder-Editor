@@ -1,12 +1,14 @@
 import { installComfyApiShim } from "./comfy_api_shim.js";
 import { FONT, THEME, applyNativeControlTheme, chromeButtonCss, injectSonderFontFaces, statusPillCss } from "./editor_theme.js";
 import { mountToastStack } from "./editor_toast_stack.js";
-import { configureNotifications, notify, notifySuccess, notifyWarning } from "./editor_notifications.js";
+import { configureNotifications, notify, notifyProgress, notifySuccess, notifyWarning } from "./editor_notifications.js";
 import { getEditorSettings, notificationCoreConfig, subscribeEditorSettings } from "./editor_settings.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { LAUNCHER_WINDOW_NAME } from "./sdk_setup_client.js";
 import { modelMessage } from "./launcher_view.js";
 import { createMountedControlsHost } from "./controls_host_remote.js";
+import { commitPanelsForRun } from "./controls_run_wait.js";
+import { getRunCutoff, installOutcomeTeller, installRunCutoff, pageChannelUrl, toldText } from "./run_cutoff.js";
 import { createRunOutputsClient, createRunRequestClient } from "./run_outputs_client.js";
 import { createMountedViewsHost, createSdkViewsHost } from "./views_hosts.js";
 import { newSessionId } from "./session_ids.js";
@@ -453,6 +455,12 @@ async function runSdkTab() {
     tabDiagRecord("sdk_tab_start", { project_id: projectId, sdk_session_id: sdkSessionId });
 
     installProjectVersionFetchPatch();
+    // The page's run cutoff check (Run cutoff Part 1.4): a Generate seals the edits
+    // made before its click, and the server waits for them. One teller says a
+    // refusal no open editor shows (after Exit, a project switch or displacement).
+    installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)) });
+    installOutcomeTeller(getRunCutoff(), (title, detail) =>
+        notifyWarning(title, { detail, source: "run-cutoff-told" }));
 
     const stateResp = await fetchJson(`/sonder-editor/sdk/session/${encodeURIComponent(sdkSessionId)}/state`, {
         headers: { [sdk.SDK_SECRET_HEADER]: secret },
@@ -536,20 +544,91 @@ async function runSdkTab() {
         hostMode: "sdk",
         generationHost: host,
         onProjectLoadFailed: status => failProjectLoad(status),
+        // Exit waits for the edits made before it, and for a Generate not yet
+        // answered, while the page is intact (Run cutoff Part 1.4).
+        beforeExitFullscreen: () => appExitWait(),
         // Exit returns to the Launcher; takes still generating keep going and
         // the Launcher says so.
         onFullscreenExit: async () => {
-            void host.flushValues();
-            await host.drainSaves();
             sdk.writeSdkExitFlag({
                 session_id: sdkSessionId,
                 project: projectId,
                 template_id: host.templateId,
                 template_name: host.templateName,
+                ...(exitNotice ? { notice: exitNotice } : {}),
             });
             window.location.assign(launcherHref);
         },
     });
+    // What the Launcher says once after this Exit: edits told while leaving, and
+    // those Leave anyway left unconfirmed.
+    let exitNotice = null;
+    async function appExitWait() {
+        exitNotice = null;
+        // A focused Controls field and a waiting seed step save now, with their items.
+        commitPanelsForRun();
+        void host.flushValues();
+        // Declared before whenSettled: its first progress call runs synchronously.
+        let remaining = 0, phase = "edits", notice = null, shown = false, leftAnyway = false, leaveNow;
+        const leave = new Promise(resolve => { leaveNow = resolve; });
+        const watch = getRunCutoff().whenSettled({ onProgress: left => { remaining = left; if (shown) paint(); } });
+        const text = () => phase === "edits"
+            ? `Saving ${remaining} ${remaining === 1 ? "edit" : "edits"} before closing…`
+            : "Waiting for Generate to start…";
+        function paint() {
+            if (!shown) return;
+            if (notice?.alive?.()) {
+                notice.update({ message: text() });
+                return;
+            }
+            notice = notifyProgress({ verb: null, message: text(), source: "sdk-exit-wait", foreground: false,
+                actions: [{ label: "Leave anyway", variant: "warning", dismiss: true, fn: () => {
+                    leftAnyway = true;
+                    leaveNow();
+                } }] });
+        }
+        const timer = setTimeout(() => { shown = true; paint(); }, 500);
+        try {
+            let told = await Promise.race([watch.promise, leave]);
+            let unconfirmed = [];
+            if (leftAnyway) {
+                unconfirmed = watch.pending();
+                // Only the edits this Exit waited for, never failures told earlier in the session.
+                told = watch.abandon();
+            }
+            const toldNow = Array.isArray(told) ? told : [];
+            if (!leftAnyway && host.generateInFlight > 0) {
+                phase = "generate";
+                if (shown) paint();
+                await Promise.race([host.whenGeneratesAnswered(), leave]);
+            }
+            let canceled = false;
+            if (leftAnyway) {
+                // Runs already submitted keep going; only Generates waiting for edits stop (R6).
+                const result = await Promise.race([host.cancelWaiting({ keepalive: true }),
+                    new Promise(resolve => setTimeout(() => resolve(null), 1500))]);
+                canceled = Array.isArray(result?.payload?.canceling) && result.payload.canceling.length > 0;
+            }
+            const edits = [
+                ...toldNow.map(toldText),
+                ...unconfirmed.map(label => toldText({ label, outcome: "unknown" })),
+            ];
+            const details = [...(edits.length > 1 ? edits : []),
+                ...(canceled ? [`The Generate waiting for ${edits.length === 1 ? "it" : "them"} was canceled`] : [])];
+            if (edits.length || canceled) {
+                exitNotice = {
+                    title: edits.length === 1 ? `${edits[0]}.`
+                        : edits.length ? `${edits.length} edits made before Exit were not saved.`
+                            : "A Generate waiting for edits was canceled.",
+                    detail: details.length && edits.length ? details.join(". ") + "." : "",
+                };
+            }
+        } finally {
+            clearTimeout(timer);
+            shown = false;
+            notice?.dismiss?.();
+        }
+    }
     editor.updateProject(projectId);
     editor.applyWidgetState(host.values);
     // Observed outputs of this session's runs (data only; Output Views read it).
@@ -771,6 +850,9 @@ async function runSdkTab() {
         if (displace.isDisplaced() || projectLoadFailed) return;
         ownership.stop();
         const savingValues = host.hasUnsavedValues();
+        // A Generate still waiting for its answer may be waiting on the server for
+        // this page's edits: no release, so its owner check passes (Part 1.4).
+        const generating = host.generateInFlight > 0;
         void host.flushValues({ keepalive: true });
         try {
             editor?._drainProjectMutations?.("sdk_tab_pagehide").catch(() => {});
@@ -782,7 +864,7 @@ async function runSdkTab() {
         // a last save is in flight: a release processed first would refuse it
         // (not_owner). The owner then lapses to orphaned, which housekeeping
         // also drops, and a reopen takes it over.
-        if (host.ownerState === "ended" || savingValues) return;
+        if (host.ownerState === "ended" || savingValues || generating) return;
         sendReleaseBeacon(projectId, { host_id: sdkSessionId, source_node_id: "", session_id: sessionId },
             () => releaseEditorSession(projectId, sessionId, false, sdkSessionId, "").catch(() => {}));
     });
