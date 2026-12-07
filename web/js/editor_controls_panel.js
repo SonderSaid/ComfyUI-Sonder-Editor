@@ -19,6 +19,7 @@ import { renderPanelMarkdown, splitPanelMarkdownTitle } from "./panel_markdown.j
 import { createDisclosureMemory, createValueMemory } from "./disclosure_memory.js";
 import { CANVAS_INTEGER_CEILING, intStep, seedBounds, stepSeed } from "./controls_seed_step.js";
 import { register, PRIORITY, PRESERVE_DEFAULT } from "./keyboard_ownership.js";
+import { noteRunSave, registerControlsPanel } from "./controls_run_wait.js";
 import { EDITOR_COLORS as COLORS, FONT, RADIUS, SPACE, TYPE, applyNativeControlTheme, setButtonDisabled, setButtonVariant } from "./editor_theme.js";
 
 let nextPanel = 0;
@@ -156,6 +157,13 @@ export function mountControlsPanel(container, host) {
     let validTargets = null,
         layoutSaving = false;
     container.dataset.sonderControlsPanel = "true";
+    // The field with an IME composition open, whatever editor owns it: a run
+    // never commits half-composed text (commitForRun).
+    let composingField = null;
+    const compositionStart = e => { composingField = e.target; };
+    const compositionEnd = e => { if (composingField === e.target) composingField = null; };
+    container.addEventListener("compositionstart", compositionStart);
+    container.addEventListener("compositionend", compositionEnd);
     // A node's own help on its setting: the label on hover, the value control on
     // keyboard focus (plans/live-workflow-phase-4-controls-modes.md D6).
     const tips = createHoverTip(container);
@@ -474,7 +482,12 @@ export function mountControlsPanel(container, host) {
     }
     function track(work, blocksRun = false) {
         pending.add(work);
-        if (blocksRun) runPending.add(work);
+        if (blocksRun) {
+            runPending.add(work);
+            // Held by the Run wait (controls_run_wait.js), which outlives this
+            // panel: a save still in flight after a teardown still holds runs.
+            noteRunSave(work);
+        }
         work.finally(() => {
             pending.delete(work);
             runPending.delete(work);
@@ -1862,11 +1875,43 @@ export function mountControlsPanel(container, host) {
             clearTimeout(timer);
         }
     }
+    // A Run's commit (Run cutoff Part 1.3, controls_run_wait.js): what the user
+    // typed is saved now, without moving focus or repainting a picker, so the
+    // Run waits for it. A field mid-composition, notes, the note editor and the
+    // Editor-settings mirrors (browser-local, not in the graph) are left alone.
+    // Unlike flushPending, nothing is awaited here: the Run wait collects the
+    // saves this starts.
+    function commitForRun() {
+        if (destroyed) return;
+        // A seed step still waiting for its pause saves now: the run uses it.
+        for (const row of rows.values()) void flushSeedStep(row);
+        const active = document.activeElement;
+        if (!active || !container.contains(active) || active === composingField) return;
+        const row = [...rows.values()].find(row => row.input === active || row.editor?.contains?.(active)
+            || row.picker?.contains(active));
+        if (!row || row.suppress) return;
+        if (row.editor) {
+            row.editor.commitFocused?.();
+            return;
+        }
+        if (row.picker) {
+            // A folder's typed text is its value; a list picker's typed text is a filter.
+            const value = row.picker.freeText ? row.picker.typedValue() : null;
+            if (value === null || !row.input || row.input.disabled || same(value, row.editStart)) return;
+            const before = row.editStart;
+            row.editStart = value;
+            void commit(row, row.target, value, before);
+            return;
+        }
+        if (row.input === active) void commitValue(row);
+    }
+    const unregisterRunCommit = registerControlsPanel({ commitForRun });
     const unsubscribe = host.subscribe(view => render(view));
     render();
     return {
         render,
         flushPending,
+        commitForRun,
         destroy() {
             // A waiting seed step is a value the user chose: it still saves.
             for (const row of rows.values()) void flushSeedStep(row);
@@ -1876,6 +1921,9 @@ export function mountControlsPanel(container, host) {
             manage?.destroy();
             destroyed = true;
             container.removeEventListener("mouseover", valueTitle);
+            container.removeEventListener("compositionstart", compositionStart);
+            container.removeEventListener("compositionend", compositionEnd);
+            unregisterRunCommit();
             arrangement.destroy();
             workflowHeader.destroy();
             modes.destroy();

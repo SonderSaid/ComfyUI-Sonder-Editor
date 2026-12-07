@@ -196,6 +196,8 @@ export function mountReferenceLanePicker({ commit, onEditing = () => {} }) {
             setOpen(false);
             paint();
         },
+        // Nothing typed: every change commits as it is made.
+        commitFocused() {},
         flush() {},
         destroy() {
             setOpen(false);
@@ -248,6 +250,12 @@ export function mountDriverLanePicker({ commit, onEditing = () => {} }) {
         if (!Number.isSafeInteger(lane) || lane < 1) { typed.value = String(value + 1); return; }
         send(lane - 1);
     });
+    // A run's commit of the typed lane: as the change event, but an invalid
+    // lane is left as typed (the change event restores it later).
+    const commitTyped = () => {
+        const lane = Number(typed.value);
+        if (Number.isSafeInteger(lane) && lane >= 1) send(lane - 1);
+    };
 
     function paint(choices, editable) {
         // The last good list stays shown while it is re-read or a refresh fails.
@@ -294,6 +302,8 @@ export function mountDriverLanePicker({ commit, onEditing = () => {} }) {
             select.value = String(value);
             typed.value = String(value + 1);
         },
+        // A run commits the typed lane in place, without moving focus.
+        commitFocused() { if (document.activeElement === typed) commitTyped(); },
         flush() { if (document.activeElement === typed) typed.blur(); },
         destroy() { el.remove(); },
     };

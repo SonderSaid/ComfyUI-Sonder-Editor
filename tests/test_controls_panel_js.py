@@ -81,7 +81,8 @@ if(SCENARIO==='markdown'){
     const pickerData={reference_lanes:{status:'ready',sceneName:'Saloon',source:'live',lanes:[refLane(0),refLane(1,'audio'),refLane(2),refLane(3)]},
         driver_lane:{status:'ready',sceneName:'Saloon',drivers:[{laneIndex:0,name:'Zero'},{laneIndex:1,name:'One'}]},
         asset_folder:{status:'ready',folders:['Shots','Takes/A']}};
-    if(SCENARIO==='pickers'){
+    if(SCENARIO==='run-commit-pickers')pickerData.driver_lane={status:'error',error:'offline'};
+    if(SCENARIO==='pickers'||SCENARIO==='run-commit-pickers'){
         host.pickers={get:k=>pickerData[k],setInterest(k){pickerInterest=[...k].sort();},
             subscribe(cb){pickerSubs.add(cb);return()=>pickerSubs.delete(cb);}};
         const b=(id,label,kind,value,extra)=>({source:'binding',binding_id:id,label,kind,value,status:'ok',order:0,group:'',section:'workflow',note:'',...extra});
@@ -1129,17 +1130,123 @@ if(SCENARIO==='markdown'){
         assert.ok(!button(byTarget('execution:x:mode'),'Remove'));
         assert.match(byTarget('execution:x:mode').textContent,/Canvas only/);
     }
+    if(SCENARIO==='run-commit'){
+        // Run cutoff Part 1.3: a Run commits what was typed, without blurring,
+        // and waits for the save (controls_run_wait.js).
+        const wait=await import(RUNWAIT_URL);
+        const steps=()=>input('binding:steps:value');
+        let blurred=0;steps().addEventListener('blur',()=>blurred++);
+        steps().focus();steps().value='33';
+        defer=true;
+        let outcome=null;
+        wait.waitForControls().then(v=>{outcome=v;});
+        assert.equal(document.activeElement,steps(),'focus stays on the field');
+        assert.equal(blurred,0);
+        await settle();
+        assert.deepEqual(calls.at(-1),{'binding:steps:value':'33'});
+        assert.equal(wait.controlsRunWaitState().saves,1,'the run save is held by the wait');
+        assert.equal(outcome,null,'the wait holds until the save lands');
+        resolveWrite();defer=false;await settle();
+        assert.equal(outcome,'ok');
+        assert.equal(wait.controlsRunWaitState().saves,0);
+        // The field's later change event finds nothing new.
+        let sent=calls.length;steps().dispatch('change');await settle();assert.equal(calls.length,sent);
+        // Nothing typed since: no second commit.
+        panel.commitForRun();await settle();assert.equal(calls.length,sent);
+        // A field with an IME composition open is left alone.
+        steps().value='44';container.dispatch('compositionstart',{target:steps()});
+        panel.commitForRun();await settle();assert.equal(calls.length,sent);
+        container.dispatch('compositionend',{target:steps()});
+        panel.commitForRun();await settle();assert.deepEqual(calls.at(-1),{'binding:steps:value':'44'});
+        assert.equal(document.activeElement,steps());
+        // A refused save: the wait answers refused.
+        steps().value='55';refuse=true;
+        assert.equal(await wait.waitForControls(),'refused');
+        refuse=false;steps().blur();await settle();
+        // A waiting seed step saves at the run.
+        const seedRow=byTarget('binding:seed:value');
+        walk(seedRow).find(n=>n.dataset.seedStep==='up').dispatch('click');
+        sent=calls.length;
+        panel.commitForRun();await settle();
+        assert.equal(calls.length,sent+1);
+        assert.deepEqual(Object.keys(calls.at(-1)),['binding:seed:value']);
+        assert.equal(String(calls.at(-1)['binding:seed:value']),'10');
+        // A browser-local mirror is not in the graph: never committed for a run.
+        const frames=walk(mirror('batchRender.maxFramesPerChunk')).find(n=>n.tagName==='INPUT');
+        frames.focus();frames.value='77';sent=calls.length;const wrote=settingWrites.length;
+        panel.commitForRun();await settle();
+        assert.equal(calls.length,sent);assert.equal(settingWrites.length,wrote);assert.equal(document.activeElement,frames);
+        frames.blur();await settle();
+        // A save in flight when its panel is torn down still holds runs.
+        const other=new El('div'),second=mountControlsPanel(other,host);
+        const field=walk(other).find(n=>n.dataset.controlTarget==='binding:steps:value');
+        const secondInput=walk(field).find(n=>n.tagName==='INPUT');
+        defer=true;secondInput.focus();secondInput.value='88';
+        second.commitForRun();second.destroy();await settle();
+        assert.equal(wait.controlsRunWaitState().saves,1,'held after the panel is gone');
+        let late=null;wait.waitForControls().then(v=>{late=v;});await settle();
+        assert.equal(late,null);
+        resolveWrite();defer=false;await settle();
+        assert.equal(late,'ok','a save settling after teardown never refuses');
+        assert.equal(wait.controlsRunWaitState().saves,0);
+    }
+    if(SCENARIO==='run-commit-rows'){
+        const lora=(n,s,e)=>({lora_name:n,strength:s,enabled:e});
+        const first=[lora('a.safetensors',1,false),lora('b.safetensors',0.5,true)];
+        const stack={source:'binding',binding_id:'stack',label:'Stack',kind:'ROWS',status:'ok',order:2,group:'',section:'workflow',
+            note:'',value:first,group_name:'LoRA',min:1,max:3,new_row:lora('a.safetensors',1,true),
+            fields:[{id:'lora_name',label:'lora_name',kind:'COMBO',options:['a.safetensors','b.safetensors']},{id:'strength',label:'strength',kind:'FLOAT',min:-100,max:100,step:0.01},
+                {id:'enabled',label:'enabled',kind:'BOOLEAN'}]};
+        publish({...view,bindings:[...view.bindings,stack]});await settle();
+        const row=byTarget('binding:stack:value');
+        walk(row).find(n=>n.tagName==='BUTTON'&&/LoRAs/.test(n.textContent)).dispatch('click');await settle();
+        const strength=walk(row).find(n=>n.tagName==='INPUT'&&n.type==='number');
+        let blurred=0;strength.addEventListener('blur',()=>blurred++);
+        strength.focus();strength.value='3';
+        panel.commitForRun();await settle();
+        assert.deepEqual(calls.at(-1),{'binding:stack:value':{rows:[{...first[0],strength:3},first[1]],base:first}});
+        assert.equal(document.activeElement,strength);assert.equal(blurred,0);
+        assert.ok(row.contains(strength),'the field is not repainted');
+        const sent=calls.length;strength.dispatch('change');await settle();assert.equal(calls.length,sent);
+        // An empty field is left as typed.
+        strength.value='';panel.commitForRun();await settle();assert.equal(calls.length,sent);assert.equal(strength.value,'');
+    }
+    if(SCENARIO==='run-commit-pickers'){
+        await settle();
+        // A typed Driver lane (no lane names to list) commits in place.
+        const typed=walk(byTarget('binding:lane:value')).find(n=>n.tagName==='INPUT'&&n.type==='number');
+        typed.focus();typed.value='3';
+        panel.commitForRun();await settle();
+        assert.deepEqual(calls.at(-1),{'binding:lane:value':2});
+        assert.equal(document.activeElement,typed);
+        typed.value='0';let sent=calls.length;panel.commitForRun();await settle();
+        assert.equal(calls.length,sent,'an invalid lane is not sent');assert.equal(typed.value,'0','nor reset under the cursor');
+        typed.value='3';typed.blur();await settle();
+        // A folder's typed text is its value: committed normalized, the field untouched.
+        const folderInput=walk(byTarget('binding:folder:value')).find(n=>n.tagName==='INPUT');
+        folderInput.focus();folderInput.value=' Deep\\Dir/ ';folderInput.dispatch('input');
+        panel.commitForRun();await settle();
+        assert.deepEqual(calls.at(-1),{'binding:folder:value':'Deep/Dir'});
+        assert.equal(folderInput.value,' Deep\\Dir/ ','the typed text stays as typed');
+        assert.equal(document.activeElement,folderInput);
+        sent=calls.length;folderInput.blur();await settle();
+        assert.equal(calls.length,sent,'leaving the field after the run sends nothing new');
+        // A list picker's typed text is a filter, never a value.
+        const lanesRow=byTarget('binding:lanes:value');
+        sent=calls.length;panel.commitForRun();await settle();assert.equal(calls.length,sent);
+        assert.ok(lanesRow);
+    }
     panel.destroy();assert.equal(listeners.size,0);assert.equal(container.children.length,0);
     if(SCENARIO==='pickers'){assert.equal(pickerSubs.size,0);assert.deepEqual(pickerInterest,[]);}
 }
 console.log('ok');
 '''
 
-@pytest.mark.parametrize('scenario',['value-title','editor-reorder','restore-notice','restore-all','description','group-editor-name','editor-focus-refresh','normal-view','manage','manage-sdk','manage-flush','hide-flush','combo-select-focus','combo-focus-return','combo-capped-keyboard','combo-capped-exact','combo-capped-current','combo-capped-filter','combo-query','layout','layout-refusal','layout-stale','layout-editor','combo','combo-capped','combo-ime','markdown','grouping','focus','focus-after-change','focus-after-refusal','metadata','cancel','note-save','ime','refusal','timeout','initial-error','flush','mode','cross-target-refusal','removed-failure','removed-pending','truncated','refusal-then-generate','late-success','unconfirmed','expectations','note-refusal','problem-statuses','loading','note-then-value','batch-mirror','search','advanced','notes-hidden','advanced-refusal','hidden-pending','cards-scale','group-note','groups-manage','groups-cap','rows','rows-notice','rows-app','pickers','note-titles','switches','tooltips'])
+@pytest.mark.parametrize('scenario',['value-title','editor-reorder','restore-notice','restore-all','description','group-editor-name','editor-focus-refresh','normal-view','manage','manage-sdk','manage-flush','hide-flush','combo-select-focus','combo-focus-return','combo-capped-keyboard','combo-capped-exact','combo-capped-current','combo-capped-filter','combo-query','layout','layout-refusal','layout-stale','layout-editor','combo','combo-capped','combo-ime','markdown','grouping','focus','focus-after-change','focus-after-refusal','metadata','cancel','note-save','ime','refusal','timeout','initial-error','flush','mode','cross-target-refusal','removed-failure','removed-pending','truncated','refusal-then-generate','late-success','unconfirmed','expectations','note-refusal','problem-statuses','loading','note-then-value','batch-mirror','search','advanced','notes-hidden','advanced-refusal','hidden-pending','cards-scale','group-note','groups-manage','groups-cap','rows','rows-notice','rows-app','pickers','note-titles','switches','tooltips','run-commit','run-commit-rows','run-commit-pickers'])
 def test_controls_panel(scenario, tmp_path):
     node=shutil.which('node')
     if not node:pytest.skip('node required for Controls renderer boundary tests')
-    script=SCRIPT.replace('MARKDOWN_URL',json.dumps((ROOT/'web/js/panel_markdown.js').as_uri())).replace('PANEL_URL',json.dumps((ROOT/'web/js/editor_controls_panel.js').as_uri())).replace('SCENARIO',json.dumps(scenario))
+    script=SCRIPT.replace('MARKDOWN_URL',json.dumps((ROOT/'web/js/panel_markdown.js').as_uri())).replace('PANEL_URL',json.dumps((ROOT/'web/js/editor_controls_panel.js').as_uri())).replace('RUNWAIT_URL',json.dumps((ROOT/'web/js/controls_run_wait.js').as_uri())).replace('SCENARIO',json.dumps(scenario))
     # A file, not `node -e`: the script is longer than a Windows command line.
     path=tmp_path/'panel_test.mjs';path.write_text(script,encoding='utf-8')
     result=subprocess.run([node,str(path)],capture_output=True,text=True,timeout=15)

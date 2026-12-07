@@ -26,7 +26,8 @@ import { mountToastStack } from "./editor_toast_stack.js";
 import { notify, notifyProgress, notifyInfo, notifyWarning, configureNotifications } from "./editor_notifications.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { mountNodeVideoPreview, unmountNodeVideoPreview } from "./node_video_preview.js";
-import { installRunRegistration } from "./run_registration.js";
+import { installRunRegistration, refuseBranchIntent } from "./run_registration.js";
+import { installControlsRunWait, noteGraphConfigured } from "./controls_run_wait.js";
 import { getRunCutoff, installRunCutoff } from "./run_cutoff.js";
 import { applyRenderCacheSettingToNode, applyRenderCacheSettingToNodes } from "./render_cache_activation.js";
 import {
@@ -1129,6 +1130,13 @@ installRunCutoff({
     },
 });
 installRunRegistration({ api, app, onRegistered: noteRegisteredRunPrompt });
+// A Run waits for the Controls changes made before it (Part 1.3): wraps
+// app.queuePrompt once, in front of ComfyUI's own queue, which it calls unchanged.
+installControlsRunWait({
+    app,
+    onRefused: refuseBranchIntent,
+    getWorkflow: () => app.extensionManager?.workflow?.activeWorkflow ?? null,
+});
 
 app.registerExtension({
     name: "sonder.editor",
@@ -1480,6 +1488,12 @@ app.registerExtension({
             };
         }
 
+    },
+
+    // A load or a workflow tab switch reconfigures app.rootGraph in place: a Run
+    // still waiting for a Controls change across it does not start.
+    afterConfigureGraph() {
+        noteGraphConfigured();
     },
 
     setup() {

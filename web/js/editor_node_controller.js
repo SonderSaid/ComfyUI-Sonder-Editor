@@ -46,6 +46,7 @@ import { createCanvasControlsHost } from "./controls_host_canvas.js";
 import { createCanvasControlsRelay } from "./controls_canvas_relay.js";
 import { createRunOutputsClient } from "./run_outputs_client.js";
 import { BRANCH_WAIT_MS, runBranch } from "./run_registration.js";
+import { waitForControls } from "./controls_run_wait.js";
 import { getRunCutoff } from "./run_cutoff.js";
 import { createCanvasViewsHost } from "./views_hosts.js";
 import { viewPathState } from "./control_bindings.js";
@@ -71,6 +72,9 @@ import {
     shouldAutoResizeDormantModule,
     widgetHeightFromNodeHeight,
 } from "./dormant_node_sizing.js";
+
+// A Controls wait that did not end `ok`, as a branch refusal code (views_model.js words them).
+const CONTROLS_WAIT_CODES = { refused: "controls_unsaved", cancelled: "controls_cancelled", workflow_changed: "run_workflow_changed" };
 
 // Session-diagnostic mode is gated by `window.SONDER_DEBUG_SESSION === true`.
 // When off, the helpers below are no-ops with zero allocation. Do NOT enable
@@ -3077,11 +3081,12 @@ export class EditorNodeController {
     // Run one output branch from this page (canvas or fullscreen); see
     // run_registration.js for the outcome shapes.
     async runBranch(target) {
-        // An open fullscreen editor commits its Controls panel's focused edits
-        // first, as Generate does; they write to this canvas graph.
-        if ((await this.fullscreenSession?.editor?.flushControlsPanel?.()) === false) {
-            return { state: "refused", code: "controls_unsaved" };
-        }
+        // The Controls changes made before the click land first (Part 1.3): the
+        // same commit and wait as a Run, with no time limit, so the eligibility
+        // read sees a Mode that mutes or unmutes the target. Its app.queuePrompt
+        // then normally takes the wait's fast path.
+        const waited = await waitForControls();
+        if (waited !== "ok") return { state: "refused", code: CONTROLS_WAIT_CODES[waited] || "controls_unsaved" };
         return runBranch(target, { hostId: this._hostId() });
     }
 

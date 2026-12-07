@@ -13,16 +13,21 @@
 // 2. Stamps shallow copies of those Editor nodes: `_meta.sonder_cutoff = {id, p: 1}`
 //    when something is pending (`p` is the pending flag, never the page id), and a
 //    fresh receipt (`_meta.sonder_receipt`).
-// 3. Calls the original at once: the Run is never delayed. Each Editor waits at its
-//    project read, server side, for the listed edits.
+// 3. Calls the original at once: project edits never delay the POST. Each Editor
+//    waits at its project read, server side, for the listed edits. (A Controls
+//    change still in flight delays the Run earlier, in front of app.queuePrompt:
+//    controls_run_wait.js.)
 // 4. After ComfyUI answers: a refusal releases the submission, an accepted prompt
 //    is told to the server (`posted`), so is a lost reply (`posted(null)`); the
 //    receipt registers only what ComfyUI accepted.
 //
 // The queue's `put` binds the prompt first and the registration adopts it, so a
-// failed registration only means the run goes unobserved. `app.queuePrompt` is not
-// wrapped: widget beforeQueued / afterQueued callbacks, native seed control and the
-// frontend's job store are untouched, and the original `output` object (which the
+// failed registration only means the run goes unobserved. This module does not
+// touch `app.queuePrompt`: widget beforeQueued / afterQueued callbacks, native seed
+// control and the frontend's job store are ComfyUI's. controls_run_wait.js wraps
+// `app.queuePrompt` only to delay the call until the Controls changes made before
+// it have landed (Part 1.3); it never touches the arguments, widgets, seed
+// control, the job store or `output`. The original `output` object (which the
 // job store keeps, and other wrappers such as rgthree's may prune) is never
 // mutated. Whichever side of rgthree's wrapper this one lands on, it reads the
 // `output` it is given: outer, it stamps what rgthree then prunes (the stamps are
@@ -166,19 +171,12 @@ export function stampCutoff(data, submission) {
     return stamped ? { ...data, output: stamped } : data;
 }
 
-// The barrier's verdict (Part 1.3): a no-op until then.
-function barrierRefusal(_data) {
-    return null;
-}
-
 /**
  * Seals the run's cutoff. Returns `{data, submission}`: the stamped request and the
  * submission to report after the post (null when nothing is pending, or when the
  * prompt holds no Editor). Throws the Run's refusal when the seal fails.
  */
 export function sealRun(data, cutoff = getRunCutoff()) {
-    const refusal = barrierRefusal(data);
-    if (refusal) throw refusal;
     if (!hasEditor(data?.output)) return { data, submission: null };
     let sealed;
     try {
@@ -295,6 +293,22 @@ export async function runBranch(target, { receipt = "", hostId = "" } = {}) {
                 if (!intent.settled) intent.timer = setTimeout(() => intent.settle({ state: "unconfirmed" }), BRANCH_WAIT_MS);
             }, () => intent.settle({ state: "refused", code: "queue_failed" }));
     });
+}
+
+// The node ids an `app.queuePrompt(number, batchCount, options)` call runs:
+// `options` is the id list itself or `{queueNodeIds}`.
+const queueNodeIdsOf = options => (Array.isArray(options) ? options : options?.queueNodeIds);
+
+/**
+ * An `app.queuePrompt` call the Controls wait did not start (controls_run_wait.js
+ * `onRefused`): when it is the pending branch intent's, the intent settles refused
+ * with `code` at once, so a View pane or a mounted request never waits
+ * BRANCH_WAIT_MS for it.
+ */
+export function refuseBranchIntent(args, code) {
+    const intent = pendingIntent;
+    if (!intent || intent.seen || intent.settled) return;
+    if (sameTargets(queueNodeIdsOf(args?.[2]), intent)) intent.settle({ state: "refused", code: String(code || "refused") });
 }
 
 // `onRegistered(promptId)`: ComfyUI accepted the prompt and Sonder registered it

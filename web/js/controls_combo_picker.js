@@ -52,12 +52,19 @@ export function mountComboPicker({ choose, cancel, onLeave, inputCss, freeText =
     }
     // A free-text picker's typed text, committed when it differs from the value.
     function commitTyped() {
-        if (!freeText || input.value === current) return false;
+        const value = typedValue();
+        if (value === null) return false;
+        select(value);
+        return true;
+    }
+    // The value the typed text stands for, when it differs from the value; else
+    // null. Reads only: a run commits it without touching the field or the list.
+    function typedValue() {
+        if (!freeText || input.value === current) return null;
         // Typing a label ("Root") means its value, never a folder of that name.
         const typedText = input.value.trim().toLowerCase();
         const labelled = Object.keys(labels).find(value => String(labels[value]).toLowerCase() === typedText);
-        select(labelled !== undefined ? labelled : normalize(input.value));
-        return true;
+        return labelled !== undefined ? labelled : normalize(input.value);
     }
     function select(value) {
         const selected = String(value);
@@ -115,6 +122,7 @@ export function mountComboPicker({ choose, cancel, onLeave, inputCss, freeText =
         list,
         freeText,
         commitTyped,
+        typedValue,
         // Its option list shows: a help tip would cover it.
         get open() { return open && !list.hidden; },
         contains: el => box.contains(el),

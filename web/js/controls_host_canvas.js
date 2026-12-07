@@ -12,6 +12,7 @@ import { syncRelayRows } from "./control_relay_rows.js";
 import { freshWithin } from "./controls_fresh_view.js";
 import { canonical, readRows, writeRows } from "./control_rows.js";
 import { twoLaneHash } from "./text_hash.js";
+import { noteHostWrite } from "./controls_run_wait.js";
 
 const DESCRIBE_URL = "/sonder-editor/controls/describe";
 const DEBOUNCE_MS = 400;
@@ -758,7 +759,9 @@ export function createCanvasControlsHost({app, api, getEditorNode,
             const owned = { ...changes };
             const run = writeTail.then(() => write(owned, options));
             writeTail = run.catch(() => {});
-            return run;
+            // A Run started while it is in flight waits for it (Part 1.3); its
+            // outcome is never the Run's verdict.
+            return noteHostWrite(run);
         },
         destroy() { destroyed = true; epoch++; clearTimeout(timer); syncListeners(); subscribers.clear(); },
     };

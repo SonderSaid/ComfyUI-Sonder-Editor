@@ -550,6 +550,21 @@ if(SCENARIO.startsWith('restore')) {
         assert.equal(sampler.widgets[0].value,20);assert.equal(sampler.widgets[1].value,7);
     }
 }
+// Run cutoff Part 1.3: a Run waits for a write in flight (controls_run_wait.js);
+// the write leaves the wait when it settles, refused or not.
+if(SCENARIO==='run-wait-registration') {
+    const runWait=await import(new URL('./controls_run_wait.js',MODULE_URL).href);
+    assert.equal(runWait.controlsRunWaitState().writes,0);
+    wait=true;const task=host.applyChanges({'binding:steps:value':'30'});
+    assert.equal(runWait.controlsRunWaitState().writes,1,'registered at once');
+    await deferred();wait=false;release();assert.equal((await task).ok,true);
+    assert.equal(runWait.controlsRunWaitState().writes,0);
+    release=null;reject=true;wait=true;const refusedTask=host.applyChanges({'binding:steps:value':'31'});
+    assert.equal(runWait.controlsRunWaitState().writes,1);
+    await deferred();wait=false;release();assert.equal((await refusedTask).ok,false);
+    assert.equal(runWait.controlsRunWaitState().writes,0,'a refused write leaves the wait too');
+    reject=false;
+}
 host.destroy();assert.equal(listeners.size,0);
 console.log('ok');
 '''
@@ -560,7 +575,7 @@ SCENARIOS = ['restore', 'restore-rollback', 'restore-stale', 'restore-rebind', '
              'destroy', 'rollback', 'serial', 'history-failure', 'precision-refusal', 'hide-during-write',
              'event-during-write', 'expected-unrelated-write', 'expected-keeps-moving', 'expected-other-workflow', 'group-batch-order', 'groups', 'groups-stale', 'groups-reparse', 'group-new-relay',
              'preset', 'preset-rollback', 'preset-no-relay', 'dynamic-prompt',
-             'category', 'category-rollback', 'category-no-relay', 'category-refused']
+             'category', 'category-rollback', 'category-no-relay', 'category-refused', 'run-wait-registration']
 
 
 @pytest.mark.parametrize('scenario', SCENARIOS)

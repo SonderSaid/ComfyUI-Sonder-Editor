@@ -502,3 +502,42 @@ for (const order of ["sonder-inner", "sonder-outer"]) {
     for row in result:
         assert row["keys"] == ["1"]
         assert row["stamp"] == {"id": "s1", "p": 1}
+
+
+# -- Run cutoff Part 1.3: a call the Controls wait did not start --------------------------
+
+
+def test_a_branch_call_the_controls_wait_refused_settles_its_intent_at_once():
+    (result,) = _branch("""
+const realTimeout = globalThis.setTimeout;
+// Any 30 s branch wait would answer `unconfirmed` within 5 ms: the refusals must come first.
+globalThis.setTimeout = (fn, ms) => realTimeout(fn, ms >= 30000 ? 5 : ms);
+const outcomes = [];
+for (const code of ["controls_unsaved", "controls_cancelled", "run_workflow_changed"]) {
+    // What controls_run_wait.js does: onRefused(args, code), then resolve false.
+    app.queuePrompt = async (...args) => { mod.refuseBranchIntent(args, code); return false; };
+    outcomes.push(await mod.runBranch("4"));
+}
+// The object form of ComfyUI's third argument names the targets too.
+app.queuePrompt = async (n, b) => { mod.refuseBranchIntent([n, b, { queueNodeIds: ["4"] }], "controls_unsaved"); return false; };
+outcomes.push(await mod.runBranch("4"));
+// Another call's refusal (a full Run, other targets) leaves the intent waiting.
+app.queuePrompt = async () => { mod.refuseBranchIntent([0, 1, {}], "controls_unsaved"); mod.refuseBranchIntent([0, 1, ["8"]], "controls_unsaved"); return false; };
+outcomes.push(await mod.runBranch("4"));
+globalThis.setTimeout = realTimeout;
+out.push({ outcomes, posts: capPosts.length });
+""")
+    assert result["outcomes"] == [
+        {"state": "refused", "code": "controls_unsaved"},
+        {"state": "refused", "code": "controls_cancelled"},
+        {"state": "refused", "code": "run_workflow_changed"},
+        {"state": "refused", "code": "controls_unsaved"},
+        {"state": "unconfirmed"},
+    ]
+    assert result["posts"] == 0
+
+
+def test_the_seal_has_no_barrier_hook_and_app_queue_prompt_is_left_to_the_controls_wait():
+    source = (ROOT / "web" / "js" / "run_registration.js").read_text(encoding="utf-8")
+    assert "barrierRefusal" not in source
+    assert "app.queuePrompt = " not in source and "app.queuePrompt=" not in source

@@ -266,6 +266,8 @@ const REFUSALS = {
     prompt_outputs_failed_validation: "ComfyUI rejected this output's inputs. Check the canvas for details.",
     controls_unsaved: "A Controls edit was not saved, so the output did not run.",
     controls_not_saved: "A Controls edit was not saved, so the output did not run.",
+    controls_cancelled: "The run was canceled while it waited for a Controls change.",
+    run_workflow_changed: "The workflow changed while the run waited, so it did not start.",
     generate_refused: "This output can't run yet.",
     missing_nodes: "Some nodes of this workflow are not installed.",
     missing_node_type: "Some nodes of this workflow are not installed.",

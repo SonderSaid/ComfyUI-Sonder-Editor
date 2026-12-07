@@ -47,6 +47,9 @@ export function mountRowsEditor({ commit, onEditing = () => {}, attachTip = () =
 
     let spec = null, value = [], editable = false, expanded = false, editing = false, rendered = "";
     let pickers = [], removes = [], tipDetach = [], cancelling = false;
+    // A typed field's commit, as its change event runs it: a run commits the
+    // focused field through it without blurring (commitFocused).
+    let fieldCommits = new WeakMap();
     // A press inside the list holds repaints until it ends. A save that lands
     // between mousedown and mouseup (a field's blur-save, often) would replace
     // the pressed button, and Chromium then sends it no click.
@@ -156,6 +159,10 @@ export function mountRowsEditor({ commit, onEditing = () => {}, attachTip = () =
                 if (cancelling) return; // Escape: the repaint restores the row's value
                 if (input.value.trim() === "") { input.value = String(value[index]?.[field.id] ?? ""); return; }
                 changed(index, field.id, numeric ? Number(input.value) : input.value);
+            });
+            // An empty field is left as typed: its change event restores it later.
+            fieldCommits.set(input, () => {
+                if (input.value.trim() !== "") changed(index, field.id, numeric ? Number(input.value) : input.value);
             });
         }
         input.disabled = !editable;
@@ -267,6 +274,12 @@ export function mountRowsEditor({ commit, onEditing = () => {}, attachTip = () =
             paintSummary();
             if (hadFocus && !pressed) header.focus();
             setEditing(false);
+        },
+        // A run commits the focused number or text field in place, as its change
+        // event would, without moving focus; the change event later finds no change.
+        commitFocused() {
+            const field = document.activeElement;
+            if (el.contains(field)) fieldCommits.get(field)?.();
         },
         // A focused number or text field commits on blur (its change event).
         flush() {
