@@ -403,7 +403,7 @@ console.log(JSON.stringify({ unchanged, changed, none: promptDraftNeedsSend(null
 """)
     assert result == {"unchanged": False, "changed": True, "none": False}
     widget = _source("web/js/editor_widget.js")
-    assert "this._promptEditorCommit?.({ retryRefused: false });" in widget
+    assert "this._promptEditorCommit?.({ retryRefused: false, deferRepaint });" in widget
     assert widget.count("(retryRefused || promptDraftNeedsSend(row))") == 2      # section and global bars
 
 

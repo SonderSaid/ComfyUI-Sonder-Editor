@@ -27,6 +27,7 @@ import { notify, notifyProgress, notifyInfo, notifyWarning, configureNotificatio
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { mountNodeVideoPreview, unmountNodeVideoPreview } from "./node_video_preview.js";
 import { installRunRegistration } from "./run_registration.js";
+import { getRunCutoff, installRunCutoff } from "./run_cutoff.js";
 import { applyRenderCacheSettingToNode, applyRenderCacheSettingToNodes } from "./render_cache_activation.js";
 import {
     logProjectResolutionDiagnostic,
@@ -1083,6 +1084,7 @@ function canvasRunFeedback() {
         canvasRunFeedbackDriver = createRunFeedbackDriver({
             page: "canvas",
             notify,
+            estimate: () => getRunCutoff().saveEstimate(),
             timecodeMode: () => getEditorSettings()?.timelineBehavior?.timecodeMode || "frames",
             ownerMatch: (record) => {
                 const hosts = Array.isArray(record?.host_ids) ? record.host_ids : [];
@@ -1117,6 +1119,15 @@ function noteRegisteredRunPrompt(promptId) {
 // ── Main Extension ─────────────────────────────────────────────────────
 // Runs this page submits are registered so their outputs can be observed
 // (run_registration.js); it wraps the shared api once, before any Run.
+// The page's run cutoff check (Run Marks the Cutoff, Part 1.2): its channel opens
+// now, so a Run has submission ids ready, and it is never torn down with an Editor.
+installRunCutoff({
+    url: () => {
+        const url = new URL(api.apiURL("/sonder-editor/ws?role=page"), window.location.href);
+        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+        return url.toString();
+    },
+});
 installRunRegistration({ api, app, onRegistered: noteRegisteredRunPrompt });
 
 app.registerExtension({

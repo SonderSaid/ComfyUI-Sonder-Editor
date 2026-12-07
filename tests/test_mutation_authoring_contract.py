@@ -1303,6 +1303,13 @@ def test_severing_any_single_claim_link_fails_the_contract(old, new, count, mess
 # Header form: // @server-mirror relative/python_file.py::symbol
 # Authority citations and test references prove existence, never semantic coverage.
 MIRRORED_MODULES = {
+    "run_reading_routes.js": {
+        "scope": ("Which routes a ComfyUI run reads (their templates and methods), for the "
+                  "page's run cutoff; not what any route does."),
+        "authorities": ("server/project_write_registry.py::ROUTES",
+                        "server/project_write_registry.py::SDK_ROUTES"),
+        "tests": ("test_run_reading_routes_js.py::test_the_mirror_matches_the_server_run_reading_routes",),
+    },
     "scene_history_delta.js": {
         "scope": ("Reading the before-scene delta back; what changed is decided by the "
                   "server alone."),
@@ -1625,7 +1632,8 @@ def test_every_declared_mirror_has_a_live_parity_disposition():
     # 74: `scene_history_delta.js` (Undo across takes, phase 1).
     # 79: `scene_mutation_addressing.js` gained the evidence tables and the lane-id
     #     model `withLaneEvidence` walks (write pipeline Phase 4).
-    assert sum(len(row["authorities"]) for row in MIRRORED_MODULES.values()) == 79
+    # 81: `run_reading_routes.js` mirrors the run-reading routes (Run cutoff Part 1.2).
+    assert sum(len(row["authorities"]) for row in MIRRORED_MODULES.values()) == 81
 
 @pytest.mark.parametrize("name, valid", [("TABLE", True), ("row", False), ("transform", True)])
 def test_mirror_authorities_are_module_declarations(tmp_path, name, valid):

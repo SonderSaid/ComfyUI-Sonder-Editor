@@ -16,6 +16,7 @@ a fresh `[Unreleased]` block.
 - Writing **Apply**, and applying a prompt template or history entry, now names the changes made in another window that it replaced, so you can find them and Undo. Apply still replaces the sections as before.
 
 ### Fixed
+- A Run pressed right after an edit in the Sonder Editor now renders that edit. Before, a prompt typed, a clip moved or any other edit still saving when you pressed Run (or Ctrl+Enter) could be missing from the render. The job is queued at once; the Sonder Editor node waits for the edits made before the click to save, showing *Waiting for N edits to save*, and reads none made after. An edit that fails to save stops the run with an error naming it, instead of rendering without it. This covers the canvas: the fullscreen editor, the node card and View pane runs.
 - Two quick changes to a scene's duration or resolution that both fail no longer leave the timeline showing a value the project does not have.
 - A refused Writing Apply, role change or prompt edit puts the timeline back to what the project holds, even with no connection, or refreshes from the project when another change to it is still saving. When the editor can't tell whether a scene duration, resolution, role change or Writing Apply saved, it says so and checks the project.
 - Editing, renaming or deleting a prompt identity, or undoing that, no longer drops changes another window made to other identities in the meantime.

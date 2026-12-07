@@ -1,0 +1,256 @@
+"""Where the page registers the edits a run reads (Run Marks the Cutoff, Part 1.2): a
+static scan of the write sites, the gestures that reserve, the lazy read frozen at
+the click, and the R5 verified no-op call sites. Lexical, like the other tripwires:
+a new site that writes a run-reading route without registering fails here."""
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+import pytest  # noqa: E402
+from _web_write_sites import web_call_sites  # noqa: E402
+
+JS = ROOT / "web" / "js"
+
+
+def _source(name: str) -> str:
+    return (JS / name).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def _call_text(source: str, start: int) -> str:
+    depth, index = 0, source.index("(", start)
+    for position in range(index, len(source)):
+        char = source[position]
+        if char in "({[":
+            depth += 1
+        elif char in ")}]":
+            depth -= 1
+            if depth == 0:
+                return source[index:position + 1]
+    raise AssertionError("unbalanced call")
+
+
+def _method_body(source: str, name: str) -> str:
+    match = re.search(rf"^    (?:async )?{re.escape(name)}\(", source, re.M)
+    assert match, f"missing method {name}"
+    end = re.search(r"^    \}$", source[match.end():], re.M)
+    return source[match.start():match.end() + end.end()]
+
+
+def test_every_queue_enqueue_in_the_editor_registers_a_cutoff_item():
+    source = _source("editor_widget.js")
+    sites = list(re.finditer(r"(this\._queueProjectMutation|queue\.enqueue|_projectMutationQueue\.enqueue)\(\{", source))
+    assert len(sites) >= 14
+    for match in sites:
+        text = _call_text(source, match.start())
+        line = source.count("\n", 0, match.start()) + 1
+        # The option itself (`cutoff: {...}`, `cutoff,`, `cutoffItem`), not a word in a comment.
+        assert re.search(r"\bcutoff(?:Item)?\s*(?::|,|\})", text), \
+            f"editor_widget.js:{line} enqueues a project write with no cutoff option"
+
+
+# The raw `fetch` sites that write a run-reading route, and how each is registered.
+# Anything else reaching such a route through a raw fetch gets the fetch patch's
+# floor, which the tripwire counts.
+RAW_RUN_READING = {
+    ("editor_widget.js", "/assets/{}/replace"): "withEditorMutationDiagnostics",  # gesture reservation / dormant item
+    ("editor_widget.js", "/scenes/{}/restore"): "diagnosticInit",  # the Undo/Redo unit
+    ("editor_widget.js", "/render_timeline"): "excluded",  # a deferred export: never sealed
+    ("editor_session_client.js", "/widget_state"): "excluded",  # relay publish on the canvas
+    ("tab_entry.js", "/widget_state"): "excluded",  # the mounted tab: Phase 1b
+    ("project_create.js", "/sonder-editor/project"): "floor",  # creating a project
+    ("project_create.js", "/scenes"): "floor",
+}
+
+
+def _run_reading_patterns():
+    """Each run-reading route of the server's registry as a path regex."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from server import project_write_registry as registry
+    patterns = []
+    for key, route in {**registry.ROUTES, **registry.SDK_ROUTES}.items():
+        if not route.run_reads:
+            continue
+        method, template = key.split(" ", 1)
+        regex = "".join("[^/]+" if part.startswith("{") else re.escape(part)
+                        for part in re.split(r"(\{[^}]*\})", template))
+        patterns.append((method, re.compile(regex + "$"), key))
+    return patterns
+
+
+def test_raw_run_reading_fetches_are_the_known_ones():
+    """Every mutating call site whose literal URL is a run-reading route (by the
+    server's registry, not by a list of its own) is one of the known raw sites, and
+    each known site still builds its headers the way it says. A new raw site fails
+    here (audit test note). Sites whose URL is built elsewhere go through the
+    helpers the enqueue tripwire covers; the fetch patch's floor is the backstop."""
+    patterns = _run_reading_patterns()
+    found, unknown = set(), []
+    for site in web_call_sites():
+        if not site.mutating or not site.url:
+            continue
+        path = re.sub(r"^.*?(?=/sonder-editor/)", "", site.url.split("?")[0])
+        route = next((key for method, regex, key in patterns
+                      if regex.fullmatch(path) and (method in site.methods or "?" in site.methods)), None)
+        if route is None:
+            continue
+        known = [(file, tail) for (file, tail) in RAW_RUN_READING
+                 if site.file == file and path.endswith(tail)]
+        if not known:
+            unknown.append(f"{site.file}:{site.line} {route}")
+            continue
+        found.update(known)
+        how = RAW_RUN_READING[known[0]]
+        if how not in {"excluded", "floor"}:
+            source = _source(site.file)
+            window = source[max(0, site.start - 2500):site.start + len(site.text)]
+            assert how in window, f"{site.file}:{site.line} must build its headers with {how}"
+    assert not unknown, ("a raw fetch writes a route a run reads without registering a cutoff "
+                         f"item; open one where its headers are built, or list it: {unknown}")
+    assert found == set(RAW_RUN_READING)
+
+
+def test_the_raw_fetch_tripwire_sees_a_planted_site():
+    """Liveness: the route match the tripwire relies on recognizes a raw write."""
+    from _web_write_sites import call_sites
+    planted = ("const r = await fetch(api.apiURL(`/sonder-editor/project/${encodeURIComponent(p)}"
+               "/scenes/${s}/mutations`), { method: \"POST\", body });\n"
+               "const g = await fetch(`/sonder-editor/project/${p}/scenes`);\n")
+    patterns = _run_reading_patterns()
+    hits = []
+    for site in call_sites(planted, "planted.js"):
+        path = re.sub(r"^.*?(?=/sonder-editor/)", "", site.url.split("?")[0])
+        if site.mutating and any(regex.fullmatch(path) for _m, regex, _k in patterns):
+            hits.append(site.line)
+    assert hits == [1]
+
+
+# The wait each gesture reserves ahead of, where its first `await` is not it (the
+# drop's first `await` is inside a closure it defines for later).
+FIRST_WAIT = {
+    "_handleAssetDropWithinGesture": "await this._takeRestorationForDrop(",
+}
+
+RESERVING = {
+    "_createSceneWithinGesture": "scene create",
+    "_deleteSceneWithinGesture": "scene delete",
+    "_duplicateSceneWithinGesture": "scene duplicate",
+    "_deleteReferenceItemFromPanelWithinGesture": "reference edit",
+    "_writeReferenceItemFromPanelWithinGesture": "reference edit",
+    "_handleAssetDropWithinGesture": "media drop",
+    "_deleteItemsInLaneWithinGesture": "timeline edit",
+    "_setPromptChannelTemplateWithinGesture": "prompt settings",
+    "_applyPromptSetupWithinGesture": "prompt edit",
+    "_moveItemToFrameWithinGesture": "timeline edit",
+    "_addClipFrameToGuidesWithinGesture": "timeline edit",
+    "_deleteSelectedItemsWithinGesture": "timeline edit",
+    "_splitItemsAtFrameWithinGesture": "timeline edit",
+    "_replaceAssetWithinGesture": "asset replace",
+    "_finalizeRefusedHistoryAmbiguityWithinGesture": "undo",
+    "_jobBehindPromptSaves": "queue edit",
+}
+
+
+def test_gestures_that_wait_before_their_write_reserve_before_the_wait():
+    source = _source("editor_widget.js")
+    for name, label in RESERVING.items():
+        body = _method_body(source, name)
+        reserve = body.find("_reserveRunCutoff")
+        assert reserve >= 0, f"{name} does not reserve"
+        assert f'"{label}"' in body[reserve:reserve + 200] or label in body, f"{name} reserves without its label"
+        # The reservation comes before the gesture's first wait.
+        first_wait = body.find(FIRST_WAIT.get(name, "await "))
+        assert first_wait < 0 or reserve < first_wait, f"{name} waits before it reserves"
+
+
+def test_a_dialog_comes_before_the_reservation():
+    source = _source("editor_widget.js")
+    for name in ("_deleteSceneWithinGesture", "_deleteItemsInLaneWithinGesture", "_setPromptChannelTemplateWithinGesture"):
+        body = _method_body(source, name)
+        assert body.find("confirm(") < body.find("_reserveRunCutoff"), name
+
+
+def test_add_frame_to_guides_freezes_its_target_at_the_click():
+    body = _method_body(_source("editor_widget.js"), "_addClipFrameToGuidesWithinGesture")
+    frozen = body.index("const pressedPlayhead = this.playhead;")
+    assert "this.playhead" not in body[frozen + len("const pressedPlayhead = this.playhead;"):]
+    assert "sceneId: pressedSceneId" in body
+
+
+def test_the_r5_noop_sites():
+    source = _source("editor_widget.js")
+    assert source.count("cutoffItemOfTurn?.noop?.()") == 1
+    assert source.count("queuedDiagnostics?.cutoffItem?.noop?.()") == 1
+    body = _method_body(source, "_applyReferenceHistoryOperations")
+    assert body.count("diagnostics?.cutoffItem?.noop?.()") == 2
+    assert "saveItem.noop?.()" in _source("prompt_edit_intent.js")
+
+
+def test_the_run_reading_gallery_writes_carry_their_item_from_enqueue():
+    gallery = _source("shared_asset_gallery.js")
+    assert gallery.count('{ cutoffLabel: "asset delete" }') == 1
+    assert gallery.count('{ cutoffLabel: "empty trash" }') == 1
+    for host in ("editor_widget.js", "editor_node_controller.js"):
+        assert "openCutoffItem:" in _source(host), host
+
+
+def test_the_seal_never_repaints_the_timeline_inside_the_click():
+    """Measured live (2026-12-07, build A): the open bar's commit repainted the timeline
+    inside the seal, 62-73 ms between the click and the POST on Testground."""
+    source = _source("editor_widget.js")
+    body = _method_body(source, "_commitFocusedForRun")
+    assert "_commitOpenPromptBar({ deferRepaint: true })" in body
+    assert "_renderTimeline" not in body
+    bar = source[source.index("const commit = ({ close = true, retryRefused = true, deferRepaint = false } = {}) => {"):]
+    bar = bar[:bar.index("if (close) this._hidePromptEditor();")]
+    # A row already sending this revision sends nothing new: no repaint at all.
+    assert "const sends = !row.pending || row.revision !== row.submittedRevision;" in bar
+    assert "if (!close && sends)" in bar
+    assert "if (deferRepaint) this._scheduleTimelineRepaint();" in bar
+
+
+_PAINT_HARNESS = r"""
+globalThis.document = { activeElement: null };
+class Harness {
+%s
+  _clearPlaybackWarmOverlay() {} _reconcileSelection() {} _buildTrackLayout() {}
+  _renderTimeline() { this.paints.push("timeline"); }
+  _renderViewportFrame() { this.paints.push("viewport"); }
+  _refreshOpenManagementPanels() {}
+  _commitOpenPromptBar() { this._renderSceneAfterLocalMutation({ viewport: false }); }
+}
+const h = new Harness(); h.paints = [];
+h._promptEditorEl = null;
+h._promptPanelHandle = { commitFocused: () => h._renderSceneAfterLocalMutation({ viewport: true }) };
+h._commitFocusedForRun();
+const inside = [...h.paints];
+await new Promise((r) => setTimeout(r, 0));
+h._renderSceneAfterLocalMutation({ viewport: false });
+console.log(JSON.stringify({ inside, after: h.paints }));
+"""
+
+
+def test_a_save_the_seal_starts_paints_the_scene_on_the_next_frame():
+    """Audit M3: when the seal's commit sends (unsent text in the bar or a panel box),
+    the save path's `_renderSceneAfterLocalMutation` runs inside the click. It must
+    paint once, on the next frame, never between the click and the POST."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required")
+    source = _source("editor_widget.js")
+    methods = "\n".join(_method_body(source, name) for name in
+                        ("_commitFocusedForRun", "_renderSceneAfterLocalMutation"))
+    result = subprocess.run([node, "--input-type=module"], input=_PAINT_HARNESS % methods,
+                            capture_output=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["inside"] == []
+    # One deferred paint (with the viewport, since one caller asked for it), then an
+    # ordinary paint outside the seal runs at once.
+    assert out["after"] == ["timeline", "viewport", "timeline"]

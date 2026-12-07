@@ -77,7 +77,8 @@
 import { shouldJoinSweep } from "./render_cache_activation.js";
 import { addPromptDraftListener, addPromptSaveProgressListener, createPromptDraftMount, hasWaitingPromptSave,
     pendingPromptDraftSaves, promptDraftNeedsSend, promptEditBody, promptEditFields, promptEditPaint, promptDraftKey,
-    promptSavesSent, savePromptDraft, rebasePromptDraft } from "./prompt_edit_intent.js";
+    promptSavesSent, savePromptDraft, rebasePromptDraft, promptDraftCutoffItems,
+    setPromptDraftCutoff } from "./prompt_edit_intent.js";
 import { isEmptySceneDelta, sceneBeforeFromDelta } from "./scene_history_delta.js";
 import { describePromptSectionChanges, mergePromptChangeKinds, promptSectionDiff,
     promptSectionIndex } from "./prompt_section_changes.js";
@@ -650,6 +651,7 @@ import {
     restoreTakeGeometry, takeAudioCovers, takeRestorationSource, TAKE_RESTORATION_REASONS,
 } from "./take_restoration.js";
 import { ProjectMutationQueue } from "./project_mutation_queue.js";
+import { cutoffHeadersFor, getRunCutoff } from "./run_cutoff.js";
 import { SceneActionQueue, SCENE_RELATIVE_FIELDS, mergeRemoteValues, sceneActionNotice } from "./scene_action_queue.js";
 import { createPromptCompileCoordinator } from "./prompt_compile_coordinator.js";
 import {
@@ -747,6 +749,12 @@ export function buildProjectAssetViewURL(projectDir, sourcePath) {
     return api.apiURL(`/view?filename=${encodeURIComponent(fileName)}&subfolder=${encodeURIComponent(subfolder)}&type=output`);
 }
 
+// A cutoff item's label from a mutation label: a short gesture kind, never text.
+function runCutoffLabel(label, fallback = "edit") {
+    const text = String(label || "").replace(/[^A-Za-z0-9 -]/g, " ").replace(/\s+/g, " ").trim().slice(0, 48);
+    return text || fallback;
+}
+
 function mutationDiagnosticHeaders(diagnostics = {}) {
     const gestureId = String(diagnostics?.gestureId || "");
     return {
@@ -755,6 +763,9 @@ function mutationDiagnosticHeaders(diagnostics = {}) {
             ? String(diagnostics?.gestureKind || "unscoped") : "unscoped",
         "X-Sonder-Mutation-Coalesced-Count": String(
             Math.max(1, Number(diagnostics?.coalescedCount) || 1)),
+        // The run cutoff's logical edit (Part 1.2): the item the queue slot gave,
+        // or the gesture's reservation. A unit's write without a slot throws (H3).
+        ...cutoffHeadersFor(diagnostics),
     };
 }
 
@@ -769,6 +780,13 @@ const PROMPT_PROFILE_SKIPPABLE_CODES = Object.freeze({
     redo: new Set(["immutable_prompt_context_profile", "invalid_prompt_context_profile",
         "reserved_prompt_context_profile_field", "prompt_profile_redo_mismatch"]),
 });
+
+// Diagnostics naming a plain run cutoff item a caller opened (a gallery write's,
+// opened when it was queued): the request carries it instead of the gesture's.
+function withCutoffItem(diagnostics, cutoffItem) {
+    if (!cutoffItem || cutoffItem.stub) return diagnostics;
+    return { ...(diagnostics || {}), cutoffItem, cutoffWrite: null };
+}
 
 function withMutationDiagnosticHeaders(init = {}, diagnostics = {}) {
     const headers = new Headers(init?.headers || {});
@@ -1322,6 +1340,16 @@ export class EditorWidget {
                 this._scheduleSceneActionWake?.();
             },
         });
+        // A Run seals this queue's coalescing (Run Marks the Cutoff, Part 1.2), and
+        // asks this editor to commit focused prompt text and list its draft rows.
+        this._unregisterRunCutoffQueue = getRunCutoff().registerQueue(this._projectMutationQueue);
+        setPromptDraftCutoff(getRunCutoff);
+        this._unregisterRunCutoffHost = getRunCutoff().registerHost({
+            commitFocused: () => this._commitFocusedForRun(),
+            rowItems: (after) => {
+                if (this._promptToolDrafts) promptDraftCutoffItems(this._promptToolDrafts, after);
+            },
+        });
         this._projectMutationCloseInProgress = null;
         this._promptCompileCoordinator = createPromptCompileCoordinator(
             (request) => this._requestPromptPreviewPair(request));
@@ -1660,8 +1688,45 @@ export class EditorWidget {
     /** Commit an open timeline prompt bar before a scene-change guard is read:
      *  the commit the bar makes on the way out could itself have to wait. Not a
      *  retry: a refused draft the author has not changed is left alone. */
-    _commitOpenPromptBar() {
-        this._promptEditorCommit?.({ retryRefused: false });
+    _commitOpenPromptBar({ deferRepaint = false } = {}) {
+        this._promptEditorCommit?.({ retryRefused: false, deferRepaint });
+    }
+
+    /** One timeline repaint on the next frame, however many ask before it. */
+    _scheduleTimelineRepaint() {
+        if (this._timelineRepaintFrame) return;
+        const run = () => {
+            this._timelineRepaintFrame = 0;
+            if (!this._destroyed) this._renderTimeline();
+        };
+        this._timelineRepaintFrame = typeof requestAnimationFrame === "function"
+            ? requestAnimationFrame(run) : setTimeout(run, 0);
+    }
+
+    /** A Run's seal (Part 1.2 Drafts): the open bar and the panel's focused box
+     *  commit their text, nothing blurs, and a field mid-composition (an IME) is
+     *  left alone: its row's last committed text is what the Run waits for. */
+    _commitFocusedForRun() {
+        if (this._destroyed) return;
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        const barComposing = !!(this._promptEditorEl && active
+            && this._promptEditorEl.contains?.(active) && active.isPromptComposing?.());
+        // Nothing between the click and the POST repaints: a save these commits
+        // start paints the scene on the next frame instead (audit M3).
+        this._runSealing = true;
+        try {
+            if (!barComposing) this._commitOpenPromptBar({ deferRepaint: true });
+            this._promptPanelHandle?.commitFocused?.();
+        } finally {
+            this._runSealing = false;
+            const deferred = this._sealDeferredRender;
+            this._sealDeferredRender = null;
+            if (deferred) {
+                const run = () => { if (!this._destroyed) this._renderSceneAfterLocalMutation(deferred); };
+                if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+                else setTimeout(run, 0);
+            }
+        }
     }
 
     /** Before a scene change that has already begun (create, duplicate) takes
@@ -1679,6 +1744,8 @@ export class EditorWidget {
      *  the caller has already read its range and painted its job. Resolves with
      *  the click's diagnostics, which the wait would otherwise lose. */
     async _jobBehindPromptSaves() {
+        // It waits before its write: a Run pressed meanwhile must wait for it too.
+        this._reserveRunCutoff?.(this._activeMutationGesture, "queue edit");
         const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
         await promptSavesSent(this._promptToolDrafts);
         return diagnostics;
@@ -1922,10 +1989,19 @@ export class EditorWidget {
         // Counts top-level gestures, so deferred follow-ups (Lane Setup's
         // auto-open) can tell the author has done something since.
         this._mutationGestureSeq = (this._mutationGestureSeq || 0) + 1;
+        // A run cutoff reservation the gesture took (`_reserveRunCutoff`) ends with
+        // it: once its promise settles and every queue slot that adopted it has.
+        // Until then the gesture is live, so a copy of its diagnostics can reserve.
+        (this._liveMutationGestures ||= new Set()).add(gesture);
+        const endReservation = () => {
+            this._liveMutationGestures?.delete(gesture);
+            gesture.cutoffReservation?.end?.();
+        };
         let result;
         try {
             result = callback(gesture);
         } catch (error) {
+            endReservation();
             sessionDiagEndLoad("gesture", gestureId, endPayload());
             throw error;
         } finally {
@@ -1935,11 +2011,37 @@ export class EditorWidget {
         }
         if (result && typeof result.then === "function") {
             return Promise.resolve(result).finally(() => {
+                endReservation();
                 sessionDiagEndLoad("gesture", gestureId, endPayload());
             });
         }
+        endReservation();
         sessionDiagEndLoad("gesture", gestureId, endPayload());
         return result;
+    }
+
+    /**
+     * Run cutoff (Part 1.2 R6): a gesture that waits (a dialog, a read, a save
+     * ahead of it) before its first run-reading write reserves a unit here, after
+     * any confirmation, so a Run pressed meanwhile waits for what it will write. The
+     * reservation belongs to the gesture object: idempotent, adopted by every queue
+     * slot enqueued with this gesture's diagnostics, ended when the gesture settles.
+     * A gesture cancelled at its dialog never calls this and opens nothing.
+     */
+    _reserveRunCutoff(source = this._activeMutationGesture, label = "") {
+        if (!source || typeof source !== "object") return null;
+        // The gesture object itself, from it or from a copy of its diagnostics
+        // (`cutoffGesture`): only a live gesture ends what it reserved.
+        const live = this._liveMutationGestures;
+        const gesture = live?.has(source) ? source
+            : (live?.has(source.cutoffGesture) ? source.cutoffGesture : null);
+        if (!gesture) return null;
+        const handle = getRunCutoff().reserveFor(gesture, {
+            projectId: this._projectDirName?.() || "",
+            label: label || gesture.gestureKind || "edit",
+        });
+        if (handle && source !== gesture) source.cutoffReservation = handle;
+        return handle;
     }
 
     _snapshotMutationDiagnostics() {
@@ -1948,6 +2050,11 @@ export class EditorWidget {
             gestureKind: String(this._activeMutationGesture?.gestureKind || "unscoped"),
             coalescedCount: 1,
             owner: this._writeOwner,
+            // The gesture's run cutoff reservation, so a slot enqueued from this
+            // snapshot adopts it, and the gesture, so a reservation taken after the
+            // snapshot (after a wait) is still found.
+            cutoffReservation: this._activeMutationGesture?.cutoffReservation || null,
+            cutoffGesture: this._activeMutationGesture || null,
         };
     }
 
@@ -2149,11 +2256,13 @@ export class EditorWidget {
             onRestoreAsset: async (assetId, diagnostics) => await this._restoreAsset(assetId, diagnostics),
             onBulkRestoreAssets: async (assetIds, diagnostics) =>
                 await this._bulkRestoreAssets(assetIds, diagnostics),
-            onPermanentDeleteAsset: async (assetId, force, confirmedUsageKeys) =>
-                await this._permanentDeleteAsset(assetId, force, confirmedUsageKeys),
-            onBulkPermanentDeleteAssets: async (assetIds, force, confirmedUsageKeys) =>
-                await this._bulkPermanentDeleteAssets(assetIds, force, confirmedUsageKeys),
-            onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
+            onPermanentDeleteAsset: async (assetId, force, confirmedUsageKeys, cutoffItem) =>
+                await this._permanentDeleteAsset(assetId, force, confirmedUsageKeys, cutoffItem),
+            onBulkPermanentDeleteAssets: async (assetIds, force, confirmedUsageKeys, cutoffItem) =>
+                await this._bulkPermanentDeleteAssets(assetIds, force, confirmedUsageKeys, cutoffItem),
+            onEmptyTrash: async (assetIds, cutoffItem) => await this._emptyTrash(assetIds, cutoffItem),
+            // A run-reading gallery write's cutoff item, opened when it is queued.
+            openCutoffItem: (label) => getRunCutoff().open({ projectId: this._projectDirName?.() || "", label }),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),
             onDeleteFolder: async (folderName, force, diagnostics, assetIds) =>
@@ -2442,6 +2551,8 @@ export class EditorWidget {
     }
 
     async _createSceneWithinGesture(diagnostics) {
+        // It waits for history before its write: a Run pressed meanwhile waits for it.
+        this._reserveRunCutoff(diagnostics, "scene create");
         if (!this.projectDir) return;
         // Waits for history instead of refusing (Rollback Phase 4c); the name
         // is computed when it runs.
@@ -3051,6 +3162,8 @@ export class EditorWidget {
             return;
         }
         if (!confirm(`Delete scene "${scene.name}"? This cannot be undone.`)) return;
+        // Confirmed: a Run pressed while it waits for history waits for it (R6).
+        this._reserveRunCutoff(diagnostics, "scene delete");
         const pressedDir = this._projectDirName();
         const lifecycleToken = deletesActive ? await this._awaitSceneLifecycle(
             "delete active scene", { allowSceneSwitch: true,
@@ -3123,6 +3236,7 @@ export class EditorWidget {
         if (!scene || !this.projectDir) return;
         const pressedActive = scene.scene_id === this.activeSceneId;
         const pressedDir = this._projectDirName();
+        this._reserveRunCutoff(diagnostics, "scene duplicate");
         // The active scene's duplicate waits for history instead of refusing
         // (Rollback Phase 4c); its target is held by id. A non-active duplicate
         // takes no lifecycle and runs now.
@@ -3441,11 +3555,14 @@ export class EditorWidget {
     }
 
     _queuePromptProjectWrite(body, { projectId = this._projectDirName(),
-        label = "prompt settings", beforeRun = null, retryOnConflict = true, diagnostics = null } = {}) {
+        label = "prompt settings", beforeRun = null, retryOnConflict = true, diagnostics = null,
+        cutoffItem = null } = {}) {
         const snapshot = structuredClone(body);
         return this._queueProjectMutation({ key: `prompt-project:${projectId}`, label,
             diagnostics, coalesce: false, refreshScenes: false, refreshKeysOnError: ["project"],
             intent: { projectId, body: snapshot },
+            // Run cutoff: PUT {P} is run-reading; a draft row's item is adopted.
+            cutoff: { label: runCutoffLabel(label, "prompt settings") }, cutoffItem, projectId,
             run: async (intent, queuedDiagnostics) => {
                 if (this._destroyed || this._projectDirName() !== intent.projectId)
                     throw new Error("The active project changed before the prompt save.");
@@ -3683,11 +3800,15 @@ export class EditorWidget {
                 { method: "PUT", headers, body: JSON.stringify({ prompt_semantic_units: units }) },
                 { projectId: dirName, retryOnConflict: false, maxAttempts: 1 });
         };
+        let cutoffItemOfTurn = null;
         const reconcileUnknownOutcome = async (error, before) => {
             // A dropped response can hide a successful PUT. Re-read before
             // deciding whether history advances or remains retryable.
             const reconciled = await readUnits();
             if (reconciled && alreadyApplied(reconciled.units)) {
+                // Run cutoff R5: the server holds the change (the write committed
+                // and its reply was lost, or another writer made it).
+                cutoffItemOfTurn?.noop?.();
                 outcome = { before, after: structuredClone(currentIdentity(reconciled.units)),
                     applied: true };
                 return null;
@@ -3710,6 +3831,9 @@ export class EditorWidget {
             for (let attempt = 1; ; attempt += 1) {
                 const before = structuredClone(currentIdentity(units));
                 if (alreadyApplied(units)) {
+                    // Run cutoff R5: a fresh server read holds the change, so
+                    // nothing is written; a Run sealed meanwhile is not failed.
+                    queuedDiagnostics?.cutoffItem?.noop?.();
                     outcome = { before, after: before, applied: false };
                     return null;
                 }
@@ -3728,6 +3852,7 @@ export class EditorWidget {
                         after: structuredClone(currentIdentity(saved || next)), applied: true };
                     return result;
                 } catch (error) {
+                    cutoffItemOfTurn = queuedDiagnostics?.cutoffItem || null;
                     if (attempt === 1 && error?.code === "project_version_conflict"
                             && Array.isArray(error?.project?.prompt_semantic_units)) {
                         // The refusal carries the units and their version from one
@@ -3754,6 +3879,10 @@ export class EditorWidget {
                 // Undo's "undo-refused", a rollback's message and the panel's own
                 // errors are the only notices.
                 failureMessage: () => null,
+                // Run cutoff: one logical write (its re-derived re-send after a 409
+                // is a retry of it), so a plain item; inline it is the slot's.
+                cutoff: { label: "prompt identity" },
+                projectId: dirName,
                 run: (_intent, queuedDiagnostics) => turn(queuedDiagnostics),
             });
         } catch (error) {
@@ -4019,7 +4148,12 @@ export class EditorWidget {
         if (!refreshed) {
             throw new Error("Current physical References could not be loaded safely.");
         }
-        if (alreadyApplied()) return true;
+        // R5: the server already holds this step, so the run cutoff's item (the
+        // Undo or Redo unit) need not wait for a write it will not send.
+        if (alreadyApplied()) {
+            diagnostics?.cutoffItem?.noop?.();
+            return true;
+        }
         try {
             await this._mutateReferences(
                 requested, label, diagnostics, ownerToken, historyOrderContext);
@@ -4029,7 +4163,13 @@ export class EditorWidget {
                 ignoreMutationGate: true,
                 reason: "reference_history_reconcile", force: true,
             });
-            if (reconciled && alreadyApplied()) return true;
+            if (reconciled && alreadyApplied()) {
+                // Takes effect for a plain item only: a unit (Undo, Redo) keeps the
+                // refused ordinal it sent and ends by it, so a Run sealed during it
+                // fails (a Part 1.2 residual, audit M5).
+                diagnostics?.cutoffItem?.noop?.();
+                return true;
+            }
             if (reconciled && !expectedStillCurrent()) {
                 const changed = new Error(
                     "The physical Reference changed elsewhere. Reopen and try again.");
@@ -4206,6 +4346,7 @@ export class EditorWidget {
             historyOrderContext,
             refreshScenes: false,
             refreshKeysOnError: ["references"],
+            cutoff: { label: "reference edit" },
             // `fetchProjectJson` lifts only `project_version_conflict` onto
             // `error.code`; every other route code stays on the payload. A
             // caller's own sentence wins when it returns one (null: the caller
@@ -6232,7 +6373,8 @@ export class EditorWidget {
     // retry is safe (write pipeline Phase 5; by key since Rollback Phase 3). Only a
     // code-less 409 is a usage question. A missing list is left out of the body, so
     // the server refuses it (`confirmed_set_required`) rather than read it as no uses.
-    async _permanentDeleteAssetWithinGesture(diagnostics, assetId, force = false, confirmedUsageKeys = null) {
+    async _permanentDeleteAssetWithinGesture(diagnostics, assetId, force = false, confirmedUsageKeys = null,
+        cutoffItem = null) {
         if (!this.projectDir || !assetId) return { status: "noop" };
         const dirName = this._projectDirName();
         const projectDir = this.projectDir;
@@ -6240,7 +6382,7 @@ export class EditorWidget {
         const payload = await this._runGalleryAssetWrite(dirName, "/assets/permanent", "POST", {
             asset_id: assetId, force: !!force,
             confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
-        }, diagnostics);
+        }, withCutoffItem(diagnostics, cutoffItem));
         if (payload.status === "conflict") return payload;
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
         this._deferOwnWrite(payload, ["assets"]);
@@ -6257,7 +6399,8 @@ export class EditorWidget {
             "asset_bulk_permanent_delete", (diagnostics) => this._bulkPermanentDeleteAssetsWithinGesture(diagnostics, ...args));
     }
 
-    async _bulkPermanentDeleteAssetsWithinGesture(diagnostics, assetIds, force = false, confirmedUsageKeys = null) {
+    async _bulkPermanentDeleteAssetsWithinGesture(diagnostics, assetIds, force = false, confirmedUsageKeys = null,
+        cutoffItem = null) {
         if (!this.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         const dirName = this._projectDirName();
         const projectDir = this.projectDir;
@@ -6265,7 +6408,7 @@ export class EditorWidget {
         const payload = await this._runGalleryAssetWrite(dirName, "/assets/bulk-permanent-delete", "POST", {
             asset_ids: assetIds, force: !!force,
             confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
-        }, diagnostics);
+        }, withCutoffItem(diagnostics, cutoffItem));
         if (payload.status === "conflict") return payload;
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
         this._deferOwnWrite(payload, ["assets"]);
@@ -6282,7 +6425,7 @@ export class EditorWidget {
             "asset_empty_trash", (diagnostics) => this._emptyTrashWithinGesture(diagnostics, ...args));
     }
 
-    async _emptyTrashWithinGesture(diagnostics, assetIds = []) {
+    async _emptyTrashWithinGesture(diagnostics, assetIds = [], cutoffItem = null) {
         if (!this.projectDir) return { status: "noop" };
         const dirName = this.projectDir.split(/[/\\]/).pop();
         const projectDir = this.projectDir;
@@ -6292,7 +6435,7 @@ export class EditorWidget {
         // version is healed and resent once; the ids re-validate on the server.
         const payload = await this._runGalleryAssetWrite(
             dirName, "/assets/empty-trash", "POST",
-            { asset_ids: Array.isArray(assetIds) ? assetIds : [] }, diagnostics);
+            { asset_ids: Array.isArray(assetIds) ? assetIds : [] }, withCutoffItem(diagnostics, cutoffItem));
         this._adoptAssetDeleteReferenceCascade(payload, projectDir);
         this._deferOwnWrite(payload, ["assets"]);
         await Promise.all([
@@ -6372,6 +6515,9 @@ export class EditorWidget {
 
     async _replaceAssetWithinGesture(diagnostics, assetId, file) {
         if (!this.projectDir || !assetId || !file) return null;
+        // The file is chosen: its upload is the run's to wait for (R6); the
+        // replace POST carries this reservation, never the fetch patch's floor.
+        this._reserveRunCutoff(diagnostics, "asset replace");
         const payload = await replaceAssetInProject(this.projectDir, assetId, file, diagnostics,
             diagnostics?.owner || this._writeOwner);
         // A replace rewrites clip paths across scenes (`routes.py`), so it is
@@ -7561,6 +7707,13 @@ export class EditorWidget {
         historyOrderContext = undefined,
         stampHistory = true,
         historyFailureOwnedByCaller = false,
+        // Run cutoff (Part 1.2): `cutoff: {label, unit}` registers a run-reading
+        // write at enqueue; `cutoffItem` is a handle to adopt (a draft row's, a
+        // unit's). Without either the slot carries no item, unless its gesture
+        // reserved one. `projectId` defaults to the intent's.
+        cutoff = null,
+        cutoffItem = null,
+        projectId = "",
     }) {
         // Invalidate any in-flight scenes GET when a mutation is enqueued.
         // Mutation invalidation is deliberately separate from fetch dispatch
@@ -7580,7 +7733,8 @@ export class EditorWidget {
         // this write will merge into, or null. Null too on the inline
         // owner-token path, which never merges and so must never discard.
         let coalesceSlot = this._projectMutationQueue.coalesceTarget(key, {
-            coalesce, ownerToken, sealCoalescing: sealsLaneOrder,
+            coalesce, ownerToken, sealCoalescing: sealsLaneOrder, cutoff, cutoffItem,
+            diagnostics: diagnostics ?? this._snapshotMutationDiagnostics?.() ?? null,
         });
         // The SLOT owns one undo entry, and the oldest wins. Its before-snapshot
         // predates every member that brought an entry, so it is the only one
@@ -7703,6 +7857,9 @@ export class EditorWidget {
             intent: queuedIntent,
             diagnostics: mutationDiagnostics,
             ownerToken,
+            projectId: projectId || intent?.projectId || this._projectDirName?.() || "",
+            cutoff,
+            cutoffItem,
             run: async (queuedValue, queuedDiagnostics, queuedOwnerToken) => {
                 const queuedHistoryEntry = queuedValue?.historyEntry;
                 const orderedSceneId = String(
@@ -7877,6 +8034,10 @@ export class EditorWidget {
         // (`_postSceneMutation`): the resolver ("warn"), or a caller inside Undo or
         // Redo whose own notice already says the outcome is unknown ("caller").
         replyLost = "warn",
+        // Run cutoff (Part 1.2): every scene mutation is run-reading. `cutoffItem`
+        // adopts a handle (a draft row's item, a unit); `cutoffLabel` names the edit.
+        cutoffItem = null,
+        cutoffLabel = "",
     } = {}) {
         const context = this._snapshotProjectMutationContext();
         if (!context) return Promise.resolve(null);
@@ -7907,6 +8068,9 @@ export class EditorWidget {
             historyOrderContext,
             stampHistory,
             historyFailureOwnedByCaller,
+            cutoff: { label: cutoffLabel || runCutoffLabel(label, "timeline edit") },
+            cutoffItem,
+            projectId: context.projectId,
             run: async (queuedIntent, diagnostics) => {
                 // Derived HERE, not at enqueue: coalescing replaces the pending
                 // entry's intent, and a `merge` may combine operations from
@@ -8219,6 +8383,7 @@ export class EditorWidget {
             refreshKeysOnError: ["queue"],
             failureMessage: "Render queue change failed — queue restored.",
             invalidateQueueFetch: true,
+            cutoff: { label: "queue edit" },
             run: async (queuedIntent, diagnostics) => {
                 const result = await this._runVersionedProjectMutation(
                     `/sonder-editor/project/${encodeURIComponent(queuedIntent.projectId)}/queue/mutations`,
@@ -8345,6 +8510,11 @@ export class EditorWidget {
     }
 
     _renderSceneAfterLocalMutation({ viewport = true } = {}) {
+        if (this._runSealing) {
+            // Inside a Run's seal: one paint on the next frame (`_commitFocusedForRun`).
+            this._sealDeferredRender = { viewport: viewport || !!this._sealDeferredRender?.viewport };
+            return;
+        }
         this._clearPlaybackWarmOverlay("local-scene-mutation", { render: false });
         this._reconcileSelection();
         this._buildTrackLayout();
@@ -9604,6 +9774,9 @@ export class EditorWidget {
         const state = this._referenceItemWriteState();
         const startedIn = this.projectDir;
         const sceneId = String(this.activeSceneId || "");
+        // It may wait for an earlier write on this item: a Run pressed meanwhile
+        // waits for this delete too (R6).
+        this._reserveRunCutoff(this._activeMutationGesture, "reference edit");
         const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
         // A write the mirror could not paint is still settling on this item:
         // its response may replace the members this delete's guard names. Wait
@@ -9795,7 +9968,9 @@ export class EditorWidget {
         const projectDir = this.projectDir;
         const sceneId = String(this.activeSceneId || "");
         // Attributed to the gesture that started now: after a wait below, the
-        // ambient gesture is gone and the enqueue would read as unscoped.
+        // ambient gesture is gone and the enqueue would read as unscoped. The
+        // wait is also why it reserves its run cutoff now (R6).
+        this._reserveRunCutoff(this._activeMutationGesture, "reference edit");
         const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
         // An earlier write on this item that could not be painted is still
         // settling: the row does not show what it sent, so a guard read now
@@ -16455,6 +16630,8 @@ export class EditorWidget {
             refreshScenes: false,
             diagnostics,
             historyEntry,
+            // Run cutoff: adopts the drop gesture's reservation when it took one.
+            cutoff: { label: "media drop" },
             intent: {
                 ...dropContext,
                 operations: structuredClone(operations),
@@ -16648,6 +16825,9 @@ export class EditorWidget {
         if ((asset.asset_type === "video" || asset.asset_type === "audio") && mediaZone
                 && this._settings?.timelineBehavior?.restoreTakePlacement !== false) {
             takeBaseline = this._takeDropBaseline(dropContext);
+            // The restoration read comes before the drop's write: a Run pressed
+            // meanwhile waits for the drop (R6).
+            this._reserveRunCutoff(diagnostics, "media drop");
             restoration = await this._takeRestorationForDrop(asset, frame, takeBaseline);
             if (restoration.kind === "abort") {
                 notifyError(restoration.message, { source: "timeline-drop" });
@@ -18767,6 +18947,8 @@ export class EditorWidget {
             return;
         }
         if (!confirm(`Delete ${items.length} ${label} item(s) on lane ${laneIndex + 1}? The lane will remain.`)) return;
+        // Confirmed; it may wait for Reference writes before its own (R6).
+        this._reserveRunCutoff(diagnostics, "timeline edit");
 
         // The lane's rows by address, as they stood at the confirm, each built
         // by the per-item builder every bulk delete uses: a Reference row
@@ -19880,22 +20062,29 @@ export class EditorWidget {
 
         const committed = normalizeChannels(section.channels, section.prompt, this._channelKeys());
         let discard = false;
-        const save = (edit) => this._updatePromptSection(idx, {}, { edit,
+        // `row.cutoffAdopt`: the run cutoff item this save carries (Part 1.2 Drafts).
+        const save = (edit, row) => this._updatePromptSection(idx, {}, { edit,
             promptId: shownSection.prompt_id || "", projectId: draftProjectId,
-            sceneId: draftSceneId, template: draftTemplate });
-        const commit = ({ close = true, retryRefused = true } = {}) => {
+            sceneId: draftSceneId, template: draftTemplate, cutoffItem: row?.cutoffAdopt || null });
+        const commit = ({ close = true, retryRefused = true, deferRepaint = false } = {}) => {
             // Teardown fires a final focusout; only the mounted bar may write,
             // so Esc and Delete cannot be reversed by their own removal.
             if (this._promptEditorEl !== editor) return;
             const row = mount.record({ documents: channelInputs.readDocuments(),
                 attachments: channelInputs.readAttachments() });
             if (row && (retryRefused || promptDraftNeedsSend(row))) {
+                // A row already sending this revision sends nothing new.
+                const sends = !row.pending || row.revision !== row.submittedRevision;
                 savePromptDraft(drafts, draftKey, save);
                 // The mutation clears the lane highlight; an open bar should
                 // keep pointing at the section its Save/Delete still target.
-                if (!close) {
+                if (!close && sends) {
                     this._selectedPromptId = String(shownSection.prompt_id || "") || null;
-                    this._renderTimeline();
+                    // A Run's seal commits the open bar inside the click, before
+                    // the prompt is posted: the repaint (about 70 ms on a large
+                    // project) waits for the next frame there.
+                    if (deferRepaint) this._scheduleTimelineRepaint();
+                    else this._renderTimeline();
                 }
             }
             if (close) this._hidePromptEditor();
@@ -20014,8 +20203,9 @@ export class EditorWidget {
         const committed = normalizeChannels(
             view.global_channels, view.prompt, keys);
         let suppressBlurCommit = false;
-        const save = (edit) => this._updateSceneGlobalContext(null, null, null, { edit,
-            projectId: draftProjectId, sceneId: draftSceneId, template: draftTemplate });
+        const save = (edit, row) => this._updateSceneGlobalContext(null, null, null, { edit,
+            projectId: draftProjectId, sceneId: draftSceneId, template: draftTemplate,
+            cutoffItem: row?.cutoffAdopt || null });
         const commit = ({ retryRefused = true } = {}) => {
             if (suppressBlurCommit) return;
             if (this._promptEditorEl !== editor) return;
@@ -20076,6 +20266,8 @@ export class EditorWidget {
     async _updateSceneGlobalContextWithinGesture(channels, channelDocs, attachments, {
         baseline = null, projectId = this._projectDirName(), sceneId = this.activeSceneId,
         template = projectTemplateValue(this._channelTemplate()), edit = null,
+        // The run cutoff item a draft save carries (Part 1.2 Drafts).
+        cutoffItem = null,
     } = {}) {
         const blocked = this._promptSaveBlocked(projectId, sceneId, this._isGlobalPromptTrackLocked());
         if (blocked) return edit ? this._refusePromptSave(blocked) : false;
@@ -20140,7 +20332,7 @@ export class EditorWidget {
             result = await this._runSceneMutation(
                 [...identityCreateIntents, { type: "update_scene_fields", fields,
                     expected_prompt_template: template }],
-                { key: queueKey, sceneId,
+                { key: queueKey, sceneId, cutoffItem, cutoffLabel: "prompt edit",
                     label: "global prompt context",
                     // Not coalesced, and umbrella Phase C stage 1 L3 checked
                     // rather than assumed: every live caller reaches this
@@ -20314,6 +20506,8 @@ export class EditorWidget {
             }
         }
 
+        // Confirmed; it drains the queue before its write (R6).
+        this._reserveRunCutoff(diagnostics, "prompt settings");
         await this._drainProjectMutations("prompt_template_boundary");
         if (this._hasPromptToolDrafts(dirName)) {
             notifyWarning("Save or discard Prompt drafts before switching channels.", { source: "prompt-template-draft" });
@@ -20647,6 +20841,7 @@ export class EditorWidget {
                 const result = await this._queueProjectMutation({
                     key: `reference-framing:${projectId}`, label: "Reference framing",
                     coalesce: false, refreshScenes: false, refreshKeysOnError: ["project"],
+                    cutoff: { label: "reference framing" },
                     failureMessage: "Reference framing could not be saved.",
                     diagnostics, intent: { projectId, field, value },
                     run: async (intent, queuedDiagnostics) => {
@@ -21825,6 +22020,7 @@ export class EditorWidget {
                 label: "add prompt section batch",
                 coalesce: false,
                 diagnostics: jobDiagnostics,
+                cutoff: { label: "queue edit" },
                 intent: {
                     projectId,
                     snapshots: JSON.parse(JSON.stringify(snapshots)),
@@ -22162,6 +22358,8 @@ export class EditorWidget {
             (entry) => entry?.pending && entry?.promptIdentityExpectedSections
                 && entry?.promptIdentityCreateIntents?.length);
         if (pendingIdentityApply) {
+            // It reads before its write: a Run pressed meanwhile waits for it (R6).
+            this._reserveRunCutoff(diagnostics, "prompt edit");
             const pendingOutcome = await this._refreshAndReconcilePromptSetupIdentityCreates(
                 pendingIdentityApply,
                 pendingIdentityApply.promptIdentityCreateIntents,
@@ -22535,6 +22733,8 @@ export class EditorWidget {
         sceneId = this.activeSceneId,
         template = projectTemplateValue(this._channelTemplate()),
         edit = null,
+        // The run cutoff item a draft save carries (Part 1.2 Drafts).
+        cutoffItem = null,
     } = {}) {
         const blocked = this._promptSaveBlocked(projectId, sceneId, this._isPromptTrackLocked());
         if (blocked) return edit ? this._refusePromptSave(blocked) : false;
@@ -22606,7 +22806,7 @@ export class EditorWidget {
             result = await this._runSceneMutation(
                 [...identityCreateIntents, { type: "update_prompt_section", index: idx,
                     expected, fields, expected_prompt_template: template }],
-                { key: queueKey, sceneId,
+                { key: queueKey, sceneId, cutoffItem, cutoffLabel: "prompt edit",
                     label: "edit prompt", coalesce: false,
                     failureMessage: "Prompt save failed. The Prompt tool keeps your draft." });
         } catch (error) {
@@ -23344,6 +23544,7 @@ export class EditorWidget {
         if (!this.activeScene || !this.projectDir) return;
         // Attributed to the gesture that started now; after a wait the ambient
         // gesture is gone.
+        this._reserveRunCutoff(this._activeMutationGesture, "timeline edit"); // it may wait first (R6)
         const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
         if (type === "reference" && this._referenceItemWriteBarriers([{ type, id }]).length) {
             // A write the mirror could not paint is settling on this item (D5).
@@ -24196,7 +24397,13 @@ export class EditorWidget {
             return;
         }
         const dirName = this._projectDirName();
-        const sourceFrame = Math.max(0, this.playhead - clip.timeline_start_frame + (clip.source_in_frame || 0));
+        // Frozen at the click (Run cutoff, lazy reads): the capture below waits, and
+        // the guide is created where the author pressed, or not at all. A Run
+        // pressed meanwhile waits for it (R6).
+        const pressedSceneId = String(this.activeSceneId || "");
+        const pressedPlayhead = this.playhead;
+        this._reserveRunCutoff(diagnostics, "timeline edit");
+        const sourceFrame = Math.max(0, pressedPlayhead - clip.timeline_start_frame + (clip.source_in_frame || 0));
         const sourceAsset = this._getAssetForSourcePath(clip.source_path);
         const sourceFps = Number(sourceAsset?.fps);
         const rateRatio = Number.isFinite(sourceFps) && sourceFps > 0
@@ -24235,7 +24442,7 @@ export class EditorWidget {
                 formData.append("metadata", JSON.stringify({
                     source_path: clip.source_path,
                     source_frame_index: sourceFrame,
-                    timeline_frame_index: this.playhead,
+                    timeline_frame_index: pressedPlayhead,
                     extraction_mode: "viewport_snapshot",
                     snapshot_long_edge: snapshot.targetLongEdge || targetLongEdge,
                     snapshot_source_long_edge: snapshot.sourceLongEdge || Math.max(snapshot.sourceWidth || 0, snapshot.sourceHeight || 0),
@@ -24295,14 +24502,20 @@ export class EditorWidget {
                 if (!originalUnplayable) notifyInfo("Captured via backend (viewport snapshot unavailable)");
             }
 
+            if (this._destroyed || this._projectDirName() !== dirName
+                    || String(this.activeSceneId || "") !== pressedSceneId) {
+                notifyWarning("The scene changed while the frame was captured, so no guide was added.",
+                    { source: "guide-frame-dropped", transient: true });
+                return;
+            }
             const fields = this._seedFitDefaults({
                 guide_id: this._newLocalItemId("guide"),
-                frame_index: this.playhead,
+                frame_index: pressedPlayhead,
                 asset_id: asset.asset_id,
                 source: "asset",
                 strength: this._defaultGuideStrength(),
             });
-            const replacementGuard = this._guideReplacementGuard(this.playhead);
+            const replacementGuard = this._guideReplacementGuard(pressedPlayhead);
             this._pushUndo("add guide");
             this._applyLocalCreateGuide(fields);
             this._renderSceneAfterLocalMutation();
@@ -24311,7 +24524,8 @@ export class EditorWidget {
                 [{ type: "create_guide", fields, expected: replacementGuard }],
                 {
                     diagnostics,
-                    key: `guide:${this.activeSceneId}:${this.playhead}:create`,
+                    sceneId: pressedSceneId,
+                    key: `guide:${pressedSceneId}:${pressedPlayhead}:create`,
                     label: "add guide",
                     coalesce: false,
                     failureMessage: (error) => error?.message
@@ -24380,6 +24594,7 @@ export class EditorWidget {
         // resolved against the live rows after the wait -- never whatever the
         // author has selected by the time the answer arrives. Attributed to
         // the gesture that started now; after a wait the ambient gesture is gone.
+        this._reserveRunCutoff(this._activeMutationGesture, "timeline edit"); // it may wait first (R6)
         const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
         const pressed = this.selectedItems.map((item) => ({ type: item?.type, id: item?.id }));
         const waited = this._referenceItemWriteBarriers(pressed).length > 0;
@@ -25404,6 +25619,7 @@ export class EditorWidget {
         }
         // Attributed to the gesture that started now; after a wait the ambient
         // gesture is gone.
+        this._reserveRunCutoff(this._activeMutationGesture, "timeline edit"); // it may wait first (R6)
         const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
         // D5: a Reference item with a write the mirror could not paint still
         // settling -- or another member edit parked behind it -- waits for
@@ -28963,6 +29179,7 @@ export class EditorWidget {
                 label: "add render queue job",
                 coalesce: false,
                 diagnostics: jobDiagnostics,
+                cutoff: { label: "queue edit" },
                 intent: {
                     projectId,
                     snapshot: JSON.parse(JSON.stringify(snapshot)),
@@ -29080,6 +29297,7 @@ export class EditorWidget {
                 label: "add render queue batch",
                 coalesce: false,
                 diagnostics: jobDiagnostics,
+                cutoff: { label: "queue edit" },
                 intent: {
                     projectId,
                     snapshots: JSON.parse(JSON.stringify(snapshots)),
@@ -29772,6 +29990,12 @@ export class EditorWidget {
         }
         const state = entry._ambiguousAuxiliaryState || {};
         const errors = [];
+        // Its repair writes follow reads: a Run pressed meanwhile waits for them (R6).
+        // Under an owner token (its one caller today) they run inline in the slot
+        // that resolves the history, whose item is unsettled until its own write and
+        // which gives each repair an item of its own: a reservation here would never
+        // be written and would fail the Run (audit M4).
+        if (!ownerToken) this._reserveRunCutoff(diagnostics, ambiguity?.operation === "redo" ? "redo" : "undo");
         if (state.promptIdentityApplied && entry.inversePromptIdentityChange) {
             try {
                 await this._applyPromptIdentityChange(entry.inversePromptIdentityChange,
@@ -31074,6 +31298,11 @@ export class EditorWidget {
                 coalesce: false,
                 sealCoalescing: true,
                 diagnostics,
+                // Run cutoff: a unit (the restore PUT, its cleanup and inline
+                // writes each take an ordinal). Enqueued directly, so it names its
+                // project itself (L8).
+                projectId: claimedProject,
+                cutoff: { label: "undo", unit: true },
                 run: (_intent, queuedDiagnostics, ownerToken) =>
                     apply(queuedDiagnostics, ownerToken),
             })
@@ -31681,6 +31910,9 @@ export class EditorWidget {
                 coalesce: false,
                 sealCoalescing: true,
                 diagnostics,
+                // Run cutoff: a unit, as Undo's.
+                projectId: String(this._projectDirName?.() || ""),
+                cutoff: { label: "redo", unit: true },
                 run: (_intent, queuedDiagnostics, ownerToken) =>
                     apply(queuedDiagnostics, ownerToken),
             })
@@ -33495,6 +33727,7 @@ export class EditorWidget {
                 const result = await this._queueProjectMutation({
                     key: `proxy-settings:${projectId}`, label: "Proxy settings",
                     coalesce: false, refreshScenes: false, refreshKeysOnError: ["project"],
+                    cutoff: { label: "proxy setting" },
                     failureMessage: "The proxy setting could not be saved.",
                     diagnostics, intent: { projectId, field, value },
                     run: async (intent, queuedDiagnostics) => {
@@ -34513,6 +34746,12 @@ export class EditorWidget {
         // lands after Exit is someone else's change to the next editor and the
         // dormant card (write pipeline Phase 2, baseline case C).
         retireWriteOwner(this._writeOwner);
+        // Writes already queued finish and keep their cutoff items; only the
+        // seal's coalescing step stops reaching this queue.
+        this._unregisterRunCutoffQueue?.();
+        this._unregisterRunCutoffQueue = null;
+        this._unregisterRunCutoffHost?.();
+        this._unregisterRunCutoffHost = null;
         for (const token of this._queuedHistoryWaits || []) {
             clearTimeout(token.timer);
             clearTimeout(token.applyingTimer);

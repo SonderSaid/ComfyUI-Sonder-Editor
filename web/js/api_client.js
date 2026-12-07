@@ -333,6 +333,38 @@ export function withMutationRequestDiagnostics(init = {}, attempt = 1, owner = n
 /** Set on every attempt `postProjectJsonWithReconcile` sends. */
 export const WRITE_PATH_HEADER = "X-Sonder-Write-Path";
 
+// ---------------------------------------------------------------------------
+// The run cutoff's hooks (Run Marks the Cutoff, Part 1.2). This module has no
+// imports, so the page's check (`run_cutoff.js`) installs itself here:
+// * `openFloor(method, url)`: `postProjectJsonWithReconcile` opens one plain item
+//   for an untagged run-reading call, spanning its retries (R10);
+// * `observeSend(method, url, headers)` / `observeReply(token, response)`: the
+//   fetch patch marks a tagged run-reading write sent and records its reply, keyed
+//   by the header value; an untagged one that did not come through the helper gets
+//   an item at send (the tripwire counts those).
+// ---------------------------------------------------------------------------
+
+export const EDIT_ID_HEADER = "X-Sonder-Edit-Id";
+let cutoffHooks = null;
+
+export function setRunCutoffHooks(hooks) {
+    cutoffHooks = hooks && typeof hooks === "object" ? hooks : null;
+}
+
+/**
+ * A plain cutoff item for a run-reading request a caller will send later (a
+ * queued asset sync), opened now so a Run sealed meanwhile waits for it; null
+ * when the route is not run-reading or no check is installed. The caller sends
+ * its headers and ends it.
+ */
+export function openRunReadingItem(method, url) {
+    try {
+        return cutoffHooks?.openFor?.(method, url) || null;
+    } catch (_error) {
+        return null;
+    }
+}
+
 /** The request id an init built by `withMutationRequestDiagnostics` sends, or "". */
 export function mutationRequestIdOf(init) {
     return requestIdOf(null, init);
@@ -842,61 +874,77 @@ export async function postProjectJsonWithReconcile(
     // refused again: the caller re-derives from the conflict instead (write
     // pipeline Phase 3). `_runSceneMutation` already turns retry off for one.
     const callerIfMatch = new Headers(init?.headers || {}).get("If-Match") || "";
-    let attempt = 0;
-    while (true) {
-        attempt += 1;
-        // A retry is another physical request, not another user gesture. Keep
-        // the gesture headers supplied by the enqueue site, but mint request
-        // identity and attempt ordinal here for every actual send.
-        const attemptInit = withMutationRequestDiagnostics(init, attempt, owner);
-        // Every attempt says it came through the shared conflict handling (write
-        // pipeline Phase 5): the runtime tripwire counts writes without it. No CORS
-        // or CSP middleware reads custom headers, and the server ignores it.
-        attemptInit.headers.set(WRITE_PATH_HEADER, "shared");
-        const explicitIfMatch = new Headers(attemptInit.headers || {}).get("If-Match") || "";
-        const sentVersion = String(explicitIfMatch || getProjectVersion(projectId) || "")
-            .replace(/^W\//, "")
-            .replace(/^"|"$/g, "");
-        try {
-            const result = await fetchProjectJson(url, attemptInit, { projectId });
-            return { ...result, attempts: attempt };
-        } catch (caught) {
-            let error = caught;
-            if (typeof resolveLostReply === "function" && error?.requestId
-                    && isUnknownWriteOutcome(error)) {
-                try {
-                    const learned = await resolveLostReply(error);
-                    return {
-                        payload: learned?.payload ?? null,
-                        requestId: error.requestId,
-                        version: String(learned?.version || ""),
-                        fromReceipt: true,
-                        attempts: attempt,
-                    };
-                } catch (resolved) {
-                    error = resolved;
-                }
+    // The run cutoff's floor (R10): an untagged run-reading call is one plain item
+    // for all its attempts. A write a queue slot or gesture registered carries its
+    // edit id already and opens nothing here.
+    const floorItem = cutoffHooks && !new Headers(init?.headers || {}).has(EDIT_ID_HEADER)
+        ? cutoffHooks.openFloor?.(String(init?.method || "GET"), url) || null : null;
+    try {
+        return await postAttempts();
+    } finally {
+        floorItem?.end?.();
+    }
+
+    async function postAttempts() {
+        let attempt = 0;
+        while (true) {
+            attempt += 1;
+            // A retry is another physical request, not another user gesture. Keep
+            // the gesture headers supplied by the enqueue site, but mint request
+            // identity and attempt ordinal here for every actual send.
+            const attemptInit = withMutationRequestDiagnostics(init, attempt, owner);
+            // Every attempt says it came through the shared conflict handling (write
+            // pipeline Phase 5): the runtime tripwire counts writes without it. No CORS
+            // or CSP middleware reads custom headers, and the server ignores it.
+            attemptInit.headers.set(WRITE_PATH_HEADER, "shared");
+            if (floorItem) {
+                for (const [name, value] of Object.entries(floorItem.headers?.() || {})) attemptInit.headers.set(name, value);
             }
-            if (
-                retryOnConflict
-                && !callerIfMatch
-                && error?.code === "project_version_conflict"
-                && attempt < maxAttempts
-            ) {
-                // fetchProjectJson already forward-adopted the 409's version
-                // (monotonic). A *lower* actual means the client map is poisoned
-                // ahead of the server, so force it back across both aliases. The
-                // fetch patch restamps If-Match from the healed map on the retry.
-                const actualVersion = String(error.actualModifiedAt || "");
-                if (actualVersion && sentVersion && actualVersion < sentVersion) {
-                    resetProjectVersion(projectId, actualVersion);
+            const explicitIfMatch = new Headers(attemptInit.headers || {}).get("If-Match") || "";
+            const sentVersion = String(explicitIfMatch || getProjectVersion(projectId) || "")
+                .replace(/^W\//, "")
+                .replace(/^"|"$/g, "");
+            try {
+                const result = await fetchProjectJson(url, attemptInit, { projectId });
+                return { ...result, attempts: attempt };
+            } catch (caught) {
+                let error = caught;
+                if (typeof resolveLostReply === "function" && error?.requestId
+                        && isUnknownWriteOutcome(error)) {
+                    try {
+                        const learned = await resolveLostReply(error);
+                        return {
+                            payload: learned?.payload ?? null,
+                            requestId: error.requestId,
+                            version: String(learned?.version || ""),
+                            fromReceipt: true,
+                            attempts: attempt,
+                        };
+                    } catch (resolved) {
+                        error = resolved;
+                    }
                 }
-                if (error.project) {
-                    rememberProjectVersionFromPayload(error.project, projectId);
+                if (
+                    retryOnConflict
+                    && !callerIfMatch
+                    && error?.code === "project_version_conflict"
+                    && attempt < maxAttempts
+                ) {
+                    // fetchProjectJson already forward-adopted the 409's version
+                    // (monotonic). A *lower* actual means the client map is poisoned
+                    // ahead of the server, so force it back across both aliases. The
+                    // fetch patch restamps If-Match from the healed map on the retry.
+                    const actualVersion = String(error.actualModifiedAt || "");
+                    if (actualVersion && sentVersion && actualVersion < sentVersion) {
+                        resetProjectVersion(projectId, actualVersion);
+                    }
+                    if (error.project) {
+                        rememberProjectVersionFromPayload(error.project, projectId);
+                    }
+                    continue;
                 }
-                continue;
+                throw error;
             }
-            throw error;
         }
     }
 }
@@ -909,19 +957,36 @@ export function installProjectVersionFetchPatch() {
     window.fetch = async (input, init = {}) => {
         const requestUrl = typeof input === "string" ? input : input?.url;
         const method = String(init?.method || input?.method || "GET").toUpperCase();
-        const { init: nextInit, projectId } = withProjectVersionHeader(input, init);
+        let { init: nextInit, projectId } = withProjectVersionHeader(input, init);
         // An owned write attempt learns its reply here, whichever helper sent it.
         const requestId = methodIsMutating(method) ? requestIdOf(input, nextInit) : "";
         const entry = requestId ? writeLedger.get(requestId) : null;
         if (entry && !entry.projectId && projectId) entry.projectId = projectId;
+        // The run cutoff (Part 1.2): a run-reading write is marked sent and its reply
+        // recorded by the edit id its headers carry; an untagged one not sent through
+        // the shared helper gets an item here, and its headers.
+        let cutoffToken = null;
+        if (cutoffHooks && methodIsMutating(method)) {
+            try {
+                const headers = new Headers(input instanceof Request ? input.headers : undefined);
+                new Headers(nextInit?.headers || {}).forEach((value, key) => headers.set(key, value));
+                cutoffToken = cutoffHooks.observeSend?.(method, requestUrl, headers) || null;
+                // The floor's headers, or a unit's write slot made an ordinal.
+                if (cutoffToken?.changed) nextInit = { ...nextInit, headers };
+            } catch (error) {
+                console.warn("[Sonder] run cutoff could not observe a write:", error);
+            }
+        }
 
         let response;
         try {
             response = await nativeFetch(input, nextInit);
         } catch (error) {
             if (entry) writeLedger.failed(requestId);
+            if (cutoffToken) cutoffHooks?.observeReply?.(cutoffToken, null);
             throw error;
         }
+        if (cutoffToken) cutoffHooks?.observeReply?.(cutoffToken, response);
         if (entry) recordWriteReply(requestId, response, projectId);
         if (projectId) {
             rememberProjectVersionFromResponse(response, projectId);

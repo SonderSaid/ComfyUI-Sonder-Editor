@@ -2,6 +2,7 @@ import {
     createStaleReplayGovernor,
     fetchProjectJson,
     getProjectVersion,
+    openRunReadingItem,
     postProjectJsonWithReconcile,
     resetProjectVersion,
 } from "./api_client.js";
@@ -202,7 +203,9 @@ async function defaultRequest(demand) {
     const result = demand.mode === "sync"
         ? await postProjectJsonWithReconcile(
             url,
-            { method: "POST" },
+            // A sync queued behind another refresh carries the run cutoff item it
+            // opened when queued; one sent at once gets the helper's own.
+            { method: "POST", headers: { ...(demand.cutoffItem?.headers?.() || {}) } },
             { projectId: demand.projectId },
         )
         : await fetchProjectJson(url, {}, { projectId: demand.projectId });
@@ -388,11 +391,34 @@ export function createAssetRefreshCoordinator({
         }
     };
 
+    // Run cutoff (Part 1.2): a sync that waits as the pending follow-up POSTs later,
+    // so it opens its plain item when it is queued (or a queued read is upgraded to
+    // a sync), and ends it once it has run or was satisfied without running.
+    const openSyncItem = (demand) => {
+        if (!demand || demand.mode !== "sync" || demand.cutoffItem) return;
+        const api = globalThis.window?.comfyAPI?.api?.api;
+        const path = `/sonder-editor/project/${encodeURIComponent(demand.projectId)}/assets/sync`;
+        demand.cutoffItem = openRunReadingItem("POST", api?.apiURL ? api.apiURL(path) : path);
+    };
+    const endSyncItem = (demand, { satisfied = false } = {}) => {
+        const item = demand?.cutoffItem;
+        if (!item) return;
+        demand.cutoffItem = null;
+        // Satisfied by a sync that ran after it was asked for: nothing to write. The
+        // basis is that sync's own successful server answer (`resultSatisfiesDemand`:
+        // no error, an epoch at or after this demand, the same policy, a version at or
+        // above the one required), not a separate read: the server answered a sync
+        // that covers this one, which the earlier sync's item records as committed.
+        if (satisfied) item.noop?.();
+        item.end?.();
+    };
+
     const drain = (state, demand) => {
         state.active = demand;
         demand.requestId = `asset-${++requestSequence}`;
         const run = execute(state, demand);
         demand.runPromise = run;
+        run.then(() => endSyncItem(demand), () => endSyncItem(demand));
         run.then((result) => {
             if (state.active !== demand) return;
             state.active = null;
@@ -410,6 +436,7 @@ export function createAssetRefreshCoordinator({
                     satisfied_by_request_id: result.requestId,
                     served_version: result.servedVersion,
                 });
+                endSyncItem(pending, { satisfied: true });
                 settleWaiters(pending, result);
             }
             if (!superseded) settleWaiters(demand, result);
@@ -486,6 +513,7 @@ export function createAssetRefreshCoordinator({
         }
 
         state.pending = mergeDemand(state.pending, demand);
+        openSyncItem(state.pending);
         emit(state, state.pending, "asset_refresh_followup_queued", {
             active_request_id: state.active.requestId,
         });

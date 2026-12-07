@@ -109,6 +109,24 @@ def _run_node(script: str):
         line = next(row for row in widget.splitlines()
                     if row.startswith("const QUEUED_HISTORY_NOTICE_DELAY_MS ="))
         script = line + chr(10) + script
+    if "runCutoffLabel(" in script and "function runCutoffLabel" not in script:
+        # Run cutoff (Part 1.2): a queued write's item label, as shipped.
+        widget = _source("web/js/editor_widget.js")
+        start = widget.index("function runCutoffLabel")
+        end = widget.index(chr(10) + "}", start) + 2
+        script = widget[start:end] + chr(10) + script
+    if "getRunCutoff()" in script and "getRunCutoff" not in script.split("class ", 1)[0]:
+        # Run cutoff (Part 1.2): the page authority is covered by test_run_cutoff_js.py;
+        # inert here, so a lifted constructor or gesture neither registers nor reserves.
+        script = ("const getRunCutoff = () => ({registerQueue: () => () => {}, registerHost: () => () => {},"
+                  " reserveFor: () => null, open: () => null});" + chr(10)) + script
+        if "setPromptDraftCutoff(" in script and "setPromptDraftCutoff" not in script.split("class ", 1)[0]:
+            script = "const setPromptDraftCutoff = () => {};" + chr(10) + script
+    if "this._reserveRunCutoff(" in script and "_reserveRunCutoff(source" not in script:
+        # The reservation itself is tested in test_run_cutoff_js.py; a harness without
+        # live gestures reserves nothing. First in the class, so a stub still wins.
+        inert = chr(10) + "  _reserveRunCutoff(){return null;}" + chr(10)
+        script = re.sub(r"class (\w*Harness|Host) \{", lambda m: m.group(0) + inert, script)
     if ("laneEvidenceRefusalMessage(" in script
             and "function laneEvidenceRefusalMessage" not in script):
         # The shared failure path's lane-refusal text, as shipped.

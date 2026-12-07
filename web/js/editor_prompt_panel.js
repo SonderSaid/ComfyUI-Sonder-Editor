@@ -1352,10 +1352,13 @@ export function mountPromptManagementPanel(host) {
             .some((element) => (element.getClientRects?.().length ?? 0) > 0);
     // Save paths resolve the target at call time from the prompt id, so a
     // Retry from any render goes through the same host gesture.
-    const sectionSaver = ({ promptId, projectId, sceneId, template }) => (edit) =>
-        host._updatePromptSection(-1, {}, { edit, promptId, projectId, sceneId, template });
-    const globalSaver = ({ projectId, sceneId, template }) => (edit) =>
-        host._updateSceneGlobalContext(null, null, null, { edit, projectId, sceneId, template });
+    // `row.cutoffAdopt`: the run cutoff item this save carries (Part 1.2 Drafts).
+    const sectionSaver = ({ promptId, projectId, sceneId, template }) => (edit, row) =>
+        host._updatePromptSection(-1, {}, { edit, promptId, projectId, sceneId, template,
+            cutoffItem: row?.cutoffAdopt || null });
+    const globalSaver = ({ projectId, sceneId, template }) => (edit, row) =>
+        host._updateSceneGlobalContext(null, null, null, { edit, projectId, sceneId, template,
+            cutoffItem: row?.cutoffAdopt || null });
     /**
      * Apply what a dialog produced to the CURRENT surface for `draftKey`. After
      * the await, recheck what the dialog was opened against: a project or scene
@@ -4796,6 +4799,7 @@ Server value: ${serverValue}` : ""}`;
                 if (event.relatedTarget?.closest?.("[data-sonder-prompt-context-modal='1'],[data-sonder-prompt-context-menu='1']")) return;
                 commitGlobal().catch(() => {});
             });
+            input._sonderCommitFocused = () => { commitGlobal().catch(() => {}); };
             installPromptContextMenu({
                 editor: input,
                 clipboardScope: () => ({ project: host._projectDirName(), scene: host.activeSceneId,
@@ -5507,6 +5511,7 @@ Server value: ${serverValue}` : ""}`;
                 if (event.relatedTarget?.closest?.("[data-sonder-prompt-context-modal='1'],[data-sonder-prompt-context-menu='1']")) return;
                     commit().catch(() => render());
                 });
+                input._sonderCommitFocused = () => { commit().catch(() => render()); };
             };
             for (const el of [startInput, endInput]) { el.disabled = sectionsLocked; onEnterBlur(el, commitRange); }
             for (const key of channelKeys) {
@@ -5823,6 +5828,18 @@ Server value: ${serverValue}` : ""}`;
         flushFocused: () => {
             if (!handle.hasFocusedBox()) return false;
             guard.focusedBox.el.blur();
+            return true;
+        },
+        /**
+         * A Run's seal (Part 1.2 Drafts): commit the focused box's text without
+         * blurring it, through the commit its Enter uses. A box mid-composition
+         * (an IME) is skipped: its row's last committed text is what is sealed.
+         */
+        commitFocused: () => {
+            if (!handle.hasFocusedBox()) return false;
+            const el = guard.focusedBox.el;
+            if (el.isPromptComposing?.() || typeof el._sonderCommitFocused !== "function") return false;
+            el._sonderCommitFocused();
             return true;
         },
     };

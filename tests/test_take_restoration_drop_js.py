@@ -99,6 +99,7 @@ class Harness {{
   _pushUndo(label) {{ const entry = {{label}}; this._undoStack.push(entry); return entry; }}
   _discardUnstampableUndoEntry() {{}}
   _withMutationDiagnosticHeaders(init) {{ return init; }}
+  _reserveRunCutoff() {{ return null; }}
   _timelineRulerHeight() {{ return 10; }} _layoutIndexFromRawY() {{ return 0; }}
   _isLaneLocked() {{ return !!this.c.locked; }} _driverClipInLane() {{ return false; }}
   _isRenderClip(clip) {{ return clip.role !== "motion_driver"; }} _defaultMotionDriverStrength() {{ return 1; }}

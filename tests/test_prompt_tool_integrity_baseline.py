@@ -285,7 +285,8 @@ def test_panel_and_bar_models_still_mirror_the_source():
         "                        const snapshot = draftSceneSnapshot();\n"
         "                        keepSectionDraft(snapshot);",
         "if (drafts.get(sectionDraftKey)) await savePromptDraft(drafts, sectionDraftKey, saveSection);",
-        "host._updatePromptSection(-1, {}, { edit, promptId, projectId, sceneId, template });",
+        "host._updatePromptSection(-1, {}, { edit, promptId, projectId, sceneId, template,\n"
+        "            cutoffItem: row?.cutoffAdopt || null });",
         # One listener feeds the live render; dialogs resolve the live render.
         "liveMounts.get(event.key)?.acknowledge(event);",
         "liveMounts.set(sectionDraftKey, {",

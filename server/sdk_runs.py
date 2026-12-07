@@ -1242,9 +1242,15 @@ CUTOFF_BINDING_SWEEP_GRACE_SEC = 5.0
 CUTOFF_UNBOUND_TTL_SEC = 10 * 60
 CUTOFF_LABEL_MAX = 48
 
-# Page-side item states (refinement 12).
+# Page-side item states (refinement 12). ``noop_ended`` is the page's verified no-op
+# (Part 1.2 R5): it read the server and found the change already held, so it wrote
+# nothing. It is the one state the page uses to assert *committed*, and only for its
+# own items, from the call sites `tests/test_run_cutoff_sites.py` lists.
 ITEM_OPEN, ITEM_SENT, ITEM_SENT_ENDED, ITEM_UNSENT_ENDED = "open", "sent", "sent_ended", "unsent_ended"
-ITEM_STATES = frozenset({ITEM_OPEN, ITEM_SENT, ITEM_SENT_ENDED, ITEM_UNSENT_ENDED})
+ITEM_NOOP_ENDED = "noop_ended"
+ITEM_STATES = frozenset({ITEM_OPEN, ITEM_SENT, ITEM_SENT_ENDED, ITEM_UNSENT_ENDED, ITEM_NOOP_ENDED})
+# The most writes a unit may report (`X-Sonder-Edit-Write` is at most this).
+MAX_UNIT_WRITES = 1024
 # Outcomes.
 OUTCOME_COMMITTED, OUTCOME_REFUSED, OUTCOME_UNKNOWN, OUTCOME_SKIPPED = "committed", "refused", "unknown", "skipped"
 OUTCOME_WAIT = "wait"
@@ -1367,7 +1373,7 @@ def _page_gone_locked(page: dict[str, Any], now: float) -> bool:
 
 def _new_fact() -> dict[str, Any]:
     return {
-        "kind": "", "commits": {}, "last": 0, "max_ordinal": 0, "active": 0, "attempts": 0,
+        "kind": "", "commits": {}, "last": 0, "writes": 0, "max_ordinal": 0, "active": 0, "attempts": 0,
         "ended": {}, "last_end": None, "page_state": "", "reported": False, "subs": set(),
         "touched": time.time(), "pushed": "", "evicted": False,
     }
@@ -1420,6 +1426,10 @@ def _code_text(value: Any) -> str:
 def _needed_ordinals(fact: dict[str, Any]) -> range | None:
     if fact["kind"] != "unit":
         return range(1, 2)
+    if fact["writes"]:
+        # The page ended the unit naming how many writes it made (Part 1.2 R8): every
+        # one of them is needed, not only the highest the server happened to see.
+        return range(1, max(fact["writes"], fact["last"]) + 1)
     if fact["last"]:
         return range(1, fact["last"] + 1)
     if fact["page_state"] == ITEM_SENT_ENDED and fact["max_ordinal"]:
@@ -1457,6 +1467,9 @@ def _outcome_locked(page: dict[str, Any] | None, edit_id: str, now: float) -> tu
     needed = _needed_ordinals(fact)
     if needed is not None and all(ordinal in fact["commits"] for ordinal in needed):
         return OUTCOME_COMMITTED, ""
+    if fact["page_state"] == ITEM_NOOP_ENDED:
+        # The page read the server and found the change held: a verified no-op (R5).
+        return OUTCOME_COMMITTED, "verified_noop"
     if fact["active"]:
         return OUTCOME_WAIT, ""  # never failed for slowness
     if fact["evicted"]:
@@ -1847,6 +1860,7 @@ def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas")
                 elif not fact["kind"]:
                     fact["kind"] = "write"
                 fact["page_state"] = state
+                _note_writes_locked(fact, state, raw.get("writes"))
                 fact["reported"] = True
                 fact["subs"].add(sub_id)
                 if state == ITEM_SENT:
@@ -1865,10 +1879,18 @@ def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas")
     return "ok"
 
 
-def cutoff_item_state(page_id: Any, item_id: Any, state: Any) -> bool:
+def _note_writes_locked(fact: dict[str, Any], state: str, writes: Any) -> None:
+    """A unit ended ``sent_ended`` with the number of writes it made (R8)."""
+    if state != ITEM_SENT_ENDED or fact["kind"] != "unit":
+        return
+    if isinstance(writes, int) and not isinstance(writes, bool) and 1 <= writes <= MAX_UNIT_WRITES:
+        fact["writes"] = max(fact["writes"], writes)
+
+
+def cutoff_item_state(page_id: Any, item_id: Any, state: Any, writes: Any = None) -> bool:
     """A page-side state change for an item, listed or not (a listed item's later state,
     or a lost reply the page wants the outcome of). The item becomes *reported*: its
-    terminal outcome is pushed."""
+    terminal outcome is pushed. ``writes`` is a unit's write count at ``sent_ended``."""
     page_id, item_id = _uuid(page_id), _uuid(item_id)
     if not page_id or not item_id or state not in ITEM_STATES:
         return False
@@ -1885,6 +1907,7 @@ def cutoff_item_state(page_id: Any, item_id: Any, state: Any) -> bool:
             fact = _fact_locked(page, item_id, create=True)
             fact["page_state"] = state
             fact["reported"] = True
+            _note_writes_locked(fact, state, writes)
             if state == ITEM_SENT:
                 page["sent_ids"].add(item_id)
             else:
@@ -2283,7 +2306,6 @@ _CODE_WORDS = {
     "evicted": "it was too old to confirm",
     "evidence_lost": "the server lost track of it",
     "released": "the run's record was released",
-    "not_sent": "it was never sent",
     "not_received": "it never reached the server",
     "project_busy": "another ComfyUI server held the project",
     "malformed_list": "the run's list of edits could not be read",
@@ -2295,9 +2317,18 @@ def _failure_message(failures: list[tuple[str, str, str]]) -> str:
     """A node error naming the edit (``(label, outcome, code)``): never the live project."""
     label, outcome, code = failures[0]
     what = (label[:1].upper() + label[1:]) if label else "An edit"
+    if code == "not_sent":
+        # Ended on the page with nothing sent for it: an edit given up before its
+        # save, or the text of a draft whose save the server refused earlier (the
+        # page lists that text again at each Run until it is retried or discarded).
+        return _with_more(f"{what} made before this run was not saved", failures)
     reason = (_CODE_WORDS.get(code) or code.replace("_", " ")) if code else ""
     reason_text = f" ({reason})" if reason else ""
     head = f"{what} made before this run {_OUTCOME_WORDS.get(outcome, 'was not saved')}{reason_text}"
+    return _with_more(head, failures)
+
+
+def _with_more(head: str, failures: list[tuple[str, str, str]]) -> str:
     more = len(failures) - 1
     tail = f", and {more} more edit{'s' if more > 1 else ''} did not save" if more > 0 else ""
     return f"{head}{tail}; the Editor did not read the project."

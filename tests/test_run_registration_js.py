@@ -397,3 +397,108 @@ console.log("RESULT=" + JSON.stringify({{ unsaved, queued, ids: [...ids], order,
     assert out["detailed"] == {"state": "refused", "code": "prompt_outputs_failed_validation",
                                "problems": ["Check Scheduler", "Check Sampler"]}
     assert out["detailIds"] == ["id-4", "id-4"]
+
+
+# -- Run Marks the Cutoff, Part 1.2: the seal and the stamp -------------------------------
+
+FAKE_CUTOFF = """
+const calls = [];
+const fakeCutoff = (sealed) => ({
+    seal: () => { calls.push("seal"); if (sealed instanceof Error) throw sealed; return sealed; },
+    release: (id) => calls.push(`release:${id}`),
+    posted: (id, pid) => calls.push(`posted:${id}:${pid}`),
+});
+"""
+
+
+def test_the_stamp_marks_every_editor_with_p_1_and_nothing_pending_stamps_nothing():
+    (result,) = _run(FAKE_CUTOFF + """
+const data = { output: { "1": { class_type: "SonderEditor", inputs: {}, _meta: { title: "E" } },
+    "2": { class_type: "SonderEditor", inputs: {} }, "3": { class_type: "KSampler", inputs: {} } } };
+const frozen = JSON.stringify(data);
+const pending = mod.sealRun(data, fakeCutoff({ submission: "s1", pending: true }));
+const nothing = mod.sealRun(data, fakeCutoff({ submission: null, pending: false }));
+const noEditor = { output: { "3": { class_type: "KSampler", inputs: {} } } };
+const skipped = mod.sealRun(noEditor, fakeCutoff({ submission: "s2", pending: true }));
+out.push({ untouched: JSON.stringify(data) === frozen, sent: pending.data.output, submission: pending.submission,
+    nothingSame: nothing.data === data, nothingSubmission: nothing.submission,
+    noEditorSame: skipped.data === noEditor, calls });
+""")
+    assert result["untouched"] is True
+    assert result["sent"]["1"]["_meta"] == {"title": "E", "sonder_cutoff": {"id": "s1", "p": 1}}
+    assert result["sent"]["2"]["_meta"] == {"sonder_cutoff": {"id": "s1", "p": 1}}
+    assert "_meta" not in result["sent"]["3"]
+    assert result["submission"] == "s1"
+    assert result["nothingSame"] is True and result["nothingSubmission"] is None
+    # R9: a prompt without an Editor never seals.
+    assert result["noEditorSame"] is True
+    assert result["calls"] == ["seal", "seal"]
+
+
+def test_a_seal_that_fails_refuses_the_run_before_the_post():
+    (result,) = _run(FAKE_CUTOFF + """
+const posted = [];
+const api = { apiURL: (p) => p, queuePrompt: (n, d) => { posted.push(d); return Promise.resolve({ prompt_id: "p" }); } };
+mod.installRunRegistration({ api, app: { graph: root }, fetchImpl: () => Promise.resolve({ ok: true }),
+    cutoff: () => fakeCutoff(new Error("Sonder could not record this run's pending edits (too many)")) });
+const editorRun = { output: { "1": { class_type: "SonderEditor", inputs: {} } } };
+let thrown = "", sync = false;
+let returned;
+try { returned = api.queuePrompt(0, editorRun, {}); } catch (_error) { sync = true; }
+try { await returned; } catch (error) { thrown = error.message; }
+const other = await api.queuePrompt(0, { output: { "3": { class_type: "KSampler", inputs: {} } } }, {});
+out.push({ thrown, sync, posts: posted.length, other: other.prompt_id });
+""")
+    assert result["thrown"] == "Sonder could not record this run's pending edits (too many)"
+    # A rejected promise, never a synchronous throw, like any refused post (audit L4).
+    assert result["sync"] is False
+    assert result["posts"] == 1  # only the run without an Editor was posted
+
+
+def test_post_outcomes_release_a_refusal_and_report_an_accepted_or_lost_post():
+    (result,) = _run(FAKE_CUTOFF + """
+const answers = [Promise.resolve({ prompt_id: "pid" }),
+    Promise.reject(Object.assign(new Error("bad"), { response: { error: { type: "prompt_outputs_failed" } } })),
+    Promise.reject(new TypeError("Failed to fetch")),
+    Promise.resolve({})];
+let i = 0;
+let n = 0;
+const api = { apiURL: (p) => p, queuePrompt: () => answers[i++] };
+mod.installRunRegistration({ api, app: { graph: root }, fetchImpl: () => Promise.resolve({ ok: true }),
+    cutoff: () => fakeCutoff({ submission: `s${++n}`, pending: true }) });
+const data = { output: { "1": { class_type: "SonderEditor", inputs: {} } } };
+for (let k = 0; k < 4; k += 1) await api.queuePrompt(0, data, {}).catch(() => {});
+await new Promise((r) => setTimeout(r, 0));
+const page = mod.reportPost({ release: () => calls.push("page-release"), posted: () => calls.push("page-posted") },
+    "page.x", { state: "posted", promptId: "p" });
+out.push(calls.filter((c) => c !== "seal"));
+""")
+    assert result == ["posted:s1:pid", "release:s2", "posted:s3:null", "posted:s4:null"]
+
+
+def test_the_wrapper_stamps_what_it_is_given_on_either_side_of_rgthree():
+    """rgthree's wrapper prunes `output` for a selected-outputs run. Outer, this
+    wrapper stamps every Editor and rgthree keeps the stamps on what it keeps;
+    inner, it stamps only what rgthree kept. Either way each posted Editor
+    carries the stamp and the post is not delayed."""
+    result = _run(FAKE_CUTOFF + """
+const prune = (data) => ({ ...data, output: Object.fromEntries(Object.entries(data.output).filter(([k]) => k !== "2")) });
+const build = (order) => {
+    const posted = [];
+    const api = { apiURL: (p) => p, queuePrompt: (n, d) => { posted.push(d); return Promise.resolve({ prompt_id: "p" }); } };
+    const rgthree = () => { const inner = api.queuePrompt; api.queuePrompt = function (n, d, ...rest) { return inner.call(this, n, prune(d), ...rest); }; };
+    const sonder = () => { delete api.__sonderRunRegistration; mod.installRunRegistration({ api, app: { graph: root },
+        fetchImpl: () => Promise.resolve({ ok: true }), cutoff: () => fakeCutoff({ submission: "s1", pending: true }) }); };
+    if (order === "sonder-inner") { sonder(); rgthree(); } else { rgthree(); sonder(); }
+    return { api, posted };
+};
+const data = { output: { "1": { class_type: "SonderEditor", inputs: {} }, "2": { class_type: "SonderEditor", inputs: {} } } };
+for (const order of ["sonder-inner", "sonder-outer"]) {
+    const { api, posted } = build(order);
+    await api.queuePrompt(0, data, {});
+    out.push({ order, keys: Object.keys(posted[0].output), stamp: posted[0].output["1"]._meta?.sonder_cutoff });
+}
+""")
+    for row in result:
+        assert row["keys"] == ["1"]
+        assert row["stamp"] == {"id": "s1", "p": 1}

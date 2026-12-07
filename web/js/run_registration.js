@@ -1,21 +1,39 @@
-// Register the runs this canvas page submits, so Sonder can observe their outputs.
+// Register the runs this canvas page submits, so Sonder can observe their outputs,
+// and mark each run's cutoff: the edits it must wait for.
 //
 // ComfyUI's own Run (and Queue selected output nodes) goes through
 // `api.queuePrompt(number, {output, workflow}, {partialExecutionTargets})`. For a
-// prompt holding Sonder Editors, the wrapper stamps a fresh receipt on shallow
-// copies of those Editor nodes (`_meta.sonder_receipt`), calls the original at
-// once and registers the receipt once ComfyUI accepts the prompt. The queue's
-// `put` binds the prompt first and the registration adopts it, so Run is never
-// delayed and a failed registration only means the run goes unobserved. `app.queuePrompt` is not wrapped: widget beforeQueued /
-// afterQueued callbacks, native seed control and the frontend's job store are
-// untouched, and the original `output` object (which the job store keeps, and
-// other wrappers such as rgthree's may prune) is never mutated.
+// prompt holding Sonder Editors the wrapper, in this order and in the same task:
+//
+// 1. Seals the run's cutoff (Run Marks the Cutoff, Part 1.2): every edit this page
+//    made before the click that a run reads and that has not committed is listed to
+//    the server under a submission id (`getRunCutoff().seal()`). A prompt with no
+//    Editor seals nothing (R9). A seal that fails throws, so the Run is refused
+//    with a message instead of reading a project without its edits.
+// 2. Stamps shallow copies of those Editor nodes: `_meta.sonder_cutoff = {id, p: 1}`
+//    when something is pending (`p` is the pending flag, never the page id), and a
+//    fresh receipt (`_meta.sonder_receipt`).
+// 3. Calls the original at once: the Run is never delayed. Each Editor waits at its
+//    project read, server side, for the listed edits.
+// 4. After ComfyUI answers: a refusal releases the submission, an accepted prompt
+//    is told to the server (`posted`), so is a lost reply (`posted(null)`); the
+//    receipt registers only what ComfyUI accepted.
+//
+// The queue's `put` binds the prompt first and the registration adopts it, so a
+// failed registration only means the run goes unobserved. `app.queuePrompt` is not
+// wrapped: widget beforeQueued / afterQueued callbacks, native seed control and the
+// frontend's job store are untouched, and the original `output` object (which the
+// job store keeps, and other wrappers such as rgthree's may prune) is never
+// mutated. Whichever side of rgthree's wrapper this one lands on, it reads the
+// `output` it is given: outer, it stamps what rgthree then prunes (the stamps are
+// per node); inner, it stamps what rgthree kept.
 //
 // Never take a prompt id from `app.queuePrompt`: it returns a boolean, and while
 // another queue is processing it defers the request and returns false.
 
 import { controlsDescribeInputs, declaresModes } from "./controls_host_canvas.js";
 import { describeBranchRefusal } from "./branch_refusal.js";
+import { getRunCutoff, TOO_MANY_MESSAGE } from "./run_cutoff.js";
 
 const EDITOR_CLASS = "SonderEditor";
 const REGISTER_PATH = "/sonder-editor/runs/register";
@@ -122,6 +140,67 @@ export function stampReceipts(data, rootGraph, { partial = false, mint = mintRec
     return { data: { ...data, output: stamped }, registrations };
 }
 
+// ── The run's cutoff (Part 1.2) ─────────────────────────────────────────────
+
+export const SEAL_FAILED_MESSAGE = "Sonder could not record this run's pending edits";
+
+/** Whether a prompt's `output` holds a Sonder Editor: only those runs seal (R9). */
+export function hasEditor(output) {
+    if (!output || typeof output !== "object") return false;
+    return Object.values(output).some((node) => node?.class_type === EDITOR_CLASS);
+}
+
+/**
+ * Pure: `data` with every Editor in `output` stamped `_meta.sonder_cutoff = {id,
+ * p: 1}`, on shallow copies. Without a submission, `data` comes back unchanged.
+ */
+export function stampCutoff(data, submission) {
+    const output = data?.output;
+    if (!submission || !output || typeof output !== "object") return data;
+    let stamped = null;
+    for (const [key, node] of Object.entries(output)) {
+        if (node?.class_type !== EDITOR_CLASS) continue;
+        stamped = stamped || { ...output };
+        stamped[key] = { ...node, _meta: { ...(node._meta || {}), sonder_cutoff: { id: String(submission), p: 1 } } };
+    }
+    return stamped ? { ...data, output: stamped } : data;
+}
+
+// The barrier's verdict (Part 1.3): a no-op until then.
+function barrierRefusal(_data) {
+    return null;
+}
+
+/**
+ * Seals the run's cutoff. Returns `{data, submission}`: the stamped request and the
+ * submission to report after the post (null when nothing is pending, or when the
+ * prompt holds no Editor). Throws the Run's refusal when the seal fails.
+ */
+export function sealRun(data, cutoff = getRunCutoff()) {
+    const refusal = barrierRefusal(data);
+    if (refusal) throw refusal;
+    if (!hasEditor(data?.output)) return { data, submission: null };
+    let sealed;
+    try {
+        sealed = cutoff.seal();
+    } catch (error) {
+        const message = error?.message === TOO_MANY_MESSAGE ? TOO_MANY_MESSAGE : SEAL_FAILED_MESSAGE;
+        const failure = new Error(message);
+        failure.cause = error;
+        throw failure;
+    }
+    if (!sealed?.pending || !sealed.submission) return { data, submission: null };
+    return { data: stampCutoff(data, sealed.submission), submission: String(sealed.submission) };
+}
+
+/** What the server is told once ComfyUI answered the post (or did not). */
+export function reportPost(cutoff, submission, outcome) {
+    if (!submission || String(submission).startsWith("page.")) return;
+    if (outcome.state === "posted") cutoff.posted(submission, outcome.promptId || null);
+    else if (outcome.state === "refused") cutoff.release(submission);
+    else cutoff.posted(submission, null);
+}
+
 // ── Branch runs ─────────────────────────────────────────────────────────────
 //
 // `runBranch(target)` runs one output node and what it needs, through ComfyUI's
@@ -220,9 +299,17 @@ export async function runBranch(target, { receipt = "", hostId = "" } = {}) {
 
 // `onRegistered(promptId)`: ComfyUI accepted the prompt and Sonder registered it
 // (its run notification is on the way; the canvas encode pill stands down).
+// A thrown post: ComfyUI answered with a status (a refused prompt) → released;
+// no answer (a network failure) → the run may still have been queued.
+function postOutcome(error) {
+    const status = Number(error?.status ?? error?.response?.status);
+    if (error?.response || (Number.isFinite(status) && status > 0)) return { state: "refused" };
+    return { state: "lost" };
+}
+
 export function installRunRegistration({
     api, app, fetchImpl = globalThis.fetch?.bind(globalThis), warn = console.warn, isOutputNode = defaultIsOutputNode,
-    onRegistered = null,
+    onRegistered = null, cutoff: getCutoff = getRunCutoff,
 } = {}) {
     if (!api || typeof api.queuePrompt !== "function" || api.__sonderRunRegistration) return false;
     installed = { api, app, fetchImpl, isOutputNode };
@@ -252,11 +339,25 @@ export function installRunRegistration({
             .catch(() => warn("Sonder: run registration failed; its outputs are not observed."));
     };
     api.queuePrompt = function sonderQueuePrompt(number, data, options, ...rest) {
-        let request = data, registrations = [], controls = null;
+        // The cutoff first: a seal that fails refuses the Run (thrown before the
+        // post), and the stamp is on the request every later step sees.
+        const cutoff = getCutoff();
         const targets = options?.partialExecutionTargets;
         const intent = pendingIntent && !pendingIntent.seen && !pendingIntent.settled && sameTargets(targets, pendingIntent)
             ? pendingIntent : null;
         if (intent) intent.seen = true;
+        let sealed;
+        try {
+            sealed = sealRun(data, cutoff);
+        } catch (error) {
+            // A rejected promise, as any refused post: a View pane's Run settles
+            // refused at once instead of waiting 30 s for `unconfirmed` (audit L4).
+            intent?.settle({ state: "refused", code: "cutoff_seal_failed" });
+            return Promise.reject(error);
+        }
+        const { data: sealedData, submission } = sealed;
+        data = sealedData;
+        let request = data, registrations = [], controls = null;
         try {
             const partial = Array.isArray(targets) && targets.length > 0;
             const receiptFor = (identity) => (intent?.receipt && identity.hostId === intent.hostId ? intent.receipt : "");
@@ -270,7 +371,17 @@ export function installRunRegistration({
             registrations = [];
         }
         // `api` as the receiver: another wrapper may call through with `app`.
-        const result = original.call(api, number, request, options, ...rest);
+        let result;
+        try {
+            result = original.call(api, number, request, options, ...rest);
+        } catch (error) {
+            reportPost(cutoff, submission, postOutcome(error));
+            throw error;
+        }
+        Promise.resolve(result).then(
+            (response) => reportPost(cutoff, submission, response?.prompt_id
+                ? { state: "posted", promptId: String(response.prompt_id) } : { state: "lost" }),
+            (error) => reportPost(cutoff, submission, postOutcome(error)));
         // Register only what ComfyUI accepted: a refused prompt never reaches the
         // queue, and its receipt would only hold an unbound slot. The server
         // pairs a registration that arrives after the run started (or finished).

@@ -3006,8 +3006,13 @@ export function mountSharedAssetGallery(container, options = {}) {
         return error;
     }
 
-    function enqueueAssetWrite(task) {
+    // `cutoffLabel` names a write a ComfyUI run reads (Run Marks the Cutoff, Part
+    // 1.2): its plain cutoff item opens now, at enqueue, so a Run pressed while it
+    // waits in this chain waits for it; `task(item)` hands it to the host's write.
+    // A write skipped or refused before it was sent ends it unsent.
+    function enqueueAssetWrite(task, { cutoffLabel = "" } = {}) {
         const projectDir = currentProjectDir();
+        const item = cutoffLabel ? options.openCutoffItem?.(cutoffLabel) || null : null;
         const run = assetWriteChain.then(() => {
             // Queued behind a write that outlived its project: never send it to
             // whichever project the host holds now. A gallery torn down mid-chain
@@ -3015,9 +3020,10 @@ export function mountSharedAssetGallery(container, options = {}) {
             if (currentProjectDir() !== projectDir) {
                 throw skippedAssetWrite("The project changed before the change was saved.");
             }
-            return task();
+            return task(item);
         });
         assetWriteChain = run.catch(() => {});
+        if (item) run.then(() => item.end?.(), () => item.end?.());
         return run;
     }
 
@@ -4112,7 +4118,7 @@ export function mountSharedAssetGallery(container, options = {}) {
 
             const result = await sendConfirmedPermanentDelete([asset.asset_id], usage,
                 `"${assetDisplayName(asset)}"`, false,
-                (force, keys) => options.onPermanentDeleteAsset(asset.asset_id, force, keys));
+                (force, keys, item) => options.onPermanentDeleteAsset(asset.asset_id, force, keys, item));
             if (result?.status === "conflict") {
                 throw Object.assign(new Error("Permanent delete unexpectedly reported a usage conflict."),
                     { status: 409 });
@@ -4155,7 +4161,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             if (!confirm(message)) return;
 
             const result = await sendConfirmedPermanentDelete(ids, usage, "the selected assets", true,
-                (force, keys) => options.onBulkPermanentDeleteAssets(ids, force, keys));
+                (force, keys, item) => options.onBulkPermanentDeleteAssets(ids, force, keys, item));
             if (result?.status === "conflict") {
                 throw Object.assign(new Error("Bulk permanent delete unexpectedly reported a usage conflict."),
                     { status: 409 });
@@ -4191,10 +4197,10 @@ export function mountSharedAssetGallery(container, options = {}) {
         for (let round = 0; ; round += 1) {
             const keys = usageKeysOf(rows);
             try {
-                return await enqueueAssetWrite(() => {
+                return await enqueueAssetWrite((item) => {
                     requireAcknowledgedTrash(ids);
-                    return send(force, keys);
-                });
+                    return send(force, keys, item);
+                }, { cutoffLabel: "asset delete" });
             } catch (error) {
                 const current = error?.payload?.usages;
                 if (round > 0 || writeErrorCode(error) !== "usages_changed" || !Array.isArray(current)) {
@@ -4289,7 +4295,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             // different one with its current set; that gets one fresh confirmation.
             for (let round = 0; ; round += 1) {
                 try {
-                    result = await enqueueAssetWrite(() => {
+                    result = await enqueueAssetWrite((item) => {
                         // A restore or trash painted before the confirm may since have
                         // failed: the set confirmed must be what the server acknowledged.
                         const held = data.assets.filter((entry) => isTrashed(acknowledgedAsset(entry.asset_id)))
@@ -4297,8 +4303,8 @@ export function mountSharedAssetGallery(container, options = {}) {
                         if (round === 0 && !withinConfirmedSet(held, confirmed)) {
                             throw skippedAssetWrite("Trash changed before it was emptied, so nothing was deleted.");
                         }
-                        return options.onEmptyTrash(confirmed);
-                    });
+                        return options.onEmptyTrash(confirmed, item);
+                    }, { cutoffLabel: "empty trash" });
                     break;
                 } catch (error) {
                     const current = changedConfirmedSet(error);

@@ -29,7 +29,8 @@ the first identity's connection (into its grace) before it opens the new one.
   by the routes' own resolver; an item that does not resolve holds every Editor of
   the submission. A list that cannot be taken whole (not a list, over 512 items, an
   entry without a UUID id) fails the submission: answered ``malformed``.
-* ``cutoff_state {id, state}``, ``cutoff_release {submission}``,
+* ``cutoff_state {id, state, writes?}`` (``writes``: a unit's write count when it ends
+  ``sent_ended``; ``noop_ended`` is the page's verified no-op), ``cutoff_release {submission}``,
   ``cutoff_posted {submission, prompt_id | null}``.
 
 **Server to page.** ``cutoff_ping``; ``cutoff_outcome {id, outcome, code}``;
@@ -99,9 +100,13 @@ async def resolve_items(items: Any, resolve: Callable[[str], Awaitable[str | Non
                 logger.debug("Could not resolve a cutoff item's project", exc_info=True)
                 directory = None
             names[project] = canonical_dir(directory) if directory else ""
-        resolved.append({"id": raw.get("id"), "kind": raw.get("kind"), "label": raw.get("label"),
-                         "state": raw.get("state"), "project": project,
-                         "project_dir": names.get(project, "")})
+        entry = {"id": raw.get("id"), "kind": raw.get("kind"), "label": raw.get("label"),
+                 "state": raw.get("state"), "project": project,
+                 "project_dir": names.get(project, "")}
+        if "writes" in raw:
+            # A unit listed `sent_ended` names its write count (R8); the store bounds it.
+            entry["writes"] = raw.get("writes")
+        resolved.append(entry)
     return resolved
 
 
@@ -215,7 +220,8 @@ def _apply(message_type: str, data: dict[str, Any], page_id: str, seq: int, item
         result = sdk_runs.cutoff_items(page_id, data.get("submission"), items,
                                        kind="sdk" if data.get("kind") == "sdk" else "canvas")
     elif message_type == "cutoff_state":
-        result = "ok" if sdk_runs.cutoff_item_state(page_id, data.get("id"), data.get("state")) else "ignored"
+        result = "ok" if sdk_runs.cutoff_item_state(page_id, data.get("id"), data.get("state"),
+                                                    data.get("writes")) else "ignored"
     elif message_type == "cutoff_release":
         result = "ok" if sdk_runs.cutoff_release_submission(page_id, data.get("submission")) else "ignored"
     elif message_type == "cutoff_posted":

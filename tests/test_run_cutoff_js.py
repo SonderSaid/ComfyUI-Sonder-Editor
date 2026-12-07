@@ -1,0 +1,681 @@
+"""The page half of Run Marks the Cutoff (Part 1.2): `run_cutoff.js`, its channel
+(`run_cutoff_channel.js`), the queue's items (`project_mutation_queue.js`) and the
+draft rows (`prompt_edit_intent.js`), driven under node with a fake WebSocket."""
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+JS = ROOT / "web" / "js"
+
+PRELUDE = """
+const cut = await import(%(cutoff)s);
+const chan = await import(%(channel)s);
+const { ProjectMutationQueue } = await import(%(queue)s);
+const drafts = await import(%(drafts)s);
+const sockets = [];
+class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this);
+        queueMicrotask(() => this.onopen?.()); }
+    send(text) { this.sent.push(JSON.parse(text)); }
+    close() { this.readyState = 3; }
+}
+let clock = 1000;
+const now = () => clock;
+let n = 0;
+const mintId = () => `id-${++n}`;
+const timers = [];
+const make = () => cut.createRunCutoff({ socketFactory: FakeWS, now, mintId, log: () => {},
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimer: () => {} });
+const check = make();
+check._start();
+await Promise.resolve();
+const ws = sockets[0];
+const deliver = (message) => ws.onmessage({ data: JSON.stringify(message) });
+const ids = Array.from({ length: 12 }, (_, i) => `s${i + 1}`);
+const ready = (extra = {}) => deliver({ type: "cutoff_ready", page_id: "page-A", resume: "secret",
+    incarnation: "inc-1", ids, seq: 0, resumed: false, outcomes: [], ...extra });
+const sentOf = (type) => ws.sent.filter((message) => message.type === type);
+const P = "/api/sonder-editor/project/Proj";
+const send = (method, url, headers) => {
+    const h = new Headers(headers || {});
+    const token = check.observeSend(method, url, h);
+    return { token, headers: Object.fromEntries(h.entries()) };
+};
+const reply = (token, status, contentType = "application/json") =>
+    check.observeReply(token, status ? { status, headers: new Headers({ "Content-Type": contentType }) } : null);
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const out = [];
+"""
+
+
+def _run(body: str):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for browser module tests")
+    script = PRELUDE % {
+        "cutoff": json.dumps((JS / "run_cutoff.js").as_uri()),
+        "channel": json.dumps((JS / "run_cutoff_channel.js").as_uri()),
+        "queue": json.dumps((JS / "project_mutation_queue.js").as_uri()),
+        "drafts": json.dumps((JS / "prompt_edit_intent.js").as_uri()),
+    } + body + '\nconsole.log("RESULT=" + JSON.stringify(out));\n'
+    result = subprocess.run([node, "--input-type=module"], input=script, cwd=ROOT, capture_output=True,
+                            encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr or result.stdout
+    line = next(line for line in result.stdout.splitlines() if line.startswith("RESULT="))
+    return json.loads(line[len("RESULT="):])
+
+
+# -- the seal -----------------------------------------------------------------------------
+
+def test_nothing_pending_seals_nothing_and_an_open_item_is_listed_with_a_pool_id():
+    (empty, sealed, items, hello) = _run("""
+ready();
+out.push(check.seal());
+const handle = check.open({ projectId: "Proj", label: "clip move" });
+out.push(check.seal());
+out.push(sentOf("cutoff_items"));
+out.push(ws.sent[0]);
+""")
+    assert empty == {"submission": None, "pending": False}
+    assert sealed == {"submission": "s1", "pending": True}
+    assert items == [{"type": "cutoff_items", "submission": "s1", "seq": 1, "items": [
+        {"id": "id-2", "kind": "write", "label": "clip move", "project": "Proj", "state": "open"}]}]
+    assert hello["type"] == "cutoff_hello" and hello["open_sent"] == []
+
+
+def test_settled_items_are_left_out_and_items_of_every_project_are_listed():
+    (listed,) = _run("""
+ready();
+const a = check.open({ projectId: "A", label: "x" });
+const b = check.open({ projectId: "B", label: "y", unit: true });
+const done = check.open({ projectId: "A", label: "z" });
+const { token } = send("POST", `${P}/scenes/S/mutations`, done.headers());
+reply(token, 200);
+done.end();
+check.seal();
+out.push(sentOf("cutoff_items")[0].items.map((item) => [item.project, item.kind]));
+""")
+    assert listed == [["A", "write"], ["B", "unit"]]
+
+
+def test_more_than_512_items_throws_and_a_stale_ping_stamps_a_page_id_without_a_list():
+    (thrown, stale, lists) = _run("""
+ready();
+for (let i = 0; i < 513; i += 1) check.open({ label: "x" });
+try { check.seal(); out.push(""); } catch (error) { out.push(error.message); }
+const fresh = make();
+fresh._start();
+await Promise.resolve();
+const socket = sockets[1];
+socket.onmessage({ data: JSON.stringify({ type: "cutoff_ready", page_id: "page-B", resume: "r",
+    incarnation: "i", ids, seq: 0, resumed: false, outcomes: [] }) });
+fresh.open({ label: "x" });
+clock += 30000;
+out.push(fresh.seal());
+out.push(socket.sent.filter((m) => m.type === "cutoff_items").length);
+""")
+    assert thrown == "Sonder could not record this run's pending edits (too many)"
+    assert stale["pending"] is True and stale["submission"].startswith("page.")
+    assert lists == 0
+
+
+def test_a_host_that_throws_fails_the_seal_closed():
+    (message,) = _run("""
+ready();
+check.open({ label: "x" });
+check.registerHost({ commitFocused() { throw new Error("boom"); } });
+try { check.seal(); out.push("sealed"); } catch (error) { out.push(error.message); }
+""")
+    assert message == "boom"
+
+
+# -- settling and reporting ------------------------------------------------------------------
+
+def test_a_plain_item_settles_on_its_2xx_and_reports_every_change_once_known():
+    (states, outcome) = _run("""
+ready();
+const item = check.open({ projectId: "Proj", label: "x" });
+check.seal();
+const { token } = send("POST", `${P}/scenes/S/mutations`, item.headers());
+reply(token, 200);
+item.end();
+out.push(sentOf("cutoff_state").map((m) => m.state));
+out.push(item.outcome());
+""")
+    assert states == ["sent", "sent_ended"]
+    assert outcome == "committed"
+
+
+def test_a_lost_reply_reports_sent_never_sent_ended_and_waits_for_the_server():
+    (states, settled, after) = _run("""
+ready();
+const item = check.open({ label: "x" });
+const { token } = send("POST", `${P}/queue`, item.headers());
+reply(token, 0);
+out.push(sentOf("cutoff_state").map((m) => m.state));
+item.end();
+out.push(item.settled());
+deliver({ type: "cutoff_outcome", id: item.id, outcome: "committed", code: "" });
+out.push(item.outcome());
+""")
+    # Unknown to the server before: the lost reply subscribes it with `sent`.
+    assert states == ["sent"]
+    assert settled is False
+    assert after == "committed"
+
+
+def test_a_unit_settles_only_after_end_with_every_ordinal_answered_and_reports_writes():
+    (before, afterEnd, message) = _run("""
+ready();
+const unit = check.open({ label: "undo", unit: true });
+check.seal();
+const w1 = cut.writeFor(unit), w2 = cut.writeFor(unit);
+const a = send("PUT", `${P}/scenes/S/restore`, unit.headers(w1));
+const b = send("POST", `${P}/scenes/S/mutations`, unit.headers(w2));
+reply(a.token, 200); reply(b.token, 200);
+out.push(unit.settled());
+unit.end();
+out.push(unit.outcome());
+out.push(sentOf("cutoff_state").at(-1));
+""")
+    assert before is False
+    assert afterEnd == "committed"
+    assert message["state"] == "sent_ended" and message["writes"] == 2
+
+
+def test_a_seal_between_two_writes_of_a_unit_lists_the_unit():
+    (listed,) = _run("""
+ready();
+const unit = check.open({ label: "drop", unit: true });
+const a = send("POST", `${P}/scenes/S/mutations`, unit.headers(cut.writeFor(unit)));
+reply(a.token, 200);
+check.seal();
+out.push(sentOf("cutoff_items")[0].items.map((item) => [item.id, item.state]));
+""")
+    assert listed == [["id-2", "sent"]]
+
+
+# -- ordinals: write slots ------------------------------------------------------------------
+
+def test_a_write_slot_takes_its_ordinal_at_its_first_run_reading_send_and_keeps_it():
+    (result,) = _run("""
+ready();
+const unit = check.open({ label: "undo", unit: true });
+check.seal();
+const restore = cut.writeFor(unit);
+const never = cut.writeFor(unit);
+const cleanup = cut.writeFor(unit);
+// The restore-token POST is not run-reading: its placeholder is not an ordinal.
+const token = send("POST", `${P}/scenes/S/restore-token`, unit.headers(restore));
+const put = send("PUT", `${P}/scenes/S/restore`, unit.headers(restore));
+const resend = send("PUT", `${P}/scenes/S/restore`, unit.headers(restore));
+unit.headers(never);
+const clean = send("POST", `${P}/scenes/S/mutations`, unit.headers(cleanup));
+reply(put.token, 409); reply(resend.token, 200); reply(clean.token, 200);
+unit.end();
+out.push({ tokenWrite: token.headers["x-sonder-edit-write"], tokenSeen: token.token,
+    put: put.headers["x-sonder-edit-write"], resend: resend.headers["x-sonder-edit-write"],
+    clean: clean.headers["x-sonder-edit-write"], writes: sentOf("cutoff_state").at(-1).writes,
+    noOrdinal: (() => { try { unit.headers(); return ""; } catch (e) { return e.message; } })() });
+""")
+    assert result["tokenWrite"].startswith("slot:") and result["tokenSeen"] is None
+    assert result["put"] == result["resend"] == "1"
+    assert result["clean"] == "2"
+    assert result["writes"] == 2
+    assert result["noOrdinal"] == "A unit's write needs its ordinal (run cutoff)"
+
+
+# -- reservations ------------------------------------------------------------------------------
+
+def test_a_reservation_is_idempotent_per_gesture_and_adopted_from_a_copy_until_it_ends():
+    (result,) = _run("""
+ready();
+const gesture = { gestureId: "g1", gestureKind: "deleteScene" };
+const copy = { gestureId: "g1" };
+const first = check.reserveFor(gesture, { label: "scene delete" });
+const again = check.reserveFor(gesture, {});
+const adoptedFromCopy = check.adopt(copy);
+const headers = check.adopt(copy).headers(check.adopt(copy).writeSlot());
+first.end();
+out.push({ same: first === again, adopted: adoptedFromCopy === first, unit: first.unit,
+    header: headers["X-Sonder-Edit-Id"] === first.id, write: headers["X-Sonder-Edit-Write"],
+    afterEnd: check.adopt(copy), outcome: first.outcome() });
+""")
+    assert result["same"] and result["adopted"] and result["unit"]
+    assert result["header"] and result["write"].startswith("slot:")
+    assert result["afterEnd"] is None
+    # Ended with nothing sent: a reservation that wrote nothing is skipped.
+    assert result["outcome"] == "skipped"
+
+
+# -- R4: a new identity re-lists what was sent ----------------------------------------------
+
+def test_an_identity_change_relists_sent_items_as_sent_ended():
+    """R4: an item sent under a lost identity is re-listed; one that has ended as
+    `sent_ended` (with a unit's `writes`), one still running as `sent`, so the server
+    waits for its end instead of settling a unit on the writes it saw (audit L1)."""
+    (listed, hello) = _run("""
+ready();
+const item = check.open({ label: "x" });
+send("POST", `${P}/queue`, item.headers());
+const unit = check.open({ label: "u", unit: true });
+const write = unit.writeSlot();
+send("POST", `${P}/scenes/S/mutations`, unit.headers(write));
+const running = check.open({ label: "r", unit: true });
+send("POST", `${P}/scenes/S/mutations`, running.headers(running.writeSlot()));
+item.end(); unit.end();
+deliver({ type: "cutoff_ready", page_id: "page-B", resume: "s2", incarnation: "inc-2", ids,
+    seq: 0, resumed: false, outcomes: [] });
+check.seal();
+out.push(sentOf("cutoff_items").at(-1).items.map((it) => [it.label, it.state, it.writes ?? null]));
+out.push(check.pageId());
+""")
+    assert listed == [["x", "sent_ended", None], ["u", "sent_ended", 1], ["r", "sent", None]]
+    assert hello == "page-B"
+
+
+# -- R5: a verified no-op -----------------------------------------------------------------------
+
+def test_a_verified_noop_ends_noop_ended_and_commits():
+    (state, outcome) = _run("""
+ready();
+const item = check.open({ label: "prompt identity" });
+check.seal();
+item.noop();
+item.end();
+out.push(sentOf("cutoff_state").at(-1).state);
+out.push(item.outcome());
+""")
+    assert state == "noop_ended"
+    assert outcome == "committed"
+
+
+# -- the floor (R10) ------------------------------------------------------------------------------
+
+def test_an_untagged_send_outside_the_helper_opens_a_floor_item_and_the_helper_never_doubles():
+    (counts, patched, shared) = _run("""
+ready();
+const raw = send("POST", `${P}/queue`, {});
+reply(raw.token, 200);
+const helperItem = check.openFloor("POST", `${P}/references/mutations`);
+const s1 = send("POST", `${P}/references/mutations`, { ...helperItem.headers(), "X-Sonder-Write-Path": "shared" });
+reply(s1.token, 409);
+const s2 = send("POST", `${P}/references/mutations`, { ...helperItem.headers(), "X-Sonder-Write-Path": "shared" });
+reply(s2.token, 200);
+helperItem.end();
+const untaggedShared = send("POST", `${P}/queue`, { "X-Sonder-Write-Path": "shared" });
+out.push(check.floorCounts());
+out.push(!!raw.headers["x-sonder-edit-id"]);
+out.push(untaggedShared.token);
+""")
+    assert counts == {"helper": 1, "patch": 1}
+    assert patched is True
+    assert shared is None
+
+
+def test_relay_publishes_and_exports_are_not_run_reading_on_the_canvas():
+    (tokens,) = _run("""
+ready();
+out.push([send("POST", `${P}/control_changes`, {}).token, send("PUT", `${P}/widget_state`, {}).token,
+    send("POST", `${P}/render_timeline`, {}).token, send("GET", `${P}/scenes`, {}).token]);
+""")
+    assert tokens == [None, None, None, None]
+
+
+# -- the channel -----------------------------------------------------------------------------------
+
+def test_the_channel_pool_refills_below_eight_and_takes_ids_only_while_the_ping_is_fresh():
+    (result,) = _run("""
+ready({ ids: ["a", "b", "c", "d", "e", "f", "g", "h"] });
+const taken = check.channel.takeId();
+const refills = sentOf("cutoff_refill").length;
+clock += 26000;
+const stale = check.channel.takeId();
+deliver({ type: "cutoff_ping" });
+const fresh = check.channel.takeId();
+out.push({ taken, refills, stale, fresh });
+""")
+    assert result == {"taken": "a", "refills": 1, "stale": None, "fresh": "b"}
+
+
+def test_acks_drop_resend_and_replace_a_message_after_repeated_errors():
+    (result,) = _run("""
+const dropped = [];
+const channel = chan.createCutoffChannel({ url: "ws://x", WebSocketImpl: FakeWS, now, log: () => {},
+    setTimer: () => 0, clearTimer: () => {}, onDropped: (m) => dropped.push(m.type) });
+channel.start();
+await Promise.resolve();
+const socket = sockets.at(-1);
+const msg = (m) => socket.onmessage({ data: JSON.stringify(m) });
+msg({ type: "cutoff_ready", page_id: "p", resume: "r", incarnation: "i", ids, seq: 0, resumed: false });
+channel.send({ type: "cutoff_state", id: "x", state: "sent" });
+channel.send({ type: "cutoff_release", submission: "s" });
+const before = socket.sent.length;
+msg({ type: "cutoff_ack", seq: 1, result: "gap" });
+const afterGap = socket.sent.length - before;
+for (let i = 0; i < 4; i += 1) msg({ type: "cutoff_ack", seq: 1, result: "error" });
+const filler = socket.sent.at(-2);
+for (const result of ["unknown_type", "ignored"]) msg({ type: "cutoff_ack", seq: result === "unknown_type" ? 1 : 2, result });
+out.push({ afterGap, dropped, filler, outbox: channel.outboxSize() });
+""")
+    assert result["afterGap"] == 2
+    assert result["dropped"] == ["cutoff_state"]
+    assert result["filler"] == {"type": "cutoff_skip", "seq": 1}
+    assert result["outbox"] == 0
+
+
+def test_gap_acks_for_copies_sent_before_a_resend_cost_one_resend():
+    """Audit L3: every message past the missing number answers `gap`; resending the
+    outbox for each made N gaps cost N resends of N messages."""
+    (result,) = _run("""
+const channel = chan.createCutoffChannel({ url: "ws://x", WebSocketImpl: FakeWS, now, log: () => {},
+    setTimer: () => 0, clearTimer: () => {} });
+channel.start();
+await Promise.resolve();
+const socket = sockets.at(-1);
+const msg = (m) => socket.onmessage({ data: JSON.stringify(m) });
+msg({ type: "cutoff_ready", page_id: "p", resume: "r", incarnation: "i", ids, seq: 0, resumed: false });
+for (let i = 0; i < 5; i += 1) channel.send({ type: "cutoff_state", id: `x${i}`, state: "sent" });
+const before = socket.sent.length;
+for (let seq = 2; seq <= 5; seq += 1) msg({ type: "cutoff_ack", seq, result: "gap" });
+const afterGaps = socket.sent.length - before;
+channel.send({ type: "cutoff_state", id: "late", state: "sent" });
+msg({ type: "cutoff_ack", seq: 6, result: "gap" });
+out.push({ afterGaps, afterNew: socket.sent.length - before - afterGaps });
+""")
+    assert result["afterGaps"] == 5  # one resend of the five
+    assert result["afterNew"] == 7  # the new message, then one resend of all six
+
+
+def test_a_socket_that_never_answers_its_hello_is_dropped_by_the_watchdog():
+    """Audit L3: open, hello sent, no `cutoff_ready`: without this every Run stamped a
+    `page.` id for as long as the socket stayed open."""
+    (result,) = _run("""
+let t = 0;
+const wd = [];
+const channel = chan.createCutoffChannel({ url: "ws://x", WebSocketImpl: FakeWS, now: () => t,
+    log: () => {}, setTimer: (fn, ms) => { wd.push({ fn, ms }); return wd.length; },
+    clearTimer: () => {} });
+channel.start();
+await Promise.resolve();
+const first = sockets.at(-1);
+const hello = first.sent.map((m) => m.type);
+t += 31000;
+// The watchdog, then what it schedules (the reconnect), a bounded number of steps.
+for (let i = 0; i < wd.length && i < 4; i += 1) wd[i].fn();
+await Promise.resolve();
+out.push({ hello, dropped: first.readyState === 3, reconnected: sockets.length > 1 });
+""")
+    assert result["hello"] == ["cutoff_hello"]
+    assert result["dropped"] is True
+    assert result["reconnected"] is True
+
+
+def test_a_dropped_item_list_fails_its_submission_instead_of_waiting():
+    """Audit L3: a `cutoff_items` the server could not apply after repeated errors is
+    replaced by a list that is not one, which the server settles failed at once."""
+    (result,) = _run("""
+ready();
+const item = check.open({ label: "x" });
+check.seal();
+const list = sentOf("cutoff_items")[0];
+for (let i = 0; i < 4; i += 1) deliver({ type: "cutoff_ack", seq: list.seq, result: "error" });
+const lists = sentOf("cutoff_items");
+out.push({ count: lists.length, last: lists.at(-1).items, submission: lists.at(-1).submission === list.submission });
+item.end();
+""")
+    assert result["last"] is None
+    assert result["submission"] is True
+
+
+def test_a_resume_keeps_the_outbox_and_renumbers_after_the_servers_seq():
+    (result,) = _run("""
+const channel = chan.createCutoffChannel({ url: "ws://x", WebSocketImpl: FakeWS, now, log: () => {},
+    setTimer: (fn) => { timers.push(fn); return 1; }, clearTimer: () => {} });
+channel.start();
+await Promise.resolve();
+let socket = sockets.at(-1);
+socket.onmessage({ data: JSON.stringify({ type: "cutoff_ready", page_id: "p", resume: "r", incarnation: "i", ids, seq: 0, resumed: false }) });
+channel.send({ type: "cutoff_state", id: "a", state: "sent" });
+channel.send({ type: "cutoff_state", id: "b", state: "sent" });
+socket.onclose();
+timers.at(-1)();
+await Promise.resolve();
+socket = sockets.at(-1);
+const hello = socket.sent[0];
+socket.onmessage({ data: JSON.stringify({ type: "cutoff_ready", page_id: "p", resume: "r", incarnation: "i", ids, seq: 1, resumed: true }) });
+out.push({ hello, resent: socket.sent.slice(1).filter((m) => m.type === "cutoff_state") });
+""")
+    assert result["hello"]["resume"] == "r"
+    assert result["resent"] == [{"type": "cutoff_state", "id": "b", "state": "sent", "seq": 2}]
+
+
+# -- the queue's items --------------------------------------------------------------------------------
+
+def test_a_queue_slot_opens_its_item_at_enqueue_and_ends_it_when_it_settles():
+    (result,) = _run("""
+ready();
+const queue = new ProjectMutationQueue({ cutoff: () => check });
+let release;
+const blocker = queue.enqueue({ key: "a", run: () => new Promise((r) => { release = r; }) });
+const seen = [];
+const slot = queue.enqueue({ key: "b", cutoff: { label: "clip move" }, projectId: "Proj",
+    run: (_intent, diagnostics) => { seen.push(diagnostics.cutoffItem.id); return "ok"; } });
+const listed = check.seal();
+const items = sentOf("cutoff_items")[0].items.map((item) => item.label);
+await tick();
+release();
+await blocker; await slot;
+await Promise.resolve();
+out.push({ items, listed: listed.pending, ran: seen.length, unsettled: check.unsettledCount(),
+    state: check.itemById(seen[0]).state() });
+""")
+    assert result["items"] == ["clip move"]
+    assert result["ran"] == 1
+    # Never sent: it ended unsent and settled refused locally (a sealed run fails).
+    assert result["unsettled"] == 0
+
+
+def test_a_merge_keeps_one_item_a_reservation_never_merges_and_a_seal_stops_merges():
+    """Plain run-reading writes of one key coalesce into one slot and one item. A
+    write that brings its own reservation gets a slot of its own: merged, its item
+    would end unsent and fail a sealed Run (audit L5). After a seal nothing merges
+    into a slot the Run waits for."""
+    (result,) = _run("""
+ready();
+const queue = new ProjectMutationQueue({ cutoff: () => check });
+check.registerQueue(queue);
+let release;
+const blocker = queue.enqueue({ key: "a", run: () => new Promise((r) => { release = r; }) });
+const merge = (a, b) => ({ ...a, ...b });
+const ran = [];
+const run = (intent) => { ran.push(Object.keys(intent).sort().join("")); return 1; };
+const first = queue.enqueue({ key: "k", intent: { x: 1 }, merge, cutoff: { label: "lane" }, run });
+const merged = queue.enqueue({ key: "k", intent: { w: 1 }, merge, cutoff: { label: "lane" }, run });
+const afterMerge = queue.cutoffItems().length;
+const gesture = { gestureId: "g", gestureKind: "x" };
+const reserved = check.reserveFor(gesture, {});
+const second = queue.enqueue({ key: "k", intent: { y: 1 }, merge, cutoff: { label: "lane" },
+    diagnostics: { cutoffReservation: reserved }, run });
+const withReservation = queue.cutoffItems().length;
+check.seal();
+const third = queue.enqueue({ key: "k", intent: { z: 1 }, merge, cutoff: { label: "lane" }, run });
+const afterSeal = queue.cutoffItems().length;
+reserved.end();
+await tick();
+release();
+await Promise.all([blocker, first, merged, second, third]);
+out.push({ afterMerge, withReservation, afterSeal, ran, reservedSlot: queue.cutoffItems().length });
+""")
+    assert result["afterMerge"] == 1  # two writes, one slot, one item
+    assert result["withReservation"] == 2  # the reserved write did not merge
+    assert result["afterSeal"] == 3  # a new slot after the seal, not a merge
+    assert result["ran"] == ["wx", "y", "z"]
+
+
+def test_an_inline_write_takes_its_own_write_slot_and_gives_the_slot_back():
+    (result,) = _run("""
+ready();
+const queue = new ProjectMutationQueue({ cutoff: () => check });
+const writes = [];
+await queue.enqueue({ key: "undo", cutoff: { label: "undo", unit: true },
+    run: async (_intent, diagnostics, ownerToken) => {
+        const own = diagnostics.cutoffWrite;
+        await queue.enqueue({ key: "refs", ownerToken, diagnostics,
+            run: (_i, inner) => { writes.push(inner.cutoffWrite === own ? "shared" : "own"); } });
+        writes.push(diagnostics.cutoffWrite === own ? "restored" : "lost");
+    } });
+out.push(writes);
+""")
+    assert result == ["own", "restored"]
+
+
+
+def test_an_inline_repair_under_a_plain_slot_never_settles_the_slot_item():
+    """Audit M1: the refused-history finalize runs its repairs inline in the slot
+    that resolves the history. They get items of their own, so the slot's plain item
+    stays unsettled until the slot's own write, and a Run sealed between the repair's
+    2xx and that write lists it."""
+    (result,) = _run("""
+ready();
+const queue = new ProjectMutationQueue({ cutoff: () => check });
+let slotItem, repairItem, listed, between;
+let main;
+const done = queue.enqueue({ key: "edit", cutoff: { label: "clip move" }, projectId: "Proj",
+    run: async (_intent, diagnostics, ownerToken) => {
+        slotItem = diagnostics.cutoffItem;
+        await queue.enqueue({ key: "repair", ownerToken, diagnostics, projectId: "Proj",
+            cutoff: { label: "undo repair" },
+            run: (_i, inner) => {
+                repairItem = inner.cutoffItem;
+                const { token } = send("POST", `${P}/scenes/S/mutations`, cutoffHeaders(inner));
+                reply(token, 200);
+            } });
+        between = { slot: slotItem.state(), back: diagnostics.cutoffItem === slotItem };
+        listed = check.seal();
+        main = send("POST", `${P}/scenes/S/mutations`, cutoffHeaders(diagnostics));
+        reply(main.token, 409);
+    } });
+const cutoffHeaders = (d) => cut.cutoffHeadersFor(d);
+await done;
+await tick();
+out.push({ distinct: repairItem !== slotItem, repair: repairItem.outcome(), between,
+    pending: listed.pending, slot: slotItem.outcome() });
+""")
+    assert result["distinct"] is True
+    assert result["repair"] == "committed"
+    assert result["between"] == {"slot": "open", "back": True}
+    assert result["pending"] is True  # the Run waits for the slot's own write
+    assert result["slot"] == "refused"
+
+
+def test_a_slot_that_throws_after_a_verified_noop_does_not_end_committed():
+    """Audit M5: an Undo unit whose Reference step was already held (`noop()`) and
+    whose restore then failed before it was sent must not read committed: the slot's
+    run threw, so the unit ends by what it sent (nothing: skipped)."""
+    (result,) = _run("""
+ready();
+const queue = new ProjectMutationQueue({ cutoff: () => check });
+let item;
+const done = queue.enqueue({ key: "undo", cutoff: { label: "undo", unit: true }, projectId: "Proj",
+    run: async (_intent, diagnostics) => {
+        item = diagnostics.cutoffItem;
+        item.noop();
+        throw new Error("restore token refused");
+    } });
+await done.catch(() => {});
+await tick();
+let other;
+await queue.enqueue({ key: "refs", cutoff: { label: "x" },
+    run: (_i, d) => { other = d.cutoffItem; other.noop(); return 1; } });
+out.push({ unit: item.outcome(), noop: other.outcome(), unsettled: check.unsettledCount() });
+""")
+    assert result["unit"] == "skipped"
+    assert result["noop"] == "committed"  # a no-op whose slot did not throw still commits
+    assert result["unsettled"] == 0
+
+# -- drafts --------------------------------------------------------------------------------------------
+
+def test_a_draft_save_carries_one_item_and_a_row_typed_after_it_gets_a_row_item():
+    (result,) = _run("""
+ready();
+drafts.setPromptDraftCutoff(() => check);
+const map = new Map();
+const key = "k";
+drafts.touchPromptDraft(map, key, { documents: { a: { shown: null, value: { t: 1 } } } });
+const queue = new ProjectMutationQueue({ cutoff: () => check });
+let release;
+const carried = [];
+const save = (edit, row) => queue.enqueue({ key: "save", coalesce: false, cutoffItem: row.cutoffAdopt,
+    run: (_i, diagnostics) => { carried.push(diagnostics.cutoffItem?.id || ""); return new Promise((r) => { release = r; }); } });
+const saving = drafts.savePromptDraft(map, key, (edit, row) => save(edit, row).then(() => ({ status: "acknowledged" })));
+const row = map.get(key);
+const coveredByHeld = drafts.promptDraftCutoffItems(map, []).length;
+const heldRow = !!row.cutoffRowItem;
+drafts.touchPromptDraft(map, key, { documents: { a: { shown: null, value: { t: 2 } } } });
+drafts.promptDraftCutoffItems(map, []);
+const rowItem = row.cutoffRowItem?.handle;
+drafts.savePromptDraft(map, key, () => ({ status: "acknowledged" }));
+await tick();
+release();
+await tick(); await tick();
+release();
+await saving;
+out.push({ coveredByHeld, heldRow, rowItem: !!rowItem, carried, adopted: carried.includes(rowItem?.id) });
+""")
+    assert result["coveredByHeld"] == 0 and result["heldRow"] is False
+    assert result["rowItem"] is True
+    assert result["adopted"] is True
+
+
+def test_a_refused_row_on_screen_is_listed_once_per_seal_as_never_sent():
+    (result,) = _run("""
+ready();
+drafts.setPromptDraftCutoff(() => check);
+const map = new Map();
+drafts.touchPromptDraft(map, "k", { documents: { a: { shown: null, value: { t: 1 } } } });
+await drafts.savePromptDraft(map, "k", () => ({ status: "refused", message: "no" }));
+check.registerHost({ rowItems: (after) => drafts.promptDraftCutoffItems(map, after) });
+check.seal();
+const listed = sentOf("cutoff_items")[0].items.map((item) => [item.label, item.state]);
+out.push({ listed, unsettled: check.unsettledCount(), last: sentOf("cutoff_state").at(-1).state });
+""")
+    assert result["listed"] == [["prompt edit", "open"]]
+    assert result["unsettled"] == 0
+    assert result["last"] == "unsent_ended"
+
+
+def test_a_draft_item_names_the_project_of_its_row():
+    """Audit L2: a draft's item holds only the Editors of its own project; an item
+    with no project would hold (or fail) every Editor of the Run."""
+    (result,) = _run("""
+ready();
+drafts.setPromptDraftCutoff(() => check);
+const map = new Map();
+const key = drafts.promptDraftKey("Proj", "S", "p1");
+drafts.touchPromptDraft(map, key, { documents: { a: { shown: null, value: { t: 1 } } } });
+await drafts.savePromptDraft(map, key, () => ({ status: "refused", message: "no" }));
+check.registerHost({ rowItems: (after) => drafts.promptDraftCutoffItems(map, after) });
+check.seal();
+out.push(sentOf("cutoff_items")[0].items.map((item) => item.project));
+""")
+    assert result == ["Proj"]
+
+def test_a_draft_never_sent_and_never_refused_is_not_listed():
+    """Audit M2: text recorded but not committed (an IME composition the seal leaves
+    alone, a box whose blur did not commit) is not a pre-click edit; listing it would
+    fail the Run as "not saved"."""
+    (result,) = _run("""
+ready();
+drafts.setPromptDraftCutoff(() => check);
+const map = new Map();
+drafts.touchPromptDraft(map, "k", { documents: { a: { shown: null, value: { t: 1 } } } });
+check.registerHost({ rowItems: (after) => drafts.promptDraftCutoffItems(map, after) });
+const sealed = check.seal();
+out.push({ pending: sealed.pending, lists: sentOf("cutoff_items").length });
+""")
+    assert result == {"pending": False, "lists": 0}

@@ -118,6 +118,77 @@ export function promptRecordsEquivalent(kind, a, b) {
     return equal(documentShape(a), documentShape(b));
 }
 
+// ── Run cutoff (Run Marks the Cutoff, Part 1.2) ─────────────────────────────
+// A save carries one plain cutoff item into its queue slot (`row.cutoffAdopt`, read
+// by the host's `save(edit, row)`): the row's item when a seal made one for text at
+// or below the revision it sends, else one of its own. The host installs the check
+// (`setPromptDraftCutoff`); without it (tests, the stub) drafts carry no items.
+
+let cutoffProvider = null;
+
+/** `provider()` answers the page's run cutoff check (`getRunCutoff`). */
+export function setPromptDraftCutoff(provider) {
+    cutoffProvider = typeof provider === "function" ? provider : null;
+}
+
+function draftCutoff() {
+    const check = cutoffProvider?.();
+    return check && !check.stub && typeof check.open === "function" ? check : null;
+}
+
+// The item a save at `row.submittedRevision` carries: the row's, when it targets
+// a revision this save sends, else a fresh one. Null without a check.
+function takeSaveItem(row, key) {
+    const rowItem = row.cutoffRowItem;
+    if (rowItem && rowItem.target <= row.submittedRevision) {
+        row.cutoffRowItem = null;
+        return rowItem.handle;
+    }
+    return draftCutoff()?.open({ projectId: projectOfDraftKey(key), label: "prompt edit" }) || null;
+}
+
+// The project a draft row belongs to, from its key (`promptDraftKey`), so its item
+// holds only the Editors of that project (audit L2).
+function projectOfDraftKey(key) {
+    try {
+        const parts = JSON.parse(String(key || ""));
+        return Array.isArray(parts) ? String(parts[0] || "") : "";
+    } catch (_error) {
+        return "";
+    }
+}
+
+/**
+ * The seal's draft step (seal step 3): a row with text no in-flight save holds
+ * gets a row item, adopted by its next save at or above the revision sealed now.
+ * A row refused or failed and still on screen (nothing will send it) is listed
+ * once per seal as never sent; a draft never sent and never refused is not listed
+ * (the Run reads the last committed text): the handle goes into `after`, which the seal ends once it has
+ * listed it, so the run fails naming the prompt edit.
+ */
+export function promptDraftCutoffItems(drafts, after = []) {
+    const check = draftCutoff();
+    if (!check) return after;
+    for (const [key, row] of drafts?.entries?.() || []) {
+        if (!touchedCount(row)) continue;
+        const projectId = projectOfDraftKey(key);
+        if (row.pending) {
+            if (row.revision <= (row.heldRevision ?? -1)) continue;
+            if (row.cutoffRowItem && !row.cutoffRowItem.handle.settled()) {
+                row.cutoffRowItem.target = row.revision;
+                continue;
+            }
+            row.cutoffRowItem = { handle: check.open({ projectId, label: "prompt edit" }), target: row.revision };
+            continue;
+        }
+        // Only a row that failed to save is a pre-click edit the Run must not render
+        // without. A draft never sent (an IME composition left alone, text in a box
+        // whose blur did not commit, a locked lane) is not part of the Run (audit M2).
+        if (row.error) after.push(check.open({ projectId, label: "prompt edit" }));
+    }
+    return after;
+}
+
 function newRow(global) {
     return { global: Boolean(global), base: { documents: {}, attachments: {} },
         value: { documents: {}, attachments: {} }, submitted: null,
@@ -612,10 +683,22 @@ export async function savePromptDraft(drafts, key, save) {
             row.submitted = clone(row.value);
             row.submittedRevision = row.revision;
             const submitted = row.submitted;
+            const saveItem = takeSaveItem(row, key);
+            let outcome = null;
             try {
-                const sending = save(edit, row);
+                row.cutoffAdopt = saveItem;
+                let sending;
+                try {
+                    sending = save(edit, row);
+                } finally {
+                    row.cutoffAdopt = null;
+                }
+                // The text this save sends is the run's to wait for only when its
+                // slot holds the item; a save refused before its enqueue holds
+                // nothing (M9).
+                if (saveItem && saveItem.holders?.() > 1) row.heldRevision = row.submittedRevision;
                 announceSaveProgress(drafts);
-                const outcome = normalizedSaveResult(await sending);
+                outcome = normalizedSaveResult(await sending);
                 if (outcome.status === "refused") {
                     row.error = outcome.message
                         || "Save refused. Your draft is kept; copy or discard it before replacing server text.";
@@ -659,10 +742,21 @@ export async function savePromptDraft(drafts, key, save) {
                 // A detachment is relative to the submission it happened
                 // under; the next save sends the detached value itself.
                 row.detached = { documents: {}, attachments: {} };
+                row.heldRevision = -1;
+                if (saveItem) {
+                    // A save that found nothing to change wrote nothing: R5.
+                    if (outcome?.status === "no-op") saveItem.noop?.();
+                    saveItem.end();
+                }
             }
             // A save requested behind this one drains after success OR refusal
             // (durable rule); its callers await the whole drain.
         } while (row.saveAgain && drafts.get(key) === row);
+        // A row item no save adopted: what it covered was never sent.
+        if (row.cutoffRowItem) {
+            row.cutoffRowItem.handle.end();
+            row.cutoffRowItem = null;
+        }
         if (!touchedCount(row) && !row.error && drafts.get(key) === row) drafts.delete(key);
         return ok;
     })();

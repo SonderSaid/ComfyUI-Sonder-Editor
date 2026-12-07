@@ -94,10 +94,24 @@ function countProgress(count) {
 }
 
 /**
+ * The ``waiting_for_edits`` stage (Run Marks the Cutoff): the Editor's project read
+ * waits for edits made before Run. ``left`` is how many are still saving (null when
+ * the server cannot count them); ``estimateMs``, known only on the page that sealed
+ * the run, is a recent save time for the project, said as "about S s".
+ */
+export function waitingLine(left, estimateMs = null) {
+    const count = Number.isInteger(left) && left > 0 ? left : null;
+    const verb = count ? `Waiting for ${count} edit${count === 1 ? "" : "s"} to save` : "Waiting for edits to save";
+    const seconds = Number.isFinite(estimateMs) && estimateMs > 0 ? Math.max(1, Math.round(estimateMs / 1000)) : null;
+    return { verb, note: seconds ? `about ${seconds} s` : "", progress: null };
+}
+
+/**
  * What the run is doing now: ``{ verb, note, progress }``. ``appRun`` (the
  * Sonder App's own run) supplies the states the server record cannot know.
+ * ``estimateMs``: the sealing page's save estimate for the waiting stage.
  */
-export function stageLine(record, appRun = null) {
+export function stageLine(record, appRun = null, { estimateMs = null } = {}) {
     const branch = (appRun?.purpose || record?.purpose) === "branch";
     if (appRun?.canceling) return { verb: "Canceling", note: "Waiting for ComfyUI to stop it", progress: null };
     if (appRun?.state === "submitting" || appRun?.state === "unconfirmed") return { verb: "Sending", note: "", progress: null };
@@ -114,6 +128,7 @@ export function stageLine(record, appRun = null) {
         case "preparing_inputs": return { verb: "Preparing graph inputs", note: "", progress: null };
         case "encoding": return { verb: "Encoding frames", note: "", progress: count };
         case "saving": return { verb: branch ? "Saving the output" : "Saving the take", note: "", progress: null };
+        case "waiting_for_edits": return waitingLine(record?.waiting?.left ?? null, estimateMs);
         default: break;
     }
     const title = String(record?.node_title || "");
@@ -194,8 +209,9 @@ export function outcomeFor(record, appRun = null) {
 }
 
 /** The notification fields for a live run (``tier: progress``). */
-export function noticeFor(record, appRun = null, { timecodeMode = "frames", waiting = 0, workflow = "" } = {}) {
-    const stage = stageLine(record, appRun);
+export function noticeFor(record, appRun = null, { timecodeMode = "frames", waiting = 0, workflow = "",
+    estimateMs = null } = {}) {
+    const stage = stageLine(record, appRun, { estimateMs });
     const lines = receiptLines(record, { timecodeMode });
     const message = [stage.note, ...lines.slice(0, 2)].filter(Boolean).join(" · ") || "Working";
     const detail = [workflow, ...lines.slice(2), waiting > 0 ? `+${waiting} waiting` : ""].filter(Boolean).join("\n") || null;
@@ -232,6 +248,8 @@ export function createRunFeedbackDriver({
     failureDetail = null,
     now = () => Date.now(),
     readRetriesMs = READ_RETRIES_MS,
+    // The sealing page's recent save time, for the waiting stage's "about S s".
+    estimate = null,
 }) {
     const records = new Map();    // prompt id -> { record, receipt, startedAt, queuedSince, firstSeen }
     const items = new Map();      // key -> item (host: prompt id; App: run id)
@@ -409,6 +427,7 @@ export function createRunFeedbackDriver({
         if (followed.ending) return; // its outcome is on the way: keep the last line
         const notice = noticeFor(recordOf(followed), appMode ? followed.app : null, {
             timecodeMode: mode(), waiting: open.length - 1, workflow: appMode ? followed.app?.template_name || "" : "",
+            estimateMs: recordOf(followed)?.stage === "waiting_for_edits" ? estimate?.() ?? null : null,
         });
         // The clock counts this run's own time: since it started, or since it was queued.
         const fields = { ...notice, startedAt: (isRunning(followed) ? startedAtOf(followed) : queuedSinceOf(followed)) || null };

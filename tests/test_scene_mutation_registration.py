@@ -3922,8 +3922,10 @@ KEY_INTERPOLATIONS = {
     "groupId": (STABLE, "a link group's durable id"),
     "fromLaneId": (STABLE, "a Reference lane's durable id"),
     "target.frame_index": (STABLE, "a guide's frame, which is its address"),
-    "this.playhead": (STABLE, "the playhead frame; two gestures at one frame "
-                              "address the same target"),
+    "pressedSceneId": (STABLE, "the scene Add Frame to Guides was pressed on, frozen "
+                             "at the click (Run cutoff Part 1.2)"),
+    "pressedPlayhead": (STABLE, "the playhead frame frozen at the click; two "
+                              "gestures at one frame address the same target"),
     "keyId": (STABLE, "a prompt section's durable id, or `index-<n>` for an "
                       "id-less legacy section"),
     "oldIdx": (STABLE, "the guide frame a move starts from"),

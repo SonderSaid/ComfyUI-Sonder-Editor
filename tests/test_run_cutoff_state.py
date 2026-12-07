@@ -996,7 +996,7 @@ def test_a_message_that_fails_to_apply_is_answered_error_and_its_resend_is_taken
     state = {"page_id": "", "conn": None}
     calls = []
 
-    def flaky(page_id, item_id, item_state):
+    def flaky(page_id, item_id, item_state, writes=None):
         calls.append(item_id)
         if len(calls) == 1:
             raise RuntimeError("boom")
@@ -1083,3 +1083,81 @@ def test_serve_page_maps_close_codes_and_delivers_events(clock):
     assert ack == {"type": "cutoff_ack", "seq": 1, "result": "ok"}
     assert pushed["type"] == "cutoff_outcome" and pushed["outcome"] == "committed"
     assert first == "going_away" and second == "grace"
+
+
+# -- Part 1.2: verified no-ops and a unit's write count ----------------------------------
+
+def test_a_noop_ended_item_is_committed_as_a_verified_no_op_only_from_its_own_page(clock):
+    page = hello()["page_id"]
+    other = hello()["page_id"]
+    noop = eid()
+    assert runs.cutoff_item_state(page, noop, "noop_ended")
+    assert runs.edit_outcome(page, noop) == ("committed", "verified_noop")
+    # Another page naming the same id holds no fact for it.
+    assert runs.edit_outcome(other, noop) != ("committed", "verified_noop")
+    # A refused attempt the page later verified as already held is still a no-op.
+    refused = eid()
+    attempt(page, refused, 409, code="version_conflict")
+    runs.cutoff_item_state(page, refused, "noop_ended")
+    assert runs.edit_outcome(page, refused) == ("committed", "verified_noop")
+
+
+def test_a_unit_ended_with_writes_needs_every_ordinal_to_n(clock):
+    page = hello()["page_id"]
+    unit = eid()
+    attempt(page, unit, 200, commit=True, write=1)
+    attempt(page, unit, 200, commit=True, write=3)
+    # The page made three writes: the server saw 1 and 3, so 2 is still needed.
+    runs.cutoff_item_state(page, unit, "sent_ended", 3)
+    assert runs.edit_outcome(page, unit)[0] == "refused"
+    later = eid()
+    attempt(page, later, 200, commit=True, write=1)
+    attempt(page, later, 200, commit=True, write=2)
+    runs.cutoff_item_state(page, later, "sent_ended", 2)
+    assert runs.edit_outcome(page, later) == ("committed", "")
+
+
+def test_writes_is_ignored_unless_a_unit_ends_sent_and_is_bounded(clock):
+    page = hello()["page_id"]
+    unit = eid()
+    attempt(page, unit, 200, commit=True, write=1)
+    runs.cutoff_item_state(page, unit, "sent", 5)
+    assert runs.edit_outcome(page, unit) == ("wait", "")
+    runs.cutoff_item_state(page, unit, "sent_ended", runs.MAX_UNIT_WRITES + 1)
+    # An out-of-range count is not recorded: what the server saw is the unit.
+    assert runs.edit_outcome(page, unit) == ("committed", "")
+    plain = eid()
+    attempt(page, plain, 200, commit=True)
+    runs.cutoff_item_state(page, plain, "sent_ended", 4)
+    assert runs.edit_outcome(page, plain) == ("committed", "")
+
+
+def test_an_edit_ended_unsent_reads_not_saved_never_refused():
+    """A draft whose save the server refused earlier is listed again at the next Run
+    and ended unsent: the node error must not claim it "was never sent"."""
+    message = runs._failure_message([("prompt edit", runs.OUTCOME_REFUSED, "not_sent")])
+    assert message == "Prompt edit made before this run was not saved; the Editor did not read the project."
+    skipped = runs._failure_message([("scene create", runs.OUTCOME_SKIPPED, "not_sent"),
+                                     ("clip move", runs.OUTCOME_REFUSED, "project_version_conflict")])
+    assert skipped == ("Scene create made before this run was not saved, and 1 more edit did not save; "
+                       "the Editor did not read the project.")
+    conflict = runs._failure_message([("clip move", runs.OUTCOME_REFUSED, "project_version_conflict")])
+    assert conflict.startswith("Clip move made before this run was refused (the project changed)")
+
+
+def test_the_channel_keeps_a_listed_units_write_count():
+    """Audit L1: `resolve_items` rebuilds each entry; a unit's `writes` (R8) must
+    survive it, or the server judges a re-listed unit on the ordinals it saw."""
+    import asyncio
+    from server import cutoff_channel
+
+    async def resolve(_project):
+        return None
+
+    out = asyncio.run(cutoff_channel.resolve_items(
+        [{"id": "00000000-0000-4000-8000-000000000001", "kind": "unit", "label": "x",
+          "state": "sent_ended", "project": "", "writes": 3},
+         {"id": "00000000-0000-4000-8000-000000000002", "kind": "write", "label": "y",
+          "state": "open", "project": ""}], resolve))
+    assert out[0]["writes"] == 3
+    assert "writes" not in out[1]

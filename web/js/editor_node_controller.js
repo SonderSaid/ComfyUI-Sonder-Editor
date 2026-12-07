@@ -46,6 +46,7 @@ import { createCanvasControlsHost } from "./controls_host_canvas.js";
 import { createCanvasControlsRelay } from "./controls_canvas_relay.js";
 import { createRunOutputsClient } from "./run_outputs_client.js";
 import { BRANCH_WAIT_MS, runBranch } from "./run_registration.js";
+import { getRunCutoff } from "./run_cutoff.js";
 import { createCanvasViewsHost } from "./views_hosts.js";
 import { viewPathState } from "./control_bindings.js";
 import { EditorWidget, buildProjectAssetViewURL, importFileIntoProject, replaceAssetInProject, importFailureMessage, ownWriteRequestId } from "./editor_widget.js";
@@ -3593,12 +3594,16 @@ export class EditorNodeController {
      * error, which carries `status`, `code` and `payload`, so the gallery tells a
      * refusal from an answer that never arrived (no status).
      */
-    async _runDormantAssetWrite(path, method, body) {
+    // `cutoffItem`: the plain run cutoff item the gallery opened when it queued a
+    // run-reading write (Part 1.2); without one the shared helper opens its floor.
+    async _runDormantAssetWrite(path, method, body, cutoffItem = null) {
         const projectId = projectIdFromDir(this.state.projectDir);
         try {
             const { payload, requestId } = await postProjectJsonWithReconcile(
                 api.apiURL(`/sonder-editor/project/${projectId}${path}`),
-                { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+                { method, headers: { "Content-Type": "application/json",
+                    ...(cutoffItem && !cutoffItem.stub ? cutoffItem.headers() : {}) },
+                    body: JSON.stringify(body) },
                 { projectId, retryOnConflict: true, maxAttempts: 2, owner: this._writeOwner });
             return { payload: payload && typeof payload === "object" ? payload : {}, requestId: requestId || "" };
         } catch (error) {
@@ -3804,36 +3809,36 @@ export class EditorNodeController {
     // did not show (`usages_changed`), on every attempt, so the retry is safe. Only a
     // code-less 409 is a usage question. A missing list is left out of the body, so
     // the server refuses it rather than read it as no uses.
-    async _permanentDeleteAsset(assetId, force = false, confirmedUsageKeys = null) {
+    async _permanentDeleteAsset(assetId, force = false, confirmedUsageKeys = null, cutoffItem = null) {
         if (!this.state.projectDir || !assetId) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_permanent_delete");
         const { payload, requestId } = await this._runDormantAssetWrite("/assets/permanent", "POST", {
             asset_id: assetId, force: !!force,
             confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
-        });
+        }, cutoffItem);
         if (payload.status === "conflict") return payload;
         await this._refreshAfterDeletingAssets(requestId, "asset_permanent_delete_complete");
         return { status: "deleted", ...payload };
     }
 
-    async _bulkPermanentDeleteAssets(assetIds, force = false, confirmedUsageKeys = null) {
+    async _bulkPermanentDeleteAssets(assetIds, force = false, confirmedUsageKeys = null, cutoffItem = null) {
         if (!this.state.projectDir || !Array.isArray(assetIds) || !assetIds.length) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_bulk_permanent_delete");
         const { payload, requestId } = await this._runDormantAssetWrite("/assets/bulk-permanent-delete", "POST", {
             asset_ids: assetIds, force: !!force,
             confirmed_usage_keys: Array.isArray(confirmedUsageKeys) ? confirmedUsageKeys.filter((key) => typeof key === "string") : undefined,
-        });
+        }, cutoffItem);
         if (payload.status === "conflict") return payload;
         await this._refreshAfterDeletingAssets(requestId, "asset_bulk_permanent_delete_complete");
         return { status: "deleted", ...payload };
     }
 
-    async _emptyTrash(assetIds = []) {
+    async _emptyTrash(assetIds = [], cutoffItem = null) {
         if (!this.state.projectDir) return { status: "noop" };
         markProjectAssetMutation(projectIdFromDir(this.state.projectDir), "asset_empty_trash");
         // The ids the user confirmed; the server re-validates them on every attempt.
         const { payload, requestId } = await this._runDormantAssetWrite("/assets/empty-trash", "POST",
-            { asset_ids: Array.isArray(assetIds) ? assetIds : [] });
+            { asset_ids: Array.isArray(assetIds) ? assetIds : [] }, cutoffItem);
         await this._refreshAfterDeletingAssets(requestId, "asset_empty_trash_complete");
         return { status: "deleted", ...payload };
     }
@@ -3879,7 +3884,17 @@ export class EditorNodeController {
 
     async _replaceAsset(assetId, file) {
         if (!this.state.projectDir || !assetId || !file) return null;
-        const payload = await replaceAssetInProject(this.state.projectDir, assetId, file, null, this._writeOwner);
+        // The file is chosen: a Run pressed during the upload waits for it (Run
+        // cutoff, Part 1.2). The replace POST carries this item.
+        const cutoffItem = getRunCutoff().open({
+            projectId: projectIdFromDir(this.state.projectDir), label: "asset replace" });
+        let payload;
+        try {
+            payload = await replaceAssetInProject(this.state.projectDir, assetId, file,
+                cutoffItem.stub ? null : { cutoffItem, cutoffWrite: null }, this._writeOwner);
+        } finally {
+            cutoffItem.end();
+        }
         const replaceId = ownWriteRequestId(payload);
         if (replaceId) deferWrite(replaceId, ["assets"]);
         this._invalidateModules(["assets", "scene", "queue"]);
@@ -4068,11 +4083,14 @@ export class EditorNodeController {
             onBulkDeleteAssets: async (assetIds, force) => await this._bulkDeleteAssets(assetIds, force),
             onRestoreAsset: async (assetId) => await this._restoreAsset(assetId),
             onBulkRestoreAssets: async (assetIds) => await this._bulkRestoreAssets(assetIds),
-            onPermanentDeleteAsset: async (assetId, force, confirmedUsageKeys) =>
-                await this._permanentDeleteAsset(assetId, force, confirmedUsageKeys),
-            onBulkPermanentDeleteAssets: async (assetIds, force, confirmedUsageKeys) =>
-                await this._bulkPermanentDeleteAssets(assetIds, force, confirmedUsageKeys),
-            onEmptyTrash: async (assetIds) => await this._emptyTrash(assetIds),
+            onPermanentDeleteAsset: async (assetId, force, confirmedUsageKeys, cutoffItem) =>
+                await this._permanentDeleteAsset(assetId, force, confirmedUsageKeys, cutoffItem),
+            onBulkPermanentDeleteAssets: async (assetIds, force, confirmedUsageKeys, cutoffItem) =>
+                await this._bulkPermanentDeleteAssets(assetIds, force, confirmedUsageKeys, cutoffItem),
+            onEmptyTrash: async (assetIds, cutoffItem) => await this._emptyTrash(assetIds, cutoffItem),
+            // A run-reading gallery write's cutoff item, opened when it is queued.
+            openCutoffItem: (label) => getRunCutoff().open({
+                projectId: projectIdFromDir(this.state.projectDir), label }),
             onCreateFolder: async (folderName) => await this._createAssetFolder(folderName),
             onRenameFolder: async (folderName, newFolderName) => await this._renameAssetFolder(folderName, newFolderName),
             // The canvas host keeps no gesture diagnostics; the confirmed ids come last.

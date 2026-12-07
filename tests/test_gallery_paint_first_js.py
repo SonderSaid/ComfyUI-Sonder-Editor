@@ -957,7 +957,7 @@ def test_a_permanent_delete_sends_the_usage_keys_it_confirmed():
             usage_count: 3 });
         let done = handleAssetPermanentDelete(shown('a'));
         await settleTurns();
-        assert.deepEqual(calls.at(-1).args, ['a', true, ['k1', 'k2']]);
+        assert.deepEqual(calls.at(-1).args.slice(0, 3), ['a', true, ['k1', 'k2']]);
         await answer({ status: 'deleted' });
         await done;
         options.onBulkPermanentDeleteAssets = hostCall('bulkPermanent');
@@ -966,7 +966,7 @@ def test_a_permanent_delete_sends_the_usage_keys_it_confirmed():
         getBulkUsagePayload = async () => ({ usages: [], usage_count: 0 });
         done = handleBulkPermanentDelete(['b', 'c']);
         await settleTurns();
-        assert.deepEqual(calls.at(-1).args, [['b', 'c'], false, []]);
+        assert.deepEqual(calls.at(-1).args.slice(0, 3), [['b', 'c'], false, []]);
         await answer({ status: 'deleted' });
         await done;
     """)
@@ -1011,14 +1011,14 @@ def test_a_use_added_since_the_dialog_is_named_and_asked_once_then_sent_with_for
         // A zero-use dialog: sent without force.
         const done = handleAssetPermanentDelete(shown('a'));
         await settleTurns();
-        assert.deepEqual(calls.at(-1).args, ['a', false, []]);
+        assert.deepEqual(calls.at(-1).args.slice(0, 3), ['a', false, []]);
         // Another window used it meanwhile: the refusal names it, the resend forces.
         await fail(usesChanged([use('k1', { start_frame: 12, end_frame: 36 })]));
         assert.equal(asked.length, 2, 'the dialog, then one re-ask');
         assert.equal(asked[1], 'Since you confirmed, "Clip A" is also used in:\n'
             + '  Clip \u00b7 Opening \u00b7 Track 1 | 12-36\n\n'
             + 'Permanently delete anyway? Timeline and queue references will stay in place as missing placeholders. This cannot be undone.');
-        assert.deepEqual(calls.at(-1).args, ['a', true, ['k1']]);
+        assert.deepEqual(calls.at(-1).args.slice(0, 3), ['a', true, ['k1']]);
         await answer({ status: 'deleted' });
         await done;
         assert.equal(shown('a'), undefined);
@@ -1033,7 +1033,7 @@ def test_the_re_ask_names_only_new_uses_three_at_most():
         getBulkUsagePayload = async () => ({ usages: [use('old')], usage_count: 1 });
         const done = handleBulkPermanentDelete(['a', 'b']);
         await settleTurns();
-        assert.deepEqual(calls.at(-1).args, [['a', 'b'], true, ['old']]);
+        assert.deepEqual(calls.at(-1).args.slice(0, 3), [['a', 'b'], true, ['old']]);
         await fail(usesChanged([use('old'), use('n1', { type: 'guide_frame', frame_index: 4 }),
             use('n2', { type: 'reference_member', scene_name: '', reference_name: 'Hero' }),
             use('n3'), use('n4'), use('n5')]));
@@ -1041,9 +1041,37 @@ def test_the_re_ask_names_only_new_uses_three_at_most():
         assert.equal(lines[0], 'Since you confirmed, the selected assets are also used in:');
         assert.deepEqual(lines.slice(1, 5), ['  Guide Frame \u00b7 Opening \u00b7 Frame 4',
             '  Reference Member \u00b7 Hero', '  Clip \u00b7 Opening \u00b7 Track 1 | 0-24', '  and 2 more']);
-        assert.deepEqual(calls.at(-1).args, [['a', 'b'], true, ['old', 'n1', 'n2', 'n3', 'n4', 'n5']]);
+        assert.deepEqual(calls.at(-1).args.slice(0, 3), [['a', 'b'], true, ['old', 'n1', 'n2', 'n3', 'n4', 'n5']]);
         await answer({ status: 'deleted' });
         await done;
+    """)
+
+
+def test_run_reading_deletes_carry_a_cutoff_item_from_enqueue_to_settle():
+    """Run Marks the Cutoff, Part 1.2: a permanent delete opens its item when it is
+    queued in the write chain, hands it to the host's write, and ends it once the write
+    settles; a favorite reads nothing a run reads and opens none."""
+    _run("""
+        const opened = [];
+        options.openCutoffItem = (label) => {
+            const item = { label, ended: 0, end() { this.ended += 1; } };
+            opened.push(item);
+            return item;
+        };
+        data.assets = [asset('a', { trashed_at: 'T' }), asset('f')];
+        const fav = handleToggleFavorite(shown('f'));
+        await settleTurns();
+        await answer({ asset_id: 'f', favorite: true });
+        await fav;
+        assert.equal(opened.length, 0);
+        const done = handleAssetPermanentDelete(shown('a'));
+        await settleTurns();
+        assert.deepEqual(opened.map((item) => item.label), ['asset delete']);
+        assert.equal(calls.at(-1).args[3], opened[0], 'the host write gets the item');
+        assert.equal(opened[0].ended, 0, 'open while the write is in flight');
+        await answer({ deleted: ['a'] });
+        await done;
+        assert.equal(opened[0].ended, 1);
     """)
 
 
