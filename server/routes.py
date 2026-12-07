@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import hashlib
 import copy
 from types import SimpleNamespace
@@ -178,6 +179,8 @@ from . import scene_mutation_addressing
 from . import change_certificates
 from . import derived_media
 from . import write_request
+from . import sdk_runs
+from . import cutoff_channel
 from .request_receipts import RequestReceiptStore
 from . import project_write_registry
 from . import project_repair
@@ -483,6 +486,10 @@ def _request_project(request: web.Request) -> TimelineProject | None:
 
 
 def _project_saved_event(project: TimelineProject) -> None:
+    # The same arming rule as the request id below names the logical edit this save
+    # commits, if the request carried one (Run Marks the Cutoff): a run waiting on that
+    # edit may now read. Recorded first, so nothing below can skip it (audit L-4).
+    sdk_runs.record_edit_committed(write_request.edit_for_saved(project))
     canonical_project_id = str(getattr(project, "project_id", "") or "")
     aliases = project_event_aliases(project)
 
@@ -552,8 +559,76 @@ def _version_conflict_payload(exc: ProjectVersionConflict) -> dict:
     }
 
 
+# The request key `_route_timing_middleware` stores a run-reading attempt's handle under,
+# for `_project_error_middleware` to end with the status the client sees.
+_CUTOFF_ATTEMPT_KEY = "sonder_cutoff_attempt"
+# A response body read for its refusal `code` is at most this long; larger ones (an
+# asset list, a project) are successes or carry no code the outcome needs.
+_CUTOFF_CODE_BODY_LIMIT = 16 * 1024
+
+
+def _response_refusal_code(response) -> str:
+    """The ``code`` of a small JSON error body, or ``""``."""
+    try:
+        body = getattr(response, "body", None)
+        if not isinstance(body, (bytes, bytearray)) or len(body) > _CUTOFF_CODE_BODY_LIMIT:
+            return ""
+        if "json" not in str(getattr(response, "content_type", "") or ""):
+            return ""
+        data = json.loads(bytes(body).decode("utf-8"))
+        return str(data.get("code") or "") if isinstance(data, dict) else ""
+    except Exception:
+        return ""
+
+
+def _cutoff_attempt_handle(request: web.Request):
+    """The run-reading attempt the timing middleware began for ``request``, or None."""
+    try:
+        return request.get(_CUTOFF_ATTEMPT_KEY)
+    except Exception:
+        return None
+
+
+def _end_cutoff_attempt(request: web.Request, status: int, code: str = "") -> None:
+    handle = _cutoff_attempt_handle(request)
+    if handle is None:
+        return
+    try:
+        sdk_runs.cutoff_attempt_end(handle, status, code)
+    except Exception:
+        logger.exception("Could not record the end of a run-reading write attempt")
+
+
 @web.middleware
 async def _project_error_middleware(request: web.Request, handler):
+    """Answer project failures (`_project_error_response`), then end the write attempt.
+
+    The end of a run-reading write's attempt (Run Marks the Cutoff, M12) is recorded
+    here, outermost, after a raised project failure became the status the client sees:
+    a `project_busy` raise is recorded as its 503, never as an escaping exception. An
+    `HTTPException` is recorded with its own status, anything else that escapes as 500.
+    A handler cancelled mid-flight is recorded as status 0 (`client_closed`); if its
+    pool task commits afterwards, the recorded commit still decides the outcome.
+    """
+    status, code = 500, ""
+    try:
+        response = await _project_error_response(request, handler)
+        status = int(getattr(response, "status", 0) or 0)
+        if status >= 400 and _cutoff_attempt_handle(request) is not None:
+            # Only an attempt's body is read for its code (audit L-3).
+            code = _response_refusal_code(response)
+        return response
+    except web.HTTPException as exc:
+        status, code = int(exc.status), ""
+        raise
+    except asyncio.CancelledError:
+        status, code = 0, "client_closed"
+        raise
+    finally:
+        _end_cutoff_attempt(request, status, code)
+
+
+async def _project_error_response(request: web.Request, handler):
     """Owns every project failure a handler signals by raising rather than returning.
 
     Outermost of Sonder's four middlewares, which is what makes it the only place that
@@ -751,6 +826,54 @@ def _is_mutation_diagnostic_request(method: str, path: str) -> bool:
     return True
 
 
+def _cutoff_route_key(request: web.Request, method: str) -> str:
+    """``"METHOD /canonical/route"`` as the write registry spells it, or ``""``."""
+    try:
+        resource = request.match_info.route.resource
+        canonical = str(getattr(resource, "canonical", "") or "")
+    except Exception:
+        return ""
+    if canonical.startswith("/api/"):
+        canonical = canonical[len("/api"):]
+    return f"{method} {canonical}" if canonical else ""
+
+
+def _bind_cutoff_edit(request: web.Request, method: str, path: str):
+    """Bind a run-reading write's logical edit and mark its attempt active.
+
+    Only on a mutating request to ``/sonder-editor/project``, ``/sonder-editor/project/...``
+    or ``/sonder-editor/sdk/...`` whose route the registry classifies ``run_reads``, and
+    only when the edit headers parse (`write_request.parse_edit`). The handle goes on the
+    request for `_project_error_middleware`, which ends the attempt. Returns the
+    contextvar reset token, or None.
+    """
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return None
+    sonder_path = _sonder_route_path(path)
+    if not (sonder_path == "/sonder-editor/project"
+            or sonder_path.startswith("/sonder-editor/project/")
+            or sonder_path.startswith("/sonder-editor/sdk/")):
+        return None
+    edit_id = request.headers.get(write_request.EDIT_HEADER)
+    if not edit_id:
+        return None
+    try:
+        edit = write_request.parse_edit(
+            edit_id, request.headers.get(write_request.PAGE_HEADER),
+            request.headers.get(write_request.WRITE_HEADER),
+            request.headers.get(write_request.LAST_HEADER))
+        if edit is None or not project_write_registry.run_reads(_cutoff_route_key(request, method)):
+            return None
+        # The slot is claimed before the attempt begins, so an attempt is never
+        # marked active without a place its end is recorded from.
+        request[_CUTOFF_ATTEMPT_KEY] = None
+        request[_CUTOFF_ATTEMPT_KEY] = sdk_runs.cutoff_attempt_begin(edit)
+        return write_request.bind_edit(edit)
+    except Exception:
+        logger.exception("Could not bind a run-reading write's logical edit")
+        return None
+
+
 @web.middleware
 async def _route_timing_middleware(request: web.Request, handler):
     path = request.path or ""
@@ -786,12 +909,14 @@ async def _route_timing_middleware(request: web.Request, handler):
             and _sonder_route_path(path).startswith("/sonder-editor/project/"):
         request_id_token = write_request.bind_request_id(
             _diagnostic_header(request, write_request.HEADER))
+    edit_token = _bind_cutoff_edit(request, method, path)
     started = time.monotonic()
     response = None
     try:
         response = await handler(request)
         return response
     finally:
+        write_request.reset_edit(edit_token)
         write_request.reset_request_id(request_id_token)
         elapsed = time.monotonic() - started
         if elapsed >= _ROUTE_TIMING_THRESHOLD_S:
@@ -7877,6 +8002,11 @@ def _apply_project_versioned_sync(
                 # are the registered exception (`NOOP_UNVERIFIED_COMMITS`).
                 if verify_unchanged:
                     verify_project_version(project, expected_modified_at=base_modified_at)
+                # A verified no-op commits the request's logical edit: nothing was
+                # saved, and the document already holds what it asked. The queue's
+                # unverified no-op counts too: it loaded, before the read, a state that
+                # already held what it asked (`NOOP_UNVERIFIED_COMMITS`).
+                sdk_runs.record_edit_committed(write_request.current_edit(), sdk_runs.COMMIT_NOOP)
                 _remember_request_project(request, project)
                 return project, payload
             flags = change_evidence() if change_evidence is not None else None
@@ -10461,6 +10591,41 @@ def _project_dir_for_folder(folder: str) -> str | None:
     if not os.path.isfile(os.path.join(project_dir, "project.json")):
         return None
     return project_dir
+
+
+# Canonical id -> project directory, for cutoff item lists: a canonical id otherwise
+# costs a scan of every project.json per list (audit L-10). An entry is used only while
+# its folder still holds a project.json; bounded, oldest first.
+_CUTOFF_RESOLVED: "collections.OrderedDict[str, str]" = collections.OrderedDict()
+_CUTOFF_RESOLVED_MAX = 256
+_CUTOFF_RESOLVED_LOCK = threading.Lock()
+
+
+async def _resolve_cutoff_project(project: str) -> str | None:
+    """The directory of the project a page's cutoff item names, as the routes resolve
+    its id (a folder name, or a canonical id), off the event loop; or None."""
+    def find() -> str | None:
+        try:
+            token = _safe_route_token(project, "project id")
+        except ValueError:
+            return None
+        direct = _project_dir_for_folder(token)
+        if direct:
+            return direct
+        with _CUTOFF_RESOLVED_LOCK:
+            cached = _CUTOFF_RESOLVED.get(token)
+        if cached and os.path.isfile(os.path.join(cached, "project.json")):
+            return cached
+        base_dir = _get_base_dir()
+        found = (_find_project_dir_in_base(base_dir, token) or None) if base_dir else None
+        if found:
+            with _CUTOFF_RESOLVED_LOCK:
+                _CUTOFF_RESOLVED[token] = found
+                _CUTOFF_RESOLVED.move_to_end(token)
+                while len(_CUTOFF_RESOLVED) > _CUTOFF_RESOLVED_MAX:
+                    _CUTOFF_RESOLVED.popitem(last=False)
+        return found
+    return await run_project_io(find)
 
 
 def _project_dir_without_model(request: web.Request, *, remember_project: bool = True) -> str:
@@ -13901,6 +14066,11 @@ if routes is not None:
                 changed = True
             if changed:
                 save_project(project, expected_modified_at=project.modified_at)
+            # The request's last save (or none: an open that changed nothing) commits
+            # its logical edit. Not armed: the open's saves stay untagged for refresh.
+            sdk_runs.record_edit_committed(
+                write_request.current_edit(),
+                sdk_runs.COMMIT_SAVED if changed or was_created else sdk_runs.COMMIT_NOOP)
             return project
 
         try:
@@ -14139,6 +14309,8 @@ if routes is not None:
                 "ok": False, "code": "repair_failed",
                 "error": "The project folder could not be written, so nothing was repaired. Check the project again."},
                 status=500)
+        # The repair's root write committed; not armed, so recorded here.
+        sdk_runs.record_edit_committed(write_request.current_edit())
         return web.json_response({"ok": True, **result})
 
     @routes.post("/sonder-editor/project/{project_id}/reveal")
@@ -14419,6 +14591,10 @@ if routes is not None:
             reload_project=lambda: _load_project_from_request(
                 request, repair_missing_frames=False, version_checked=False),
         )
+        # Every phase saved, found nothing to change, or was skipped as busy or held
+        # elsewhere (a verified no-op, M1); a phase that raised never reaches here. Its
+        # saves are not armed, so the sync's logical edit is recorded here.
+        sdk_runs.record_edit_committed(write_request.current_edit())
         _remember_request_project(request, project)
 
         asset_type = request.query.get("type", "")
@@ -16292,6 +16468,9 @@ if routes is not None:
             current_scene = project.get_scene(scene_id)
             if current_scene is None:
                 return _json_error(f"Scene not found: {scene_id}", 404)
+            # A receipt replay: the step committed earlier, proven by its marker or
+            # receipt, so this request's logical edit is committed by receipt (M2).
+            sdk_runs.record_edit_committed(write_request.current_edit(), sdk_runs.COMMIT_RECEIPT)
             return web.json_response({
                 "scene": current_scene.to_dict(), "restore_token": token,
                 **_restore_receipt_notice(receipt)})
@@ -16304,6 +16483,9 @@ if routes is not None:
             current_scene = project.get_scene(scene_id)
             if current_scene is None:
                 return _json_error(f"Scene not found: {scene_id}", 404)
+            # A receipt replay: the step committed earlier, proven by its marker or
+            # receipt, so this request's logical edit is committed by receipt (M2).
+            sdk_runs.record_edit_committed(write_request.current_edit(), sdk_runs.COMMIT_RECEIPT)
             return web.json_response({
                 "scene": current_scene.to_dict(), "restore_token": token,
                 **_restore_receipt_notice(receipt)})
@@ -16316,6 +16498,8 @@ if routes is not None:
                 current_scene = project.get_scene(scene_id)
                 if current_scene is None:
                     return _json_error(f"Scene not found: {scene_id}", 404)
+                sdk_runs.record_edit_committed(
+                    write_request.current_edit(), sdk_runs.COMMIT_RECEIPT)
                 return web.json_response({
                     "scene": current_scene.to_dict(), "restore_token": token,
                     **_restore_receipt_notice(receipt)})
@@ -17502,6 +17686,10 @@ if routes is not None:
         if not _same_origin_request(request):
             return _cross_origin_blocked_response(request)
         remember_event_loop()
+        if request.query.get("role") == "page":
+            # The page's cutoff channel (Run Marks the Cutoff): page-scoped, no project
+            # subscription, heartbeat on; the project sockets below keep their settings.
+            return await cutoff_channel.serve_page(request, _resolve_cutoff_project)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         # SwarmUI's ComfyBackendDirect proxy needs a Comfy-style sid to close cleanly.

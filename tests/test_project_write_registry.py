@@ -209,6 +209,7 @@ PROJECT_JSON_LITERALS = {
     "server.routes:_StagedMediaBatch._recorded_media_paths": "Reads the root.",
     "server.routes:_find_project_dir_in_base": "Finds a project folder.",
     "server.routes:_project_dir_for_folder": "Finds a project folder.",
+    "server.routes:_resolve_cutoff_project.find": "Checks a cached folder still holds a project.",
     "server.routes:_sdk_resolve_project.locate": "Finds a project folder.",
 }
 

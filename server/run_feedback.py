@@ -51,7 +51,10 @@ MAX_RECORDS = 1024
 EPOCH = uuid.uuid4().hex[:12]
 TOKEN_PREFIX = "run:"  # Expiry: retire when sdk_progress keys watches by prompt id alone.
 
-STAGES = frozenset({"rendering", "preparing_inputs", "encoding", "saving"})
+# ``waiting_for_edits``: the Editor's read gate waits for the run's pre-cutoff edits
+# (Run Marks the Cutoff); the record then carries ``waiting: {"left": n | None}``.
+STAGES = frozenset({"rendering", "preparing_inputs", "encoding", "saving", "waiting_for_edits"})
+WAITING_STAGE = "waiting_for_edits"
 # Stages that show their node's native count; the others never show one (the
 # inline proxy reports a packet count under ``saving``).
 COUNTED_STAGES = frozenset({"rendering", "encoding"})
@@ -81,7 +84,7 @@ def _new(prompt_id: str) -> dict[str, Any]:
     return {
         "prompt_id": prompt_id, "seq": 0, "receipt_rev": 1, "sent_receipt_rev": 0,
         "state": "queued", "queued_at": now, "started_at": 0.0,
-        "stage": "", "stage_node": "", "node": "", "display": "", "count": None,
+        "stage": "", "stage_node": "", "node": "", "display": "", "count": None, "waiting_left": None,
         "queued_receipt": [], "windows": {}, "jobs": {}, "modes": None,
         "removed_sources": {},
         "aliases": [], "terminal": None, "terminal_sent": False,
@@ -218,6 +221,20 @@ def note_stage(prompt: Any, node_id: Any, stage: str) -> None:
         if stage not in COUNTED_STAGES:
             data["count"] = None
     _publish(prompt_id, force=True)
+
+
+def note_waiting(prompt: Any, node_id: Any, left: Any) -> None:
+    """The Editor's read gate waits for ``left`` edits (None: the run's list of edits has
+    not arrived yet). A no-op for unobserved prompts."""
+    prompt_id = _prompt_id_for(prompt)
+    if not prompt_id:
+        return
+    with _LOCK:
+        data = _DATA.get(prompt_id)
+        if data is None or data["state"] in TERMINAL_STATES:
+            return
+        data["waiting_left"] = left if isinstance(left, int) and not isinstance(left, bool) else None
+    note_stage(prompt, node_id, WAITING_STAGE)
 
 
 def note_window(prompt: Any, node_id: Any, window: dict, aliases=()) -> None:
@@ -602,6 +619,8 @@ def _compose(prompt_id: str, bound: dict | None, prompt: Any, full: bool,
         "elapsed_ms": int(max(0.0, now - data["started_at"]) * 1000) if data["started_at"] else 0,
         "receipt_rev": data["receipt_rev"],
     }
+    if stage == WAITING_STAGE:
+        record["waiting"] = {"left": data.get("waiting_left")}
     if data["terminal"] is not None:
         record["terminal"] = dict(data["terminal"])
     if full or data["receipt_rev"] != data["sent_receipt_rev"]:

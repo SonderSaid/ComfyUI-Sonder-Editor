@@ -1224,6 +1224,20 @@ def _extract_prompt_key_from_task_done_call(args, kwargs) -> str:
     return ""
 
 
+def _running_prompt_id(prompt_queue, args, kwargs) -> str:
+    """The prompt id of the running item a ``task_done(item_id, ...)`` call finishes, or ""."""
+    item_id = kwargs.get("item_id") if isinstance(kwargs, dict) and "item_id" in kwargs else (args[0] if args else None)
+    try:
+        running = getattr(prompt_queue, "currently_running", None)
+        item = running.get(item_id) if isinstance(running, dict) else None
+    except Exception:
+        return ""
+    if (isinstance(item, (tuple, list)) and len(item) > 1 and isinstance(item[1], (str, int))
+            and not isinstance(item[1], bool)):
+        return str(item[1])
+    return ""
+
+
 def _prompt_id_from_queue_get_result(result) -> str:
     """ComfyUI's ``get`` returns ``(item, item_id)``; ``item[1]`` is the prompt id."""
     if isinstance(result, tuple) and result and isinstance(result[0], (tuple, list)) and len(result[0]) >= 2:
@@ -1403,6 +1417,13 @@ def _bind_queued_item(item) -> None:
     pnginfo = extra_data.get("extra_pnginfo")
     workflow = pnginfo.get("workflow") if isinstance(pnginfo, dict) else None
     workflow_id = workflow.get("id") if isinstance(workflow, dict) else ""
+    # The cutoff binding first, in its own guard: no early return of the receipts
+    # pass, nor a failure in it, may skip it (Run Marks the Cutoff, H4). A stamp
+    # left unbound fails the Editor's read rather than reading live.
+    try:
+        sdk_runs.bind_cutoff(prompt_id, prompt, str(extra_data.get("client_id") or ""))
+    except Exception:
+        logger.exception("Binding a queued prompt's cutoff stamp failed")
     bound = sdk_runs.bind_queued(prompt_id, prompt, roots,
                                  workflow_id=str(workflow_id or ""), client_id=str(extra_data.get("client_id") or ""))
     if bound is not None:
@@ -1432,7 +1453,11 @@ def _reap_removed_runs(prompt_queue) -> None:
         return
     _last_run_reap = now
     from ..server import run_feedback, run_outputs
-    run_outputs.reap_removed(run_outputs.queued_prompt_ids(prompt_queue))
+    present = run_outputs.queued_prompt_ids(prompt_queue)
+    # Cutoff bindings whose prompt ComfyUI no longer runs or holds (M11): the
+    # backstop for a release task_done or a removal wrap missed.
+    sdk_runs.sweep_cutoff_bindings(present)
+    run_outputs.reap_removed(present)
     run_feedback.reconcile()
 
 
@@ -1470,6 +1495,7 @@ def _wrap_queue_removal(prompt_queue, name: str) -> None:
         try:
             after = run_outputs.queued_prompt_ids(prompt_queue)
             if before is not None and after is not None and before - after:
+                sdk_runs.release_cutoff_prompts(before - after)
                 run_outputs.end_removed(before - after)
         except Exception:
             logger.exception("Ending runs removed from the queue failed")
@@ -1637,11 +1663,18 @@ def _install_bridge_prompt_queue_hooks() -> bool:
         if callable(original_task_done) and not getattr(original_task_done, "_sonder_bridge_wrapped", False):
             def wrapped_task_done(*args, **kwargs):
                 prompt_key = _extract_prompt_key_from_task_done_call(args, kwargs)
+                # Read before the original pops the running item.
+                finished_prompt_id = _running_prompt_id(prompt_queue, args, kwargs)
                 try:
                     return original_task_done(*args, **kwargs)
                 finally:
                     # The grace period counts from a prompt's end, not its start.
                     comfy_idle.note_busy()
+                    if finished_prompt_id:
+                        try:
+                            sdk_runs.release_cutoff_prompts([finished_prompt_id])
+                        except Exception:
+                            logger.exception("Releasing a finished prompt's cutoff bindings failed")
                     if prompt_key:
                         # Finishing before bridge finalization, also without the send_sync wrap.
                         try:

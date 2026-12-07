@@ -7,6 +7,8 @@ this by reading the code:
 * `ROUTES` names every mutating route under ``/sonder-editor/project`` (POST,
   PUT, PATCH, DELETE), keyed ``"METHOD /path/template"`` exactly as the route
   table spells it. A route missing here, or an entry with no route, fails.
+* `SDK_ROUTES` names every mutating Sonder App route (``/sonder-editor/sdk/...``)
+  the same way; none writes `project.json`. Each record states ``run_reads``.
 * `WRITERS` names every function that references a project sink
   (`project_manager.save_project`, `project_manager.write_project_root`),
   keyed by qualified name (``module:Outer.inner``), with the exact number of
@@ -69,12 +71,17 @@ HISTORY = frozenset({"scene_delta", "client_snapshot", "none"})
 @dataclass(frozen=True)
 class WriteRoute:
     commit: str
+    # Whether a ComfyUI run reads what this route writes. Stated by every entry, no
+    # default (step 3b, Run Marks the Cutoff): an edit to a run-reading route made
+    # before a Run's cutoff is waited for at each Editor's read. The server binds a
+    # write's logical edit id only on a run-reading route (`routes._route_timing_middleware`),
+    # and the page takes the flag through the parity-tested mirror
+    # `web/js/run_reading_routes.js` (Part 1.2). The relay routes are run-reading,
+    # but reach a run only through the canvas widgets, which the canvas page sets
+    # synchronously, so the canvas page does not seal them.
+    run_reads: bool
     addressing: str = "n/a"
     evidence: str = "uncertified"
-    # Whether a ComfyUI run reads what this route writes. Step 3b ("runs wait
-    # for saves") consumes it; it refines the relay routes, which reach a run
-    # only through the canvas widgets.
-    run_reads: bool = False
     history: str = "none"
     # Whether the route loads with the loader's repair save on: a deterministic
     # back-fill that writes `project.json` without a version bump. Only the helper
@@ -133,12 +140,13 @@ def _queue(**values) -> WriteRoute:
                       expiry_condition=_QUEUE_EXPIRY, **values)
 
 
-def _versioned(addressing: str = "identity", **values) -> WriteRoute:
-    return WriteRoute(commit="versioned", addressing=addressing, repair_load=True, **values)
+def _versioned(addressing: str = "identity", *, run_reads: bool, **values) -> WriteRoute:
+    return WriteRoute(commit="versioned", addressing=addressing, run_reads=run_reads,
+                      repair_load=True, **values)
 
 
-def _none(reason: str, **values) -> WriteRoute:
-    return WriteRoute(commit="none", reason=reason, **values)
+def _none(reason: str, *, run_reads: bool, **values) -> WriteRoute:
+    return WriteRoute(commit="none", reason=reason, run_reads=run_reads, **values)
 
 
 _PROXY = "Proxy media files and their sidecars only; `proxy_media` never writes project.json."
@@ -147,15 +155,15 @@ _RUNS = "Run holds, run requests and cancellation in process state; never projec
 
 ROUTES: dict[str, WriteRoute] = {
     # -- mounted session relay --------------------------------------------------
-    f"PUT {P}/controls": _none(_RELAY),
+    f"PUT {P}/controls": _none(_RELAY, run_reads=False),
     f"POST {P}/control_changes": _none(_RELAY, run_reads=True),
-    f"PUT {P}/controls_visibility": _none(_RELAY),
+    f"PUT {P}/controls_visibility": _none(_RELAY, run_reads=False),
     f"PUT {P}/widget_state": _none(_RELAY, run_reads=True),
     # -- prompt context reads that are POSTs ------------------------------------
     f"POST {P}/prompt-context/profiles/verify": _none(
-        "Read-shaped POST: verifies a profile against a version-unchecked load."),
+        "Read-shaped POST: verifies a profile against a version-unchecked load.", run_reads=False),
     f"POST {SCENE}/prompt-context/compile": _none(
-        "Read-shaped POST: compiles a candidate without writing."),
+        "Read-shaped POST: compiles a candidate without writing.", run_reads=False),
     # -- project ------------------------------------------------------------------
     # Every operation names its target by id and checks its `expected` prior values on
     # each attempt; the destructive ones confirm member content and cascade usages too.
@@ -174,15 +182,15 @@ ROUTES: dict[str, WriteRoute] = {
         reason="`project_repair.repair_storage` writes the repaired root under the commit "
                "lock, only if the plan's digest still matches what the user confirmed."),
     f"POST {P}/reveal": _none(
-        "Opens the project folder in the OS file manager; resolves it without a model."),
+        "Opens the project folder in the OS file manager; resolves it without a model.", run_reads=False),
     f"POST {P}/render_timeline": WriteRoute(
         commit="deferred_job", run_reads=True,
         reason="Submits a timeline export; the job commits its result through "
                "`save_generated_project`. Its submission load is version-checked and "
                "writes nothing."),
-    f"POST {P}/render_timeline/{{job_id}}/cancel": _none("Export job state only."),
-    f"POST {P}/cache/renders/sweep": _none("Render-cache files only."),
-    f"DELETE {P}/cache/renders/{{filename}}": _none("Render-cache files only."),
+    f"POST {P}/render_timeline/{{job_id}}/cancel": _none("Export job state only.", run_reads=False),
+    f"POST {P}/cache/renders/sweep": _none("Render-cache files only.", run_reads=False),
+    f"DELETE {P}/cache/renders/{{filename}}": _none("Render-cache files only.", run_reads=False),
     # -- assets -------------------------------------------------------------------
     f"POST {P}/assets/sync": WriteRoute(
         commit="self_reload", run_reads=True,
@@ -194,44 +202,44 @@ ROUTES: dict[str, WriteRoute] = {
     f"POST {P}/assets/import": WriteRoute(
         commit="self_reload",
         reason="Multipart upload: `_streamed_import_commit` reloads and commits against "
-               "fresh state; the bytes are not derived from a client version."),
+               "fresh state; the bytes are not derived from a client version.", run_reads=False),
     # The gallery's writes name assets and folders by id or name, checked on every
     # attempt's document; a no-op is verified.
-    f"POST {P}/assets/folders": _versioned(),
-    f"PUT {P}/assets/folders": _versioned(),
+    f"POST {P}/assets/folders": _versioned(run_reads=False),
+    f"PUT {P}/assets/folders": _versioned(run_reads=False),
     # Acts on the asset ids the dialog showed, checked on every attempt.
     f"DELETE {P}/assets/folders": WriteRoute(
-        commit="versioned", addressing="identity", repair_load=True),
+        commit="versioned", addressing="identity", repair_load=True, run_reads=False),
     # Add Frame to Guides: `_commit_derived_image` owns the staged and published image
     # and commits a fresh load through the helper (`first_project`).
-    f"POST {P}/assets/viewport_snapshot": _versioned(),
-    f"POST {P}/assets/extract_frame": _versioned(),
-    f"PUT {P}/assets/bulk-move": _versioned(),
+    f"POST {P}/assets/viewport_snapshot": _versioned(run_reads=False),
+    f"POST {P}/assets/extract_frame": _versioned(run_reads=False),
+    f"PUT {P}/assets/bulk-move": _versioned(run_reads=False),
     f"POST {P}/assets/bulk-usages": _none(
-        "Read-shaped POST: aggregates usages from a load that writes nothing."),
-    f"POST {P}/assets/bulk-delete": _versioned(),
-    f"POST {P}/assets/restore": _versioned(),
-    f"POST {P}/assets/bulk-restore": _versioned(),
+        "Read-shaped POST: aggregates usages from a load that writes nothing.", run_reads=False),
+    f"POST {P}/assets/bulk-delete": _versioned(run_reads=False),
+    f"POST {P}/assets/restore": _versioned(run_reads=False),
+    f"POST {P}/assets/bulk-restore": _versioned(run_reads=False),
     f"POST {P}/assets/permanent": WriteRoute(
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
     f"POST {P}/assets/bulk-permanent-delete": WriteRoute(
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
     f"POST {P}/assets/empty-trash": WriteRoute(
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
-    f"PUT {P}/assets/{{asset_id}}": _versioned(),
-    f"DELETE {P}/assets/{{asset_id}}": _versioned(),
+    f"PUT {P}/assets/{{asset_id}}": _versioned(run_reads=False),
+    f"DELETE {P}/assets/{{asset_id}}": _versioned(run_reads=False),
     f"POST {P}/assets/{{asset_id}}/replace": WriteRoute(
         commit="self_reload", run_reads=True,
         reason="Multipart upload: `_streamed_replace_commit` reloads and commits, checking "
                "the asset's type, path, content and frozen use on every attempt."),
     # -- proxies ------------------------------------------------------------------
-    f"POST {P}/proxies/build": _none(_PROXY),
-    f"POST {P}/proxies/regenerate": _none(_PROXY),
-    f"POST {P}/proxies/delete": _none(_PROXY),
-    f"POST {P}/proxies/cancel": _none(_PROXY),
-    f"POST {P}/proxies/demand": _none(_PROXY),
-    f"POST {P}/proxies/runtime-undecodable": _none(_PROXY),
-    f"POST {P}/proxies/reconcile": _none(_PROXY),
+    f"POST {P}/proxies/build": _none(_PROXY, run_reads=False),
+    f"POST {P}/proxies/regenerate": _none(_PROXY, run_reads=False),
+    f"POST {P}/proxies/delete": _none(_PROXY, run_reads=False),
+    f"POST {P}/proxies/cancel": _none(_PROXY, run_reads=False),
+    f"POST {P}/proxies/demand": _none(_PROXY, run_reads=False),
+    f"POST {P}/proxies/runtime-undecodable": _none(_PROXY, run_reads=False),
+    f"POST {P}/proxies/reconcile": _none(_PROXY, run_reads=False),
     # -- scenes -------------------------------------------------------------------
     f"POST {P}/scenes": _versioned(run_reads=True),
     f"POST {SCENE}/duplicate": WriteRoute(
@@ -244,30 +252,64 @@ ROUTES: dict[str, WriteRoute] = {
         commit="versioned", addressing="identity", run_reads=True, repair_load=True),
     f"POST {SCENE}/restore-token": _none(
         "Issues an in-memory restore receipt for a client-held Undo step.",
-        history="client_snapshot"),
+        history="client_snapshot", run_reads=False),
     f"PUT {SCENE}/restore": WriteRoute(
         commit="self_reload", run_reads=True, history="scene_delta",
         reason="Scene restore runs its own compare-and-swap loop over the merged scene "
                "and records a durable receipt."),
-    f"POST {SCENE}/saved_selections": _versioned(),
+    f"POST {SCENE}/saved_selections": _versioned(run_reads=False),
     f"PUT {SCENE}/saved_selections/{{index}}": WriteRoute(
         commit="versioned", addressing="derived:saved_selection_snapshot",
-        repair_load=True),
+        repair_load=True, run_reads=False),
     f"DELETE {SCENE}/saved_selections/{{index}}": WriteRoute(
         commit="versioned", addressing="derived:saved_selection_snapshot",
-        repair_load=True),
+        repair_load=True, run_reads=False),
     # -- render queue -------------------------------------------------------------
     f"POST {P}/queue": _queue(),
     f"POST {P}/queue/batch": _queue(),
     f"POST {P}/queue/mutations": _queue(),
     # -- runs (server/run_output_routes.py) ---------------------------------------
-    f"POST {P}/runs/hold": _none(_RUNS),
-    f"POST {P}/runs/release": _none(_RUNS),
-    f"POST {P}/runs/requests": _none(_RUNS),
-    f"POST {P}/runs/requests/claim": _none(_RUNS),
-    f"POST {P}/runs/requests/{{request_id}}/report": _none(_RUNS),
-    f"POST {P}/runs/{{prompt_id}}/cancel": _none(_RUNS),
+    f"POST {P}/runs/hold": _none(_RUNS, run_reads=False),
+    f"POST {P}/runs/release": _none(_RUNS, run_reads=False),
+    f"POST {P}/runs/requests": _none(_RUNS, run_reads=False),
+    f"POST {P}/runs/requests/claim": _none(_RUNS, run_reads=False),
+    f"POST {P}/runs/requests/{{request_id}}/report": _none(_RUNS, run_reads=False),
+    f"POST {P}/runs/{{prompt_id}}/cancel": _none(_RUNS, run_reads=False),
 }
+
+# Every mutating Sonder App route (``/sonder-editor/sdk/...``). None writes
+# `project.json`: they write template, sidecar and session state, so each is
+# ``commit="none"``. The run-reading ones feed Generate (its stored Controls, the
+# Editor values it submits, the workflow it builds) and are waited for at a Generate's
+# cutoff (Part 1.4); their commit is recorded explicitly where the write returns
+# (`sdk_runs.record_edit_committed`). Generate and branch are the runs themselves.
+SDK = "/sonder-editor/sdk"
+SDK_SESSION = f"{SDK}/session/{{session_id}}"
+_SDK_STATE = "Sonder App template, sidecar or session state; never project.json."
+_SDK_RUN = "Submits or controls a run; it is the cutoff, not an edit a run waits for."
+
+SDK_ROUTES: dict[str, WriteRoute] = {
+    f"POST {SDK}/install": _none("Installs the Sonder App packages.", run_reads=False),
+    f"POST {SDK}/uninstall": _none("Uninstalls the Sonder App packages.", run_reads=False),
+    f"POST {SDK}/templates": _none(_SDK_STATE, run_reads=False),
+    f"PUT {SDK}/templates/{{template_id}}": _none(_SDK_STATE, run_reads=False),
+    f"PATCH {SDK}/templates/{{template_id}}": _none(_SDK_STATE, run_reads=False),
+    f"DELETE {SDK}/templates/{{template_id}}": _none(_SDK_STATE, run_reads=False),
+    f"POST {SDK}/session/open": _none(_SDK_STATE, run_reads=False),
+    # The workflow a Generate builds.
+    f"POST {SDK_SESSION}/workflow": _none(_SDK_STATE, run_reads=True),
+    # The stored Controls a Generate builds from.
+    f"PUT {SDK_SESSION}/controls": _none(_SDK_STATE, run_reads=True),
+    # The Editor values a Generate submits.
+    f"PUT {SDK_SESSION}/values": _none(_SDK_STATE, run_reads=True),
+    f"POST {SDK_SESSION}/generate": _none(_SDK_RUN, run_reads=False),
+    f"POST {SDK_SESSION}/branch": _none(_SDK_RUN, run_reads=False),
+    f"POST {SDK_SESSION}/runs/hold": _none(_SDK_RUN, run_reads=False),
+    f"POST {SDK_SESSION}/runs/release": _none(_SDK_RUN, run_reads=False),
+    f"POST {SDK_SESSION}/runs/{{run_id}}/cancel": _none(_SDK_RUN, run_reads=False),
+    f"POST {SDK_SESSION}/cancel": _none(_SDK_RUN, run_reads=False),
+}
+
 
 _EMPTY_VERSION = (
     " An empty version is its precondition too, so a versionless project gets its first "
@@ -337,3 +379,13 @@ WRITERS: dict[str, Writer] = {
 def route_record(route_key: str) -> WriteRoute:
     """The registered record for ``route_key``; a KeyError is a programming error."""
     return ROUTES[route_key]
+
+
+def run_reads(route_key: str) -> bool:
+    """Whether a run reads what the route ``"METHOD /template"`` writes; False when unregistered.
+
+    The one runtime consumer of the flag: the route middleware binds a write's logical
+    edit id only on a run-reading route (Run Marks the Cutoff, Part 1.1).
+    """
+    record = ROUTES.get(route_key) or SDK_ROUTES.get(route_key)
+    return bool(record is not None and record.run_reads)

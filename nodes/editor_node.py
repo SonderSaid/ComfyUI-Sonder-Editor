@@ -23,6 +23,7 @@ from ..server import prompt_channel_templates
 from ..server import prompt_graph
 from ..server import prompt_payload
 from ..server import run_outputs
+from ..server import run_cutoff
 from ..server import run_scope
 from ..server import sdk_runs
 from ..server import view_timing
@@ -185,6 +186,22 @@ def _note_run_feedback(method: str, prompt, unique_id, *args) -> None:
         if method not in _RUN_FEEDBACK_WARNED:
             _RUN_FEEDBACK_WARNED.add(method)
             logger.warning("Run feedback note %s failed; run notifications may lack it", method, exc_info=True)
+
+
+def _executing_prompt_id(prompt) -> str:
+    """The id ComfyUI queued this executing prompt under: its executing context,
+    else the trusted release record of this exact prompt object; "" when neither says."""
+    try:
+        from comfy_execution.utils import get_executing_context
+        context = get_executing_context()
+        prompt_id = getattr(context, "prompt_id", None) if context is not None else None
+        if isinstance(prompt_id, str) and prompt_id:
+            return prompt_id
+    except Exception:
+        pass
+    key = sdk_runs.trusted_key_for_prompt(prompt)
+    record = sdk_runs.record_snapshot(key) if key else None
+    return str((record or {}).get("prompt_id") or "")
 
 
 def _coerce_int(value, default: int = 0) -> int:
@@ -1058,6 +1075,12 @@ class SonderEditor:
                 )
             else:
                 project_dir = _resolve_project_choice_dir(base_dir, project)
+                # The read gate (Run Marks the Cutoff): a run stamped with pending
+                # edits waits here until this project's pre-cutoff edits committed,
+                # and fails if one did not. It holds nothing; no stamp costs a lookup.
+                run_cutoff.await_read(
+                    prompt, lambda: _executing_prompt_id(prompt), unique_id, project_dir, interrupt,
+                    stage=lambda left: _note_run_feedback("note_waiting", prompt, unique_id, left))
                 proj = load_project(project_dir)
 
             proj_fps = proj.fps

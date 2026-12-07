@@ -45,7 +45,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import control_descriptors, control_expectations, controls_snapshot, launcher_state, prompt_graph, run_control, run_feedback, sdk_proxy, sdk_progress, sdk_runs, sdk_templates, session_registry, validation_refusal
+from . import control_descriptors, control_expectations, controls_snapshot, launcher_state, prompt_graph, run_control, run_feedback, sdk_proxy, sdk_progress, sdk_runs, sdk_templates, session_registry, validation_refusal, write_request
 from .control_manifest import RELAY_CLASS_TYPE
 from .editor_inputs import clean_editor_value, clean_editor_values, editor_optional_inputs
 from .sdk_install import install_state, uninstall_running
@@ -643,6 +643,9 @@ class SdkRunner:
                 except Exception:
                     logger.warning("Updating the Sonder App tab's workflow label failed", exc_info=True)
                 self._emit(session, force=True)
+            # The switch committed (or named the workflow already in use): a run the
+            # App seals waits for it (Run Marks the Cutoff).
+            sdk_runs.record_edit_committed(write_request.current_edit())
             return {"ok": True, "template_id": session.template_id, "template_name": self.template_name(session)}
 
     async def _runnable_meta(self, template_id: str) -> dict:
@@ -817,6 +820,9 @@ class SdkRunner:
             await self.authorized(session_id, secret, tab_session_id)
             await await_template_io(sdk_templates.store_binding_changes, template_id, cleaned,
                                     snapshot["view"], snapshot["prompt"])
+            # Stored (changes equal to the stored view store nothing: a no-op). A run
+            # the App seals waits for this edit (Run Marks the Cutoff).
+            sdk_runs.record_edit_committed(write_request.current_edit())
             return await asyncio.to_thread(self._controls_snapshot, session, manage, query, template_id)
 
     # ── Generate ─────────────────────────────────────────────────────────────

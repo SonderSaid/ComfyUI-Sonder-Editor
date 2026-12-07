@@ -30,6 +30,19 @@ query is a GET with a side effect (it tombstones an unseen id, or abandons a que
 one), which the cross-origin check does not cover, since it guards mutating methods
 only; without the UUID it can do nothing. Another server answers ``unknown``.
 
+**Logical edits (Run Marks the Cutoff, Part 1.1).** A write the page's cutoff check
+sealed also carries ``X-Sonder-Edit-Id`` (its logical edit, a UUID minted when the edit
+was enqueued, kept across retries) and ``X-Sonder-Page-Id`` (the page, a UUID). A unit's
+writes add ``X-Sonder-Edit-Write: <ordinal>`` and, on the write that completes it,
+``X-Sonder-Edit-Last: 1``. The route middleware binds them beside the request id, only
+on a run-reading route, and the commit point records the edit's commit in `sdk_runs`
+(`edit_for_saved`, or an explicit record where a route commits without the saved hook).
+
+**Trust statement for edit ids.** An edit id is not authority either. It lets a run wait
+for that page's edit. A forged one needs the page's UUID, it can only mark that page's
+item, and only from a write that really committed or answered a verified no-op; it can
+never mark an item committed that did not, nor touch another page's items.
+
 **What is never tagged.** A save nobody armed carries ``""``: node, generated, export
 and other-process saves, `assets/sync`'s phases, loader repairs, `repair_storage`,
 `POST /project`. Absence means "someone else", so those refresh every open editor.
@@ -55,6 +68,18 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]
 # The id the current request sent, bound by the route middleware for its handler.
 _request_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sonder_write_request_id", default="")
+
+# The logical edit the current request carries: {edit_id, page_id, ordinal, last, kind},
+# bound by the route middleware on a run-reading route.
+_edit: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "sonder_write_request_edit", default=None)
+
+EDIT_HEADER = "X-Sonder-Edit-Id"
+PAGE_HEADER = "X-Sonder-Page-Id"
+WRITE_HEADER = "X-Sonder-Edit-Write"
+LAST_HEADER = "X-Sonder-Edit-Last"
+# A unit's writes are numbered from 1; anything larger is not a gesture's.
+MAX_WRITE_ORDINAL = 1024
 
 # The commit attempt the current request armed: {project_dir, base_modified_at}.
 # Like `change_certificates.pending_certificate`, set only around one guarded save.
@@ -136,3 +161,60 @@ def request_id_for_saved(project) -> str:
     if not modified_at or modified_at == armed["base_modified_at"]:
         return ""
     return _request_id.get()
+
+
+def parse_edit(edit_id, page_id, write=None, last=None) -> dict | None:
+    """The logical edit a request's headers name, or None when they name none.
+
+    Only UUIDs count, for both ids. Without a write ordinal the request is a plain
+    item (one write: ordinal 1, last). With one it is a unit's write: a small positive
+    integer, *last* only when the header says ``1``. A malformed ordinal names nothing.
+    """
+    edit_id, page_id = normalize_request_id(edit_id), normalize_request_id(page_id)
+    if not edit_id or not page_id:
+        return None
+    if write is None or str(write).strip() == "":
+        return {"edit_id": edit_id, "page_id": page_id, "ordinal": 1, "last": True, "kind": "write"}
+    text = str(write).strip()
+    if not text.isdigit() or len(text) > 4:
+        return None
+    ordinal = int(text)
+    if not 1 <= ordinal <= MAX_WRITE_ORDINAL:
+        return None
+    return {"edit_id": edit_id, "page_id": page_id, "ordinal": ordinal,
+            "last": str(last or "").strip() == "1", "kind": "unit"}
+
+
+def bind_edit(edit):
+    """Bind a parsed logical edit for the request's handler; returns the reset token, or None."""
+    if not isinstance(edit, dict):
+        return None
+    return _edit.set(dict(edit))
+
+
+def reset_edit(token) -> None:
+    if token is not None:
+        _edit.reset(token)
+
+
+def current_edit() -> dict | None:
+    """A copy of the logical edit the current request carries, or None."""
+    edit = _edit.get()
+    return dict(edit) if edit else None
+
+
+def edit_for_saved(project) -> dict | None:
+    """The logical edit whose commit is the save that just published ``project``, or None.
+
+    The same arming rule as `request_id_for_saved`: a commit is armed for this
+    project's directory, and the version moved past the armed base.
+    """
+    armed = _armed_commit.get()
+    if not armed:
+        return None
+    if str(getattr(project, "project_dir", "") or "") != armed["project_dir"]:
+        return None
+    modified_at = str(getattr(project, "modified_at", "") or "")
+    if not modified_at or modified_at == armed["base_modified_at"]:
+        return None
+    return current_edit()

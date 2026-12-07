@@ -47,11 +47,14 @@ queue does not survive a restart either.
 """
 
 import collections
+import hashlib
 import itertools
 import logging
 import re
+import secrets
 import threading
 import time
+import uuid
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -1178,6 +1181,1143 @@ def cancel_requested(prompt_id: Any) -> bool:
         return _key(prompt_id) in _CANCELS
 
 
+# --- Run cutoff: pages, outcome facts, submissions and bindings ------------------------
+#
+# Run Marks the Cutoff, Phase 1 (`Memories/plans/run-cutoff-phase1-2026-12.md`). A Run
+# from a Sonder page is a ComfyUI job at once; each Editor waits, at its project read,
+# until every run-reading edit that page made to that project before the cutoff has
+# committed. What it waits on lives here, in the one run authority:
+#
+# - **Pages.** A page that opened the cutoff channel (`server/cutoff_channel.py`), or
+#   only sent a write with ``X-Sonder-Page-Id``. It owns a pool of one-time submission
+#   ids issued ahead of use, the ids it has released, its outcome facts and its
+#   submissions. Its channel state says whether it is alive: open, closed with 1001
+#   (gone 5 s later, or once every item it marked *sent* has an attempt), closed
+#   otherwise (gone after 90 s without a resume), gone.
+# - **Outcome facts**, per page and logical edit: commits and verified no-ops by write
+#   ordinal, receipt replays, attempts (active, ended with a status), and the page-side
+#   state the page reported. The outcome is derived from these alone (refinement 12):
+#   the page never asserts *committed*. A fact is recorded whether or not a submission
+#   references it yet (observe or subscribe).
+# - **Submissions**, one per cutoff: the page's item list, by canonical project
+#   directory. Unsettled while any item is not terminal; settled, they keep only a
+#   verdict per project.
+# - **Cutoff bindings**, per (prompt id, Editor key), made at the queue's ``put`` from
+#   the Editor's ``_meta.sonder_cutoff`` stamp, with a freshness verdict. Their own
+#   table: the bound-run cap never evicts them. Released at ``task_done``, on a queue
+#   delete or clear, or by the sweep at ``put``.
+#
+# The read gate (`server/run_cutoff.py`) waits on ``_CUTOFF_CHANGED`` and keeps no
+# state of its own. Everything is process-local and ephemeral: a restarted server has
+# no facts, so an earlier stamp is ``expired`` and fails visibly.
+
+CUTOFF_INCARNATION = secrets.token_hex(6)
+# The last issued counter: an id of this incarnation at or below it was issued once.
+_CUTOFF_ISSUED_COUNT = [0]
+_CUTOFF_CHANGED = threading.Condition(_LOCK)
+_CUTOFF_LISTENERS: list[Callable[[dict[str, Any]], None]] = []
+
+CUTOFF_ID_PREFIX = "c1"
+CUTOFF_ID_BATCH = 16
+CUTOFF_MAX_ISSUED_PER_PAGE = 256
+CUTOFF_MAX_RELEASED_PER_PAGE = 4096
+CUTOFF_MAX_RELEASED_TOTAL = 16384
+CUTOFF_MAX_TOMBSTONES_PER_PAGE = 256
+CUTOFF_MAX_FACTS_PER_PAGE = 2048
+CUTOFF_MAX_EVICTED_PER_PAGE = 4096
+CUTOFF_FACT_RETENTION_SEC = 10 * 60
+CUTOFF_MAX_UNSETTLED_PER_PAGE = 256
+CUTOFF_MAX_UNSETTLED_TOTAL = 2048
+CUTOFF_MAX_ITEMS_PER_SUBMISSION = 512
+CUTOFF_MAX_PAGES = 512
+CUTOFF_GONE_PAGE_RETENTION_SEC = 30 * 60
+CUTOFF_GOING_AWAY_WINDOW_SEC = 5.0
+CUTOFF_GRACE_SEC = 90.0
+# A sealed submission whose page is gone and that never bound is abandoned this
+# long after the page is gone: covers a POST still in ComfyUI's validation.
+CUTOFF_ABANDON_AFTER_GONE_SEC = 60.0
+CUTOFF_BINDING_SWEEP_GRACE_SEC = 5.0
+# A sealed submission no put bound within this long is abandoned, even while its page
+# is open, so an open page cannot grow submissions without bound (audit M-4).
+CUTOFF_UNBOUND_TTL_SEC = 10 * 60
+CUTOFF_LABEL_MAX = 48
+
+# Page-side item states (refinement 12).
+ITEM_OPEN, ITEM_SENT, ITEM_SENT_ENDED, ITEM_UNSENT_ENDED = "open", "sent", "sent_ended", "unsent_ended"
+ITEM_STATES = frozenset({ITEM_OPEN, ITEM_SENT, ITEM_SENT_ENDED, ITEM_UNSENT_ENDED})
+# Outcomes.
+OUTCOME_COMMITTED, OUTCOME_REFUSED, OUTCOME_UNKNOWN, OUTCOME_SKIPPED = "committed", "refused", "unknown", "skipped"
+OUTCOME_WAIT = "wait"
+TERMINAL_OUTCOMES = frozenset({OUTCOME_COMMITTED, OUTCOME_REFUSED, OUTCOME_UNKNOWN, OUTCOME_SKIPPED})
+# How a commit was recorded.
+COMMIT_SAVED, COMMIT_NOOP, COMMIT_RECEIPT = "commit", "noop", "receipt"
+# Binding verdicts.
+VERDICT_OK = "ok"
+VERDICT_DUPLICATE, VERDICT_NEVER_ISSUED, VERDICT_EXPIRED = "duplicate", "never_issued", "expired"
+VERDICT_ABANDONED, VERDICT_CAPPED = "abandoned", "capped"
+# A replay of a released id, or `p = 0`: reads live (the plan's *Replays read live*).
+VERDICT_LEGACY = "legacy"
+# Channel states.
+CHANNEL_NONE, CHANNEL_OPEN, CHANNEL_GOING_AWAY, CHANNEL_GRACE = "none", "open", "going_away", "grace"
+GOING_AWAY_CLOSE_CODE = 1001
+
+_CUTOFF_PAGES: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
+_CUTOFF_SUBMISSIONS: dict[str, dict[str, Any]] = {}
+_CUTOFF_BINDINGS: dict[tuple[str, str], dict[str, Any]] = {}
+# Unused issued id -> page id.
+_CUTOFF_ISSUED: dict[str, str] = {}
+# Released id -> page id; abandoned id -> page id (tombstones). Bounded per page and in all.
+_CUTOFF_RELEASED: "collections.OrderedDict[str, str]" = collections.OrderedDict()
+_CUTOFF_TOMBSTONES: "collections.OrderedDict[str, str]" = collections.OrderedDict()
+_CUTOFF_LAST_SWEEP = [0.0]
+# Each hello opens a new connection generation: a superseded socket's close is ignored.
+_CUTOFF_CONN_SEQ = itertools.count(1)
+_CUTOFF_SWEEP_INTERVAL_SEC = 1.0
+
+_CUTOFF_ID_RE = re.compile(r"^c1\.([0-9a-f]{12})\.([0-9]{1,18})\.([0-9a-f]{8})$")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+# A label is a gesture kind ("scene add"); anything else is dropped before it can reach
+# an error ComfyUI keeps in history (audit L-7).
+_LABEL_DROP_RE = re.compile(r"[^A-Za-z0-9 \-]")
+
+
+def _uuid(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if _UUID_RE.fullmatch(text) else ""
+
+
+def is_cutoff_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(_CUTOFF_ID_RE.fullmatch(value))
+
+
+def _secret_hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _new_page_locked(page_id: str, now: float) -> dict[str, Any]:
+    page = {
+        "page_id": page_id, "secret_hash": "", "channel": CHANNEL_NONE, "closed_at": 0.0,
+        "acked_seq": 0, "issued": collections.OrderedDict(), "released": collections.deque(),
+        "tombstones": collections.deque(), "facts": collections.OrderedDict(),
+        "evicted": collections.OrderedDict(), "submissions": set(), "sent_ids": set(),
+        "seen_at": now, "gone_at": 0.0, "conn": 0,
+    }
+    _CUTOFF_PAGES[page_id] = page
+    _trim_pages_locked(now)
+    return page
+
+
+def _trim_pages_locked(now: float) -> None:
+    """Bound pages (L5): drop gone or header-only pages with nothing unsettled, oldest first."""
+    if len(_CUTOFF_PAGES) <= CUTOFF_MAX_PAGES:
+        return
+    for page_id, page in list(_CUTOFF_PAGES.items()):
+        if len(_CUTOFF_PAGES) <= CUTOFF_MAX_PAGES:
+            break
+        if page["submissions"] or page["channel"] == CHANNEL_OPEN:
+            continue
+        if any(fact["active"] for fact in page["facts"].values()):
+            continue  # an attempt in flight: its end and commit must find the page (audit L-1)
+        if page["channel"] == CHANNEL_NONE or _page_gone_locked(page, now):
+            _drop_page_locked(page_id)
+
+
+def _drop_page_locked(page_id: str) -> None:
+    page = _CUTOFF_PAGES.pop(page_id, None)
+    if page is None:
+        return
+    for issued in page["issued"]:
+        _CUTOFF_ISSUED.pop(issued, None)
+    # Released ids and tombstones stay in the global maps until bounded out.
+
+
+def _page_locked(page_id: str, now: float, *, create: bool) -> dict[str, Any] | None:
+    page = _CUTOFF_PAGES.get(page_id)
+    if page is None and create:
+        page = _new_page_locked(page_id, now)
+    if page is not None:
+        page["seen_at"] = now
+    return page
+
+
+def _page_gone_locked(page: dict[str, Any], now: float) -> bool:
+    channel = page["channel"]
+    if channel == CHANNEL_OPEN or channel == CHANNEL_NONE:
+        return False
+    if page["gone_at"]:
+        return True
+    closed_for = now - page["closed_at"]
+    gone = False
+    if channel == CHANNEL_GOING_AWAY:
+        # A request still in transit at a 1001 close is waited for: the page is gone
+        # 5 s later, or once every item it marked sent has reached the server (M4).
+        if closed_for >= CUTOFF_GOING_AWAY_WINDOW_SEC:
+            gone = True
+        else:
+            facts = page["facts"]
+            gone = all(
+                (fact := facts.get(item_id)) is not None and (fact["attempts"] or fact["commits"])
+                for item_id in page["sent_ids"])
+    elif channel == CHANNEL_GRACE:
+        gone = closed_for >= CUTOFF_GRACE_SEC
+    if gone:
+        page["gone_at"] = now
+    return gone
+
+
+def _new_fact() -> dict[str, Any]:
+    return {
+        "kind": "", "commits": {}, "last": 0, "max_ordinal": 0, "active": 0, "attempts": 0,
+        "ended": {}, "last_end": None, "page_state": "", "reported": False, "subs": set(),
+        "touched": time.time(), "pushed": "", "evicted": False,
+    }
+
+
+def _fact_locked(page: dict[str, Any], edit_id: str, *, create: bool) -> dict[str, Any] | None:
+    facts = page["facts"]
+    fact = facts.get(edit_id)
+    if fact is None and create:
+        fact = facts[edit_id] = _new_fact()
+        # A fact recreated after eviction lost its history: it reads unknown, evicted
+        # unless it commits again (audit M-2; never re-sealed as fresh).
+        fact["evicted"] = page["evicted"].pop(edit_id, None) is not None
+        _trim_facts_locked(page, time.time())
+    if fact is not None:
+        fact["touched"] = time.time()
+        facts.move_to_end(edit_id)
+    return fact
+
+
+def _trim_facts_locked(page: dict[str, Any], now: float) -> None:
+    """Unreferenced facts are kept 10 minutes, at most 2,048 per page, oldest first.
+    A fact a submission references is never dropped."""
+    facts = page["facts"]
+    over = len(facts) - CUTOFF_MAX_FACTS_PER_PAGE
+    for edit_id, fact in list(facts.items()):
+        if fact["subs"] or fact["active"]:
+            continue
+        if over > 0 or now - fact["touched"] > CUTOFF_FACT_RETENTION_SEC:
+            del facts[edit_id]
+            page["sent_ids"].discard(edit_id)
+            page["evicted"][edit_id] = now
+            over -= 1
+    while len(page["evicted"]) > CUTOFF_MAX_EVICTED_PER_PAGE:
+        page["evicted"].popitem(last=False)
+
+
+def _clean_label(value: Any) -> str:
+    text = _LABEL_DROP_RE.sub("", str(value or "")).strip()
+    return text[:CUTOFF_LABEL_MAX]
+
+
+def _code_text(value: Any) -> str:
+    text = re.sub(r"[^a-z0-9_]", "", str(value or "").lower())
+    return text[:48]
+
+
+# -- outcome derivation (refinement 12) --------------------------------------------------
+
+def _needed_ordinals(fact: dict[str, Any]) -> range | None:
+    if fact["kind"] != "unit":
+        return range(1, 2)
+    if fact["last"]:
+        return range(1, fact["last"] + 1)
+    if fact["page_state"] == ITEM_SENT_ENDED and fact["max_ordinal"]:
+        # A unit the page closed as sent without a write marked last: what it sent is
+        # the unit. One closed `unsent_ended` after a write was sent was cut off
+        # mid-gesture, and is refused (refinement 12; audit M-1).
+        return range(1, fact["max_ordinal"] + 1)
+    return None
+
+
+def _refusal_code(fact: dict[str, Any], needed: range | None) -> str:
+    if needed is None and fact["kind"] == "unit":
+        return "incomplete"
+    for ordinal in needed or ():
+        if ordinal not in fact["commits"]:
+            end = fact["ended"].get(ordinal)
+            if end is not None:
+                return end[1] or f"http_{end[0]}"
+            return "not_received"
+    end = fact["last_end"]
+    if end is not None:
+        return end[1] or f"http_{end[0]}"
+    return "not_received"
+
+
+def _outcome_locked(page: dict[str, Any] | None, edit_id: str, now: float) -> tuple[str, str]:
+    """``(outcome, code)`` of one logical edit, from the server's records alone."""
+    if page is None:
+        return OUTCOME_UNKNOWN, "evidence_lost"
+    fact = page["facts"].get(edit_id)
+    if fact is None:
+        if edit_id in page["evicted"]:
+            return OUTCOME_UNKNOWN, "evicted"
+        return (OUTCOME_UNKNOWN, "page_gone") if _page_gone_locked(page, now) else (OUTCOME_WAIT, "")
+    needed = _needed_ordinals(fact)
+    if needed is not None and all(ordinal in fact["commits"] for ordinal in needed):
+        return OUTCOME_COMMITTED, ""
+    if fact["active"]:
+        return OUTCOME_WAIT, ""  # never failed for slowness
+    if fact["evicted"]:
+        return OUTCOME_UNKNOWN, "evicted"
+    state = fact["page_state"]
+    if state == ITEM_SENT_ENDED or (state == ITEM_UNSENT_ENDED and fact["attempts"]):
+        return OUTCOME_REFUSED, _refusal_code(fact, needed)
+    if state == ITEM_UNSENT_ENDED:
+        # A reservation released with no write is skipped; a plain write never sent is refused.
+        return (OUTCOME_SKIPPED, "not_sent") if fact["kind"] == "unit" else (OUTCOME_REFUSED, "not_sent")
+    if _page_gone_locked(page, now):
+        return OUTCOME_UNKNOWN, "page_gone"
+    return OUTCOME_WAIT, ""
+
+
+def edit_outcome(page_id: Any, edit_id: Any) -> tuple[str, str]:
+    """``(outcome, code)`` of a logical edit; ``wait`` while it can still commit."""
+    with _LOCK:
+        return _outcome_locked(_CUTOFF_PAGES.get(_uuid(page_id)), _uuid(edit_id), time.time())
+
+
+# -- listeners and waking ---------------------------------------------------------------
+
+def add_cutoff_listener(listener: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
+    """Call ``listener(event)`` for cutoff events the page channel pushes. Returns a remover.
+
+    Events: ``{"type": "outcome", "page_id", "id", "outcome", "code"}`` when an item the
+    page reported reaches a terminal outcome; ``{"type": "wait" | "failed", "page_id",
+    "submission", "prompt_id", ...}`` from the read gate. Listeners run on whichever
+    thread recorded the change and must hand the event to their own loop.
+    """
+    with _LOCK:
+        _CUTOFF_LISTENERS.append(listener)
+
+    def remove() -> None:
+        with _LOCK:
+            if listener in _CUTOFF_LISTENERS:
+                _CUTOFF_LISTENERS.remove(listener)
+
+    return remove
+
+
+def _emit(events: list[dict[str, Any]]) -> None:
+    if not events:
+        return
+    with _LOCK:
+        listeners = list(_CUTOFF_LISTENERS)
+    for event in events:
+        for listener in listeners:
+            try:
+                listener(dict(event))
+            except Exception:
+                logger.exception("Cutoff listener failed")
+
+
+def emit_cutoff_event(event: dict[str, Any]) -> None:
+    """Hand a read-gate event (``wait``, ``failed``) to the page channel."""
+    _emit([event])
+
+
+def _changed_locked(page: dict[str, Any] | None, edit_ids, now: float) -> list[dict[str, Any]]:
+    """After a fact changed: settle what it decides, collect outcome pushes, wake waiters."""
+    events = []
+    if page is not None:
+        for edit_id in edit_ids:
+            fact = page["facts"].get(edit_id)
+            if fact is None:
+                continue
+            outcome, code = _outcome_locked(page, edit_id, now)
+            if fact["reported"] and outcome in TERMINAL_OUTCOMES and fact["pushed"] != outcome:
+                fact["pushed"] = outcome
+                events.append({"type": "outcome", "page_id": page["page_id"], "id": edit_id,
+                               "outcome": outcome, "code": code})
+            for sub_id in list(fact["subs"]):
+                sub = _CUTOFF_SUBMISSIONS.get(sub_id)
+                if sub is not None:
+                    _settle_check_locked(sub, now)
+    _CUTOFF_CHANGED.notify_all()
+    return events
+
+
+# -- recording (route side) -------------------------------------------------------------
+
+def _edit_parts(edit: Any) -> tuple[str, str, int, bool, str] | None:
+    if not isinstance(edit, dict):
+        return None
+    page_id, edit_id = _uuid(edit.get("page_id")), _uuid(edit.get("edit_id"))
+    ordinal = edit.get("ordinal")
+    if not page_id or not edit_id or not isinstance(ordinal, int) or isinstance(ordinal, bool) or ordinal < 1:
+        return None
+    return page_id, edit_id, ordinal, bool(edit.get("last")), "unit" if edit.get("kind") == "unit" else "write"
+
+
+def _note_write_locked(fact: dict[str, Any], ordinal: int, last: bool, kind: str) -> None:
+    if kind == "unit":
+        fact["kind"] = "unit"
+    elif not fact["kind"]:
+        fact["kind"] = "write"
+    fact["max_ordinal"] = max(fact["max_ordinal"], ordinal)
+    if last and fact["kind"] == "unit":
+        fact["last"] = max(fact["last"], ordinal)
+
+
+def cutoff_attempt_begin(edit: Any) -> tuple[str, str, int] | None:
+    """A request carrying a logical edit reached its handler: the attempt is active.
+
+    Returns the handle `cutoff_attempt_end` takes, or None when the edit is malformed.
+    Active means accepted: a request waiting for the project lock or in the pool is
+    never failed for slowness.
+    """
+    parts = _edit_parts(edit)
+    if parts is None:
+        return None
+    page_id, edit_id, ordinal, last, kind = parts
+    now = time.time()
+    with _LOCK:
+        page = _page_locked(page_id, now, create=True)
+        fact = _fact_locked(page, edit_id, create=True)
+        _note_write_locked(fact, ordinal, last, kind)
+        fact["active"] += 1
+        fact["attempts"] += 1
+        events = _changed_locked(page, [edit_id], now)
+    _emit(events)
+    return page_id, edit_id, ordinal
+
+
+def cutoff_attempt_end(handle: Any, status: int, code: str = "") -> None:
+    """The attempt's response left the outermost Sonder middleware with ``status``."""
+    if not (isinstance(handle, tuple) and len(handle) == 3):
+        return
+    page_id, edit_id, ordinal = handle
+    now = time.time()
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(page_id)
+        fact = _fact_locked(page, edit_id, create=False) if page is not None else None
+        if fact is None:
+            return
+        fact["active"] = max(0, fact["active"] - 1)
+        end = (int(status or 0), _code_text(code))
+        fact["ended"][ordinal] = end
+        fact["last_end"] = end
+        events = _changed_locked(page, [edit_id], now)
+    _emit(events)
+
+
+def record_edit_committed(edit: Any, how: str = COMMIT_SAVED) -> bool:
+    """Record a run-reading write's commit, verified no-op or receipt replay.
+
+    Called from the saved hook (`write_request.edit_for_saved`) and from the explicit
+    record sites of routes that commit without it. Returns whether an edit was named.
+    """
+    parts = _edit_parts(edit)
+    if parts is None:
+        return False
+    page_id, edit_id, ordinal, last, kind = parts
+    how = how if how in (COMMIT_SAVED, COMMIT_NOOP, COMMIT_RECEIPT) else COMMIT_SAVED
+    now = time.time()
+    with _LOCK:
+        page = _page_locked(page_id, now, create=True)
+        fact = _fact_locked(page, edit_id, create=True)
+        _note_write_locked(fact, ordinal, last, kind)
+        fact["commits"].setdefault(ordinal, how)
+        events = _changed_locked(page, [edit_id], now)
+    _emit(events)
+    return True
+
+
+# -- the page channel (page side) -------------------------------------------------------
+
+def _issue_locked(page: dict[str, Any], count: int) -> list[str]:
+    ids = []
+    for _ in range(max(0, min(int(count), CUTOFF_ID_BATCH))):
+        _CUTOFF_ISSUED_COUNT[0] += 1
+        cutoff_id = f"{CUTOFF_ID_PREFIX}.{CUTOFF_INCARNATION}.{_CUTOFF_ISSUED_COUNT[0]}.{secrets.token_hex(4)}"
+        page["issued"][cutoff_id] = time.time()
+        _CUTOFF_ISSUED[cutoff_id] = page["page_id"]
+        ids.append(cutoff_id)
+    while len(page["issued"]) > CUTOFF_MAX_ISSUED_PER_PAGE:
+        old, _at = page["issued"].popitem(last=False)
+        _CUTOFF_ISSUED.pop(old, None)  # now `expired`
+    return ids
+
+
+def cutoff_hello(page_id: Any, resume: Any = "", open_sent=()) -> dict[str, Any]:
+    """A page opened (or reopened) its channel.
+
+    Same page id and its resume secret: the page resumes, and the outcomes of the
+    open, sent items it names are restated. A page id held under another secret
+    starts a new page identity (``page_id`` in the answer). Returns
+    ``{page_id, resume, ids, incarnation, outcomes, seq, resumed, conn}``; ``conn``
+    names this connection for `cutoff_channel_closed`.
+    """
+    now = time.time()
+    page_id = _uuid(page_id)
+    resume = str(resume or "")
+    with _LOCK:
+        _cutoff_sweep_locked(now, force=True)
+        page = _CUTOFF_PAGES.get(page_id) if page_id else None
+        resumed = bool(page is not None and page["secret_hash"] and resume
+                       and secrets.compare_digest(page["secret_hash"], _secret_hash(resume)))
+        if page is not None and page["secret_hash"] and not resumed:
+            page = None
+            page_id = ""
+        if not page_id:
+            page_id = _uuid(str(uuid.uuid4()))
+        if page is None:
+            page = _page_locked(page_id, now, create=True)
+        if not resumed:
+            resume = secrets.token_urlsafe(24)
+            page["secret_hash"] = _secret_hash(resume)
+            page["acked_seq"] = 0
+        page["channel"] = CHANNEL_OPEN
+        page["closed_at"] = 0.0
+        page["gone_at"] = 0.0
+        page["conn"] = next(_CUTOFF_CONN_SEQ)
+        outcomes = []
+        for item_id in list(open_sent or ())[:CUTOFF_MAX_ITEMS_PER_SUBMISSION]:
+            item_id = _uuid(item_id)
+            if not item_id:
+                continue
+            fact = page["facts"].get(item_id)
+            if fact is None:
+                if item_id in page["evicted"]:
+                    outcomes.append({"id": item_id, "outcome": OUTCOME_UNKNOWN, "code": "evicted"})
+                    continue
+                fact = _fact_locked(page, item_id, create=True)
+                if not fact["page_state"]:
+                    fact["page_state"] = ITEM_SENT
+            fact["reported"] = True
+            fact["pushed"] = ""
+            outcome, code = _outcome_locked(page, item_id, now)
+            if outcome in TERMINAL_OUTCOMES:
+                fact["pushed"] = outcome
+                outcomes.append({"id": item_id, "outcome": outcome, "code": code})
+        ids = _issue_locked(page, CUTOFF_ID_BATCH)
+        events = _changed_locked(page, [], now)
+        answer = {"page_id": page_id, "resume": resume, "ids": ids, "incarnation": CUTOFF_INCARNATION,
+                  "outcomes": outcomes, "seq": page["acked_seq"], "resumed": resumed,
+                  "conn": page["conn"]}
+    _emit(events)
+    return answer
+
+
+def cutoff_refill(page_id: Any) -> list[str]:
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(_uuid(page_id))
+        if page is None or page["channel"] != CHANNEL_OPEN:
+            return []
+        return _issue_locked(page, CUTOFF_ID_BATCH)
+
+
+SEQ_OK, SEQ_DUPLICATE, SEQ_GAP = "ok", "duplicate", "gap"
+
+
+def cutoff_accept_seq(page_id: Any, seq: Any) -> str:
+    """Take a page message's sequence number: ``ok`` for the next one, ``duplicate`` for
+    one already taken (dropped), ``gap`` for one past the next (not taken; the page
+    resends from the acknowledged one, audit L-2)."""
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        return SEQ_GAP
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(_uuid(page_id))
+        if page is None:
+            return SEQ_GAP
+        if seq <= page["acked_seq"]:
+            return SEQ_DUPLICATE
+        if seq != page["acked_seq"] + 1:
+            return SEQ_GAP
+        page["acked_seq"] = seq
+        return SEQ_OK
+
+
+def cutoff_rewind_seq(page_id: Any, seq: Any) -> None:
+    """Give back a sequence number whose message failed to apply, so its resend is taken."""
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(_uuid(page_id))
+        if page is not None and isinstance(seq, int) and page["acked_seq"] == seq:
+            page["acked_seq"] = seq - 1
+
+
+def cutoff_channel_closed(page_id: Any, close_code: Any, conn: Any = None) -> None:
+    """The page's channel closed: 1001 starts the short going-away window, anything else
+    the 90 s grace. A close of a connection a later hello superseded changes nothing."""
+    now = time.time()
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(_uuid(page_id))
+        if page is None or page["channel"] != CHANNEL_OPEN:
+            return
+        if conn is not None and conn != page["conn"]:
+            return
+        page["channel"] = CHANNEL_GOING_AWAY if close_code == GOING_AWAY_CLOSE_CODE else CHANNEL_GRACE
+        page["closed_at"] = now
+        events = _changed_locked(page, [], now)
+    _emit(events)
+
+
+def _unsettled_counts_locked(page_id: str) -> tuple[int, int]:
+    total = mine = 0
+    for sub in _CUTOFF_SUBMISSIONS.values():
+        if sub["settled"] is None and not sub["capped"]:
+            total += 1
+            if sub["page_id"] == page_id:
+                mine += 1
+    return mine, total
+
+
+def _over_cap_locked(page_id: str) -> bool:
+    mine, total = _unsettled_counts_locked(page_id)
+    return mine >= CUTOFF_MAX_UNSETTLED_PER_PAGE or total >= CUTOFF_MAX_UNSETTLED_TOTAL
+
+
+def _new_submission_locked(sub_id: str, page_id: str, kind: str, state: str, now: float) -> dict[str, Any]:
+    _CUTOFF_ISSUED.pop(sub_id, None)
+    page = _CUTOFF_PAGES.get(page_id)
+    if page is not None:
+        page["issued"].pop(sub_id, None)
+        page["submissions"].add(sub_id)
+    sub = {
+        "id": sub_id, "page_id": page_id, "kind": "sdk" if kind == "sdk" else "canvas", "state": state,
+        "items_known": False, "labels": {}, "item_kinds": {}, "prompt_ids": set(),
+        "children": {}, "settled": None, "capped": False, "created_at": now, "posted": None,
+    }
+    _CUTOFF_SUBMISSIONS[sub_id] = sub
+    return sub
+
+
+def _malformed_items(items: Any) -> bool:
+    """Whether an item list cannot be taken whole: not a list, past the per-submission
+    bound, or holding an entry that is not an item with a UUID id."""
+    if not isinstance(items, list) or len(items) > CUTOFF_MAX_ITEMS_PER_SUBMISSION:
+        return True
+    return any(not isinstance(raw, dict) or not _uuid(raw.get("id")) for raw in items)
+
+
+def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas") -> str:
+    """The page's item list for a cutoff it sealed. Items are resolved already:
+    ``[{"id", "kind", "label", "project_dir", "project", "state"}]``.
+
+    Accepted only from the page the id was issued to, for that submission. Returns
+    ``"ok"`` or why not (``not_issued``, ``other_page``, ``duplicate_list``), or
+    ``malformed`` for a list that cannot be taken whole (`_malformed_items`), which
+    settles the submission failed.
+    """
+    page_id = _uuid(page_id)
+    sub_id = sub_id if is_cutoff_id(sub_id) else ""
+    now = time.time()
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(page_id)
+        if page is None or not sub_id:
+            return "not_issued"
+        sub = _CUTOFF_SUBMISSIONS.get(sub_id)
+        if sub is None:
+            owner = _CUTOFF_ISSUED.get(sub_id)
+            if owner is None:
+                return "not_issued"
+            if owner != page_id:
+                return "other_page"
+            # The list arrived before the put: the cap is checked here, as `bind_cutoff`
+            # checks it for a put that arrives first. A submission past it is created
+            # capped, so its queue item fails visibly at its read.
+            over = _over_cap_locked(page_id)
+            sub = _new_submission_locked(sub_id, page_id, kind, "sealed", now)
+            sub["capped"] = over
+        elif sub["page_id"] != page_id:
+            return "other_page"
+        elif sub["items_known"]:
+            return "duplicate_list"
+        if kind == "sdk":
+            sub["kind"] = "sdk"  # a put may have created it first (audit M-5)
+        if not sub["capped"] and _malformed_items(items):
+            # Items the server cannot read are never dropped silently: the read would
+            # go ahead without them. Every Editor of the submission fails (audit H-2).
+            sub["items_known"] = True
+            sub["settled"] = [("*", "", "", OUTCOME_UNKNOWN, "malformed_list")]
+            _CUTOFF_CHANGED.notify_all()
+            return "malformed"
+        if sub["capped"]:
+            sub["items_known"] = True
+            events = _changed_locked(page, [], now)
+        else:
+            touched = []
+            for raw in items:
+                item_id = _uuid(raw.get("id"))
+                state = raw.get("state") if raw.get("state") in ITEM_STATES else ITEM_SENT
+                fact = _fact_locked(page, item_id, create=True)
+                if raw.get("kind") == "unit":
+                    fact["kind"] = "unit"
+                elif not fact["kind"]:
+                    fact["kind"] = "write"
+                fact["page_state"] = state
+                fact["reported"] = True
+                fact["subs"].add(sub_id)
+                if state == ITEM_SENT:
+                    page["sent_ids"].add(item_id)
+                else:
+                    page["sent_ids"].discard(item_id)
+                directory = str(raw.get("project_dir") or "")
+                sub["labels"][item_id] = _clean_label(raw.get("label"))
+                sub["item_kinds"][item_id] = (directory, str(raw.get("project") or "")[:256])
+                touched.append(item_id)
+            sub["items_known"] = True
+            events = _changed_locked(page, touched, now)
+            _settle_check_locked(sub, now)
+            _CUTOFF_CHANGED.notify_all()
+    _emit(events)
+    return "ok"
+
+
+def cutoff_item_state(page_id: Any, item_id: Any, state: Any) -> bool:
+    """A page-side state change for an item, listed or not (a listed item's later state,
+    or a lost reply the page wants the outcome of). The item becomes *reported*: its
+    terminal outcome is pushed."""
+    page_id, item_id = _uuid(page_id), _uuid(item_id)
+    if not page_id or not item_id or state not in ITEM_STATES:
+        return False
+    now = time.time()
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(page_id)
+        if page is None:
+            return False
+        fact = page["facts"].get(item_id)
+        if fact is None and item_id in page["evicted"]:
+            events = [{"type": "outcome", "page_id": page_id, "id": item_id,
+                       "outcome": OUTCOME_UNKNOWN, "code": "evicted"}]
+        else:
+            fact = _fact_locked(page, item_id, create=True)
+            fact["page_state"] = state
+            fact["reported"] = True
+            if state == ITEM_SENT:
+                page["sent_ids"].add(item_id)
+            else:
+                page["sent_ids"].discard(item_id)
+            events = _changed_locked(page, [item_id], now)
+    _emit(events)
+    return True
+
+
+def cutoff_release_submission(page_id: Any, sub_id: Any) -> bool:
+    """The page's post was refused before admission: release its sealed submission."""
+    page_id = _uuid(page_id)
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is None or sub["page_id"] != page_id or sub["prompt_ids"]:
+            if sub is None and _CUTOFF_ISSUED.get(str(sub_id or "")) == page_id:
+                _release_id_locked(str(sub_id), page_id)
+                _CUTOFF_CHANGED.notify_all()
+                return True
+            return False
+        _release_submission_locked(sub)
+        _CUTOFF_CHANGED.notify_all()
+        return True
+
+
+def cutoff_posted(page_id: Any, sub_id: Any, prompt_id: Any) -> bool:
+    """The page's post answered (``prompt_id``) or lost its reply (``None``)."""
+    page_id = _uuid(page_id)
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is None or sub["page_id"] != page_id:
+            return False
+        sub["posted"] = _key(prompt_id) or None
+        return True
+
+
+# -- settling, release and the sweep ----------------------------------------------------
+
+def _settle_check_locked(sub: dict[str, Any], now: float) -> None:
+    """Settle a submission once every item is terminal (or its page left before its list).
+
+    A settled submission keeps only its failures, each with the project it belongs to;
+    its facts lose this reference and age out like any other.
+    """
+    if sub["settled"] is not None or sub["capped"]:
+        return
+    page = _CUTOFF_PAGES.get(sub["page_id"])
+    if not sub["items_known"]:
+        if page is None or _page_gone_locked(page, now):
+            sub["settled"] = [("*", "", "", OUTCOME_UNKNOWN, "page_gone_before_list")]
+            _drop_item_refs_locked(sub)
+        return
+    failures = []
+    for item_id, (item_dir, item_project) in sub["item_kinds"].items():
+        outcome, code = _outcome_locked(page, item_id, now)
+        if outcome == OUTCOME_WAIT:
+            return
+        if outcome != OUTCOME_COMMITTED:
+            failures.append((item_dir, item_project, sub["labels"].get(item_id, ""), outcome, code))
+    sub["settled"] = failures
+    _drop_item_refs_locked(sub)
+
+
+def _drop_item_refs_locked(sub: dict[str, Any]) -> None:
+    page = _CUTOFF_PAGES.get(sub["page_id"])
+    if page is None:
+        return
+    for item_id in sub["item_kinds"]:
+        fact = page["facts"].get(item_id)
+        if fact is not None:
+            fact["subs"].discard(sub["id"])
+
+
+def _release_id_locked(sub_id: str, page_id: str) -> None:
+    _CUTOFF_ISSUED.pop(sub_id, None)
+    page = _CUTOFF_PAGES.get(page_id)
+    if page is not None:
+        page["issued"].pop(sub_id, None)
+        page["submissions"].discard(sub_id)
+        page["released"].append(sub_id)
+        while len(page["released"]) > CUTOFF_MAX_RELEASED_PER_PAGE:
+            _CUTOFF_RELEASED.pop(page["released"].popleft(), None)
+    _CUTOFF_RELEASED[sub_id] = page_id
+    while len(_CUTOFF_RELEASED) > CUTOFF_MAX_RELEASED_TOTAL:
+        _CUTOFF_RELEASED.popitem(last=False)
+
+
+def _release_submission_locked(sub: dict[str, Any]) -> None:
+    _drop_item_refs_locked(sub)
+    _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
+    _release_id_locked(sub["id"], sub["page_id"])
+
+
+def _abandon_submission_locked(sub: dict[str, Any]) -> None:
+    _drop_item_refs_locked(sub)
+    _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
+    page = _CUTOFF_PAGES.get(sub["page_id"])
+    if page is not None:
+        page["submissions"].discard(sub["id"])
+        page["tombstones"].append(sub["id"])
+        while len(page["tombstones"]) > CUTOFF_MAX_TOMBSTONES_PER_PAGE:
+            _CUTOFF_TOMBSTONES.pop(page["tombstones"].popleft(), None)
+    _CUTOFF_TOMBSTONES[sub["id"]] = sub["page_id"]
+    while len(_CUTOFF_TOMBSTONES) > CUTOFF_MAX_TOMBSTONES_PER_PAGE * 8:
+        _CUTOFF_TOMBSTONES.popitem(last=False)
+
+
+def _cutoff_sweep_locked(now: float, force: bool = False) -> None:
+    """Abandon sealed submissions of gone pages, settle what time decided, trim facts and pages."""
+    if not force and now - _CUTOFF_LAST_SWEEP[0] < _CUTOFF_SWEEP_INTERVAL_SEC:
+        return
+    _CUTOFF_LAST_SWEEP[0] = now
+    for sub in list(_CUTOFF_SUBMISSIONS.values()):
+        page = _CUTOFF_PAGES.get(sub["page_id"])
+        gone = page is None or _page_gone_locked(page, now)
+        if not sub["prompt_ids"] and sub["state"] == "sealed" and (
+                (gone and (page is None or now - (page["gone_at"] or now) >= CUTOFF_ABANDON_AFTER_GONE_SEC))
+                or now - sub["created_at"] >= CUTOFF_UNBOUND_TTL_SEC):
+            _abandon_submission_locked(sub)
+            continue
+        _settle_check_locked(sub, now)
+    for page_id, page in list(_CUTOFF_PAGES.items()):
+        _trim_facts_locked(page, now)
+        if (page["channel"] != CHANNEL_OPEN and not page["submissions"]
+                and (page["channel"] == CHANNEL_NONE or _page_gone_locked(page, now))
+                and now - page["seen_at"] > CUTOFF_GONE_PAGE_RETENTION_SEC):
+            _drop_page_locked(page_id)
+
+
+# -- binding at put (contract 5) --------------------------------------------------------
+
+def _stamp_of(node: Any) -> dict[str, Any] | None:
+    meta = node.get("_meta") if isinstance(node, dict) else None
+    stamp = meta.get("sonder_cutoff") if isinstance(meta, dict) else None
+    return stamp if isinstance(stamp, dict) else None
+
+
+def cutoff_stamp(node: Any) -> tuple[str, int, int | None] | None:
+    """``(id, p, child)`` of an Editor node's ``_meta.sonder_cutoff``, or None.
+
+    ``p`` is 1 when the run has pending edits, else 0. Anything malformed is read as
+    pending (``p = 1``) with whatever id it carries, so a damaged stamp never reads live.
+    """
+    stamp = _stamp_of(node)
+    if stamp is None:
+        return None
+    sub_id = stamp.get("id")
+    sub_id = sub_id if isinstance(sub_id, str) else ""
+    pending = stamp.get("p")
+    p = 0 if pending == 0 and not isinstance(pending, bool) else 1
+    child = stamp.get("child")
+    child = child if isinstance(child, int) and not isinstance(child, bool) and child >= 0 else None
+    return sub_id[:96], p, child
+
+
+def _freshness_locked(sub_id: str, p: int, prompt_id: str, child: int | None, now: float) -> tuple[str, dict | None]:
+    """The freshness verdict for a stamp at ``put``, and the submission it binds (or None)."""
+    sub = _CUTOFF_SUBMISSIONS.get(sub_id) if sub_id else None
+    if sub is not None:
+        others = sub["prompt_ids"] - {prompt_id}
+        if others:
+            if sub["kind"] == "sdk" and child is not None and child not in sub["children"].values():
+                return VERDICT_OK, sub
+            return VERDICT_DUPLICATE, sub
+        if p == 0 and not sub["prompt_ids"]:
+            _release_submission_locked(sub)
+            return VERDICT_LEGACY, None
+        return VERDICT_OK, sub
+    owner = _CUTOFF_ISSUED.get(sub_id) if sub_id else None
+    if owner is not None:
+        if p == 0:
+            _release_id_locked(sub_id, owner)  # p = 0 creates no submission
+            return VERDICT_LEGACY, None
+        # A child index is a Sonder App submission's, whichever of its list and its
+        # first put arrives first (audit M-5).
+        kind = "sdk" if child is not None else "canvas"
+        if _over_cap_locked(owner):
+            sub = _new_submission_locked(sub_id, owner, kind, "bound", now)
+            sub["capped"] = True
+            return VERDICT_CAPPED, sub
+        return VERDICT_OK, _new_submission_locked(sub_id, owner, kind, "bound", now)
+    if sub_id in _CUTOFF_RELEASED:
+        return VERDICT_LEGACY, None
+    if p == 0:
+        return VERDICT_LEGACY, None
+    if sub_id in _CUTOFF_TOMBSTONES:
+        return VERDICT_ABANDONED, None
+    match = _CUTOFF_ID_RE.fullmatch(sub_id or "")
+    if match and match.group(1) == CUTOFF_INCARNATION and int(match.group(2)) <= _CUTOFF_ISSUED_COUNT[0]:
+        return VERDICT_EXPIRED, None  # issued once, then released past its bound or never used
+    if match and match.group(1) != CUTOFF_INCARNATION:
+        return VERDICT_EXPIRED, None  # another process, or before a restart: evidence lost
+    return VERDICT_NEVER_ISSUED, None
+
+
+def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
+    """Bind every Editor's cutoff stamp in a queued prompt to its submission.
+
+    Called from the queue's ``put`` hook with the receipts pass, before ComfyUI can
+    start the prompt, and never skipped by that pass's early returns (H4). Creates one
+    binding per stamped Editor with its freshness verdict; a binding over a cap is still
+    created, as ``capped``, so the queue item fails visibly; a legacy ``p = 1`` stamp
+    binds as ``legacy``, which reads live. A prompt id already bound makes every binding of that
+    prompt id ``duplicate``. Returns the number of bindings.
+    """
+    prompt_id = _key(prompt_id)
+    if not prompt_id or not isinstance(prompt, dict):
+        return 0
+    stamps = []
+    for editor_key, node in prompt.items():
+        if not isinstance(node, dict) or node.get("class_type") != EDITOR_CLASS_TYPE:
+            continue
+        stamp = cutoff_stamp(node)
+        if stamp is not None:
+            inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+            project = inputs.get("project")
+            stamps.append((str(editor_key), stamp, project if isinstance(project, str) else ""))
+    if not stamps:
+        return 0
+    now = time.time()
+    with _LOCK:
+        _cutoff_sweep_locked(now)
+        already = any(key[0] == prompt_id for key in _CUTOFF_BINDINGS)
+        for editor_key, (sub_id, p, child), project in stamps:
+            if already:
+                verdict, sub = VERDICT_DUPLICATE, None
+            else:
+                verdict, sub = _freshness_locked(sub_id, p, prompt_id, child, now)
+            # A legacy `p = 1` stamp still binds, as `legacy`, which the gate reads live:
+            # a replay of a released id must not fail as unrecorded (audit H-1). A
+            # `p = 0` one needs none: the gate never looks.
+            if verdict == VERDICT_LEGACY and p == 0:
+                continue
+            if sub is not None and verdict in (VERDICT_OK, VERDICT_CAPPED):
+                sub["prompt_ids"].add(prompt_id)
+                sub["state"] = "bound"
+                if child is not None:
+                    sub["children"].setdefault(prompt_id, child)
+            _CUTOFF_BINDINGS[(prompt_id, editor_key)] = {
+                "prompt_id": prompt_id, "editor_key": editor_key, "submission": sub_id,
+                "page_id": sub["page_id"] if sub is not None else "", "child": child,
+                "project": project[:256], "client_id": str(client_id or "")[:128], "verdict": verdict,
+                "bound_at": now,
+            }
+        if already:
+            for key, binding in _CUTOFF_BINDINGS.items():
+                if key[0] == prompt_id:
+                    binding["verdict"] = VERDICT_DUPLICATE
+        _CUTOFF_CHANGED.notify_all()
+        return sum(1 for key in _CUTOFF_BINDINGS if key[0] == prompt_id)
+
+
+def release_cutoff_prompts(prompt_ids) -> int:
+    """Release the bindings of prompts that finished or left the queue.
+
+    A submission none of whose bindings remain is released: its id joins the page's
+    released ids (a later replay of it is legacy) and its facts lose this reference.
+    Returns the number of bindings released.
+    """
+    wanted = {_key(item) for item in prompt_ids or () if _key(item)}
+    if not wanted:
+        return 0
+    with _LOCK:
+        released = 0
+        touched = set()
+        for key in [key for key in _CUTOFF_BINDINGS if key[0] in wanted]:
+            binding = _CUTOFF_BINDINGS.pop(key)
+            touched.add(binding["submission"])
+            released += 1
+        for sub_id in touched:
+            sub = _CUTOFF_SUBMISSIONS.get(sub_id)
+            if sub is None:
+                continue
+            sub["prompt_ids"] -= wanted
+            for prompt_id in wanted:
+                sub["children"].pop(prompt_id, None)
+            if not sub["prompt_ids"] and not any(b["submission"] == sub_id for b in _CUTOFF_BINDINGS.values()):
+                _release_submission_locked(sub)
+        if released:
+            _CUTOFF_CHANGED.notify_all()
+        return released
+
+
+def sweep_cutoff_bindings(present: set[str] | None, grace: float | None = None) -> int:
+    """Release bindings whose prompt ComfyUI no longer runs or holds (M11).
+
+    ``present`` is every prompt id ComfyUI is running or holding; None (unknown)
+    sweeps nothing. A binding younger than the grace is left: ``put`` binds just
+    before the item lands in the queue. Returns the number released.
+    """
+    if present is None:
+        return 0
+    present = {_key(item) for item in present}  # keyed as bindings are (audit L-11)
+    cutoff = time.time() - (CUTOFF_BINDING_SWEEP_GRACE_SEC if grace is None else grace)
+    with _LOCK:
+        gone = {binding["prompt_id"] for binding in _CUTOFF_BINDINGS.values()
+                if binding["prompt_id"] not in present and binding["bound_at"] < cutoff
+                and _RELEASE_STATE_BY_PROMPT.get(binding["prompt_id"], ("",))[0] != RELEASE_OPEN}
+    return release_cutoff_prompts(gone)
+
+
+def cutoff_binding(prompt_id: Any, editor_key: Any) -> dict[str, Any] | None:
+    with _LOCK:
+        binding = _CUTOFF_BINDINGS.get((_key(prompt_id), _key(editor_key)))
+        return dict(binding) if binding is not None else None
+
+
+def cutoff_binding_count() -> int:
+    with _LOCK:
+        return len(_CUTOFF_BINDINGS)
+
+
+# -- the read gate's view (contract 2) --------------------------------------------------
+
+READ_READY, READ_WAIT, READ_FAIL, READ_UNBOUND = "ready", "wait", "fail", "unbound"
+
+
+def _matches(directory: str, item_dir: str) -> bool:
+    """Whether an item holds the Editor reading ``directory``. An item whose project the
+    server could not resolve holds every Editor of the submission: a failed resolution
+    never narrows what a read waits for (audit H-3)."""
+    return not item_dir or item_dir == directory
+
+
+def cutoff_read_state(prompt_id: Any, editor_key: Any, directory: str) -> dict[str, Any]:
+    """What one Editor's read waits for: ``{"state", "left", "kinds", "message", ...}``.
+
+    ``directory`` is the Editor's canonical project directory (`run_cutoff.canonical_dir`).
+    Only this project's items hold it; the list's arrival is the only shared wait.
+    """
+    now = time.time()
+    with _LOCK:
+        _cutoff_sweep_locked(now)
+        binding = _CUTOFF_BINDINGS.get((_key(prompt_id), _key(editor_key)))
+        if binding is None:
+            return {"state": READ_UNBOUND}
+        base = {"submission": binding["submission"], "page_id": binding["page_id"],
+                "client_id": binding["client_id"]}
+        if binding["verdict"] == VERDICT_LEGACY:
+            return {**base, "state": READ_READY, "verdict": VERDICT_LEGACY}
+        if binding["verdict"] != VERDICT_OK:
+            return {**base, "state": READ_FAIL, "verdict": binding["verdict"],
+                    "message": _verdict_message(binding["verdict"])}
+        sub = _CUTOFF_SUBMISSIONS.get(binding["submission"])
+        if sub is None:
+            return {**base, "state": READ_FAIL, "verdict": "released",
+                    "message": _failure_message([("", OUTCOME_UNKNOWN, "released")])}
+        if sub["capped"]:
+            return {**base, "state": READ_FAIL, "verdict": VERDICT_CAPPED, "message": _verdict_message(VERDICT_CAPPED)}
+        if sub["settled"] is not None:
+            failures = [(label, outcome, code) for item_dir, item_project, label, outcome, code in sub["settled"]
+                        if item_dir == "*" or _matches(directory, item_dir)]
+            if failures:
+                return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
+            return {**base, "state": READ_READY}
+        page = _CUTOFF_PAGES.get(sub["page_id"])
+        if not sub["items_known"]:
+            if page is None or _page_gone_locked(page, now):
+                return {**base, "state": READ_FAIL, "verdict": OUTCOME_UNKNOWN,
+                        "message": _failure_message([("", OUTCOME_UNKNOWN, "page_gone_before_list")])}
+            return {**base, "state": READ_WAIT, "left": None, "kinds": []}
+        waiting, failures = [], []
+        for item_id, (item_dir, item_project) in sub["item_kinds"].items():
+            if not _matches(directory, item_dir):
+                continue
+            outcome, code = _outcome_locked(page, item_id, now)
+            if outcome == OUTCOME_COMMITTED:
+                continue
+            label = sub["labels"].get(item_id, "")
+            if outcome == OUTCOME_WAIT:
+                waiting.append(label)
+            else:
+                failures.append((label, outcome, code))
+        if failures:
+            return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
+        if waiting:
+            return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
+        return {**base, "state": READ_READY}
+
+
+def wait_for_cutoff_change(timeout: float) -> None:
+    """Block the calling (prompt-worker) thread until a cutoff change or the timeout."""
+    with _LOCK:
+        _CUTOFF_CHANGED.wait(max(0.0, float(timeout)))
+
+
+_OUTCOME_WORDS = {
+    OUTCOME_REFUSED: "was refused",
+    OUTCOME_UNKNOWN: "could not be confirmed",
+    OUTCOME_SKIPPED: "was abandoned before it saved",
+}
+_CODE_WORDS = {
+    "project_version_conflict": "the project changed",
+    "page_gone": "its page closed before it was confirmed",
+    "page_gone_before_list": "its page closed before the run's edits were recorded",
+    "evicted": "it was too old to confirm",
+    "evidence_lost": "the server lost track of it",
+    "released": "the run's record was released",
+    "not_sent": "it was never sent",
+    "not_received": "it never reached the server",
+    "project_busy": "another ComfyUI server held the project",
+    "malformed_list": "the run's list of edits could not be read",
+    "incomplete": "it was stopped before all its changes were sent",
+}
+
+
+def _failure_message(failures: list[tuple[str, str, str]]) -> str:
+    """A node error naming the edit (``(label, outcome, code)``): never the live project."""
+    label, outcome, code = failures[0]
+    what = (label[:1].upper() + label[1:]) if label else "An edit"
+    reason = (_CODE_WORDS.get(code) or code.replace("_", " ")) if code else ""
+    reason_text = f" ({reason})" if reason else ""
+    head = f"{what} made before this run {_OUTCOME_WORDS.get(outcome, 'was not saved')}{reason_text}"
+    more = len(failures) - 1
+    tail = f", and {more} more edit{'s' if more > 1 else ''} did not save" if more > 0 else ""
+    return f"{head}{tail}; the Editor did not read the project."
+
+
+_VERDICT_WORDS = {
+    VERDICT_DUPLICATE: "This run's prompt was queued twice while its edits were pending",
+    VERDICT_NEVER_ISSUED: "This run's pending edits were never recorded",
+    VERDICT_EXPIRED: "This run's record of its pending edits has expired (the server restarted, or it was "
+                     "queued again from history)",
+    VERDICT_ABANDONED: "This run's page closed before the run was queued",
+    VERDICT_CAPPED: "Too many runs were waiting for edits to save",
+}
+
+
+def _verdict_message(verdict: str) -> str:
+    head = _VERDICT_WORDS.get(verdict, "This run's pending edits could not be checked")
+    return f"{head}; the Editor did not read the project. Run it again."
+
+
 def reset_for_tests() -> None:
     with _LOCK:
         _CANCELS.clear()
@@ -1190,3 +2330,12 @@ def reset_for_tests() -> None:
         _PARKED.clear()
         _BOUND.clear()
         _BOUND_TOMBSTONES.clear()
+        _CUTOFF_LISTENERS.clear()
+        _CUTOFF_PAGES.clear()
+        _CUTOFF_SUBMISSIONS.clear()
+        _CUTOFF_BINDINGS.clear()
+        _CUTOFF_ISSUED.clear()
+        _CUTOFF_RELEASED.clear()
+        _CUTOFF_TOMBSTONES.clear()
+        _CUTOFF_ISSUED_COUNT[0] = 0
+        _CUTOFF_LAST_SWEEP[0] = 0.0

@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable
 
 from aiohttp import web
 
-from . import control_descriptors, launcher_state, model_requirements, run_output_routes, sdk_install, sdk_proxy, sdk_templates
+from . import control_descriptors, launcher_state, model_requirements, run_output_routes, sdk_install, sdk_proxy, sdk_runs, sdk_templates, write_request
 from .request_locality import is_loopback_request, local_only_response
 from .sdk_install import install_state
 from .sdk_runner import SdkError, await_template_io, get_runner
@@ -424,6 +424,9 @@ def register_sdk_routes(
         body = await _json_body(request)
         writer = sdk_templates.clean_editor_writer({"tab": _tab(request), "seq": body.get("seq")})
         result = await asyncio.to_thread(sdk_templates.write_editor_state, session.project, body.get("values"), writer=writer)
+        # A stale write (a newer seq already stored) is a verified no-op (Run Marks the Cutoff).
+        sdk_runs.record_edit_committed(
+            write_request.current_edit(), sdk_runs.COMMIT_NOOP if result.get("stale") else sdk_runs.COMMIT_SAVED)
         return web.json_response({"ok": True, **result})
 
     @routes.post("/sonder-editor/sdk/session/{session_id}/generate")
