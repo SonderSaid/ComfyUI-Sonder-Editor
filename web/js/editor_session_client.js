@@ -73,6 +73,16 @@ export function getEditorSession(projectId, hostId = "", sourceNodeId = "") {
     return apiGetJson(`/sonder-editor/session/${encodeURIComponent(projectId)}${hostQuery(hostId, sourceNodeId)}`);
 }
 
+// Reconnect it (Run cutoff Phase 1b.1): this live canvas host takes a mounted tab
+// of its node and workflow whose canvas is gone, the one named by its public tag.
+export function reconnectEditorTab(projectId, sessionId, hostId, ownerTag = "") {
+    return apiJson(`/sonder-editor/session/${encodeURIComponent(projectId)}/reconnect`, {
+        host_id: hostId,
+        session_id: sessionId,
+        owner_tag: ownerTag,
+    });
+}
+
 export function releaseEditorSession(projectId, sessionId, force = false, hostId = "", sourceNodeId = "") {
     return apiJson(`/sonder-editor/session/${encodeURIComponent(projectId)}/release`, {
         host_id: hostId,

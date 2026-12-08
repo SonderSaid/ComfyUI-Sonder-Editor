@@ -12,7 +12,7 @@ import { getRunCutoff, installOutcomeTeller, installRunCutoff, pageChannelUrl, t
 import { createRunOutputsClient, createRunRequestClient } from "./run_outputs_client.js";
 import { createMountedViewsHost, createSdkViewsHost } from "./views_hosts.js";
 import { newSessionId } from "./session_ids.js";
-import { createPageDisplacement, createRunReadDriver, heartbeatAction, mountedRefusalText, mountedSecret, ownerChangeAction, storedMountedSecret } from "./mounted_session.js";
+import { createPageDisplacement, createRunReadDriver, heartbeatAction, mountedRefusalText, mountedSecret, ownerChangeAction, releasedPageText, releaseReason, storedMountedSecret } from "./mounted_session.js";
 
 installComfyApiShim();
 injectSonderFontFaces();
@@ -66,7 +66,9 @@ function tabDiagRecord(kind, payload) {
 const params = new URLSearchParams(window.location.search);
 const projectId = decodeURIComponent(window.location.pathname.split("/").pop() || "");
 const handoffToken = params.get("handoff") || "";
-const hostId = params.get("host_id") || "";
+// The host key this tab claimed: it changes when the tab follows a canvas reopened
+// in another browser tab (Phase 1b.1), so `main` keeps it in a variable.
+const initialHostId = params.get("host_id") || "";
 const sourceNodeId = params.get("source_node_id") || "";
 const sessionWindowName = params.get("session_name") || "";
 // The canvas workflow this mounted tab edits (`rootGraph.id`): its run reads
@@ -182,6 +184,9 @@ class TabWidgetHost {
         this.sessionStatus = "";
         this.publishEnabled = false;
         this.publishRequested = false;
+        // Values changed while this tab could not publish (canvas gone, session
+        // not active): sent whole once it can again (audit M11).
+        this.unsent = false;
         this.lastPillSignature = "";
         this.onPublishRejected = null;
     }
@@ -193,8 +198,17 @@ class TabWidgetHost {
     setValue(name, value) {
         if (Object.is(this.values[name], value)) return;
         this.values[name] = value;
-        if (!this.publishEnabled || !this.canvasHostConnected) return;
+        if (!this.publishEnabled || !this.canvasHostConnected) {
+            this.unsent = true;
+            return;
+        }
         this._publish({ [name]: value });
+    }
+
+    /** After a re-home: the new canvas gets this tab's whole state. */
+    republishAll() {
+        this.unsent = true;
+        this._syncPublishing();
     }
 
     setValueLocal(name, value) {
@@ -239,6 +253,10 @@ class TabWidgetHost {
 
     _syncPublishing() {
         this.publishEnabled = !!this.publishRequested && this.canvasHostConnected && this.sessionStatus === "active";
+        if (this.publishEnabled && this.unsent) {
+            this.unsent = false;
+            this._publish({ ...this.values });
+        }
     }
 
     _publish(values) {
@@ -257,7 +275,7 @@ class TabWidgetHost {
             try {
                 payload = await resp.json();
             } catch (_err) {}
-            this.onPublishRejected?.(payload?.code || `http_${resp.status}`);
+            this.onPublishRejected?.(payload?.code || `http_${resp.status}`, payload);
         }).catch((err) => {
             console.warn("[Sonder] Failed to publish tab widget state:", err);
         });
@@ -410,6 +428,12 @@ function releaseClaimOnLeave(projectId, body, release) {
 // answer at all (status 0, the server unreachable).
 function projectLoadFailedText(status) {
     return status ? `Project load failed (${status}).` : "Project load failed (the server did not answer).";
+}
+
+// A canvas workflow's name from its path ("workflows/My flow.json" -> "My flow").
+function workflowNameOf(path) {
+    const name = String(path || "").replace(/\\/g, "/").split("/").pop() || "";
+    return name.toLowerCase().endsWith(".json") ? name.slice(0, -5) : name;
 }
 
 // ── Sonder App (SDK mode) ─────────────────────────────────────────────────
@@ -890,10 +914,21 @@ async function main() {
         setStatus("Open the persistent tab from the fullscreen editor.");
         return;
     }
+    let hostId = initialHostId;
+    // Host ids this tab held before a re-home: its earlier runs' feedback is theirs.
+    const formerHostIds = [];
     if (!hostId) {
         setStatus("Missing editor host id. Reopen the tab from the fullscreen editor.");
         return;
     }
+    // The URL names the key a reload reclaims under.
+    const writeHostIdToUrl = (next) => {
+        try {
+            const url = new URL(window.location.href);
+            url.searchParams.set("host_id", next);
+            window.history.replaceState(window.history.state, "", url.toString());
+        } catch (_err) {}
+    };
 
     tabDiagBootIfNeeded(sessionId);
     tabDiagRecord("tab_main_start", { project_id: projectId, host_id: hostId, source_node_id: sourceNodeId });
@@ -926,6 +961,14 @@ async function main() {
         setStatus(mountedRefusalText(claim.owner));
         return;
     }
+    if (claim.host_id && claim.host_id !== hostId) {
+        // Its canvas reopened in another browser tab while this one reloaded.
+        formerHostIds.push(hostId);
+        hostId = claim.host_id;
+        writeHostIdToUrl(hostId);
+    }
+    // The canvas workflow this tab belongs to, for the "Canvas not connected" notice.
+    let workflowName = workflowNameOf(claim.owner?.workflow_path);
     const sessionTag = claim.session_tag || "";
     const disarmEarlyRelease = releaseClaimOnLeave(
         projectId,
@@ -964,7 +1007,7 @@ async function main() {
     host.setSessionStatus(claim.owner?.status || "active");
     host.setPublishingEnabled(true);
 
-    const controlsHost = createMountedControlsHost({ projectId, hostId, sessionId,
+    const controlsHost = createMountedControlsHost({ projectId, hostId: () => hostId, sessionId,
         apiURL: path => api.apiURL(path),
         writeBlock: () => {
             if (!host.canvasHostConnected) return "canvas";
@@ -1071,12 +1114,33 @@ async function main() {
                 action: { label: "Take over", onClick: () => window.location.reload() },
             });
         },
+        // The canvas took the editor back, or this tab's session ended (Phase 1b.1,
+        // bug A): no Take over, the tab is done.
+        showReleased: (reason) => {
+            tabDiagRecord("tab_released", { reason });
+            setStatus("");
+            document.body.classList.add("ready");
+            blocker.style.display = "none";
+            statusPill.remove();
+            const copy = releasedPageText(reason);
+            createPageBlocker().show({
+                text: copy.text,
+                more: copy.more,
+                action: { label: "Close tab", onClick: () => window.close() },
+            });
+        },
     });
+    const releaseThisTab = (reason) => {
+        if (projectLoadFailed) return;
+        displace.release(reason);
+    };
 
     const updateBlocker = () => {
         if (displace.isDisplaced()) return;
         if (!host.canvasHostConnected) {
-            blockerMessage.textContent = "Canvas not connected";
+            blockerMessage.textContent = workflowName
+                ? `Canvas not connected. Open “${workflowName}” on the ComfyUI page.`
+                : "Canvas not connected";
         } else if (host.sessionStatus === "orphaned") {
             blockerMessage.textContent = "Reconnecting session";
         } else if (host.sessionStatus === "released") {
@@ -1115,18 +1179,22 @@ async function main() {
         return changed;
     };
 
-    host.onPublishRejected = (code) => {
+    host.onPublishRejected = (code, payload = {}) => {
         if (displace.isDisplaced()) return;
-        if (code === "canvas_host_disconnected") {
+        if (code === "rehomed" && payload?.rehomed_host_id) {
+            host.unsent = true;
+            followRehome(payload.rehomed_host_id);
+        } else if (code === "canvas_host_disconnected") {
+            host.unsent = true;
             setCanvasConnected(false);
             updatePill();
         } else if (code === "session_orphaned") {
+            host.unsent = true;
             setSessionStatus("orphaned");
             updatePill();
         } else if (code === "no_owner" || code === "locked") {
-            setStatus("Editor tab session was released.");
-            setSessionStatus("released");
-            updatePill();
+            // The heartbeat's answer says why, and decides: released or displaced.
+            sendSessionHeartbeat();
         }
     };
     let transportState = "open";
@@ -1252,12 +1320,15 @@ async function main() {
                 setSessionStatus(result.owner?.status || "active");
                 setStatus("");
                 updatePill("open");
+            } else if (action === "rehomed") {
+                followRehome(result.host_id);
             } else if (action === "displaced") {
                 displace();
+            } else if (action === "released") {
+                releaseThisTab(releaseReason(result.reason, result.owner));
             } else {
-                setStatus("Editor tab session is no longer active.");
-                setSessionStatus("released");
-                updatePill();
+                setSessionStatus("reconnecting");
+                updatePill("reconnecting");
             }
         }).catch((err) => {
             tabDiagRecord("session_heartbeat_error", {
@@ -1283,7 +1354,9 @@ async function main() {
         page: "mounted",
         notify,
         timecodeMode: () => getEditorSettings()?.timelineBehavior?.timecodeMode || "frames",
-        ownerMatch: (record) => Array.isArray(record?.host_ids) && record.host_ids.includes(hostId),
+        // Runs started under a former host id are still this tab's (Phase 1b.1).
+        ownerMatch: (record) => Array.isArray(record?.host_ids)
+            && (record.host_ids.includes(hostId) || formerHostIds.some(id => record.host_ids.includes(id))),
     });
     // Retried while it fails (after a restart the gate refuses until the canvas
     // host is back); a read that never answers ends what the tab was showing.
@@ -1306,6 +1379,7 @@ async function main() {
         onRunFinished: (event) => runReads.runFinished(event),
         onRunProgress: (event) => runFeedback.applyRecord(event?.record, { project: event?.project_id }),
         onWidgetStateChanged: (event) => {
+            if (displace.isDisplaced()) return;
             if (String(event.host_id || "") !== hostId) return;
             if (String(event.source_node_id || "") !== sourceNodeId) return;
             if (sessionTag && event.source_tag === sessionTag) return;
@@ -1313,8 +1387,14 @@ async function main() {
             host.apply(values);
             editor.applyWidgetState(values);
         },
-        onControlsChanged: (event) => controlsHost.changed(event),
+        onControlsChanged: (event) => { if (!displace.isDisplaced()) controlsHost.changed(event); },
+        onSessionRehomed: (event) => {
+            if (displace.isDisplaced() || String(event.old_host_id || "") !== hostId) return;
+            if (event.source_node_id && String(event.source_node_id) !== sourceNodeId) return;
+            followRehome(String(event.new_host_id || ""));
+        },
         onHostPresenceChanged: (event) => {
+            if (displace.isDisplaced()) return;
             // The tab's own state first: the Controls host reports only while it may write.
             if (String(event.host_id || "") === hostId && String(event.source_node_id || "") === sourceNodeId
                 && setCanvasConnected(!!event.canvas_host_connected)) {
@@ -1323,6 +1403,7 @@ async function main() {
             controlsHost.presence(event);
         },
         onSubscribed: (event) => {
+            if (displace.isDisplaced()) return;
             void controlsHost.refresh(true);
             void readRunFeedback();
             if (event.host_id && String(event.host_id) !== hostId) return;
@@ -1339,6 +1420,7 @@ async function main() {
             if (displace.isDisplaced()) return;
             const action = ownerChangeAction(owner, sessionTag);
             if (action === "own") {
+                workflowName = workflowNameOf(owner.workflow_path) || workflowName;
                 setSessionStatus(owner.status || "active");
                 if ((owner.status || "active") === "active") {
                     setStatus("");
@@ -1347,9 +1429,7 @@ async function main() {
             } else if (action === "displaced") {
                 displace();
             } else {
-                setStatus("Editor tab session was released.");
-                setSessionStatus("released");
-                updatePill();
+                releaseThisTab(releaseReason(event.reason, owner));
             }
         },
         onConnectionState: (state) => {
@@ -1359,11 +1439,29 @@ async function main() {
         },
     }, {
         clientId: hostId,
-        hostId,
+        hostId: () => hostId,
         sourceNodeId,
         sessionId,
         workflowLabel: "Persistent editor tab",
     });
+
+    // The canvas reopened in another browser tab and this tab's owner moved to its
+    // key (Phase 1b.1, bug C): sync, Controls and presence follow it, a reload
+    // reclaims under it, and the new canvas gets this tab's whole state.
+    function followRehome(next) {
+        if (!next || next === hostId || displace.isDisplaced() || projectLoadFailed) return;
+        tabDiagRecord("tab_rehomed", { old_host_id: hostId, new_host_id: next });
+        if (!formerHostIds.includes(hostId)) formerHostIds.push(hostId);
+        hostId = next;
+        host.hostId = next;
+        writeHostIdToUrl(next);
+        sync.resubscribe();
+        refreshCanvasPresence();
+        void controlsHost.refresh(true);
+        void readRunFeedback();
+        host.republishAll();
+        sendSessionHeartbeat();
+    }
 
     // Diagnostic-mode dump hotkey (Ctrl+Alt+Shift+D). Registered unconditionally;
     // the handler checks the flag at press time so it works even if the user

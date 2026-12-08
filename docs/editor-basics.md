@@ -39,6 +39,14 @@ graph, and pauses run controls when the canvas is gone. On the canvas, the
 card's button reads **Open Mounted Editor** and brings that tab forward. If the
 tab was closed without exiting, click **Force Release** on the card.
 
+The tab belongs to the workflow you opened it from. With the canvas on another
+workflow, the tab names the one to open. If you close the ComfyUI tab, opening
+ComfyUI again with that workflow reconnects the editor tab. When the card can't
+tell which editor tab is its own, it offers **Reconnect it**, or **Reconnect**
+and the workflow's name for each of several tabs.
+
+After **Force Release** on the card, the mounted tab stops editing; close it.
+
 Reloading the tab keeps your scene and any run in progress.
 
 ## Creating a project

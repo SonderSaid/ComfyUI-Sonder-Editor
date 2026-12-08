@@ -121,9 +121,11 @@ from .session_registry import (
     get_control_changes,
     set_controls_visibility,
     get_owner,
+    get_stranded_tabs,
     heartbeat_session,
     record_diag_event,
     register_canvas_host,
+    reconnect_tab,
     release_session,
     remember_event_loop,
     refresh_canvas_host,
@@ -13466,12 +13468,15 @@ if routes is not None:
     @routes.get("/sonder-editor/session/{project_id}")
     async def api_get_editor_session(request: web.Request) -> web.Response:
         remember_event_loop()
-        owner = await get_owner(
-            request.match_info.get("project_id", ""),
-            host_id=str(request.query.get("host_id") or ""),
-            source_node_id=str(request.query.get("source_node_id") or ""),
-        )
-        return web.json_response({"owner": owner})
+        project_id = request.match_info.get("project_id", "")
+        host_id = str(request.query.get("host_id") or "")
+        source_node_id = str(request.query.get("source_node_id") or "")
+        owner = await get_owner(project_id, host_id=host_id, source_node_id=source_node_id)
+        payload: dict = {"owner": owner}
+        if not owner and host_id:
+            # Tabs of this node and workflow whose canvas is gone (Reconnect it).
+            payload["stranded"] = await get_stranded_tabs(project_id, host_id, source_node_id)
+        return web.json_response(payload)
 
     @routes.get("/sonder-editor/session/{project_id}/debug")
     async def api_debug_editor_session(request: web.Request) -> web.Response:
@@ -13540,7 +13545,8 @@ if routes is not None:
         host_id = str(body.get("host_id") or "")
         source_node_id = str(body.get("source_node_id") or "")
         session_id = str(body.get("session_id") or "")
-        result = await refresh_canvas_host(project_id, host_id, source_node_id, session_id)
+        workflow_info = body.get("workflow") if isinstance(body.get("workflow"), dict) else None
+        result = await refresh_canvas_host(project_id, host_id, source_node_id, session_id, workflow_info)
         if not result.get("ok"):
             result = await register_canvas_host(
                 project_id,
@@ -13549,9 +13555,28 @@ if routes is not None:
                 str(body.get("workflow_id") or ""),
                 str(body.get("workflow_label") or ""),
                 host_id=host_id,
+                workflow_info=workflow_info,
             )
         status = 200 if result.get("ok") else 409
         return web.json_response(result, status=status)
+
+    @routes.post("/sonder-editor/session/{project_id}/reconnect")
+    async def api_reconnect_editor_tab(request: web.Request) -> web.Response:
+        """Reconnect it (Run cutoff Phase 1b.1): this live canvas host takes a
+        mounted tab of its node and workflow whose canvas is gone. Same-origin only,
+        as every mutating Sonder route (the origin middleware)."""
+        remember_event_loop()
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            body = {}
+        result = await reconnect_tab(
+            request.match_info.get("project_id", ""),
+            str(body.get("host_id") or ""),
+            str(body.get("session_id") or ""),
+            str(body.get("owner_tag") or ""),
+        )
+        return web.json_response(result, status=200 if result.get("ok") else 409)
 
     @routes.post("/sonder-editor/session/{project_id}/release")
     async def api_release_editor_session(request: web.Request) -> web.Response:
@@ -17763,6 +17788,7 @@ if routes is not None:
                                     str(data.get("workflow_id") or ""),
                                     str(data.get("workflow_label") or ""),
                                     host_id=host_id,
+                                    workflow_info=data.get("workflow") if isinstance(data.get("workflow"), dict) else None,
                                 )
                                 host_registration = {
                                     "project_id": subscribed_project_id,

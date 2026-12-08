@@ -19,7 +19,8 @@ export function connectProjectSync(projectId, handlers = {}, options = {}) {
     let attempt = 0;
     let openedBefore = false;
     const encodedProjectId = encodeURIComponent(projectId || "");
-    const clientId = String(options.clientId || options.hostId || options.sessionId || "").trim();
+    const clientId = String(options.clientId || (typeof options.hostId === "function" ? "" : options.hostId)
+        || options.sessionId || "").trim();
     const encodedClientId = encodeURIComponent(clientId);
 
     const emitState = (state, details = {}) => {
@@ -41,6 +42,8 @@ export function connectProjectSync(projectId, handlers = {}, options = {}) {
                 handlers.onProjectUpdated?.(event);
             } else if (event.type === "widget_state_changed") handlers.onWidgetStateChanged?.(event);
             else if (event.type === "session_changed") handlers.onSessionChanged?.(event);
+            // A mounted tab's owner moved to a reopened canvas's key (Phase 1b.1).
+            else if (event.type === "session_rehomed") handlers.onSessionRehomed?.(event);
             else if (event.type === "host_presence_changed") handlers.onHostPresenceChanged?.(event);
             else if (event.type === "subscribed") handlers.onSubscribed?.(event);
             // Sent once per ComfyUI prompt that touched this project, after Sonder
@@ -84,17 +87,23 @@ export function connectProjectSync(projectId, handlers = {}, options = {}) {
         }
     };
 
+    // Read at each subscribe: a mounted tab's host id changes when it is re-homed
+    // (`hostId` may be a function), and a canvas's workflow facts change with a
+    // rename or a workflow opened beside it.
+    const valueOf = value => (typeof value === "function" ? value() : value);
     const subscribe = () => {
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const workflow = valueOf(options.workflow);
         ws.send(JSON.stringify({
             type: "subscribe",
             project_id: projectId,
             role: options.role || "",
-            host_id: options.hostId || "",
+            host_id: valueOf(options.hostId) || "",
             source_node_id: options.sourceNodeId || "",
             session_id: options.sessionId || "",
             workflow_id: options.workflowId || "",
             workflow_label: options.workflowLabel || "",
+            ...(workflow && typeof workflow === "object" ? { workflow } : {}),
         }));
     };
 
@@ -179,6 +188,10 @@ export function connectProjectSync(projectId, handlers = {}, options = {}) {
             } catch (_err) {}
             ws = null;
             emitState("closed");
+        },
+        /** Subscribe again on the open socket: a re-homed tab's new host id. */
+        resubscribe() {
+            subscribe();
         },
         send(message) {
             if (ws?.readyState === WebSocket.OPEN) {

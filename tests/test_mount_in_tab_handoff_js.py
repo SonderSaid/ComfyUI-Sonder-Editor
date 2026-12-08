@@ -126,3 +126,91 @@ def test_a_tab_that_claims_ends_the_wait_without_an_alert():
         await settle();
         assert.equal(alerts.length, 0);
     """)
+
+
+def _source(name):
+    return (ROOT / "web" / "js" / name).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def test_a_rehomed_tab_rebinds_and_republishes_everything():
+    """Phase 1b.1, bug C: on `session_rehomed`, a `rehomed` heartbeat or a `rehomed`
+    refusal, the tab moves to its new key and resends its full widget state, since a
+    publish made while its canvas was gone was never sent (audit M11)."""
+    tab = _source("tab_entry.js")
+    follow = tab[tab.index("function followRehome(next) {"):]
+    follow = follow[:follow.index("\n    }\n") + 6]
+    for step in ("hostId = next;", "host.hostId = next;", "writeHostIdToUrl(next);", "sync.resubscribe();",
+                 "refreshCanvasPresence();", "controlsHost.refresh(true);", "readRunFeedback();",
+                 "host.republishAll();", "sendSessionHeartbeat();"):
+        assert step in follow, step
+    assert follow.index("hostId = next;") < follow.index("sync.resubscribe();") < follow.index("host.republishAll();")
+    assert "formerHostIds.push(hostId)" in follow
+    assert '} else if (action === "rehomed") {\n                followRehome(result.host_id);' in tab
+    assert 'onSessionRehomed: (event) => {' in tab
+    assert 'if (code === "rehomed" && payload?.rehomed_host_id)' in tab
+    # A claim answered under another key adopts it before anything reads the key.
+    assert tab.index("if (claim.host_id && claim.host_id !== hostId) {") < tab.index("const host = new TabWidgetHost(")
+    # Every reader of the key reads it live.
+    assert "hostId: () => hostId," in tab
+    assert "createMountedControlsHost({ projectId, hostId: () => hostId," in tab
+    # Feedback of runs it started before the move still matches.
+    assert "formerHostIds.some(id => record.host_ids.includes(id))" in tab
+
+
+def test_a_publish_made_while_disconnected_is_sent_later():
+    tab = _source("tab_entry.js")
+    widget_host = tab[tab.index("class TabWidgetHost"):tab.index("async function main()")]
+    assert "this.unsent = true;" in widget_host
+    assert "republishAll()" in widget_host
+
+
+def test_project_sync_dispatches_the_move_and_reads_its_key_live():
+    sync = _source("cross_tab_sync.js")
+    assert 'event.type === "session_rehomed") handlers.onSessionRehomed?.(event);' in sync
+    assert "const valueOf = value => (typeof value === \"function\" ? value() : value);" in sync
+    assert "host_id: valueOf(options.hostId) || \"\"," in sync
+    assert "resubscribe() {" in sync
+
+
+def test_the_mounted_controls_host_never_keeps_an_old_key():
+    remote = _source("controls_host_remote.js")
+    body = remote[remote.index("const currentHostId = () =>"):]
+    # After the getter, the captured value is never read directly.
+    import re
+    direct = [m.group(0) for m in re.finditer(r"(?<![\w.])hostId(?!\s*\(|\w)", body.split("\n", 1)[1])]
+    assert direct == [], direct
+
+
+def test_the_canvas_takes_the_values_the_server_kept_for_a_tab():
+    """The seed rule's page half: a `kept` answer is applied to this graph, through
+    the relayed-change gate, so a Run serializes the tab's values."""
+    controller = _source("editor_node_controller.js")
+    seed = controller[controller.index("    _seedWidgetState(values"):controller.index("    _applyRemoteWidgetState(values")]
+    assert "if (seed && payload?.kept && !this._destroyed && projectId === this._projectId() && hostId === this._hostId()) {" in seed
+    assert 'this._applyRemoteWidgetState(kept, "seed_kept", "");' in seed
+    # Answered or failed, the seed opens the fallback poll for this key only.
+    assert seed.count("if (seed && hostId === this._hostId()) this._widgetSeedAnswered = true;") == 2
+
+
+def test_the_fallback_poll_waits_for_the_seed_answer():
+    """Audit finding 2: before the seed is answered the server holds what an earlier
+    controller published; polling it in would undo a native Undo."""
+    controller = _source("editor_node_controller.js")
+    poll = controller[controller.index("    _pollWidgetStateFallback(projectId"):]
+    poll = poll[:poll.index("this._widgetStatePollInFlight = true;")]
+    assert "if (!this._widgetSeedAnswered) return;" in poll
+    setup = controller[controller.index("    _setupProjectSync() {"):]
+    setup = setup[:setup.index("\n    }\n")]
+    assert "this._widgetSeedAnswered = false;" in setup
+    # One wait for the workflow tab, however often setup is asked before it settles.
+    assert "if (!this._projectSyncAwaitingTab) {" in setup
+
+
+def test_only_a_final_answer_ends_a_mounted_tab():
+    """Audit finding 3: a heartbeat with no code (a 502) retries; the tab shows
+    Reconnecting, it is not torn down."""
+    tab = _source("tab_entry.js")
+    beat = tab[tab.index("} else if (action === \"released\") {"):]
+    beat = beat[:beat.index("}).catch(")]
+    assert "releaseThisTab(releaseReason(result.reason, result.owner));" in beat
+    assert 'setSessionStatus("reconnecting");' in beat and 'updatePill("reconnecting");' in beat

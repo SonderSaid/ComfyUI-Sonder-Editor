@@ -63,7 +63,42 @@ out.heartbeat_actions = {
     other_tab: session.heartbeatAction({ ok: false, code: "locked", owner: { host_mode: "tab" } }),
     fullscreen: session.heartbeatAction({ ok: false, code: "locked", owner: { host_mode: "fullscreen" } }),
     no_owner: session.heartbeatAction({ ok: false, code: "no_owner", owner: null }),
+    rehomed: session.heartbeatAction({ ok: false, code: "rehomed", host_id: "p:w:1" }),
+    rehomed_without_id: session.heartbeatAction({ ok: false, code: "rehomed" }),
+    invalid_host: session.heartbeatAction({ ok: false, code: "invalid_host" }),
+    // A proxy's 502, a dropped request: no code, so the tab retries, never ends.
+    bad_gateway: session.heartbeatAction({ ok: false, http_ok: false, status: 502 }),
+    unreadable: session.heartbeatAction(null),
 };
+
+// Phase 1b.1, bug A: why a released tab stopped, and what it says.
+out.release_reasons = {
+    force: session.releaseReason("force_release", null),
+    expired: session.releaseReason("orphan_expired", null),
+    canvas_opened: session.releaseReason("", { host_mode: "fullscreen" }),
+    canvas_over_reason: session.releaseReason("force_release", { host_mode: "fullscreen" }),
+    another_tab: session.releaseReason("", { host_mode: "tab" }),
+    unknown: session.releaseReason(undefined, null),
+};
+out.released_text = Object.fromEntries(["fullscreen", "force_release", "orphan_expired", ""]
+    .map(reason => [reason || "other", session.releasedPageText(reason)]));
+{
+    const log = [];
+    const displace = session.createPageDisplacement({
+        blockKeys: () => { log.push("block"); return () => log.push("unblock"); },
+        stopWork: () => log.push("stop"),
+        drain: () => { log.push("drain"); },
+        destroyEditor: () => log.push("destroy"),
+        show: () => log.push("show-take-over"),
+        showReleased: (reason) => log.push(`released:${reason}`),
+    });
+    const before = displace.endedAs();
+    const first = displace.release("force_release");
+    const again = displace();
+    const twice = displace.release("orphan_expired");
+    await settle();
+    out.release = { before, first, again, twice, endedAs: displace.endedAs(), log, displaced: displace.isDisplaced() };
+}
 
 // Reads a run's end and a socket reopen trigger, on a fake timer.
 {
@@ -245,7 +280,26 @@ def test_only_another_tab_displaces_a_mounted_tab(results):
     assert results["owner_actions"] == {"own": "own", "other_tab": "displaced", "fullscreen": "released",
                                         "nobody": "released", "no_tag_yet": "released"}
     assert results["heartbeat_actions"] == {"ok": "own", "other_tab": "displaced", "fullscreen": "released",
-                                            "no_owner": "released"}
+                                            "no_owner": "released", "rehomed": "rehomed",
+                                            "rehomed_without_id": "retry", "invalid_host": "released",
+                                            "bad_gateway": "retry", "unreadable": "retry"}
+
+
+def test_a_release_ends_the_page_once_and_says_why(results):
+    """Phase 1b.1, bug A: the same teardown as displacement, without Take over."""
+    assert results["release_reasons"] == {"force": "force_release", "expired": "orphan_expired",
+                                          "canvas_opened": "fullscreen", "canvas_over_reason": "fullscreen",
+                                          "another_tab": "", "unknown": ""}
+    text = results["released_text"]
+    assert text["fullscreen"]["text"] == "The editor was opened on the canvas."
+    assert text["force_release"]["text"] == "The editor was taken back on the canvas."
+    assert text["orphan_expired"]["text"] == "This tab was away too long."
+    assert text["other"]["text"] == "The editor session ended."
+    assert text["fullscreen"]["more"] == text["force_release"]["more"] == "This tab no longer edits. You can close it."
+    assert text["orphan_expired"]["more"] == text["other"]["more"] == "Open the editor again from the canvas."
+    assert results["release"] == {
+        "before": "", "first": True, "again": False, "twice": False, "endedAs": "released", "displaced": True,
+        "log": ["block", "stop", "released:force_release", "drain", "destroy", "unblock"]}
 
 
 def test_a_run_end_always_reads_the_queue_and_a_burst_reads_once(results):
@@ -317,7 +371,26 @@ def test_both_tab_pages_handle_displacement_and_the_back_forward_cache():
     assert "const action = ownerChangeAction(owner, sessionTag);" in main
     assert main.count('action === "displaced"') == 2
     assert "runFeedback.destroy();" in main
-    assert "if (displace.isDisplaced()) return;\n        if (code === \"canvas_host_disconnected\")" in main
+    assert "if (displace.isDisplaced()) return;\n        if (code === \"rehomed\" && payload?.rehomed_host_id)" in main
+
+
+def test_a_released_tab_stops_being_an_editor():
+    """Phase 1b.1, bug A: a release (Force Release, the canvas opening the editor,
+    orphan expiry, a session that ended) goes through the displaced page's teardown,
+    without Take over, and every relay handler returns once the page is not live."""
+    main = _tab_source()[_tab_source().index("async function main()"):]
+    assert "showReleased: (reason) => {" in main
+    assert 'action: { label: "Close tab", onClick: () => window.close() },' in main
+    assert "releaseThisTab(releaseReason(result.reason, result.owner));" in main
+    assert "releaseThisTab(releaseReason(event.reason, owner));" in main
+    assert 'setSessionStatus("released")' not in main
+    # A refused publish asks the heartbeat, whose answer carries the reason.
+    assert 'code === "no_owner" || code === "locked") {\n            // The heartbeat\'s answer says why' in main
+    for handler in ("onWidgetStateChanged: (event) => {\n            if (displace.isDisplaced()) return;",
+                    "onControlsChanged: (event) => { if (!displace.isDisplaced()) controlsHost.changed(event); },",
+                    "onHostPresenceChanged: (event) => {\n            if (displace.isDisplaced()) return;",
+                    "onSubscribed: (event) => {\n            if (displace.isDisplaced()) return;"):
+        assert handler in main, handler
 
 
 def test_no_page_sends_or_compares_a_public_session_id():

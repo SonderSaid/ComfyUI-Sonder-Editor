@@ -28,6 +28,7 @@ import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { mountNodeVideoPreview, unmountNodeVideoPreview } from "./node_video_preview.js";
 import { installRunRegistration, refuseBranchIntent } from "./run_registration.js";
 import { installControlsRunWait, noteGraphConfigured } from "./controls_run_wait.js";
+import { installWorkflowTabIdStoreHooks, setWorkflowStoreSource, workflowTabIds } from "./workflow_tab_id.js";
 import { getRunCutoff, installOutcomeTeller, installRunCutoff, pageChannelUrl } from "./run_cutoff.js";
 import { applyRenderCacheSettingToNode, applyRenderCacheSettingToNodes } from "./render_cache_activation.js";
 import {
@@ -1135,6 +1136,13 @@ installControlsRunWait({
     getWorkflow: () => app.extensionManager?.workflow?.activeWorkflow ?? null,
 });
 
+// One host key per workflow tab per page (Phase 1b.1): each open workflow gets an
+// id, and Editors wait for their graph's load to settle before they read theirs.
+// The duplicated-tab probe starts now, before any Editor exists.
+setWorkflowStoreSource(() => app.extensionManager?.workflow ?? null);
+workflowTabIds().start();
+window.addEventListener("pagehide", () => workflowTabIds().rewriteMap());
+
 app.registerExtension({
     name: "sonder.editor",
 
@@ -1493,6 +1501,19 @@ app.registerExtension({
         noteGraphConfigured();
     },
 
+    // The workflow tab id gate (workflow_tab_id.js): closed while a graph loads,
+    // open once ComfyUI set the active workflow, or when the load failed or was
+    // replaced (an Editor of a dropped graph is destroyed, and stops).
+    beforeLoadGraph() {
+        workflowTabIds().close();
+    },
+    afterLoadGraph() {
+        workflowTabIds().settle();
+    },
+    onGraphLoadError() {
+        workflowTabIds().settle();
+    },
+
     setup() {
         installComfyGraphUndoGuard();
         // Page-level notification toast stack (canvas page). Mounted once for the
@@ -1501,6 +1522,9 @@ app.registerExtension({
         if (!document.querySelector("[data-sonder-toast-stack]")) {
             mountToastStack(document.body);
         }
+        installWorkflowTabIdStoreHooks(workflowTabIds(), app.extensionManager?.workflow);
+        // A load that ran before these hooks existed settled nothing.
+        workflowTabIds().settleIfIdle();
         // Push browser-local settings into their canvas-owned consumers. Cache
         // activation is a direct serialized-widget mirror, never session relay.
         configureNotifications(notificationCoreConfig());

@@ -98,6 +98,18 @@ _subscribers: dict[str, set[web.WebSocketResponse]] = defaultdict(set)
 _widget_state: dict[HostKey, dict[str, Any]] = {}
 _widget_sources: dict[HostKey, str] = {}
 _canvas_hosts: dict[HostKey, dict[str, Any]] = {}
+# Per canvas page (its instance id): the order in which any host of it was first
+# and last seen (a counter: wall-clock ticks tie), and when it was last seen. A tab
+# moves on its own only to a page first seen after its own page was last seen: a
+# page that was already open while the tab's page reloads is not a reopen.
+_page_first_seen: dict[str, int] = {}
+_page_last_seen: dict[str, int] = {}
+_page_seen_at: dict[str, float] = {}
+_page_seen_count = 0
+# Why a host's owner was last released, so a tab whose socket missed the event
+# still says why (its heartbeat's `no_owner` answer carries it). Ends at the next
+# claim of the host, or ORPHAN_TTL_SECONDS after the release (the sweep).
+_last_release: dict[HostKey, dict[str, Any]] = {}
 # Ephemeral transport only. The canvas graph owns the values. Pending requests
 # survive poll/socket interruptions until the canvas acknowledges them.
 _controls_relay: dict[HostKey, dict[str, Any]] = {}
@@ -154,6 +166,47 @@ def _clean_widget_values(values: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(values, dict):
         return {}
     return {str(name): value for name, value in values.items() if str(name) in WIDGET_FIELD_NAMES}
+
+
+# What a canvas page says about the workflow its Editor sits in (Run cutoff Phase
+# 1b.1). Ids are random page tokens, the path is the workflow's file path; all of it
+# is ephemeral and public, like the host id it is part of.
+_WORKFLOW_TEXT_MAX = 512
+_OPEN_WORKFLOW_TABS_MAX = 64
+
+
+def _clean_text(value: Any, limit: int = _WORKFLOW_TEXT_MAX) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def _clean_workflow_info(info: dict[str, Any] | None) -> dict[str, Any]:
+    info = info if isinstance(info, dict) else {}
+    open_tabs = info.get("open_workflow_tab_ids")
+    return {
+        "workflow_path": _clean_text(info.get("workflow_path")),
+        "canvas_instance_id": _clean_text(info.get("canvas_instance_id"), 128),
+        "workflow_tab_id": _clean_text(info.get("workflow_tab_id"), 128),
+        "open_workflow_tab_ids": [
+            _clean_text(tab, 128) for tab in open_tabs[:_OPEN_WORKFLOW_TABS_MAX] if isinstance(tab, str) and tab
+        ] if isinstance(open_tabs, list) else [],
+    }
+
+
+def _anchor_from_host(host: dict[str, Any] | None) -> dict[str, str]:
+    """Which canvas workflow a mounted tab belongs to: taken from its canvas host."""
+    if not host:
+        return {}
+    return {
+        "root_graph_id": str(host.get("workflow_id") or ""),
+        "workflow_path": str(host.get("workflow_path") or ""),
+        "canvas_instance_id": str(host.get("canvas_instance_id") or ""),
+        "workflow_tab_id": str(host.get("workflow_tab_id") or ""),
+    }
+
+
+def _workflow_name(path: str) -> str:
+    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return name[:-5] if name.lower().endswith(".json") else name
 
 
 def _record_debug_event(action: str, key: HostKey, **details: Any) -> None:
@@ -227,6 +280,11 @@ def _public_owner(owner: dict[str, Any] | None) -> dict[str, Any] | None:
         "workflow_label": owner.get("workflow_label", ""),
         # A mounted tab's window name, so the canvas can focus it; no other host has one.
         "browser_instance_id": owner.get("browser_instance_id", "") if owner.get("host_mode") == "tab" else "",
+        # The canvas page that opened a mounted tab (Phase 1b.1): only that page holds
+        # the tab's window, so any other, a re-home's new page included, cannot raise it.
+        "canvas_instance_id": owner.get("opener_instance_id")
+        or (owner.get("anchor") or {}).get("canvas_instance_id", ""),
+        "workflow_path": (owner.get("anchor") or {}).get("workflow_path", ""),
         "claimed_at": owner.get("claimed_at", 0.0),
         "last_seen": owner.get("last_seen", 0.0),
         "status": owner.get("status", "active") or "active",
@@ -244,6 +302,7 @@ def _public_host(host: dict[str, Any] | None) -> dict[str, Any] | None:
         "session_tag": session_tag(host.get("session_id", "")),
         "workflow_id": host.get("workflow_id", ""),
         "workflow_label": host.get("workflow_label", ""),
+        "workflow_path": host.get("workflow_path", ""),
         "connected_at": host.get("connected_at", 0.0),
         "last_seen": host.get("last_seen", 0.0),
     }
@@ -255,6 +314,11 @@ def _is_stale(owner: dict[str, Any] | None) -> bool:
 
 def _is_host_stale(host: dict[str, Any] | None) -> bool:
     return bool(host) and (_now() - float(host.get("last_seen", 0.0) or 0.0)) > CANVAS_HOST_TTL_SECONDS
+
+
+def _host_gone(host: dict[str, Any] | None) -> bool:
+    """For a re-home only: no canvas, a stale one, or one in its departure grace."""
+    return not host or _is_host_stale(host) or bool(host.get("departing"))
 
 
 def _make_owner(
@@ -289,6 +353,7 @@ def _make_host(
     session_id: str,
     workflow_id: str = "",
     workflow_label: str = "",
+    workflow_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = _now()
     return {
@@ -298,18 +363,22 @@ def _make_host(
         "session_id": _clean_id(session_id),
         "workflow_id": str(workflow_id or ""),
         "workflow_label": str(workflow_label or ""),
+        **_clean_workflow_info(workflow_info),
         "connected_at": now,
         "last_seen": now,
     }
 
 
-def _session_changed_event(key: HostKey, owner: dict[str, Any] | None) -> dict[str, Any]:
-    return {
+def _session_changed_event(key: HostKey, owner: dict[str, Any] | None, reason: str = "") -> dict[str, Any]:
+    event = {
         "type": "session_changed",
         "project_id": key[0],
         "host_id": key[1],
         "owner": _public_owner(owner),
     }
+    if reason:
+        event["reason"] = reason
+    return event
 
 
 def _host_presence_event(key: HostKey, host: dict[str, Any] | None) -> dict[str, Any]:
@@ -394,10 +463,13 @@ def _release_owner_locked(
             reclaim["released_at"] = _now()
             reclaim["widget_state"] = dict(_widget_state.get(key, {}))
             reclaim["widget_source"] = _widget_sources.get(key, "")
+            reclaim["anchor"] = dict(owner.get("anchor") or {})
+            reclaim["opener_instance_id"] = owner.get("opener_instance_id", "")
         else:
             _tab_reclaims.pop(key, None)
     if clear_widget_state:
         _clear_project_widget_state_locked(key[0], key[1])
+    _last_release[key] = {"reason": reason, "at": _now()}
     _record_debug_event(
         reason,
         key,
@@ -414,7 +486,41 @@ def _release_owner_locked(
         previous_status=owner.get("status", "active"),
         cleared_widget_state=clear_widget_state,
     )
-    events.append((key[0], _session_changed_event(key, None)))
+    events.append((key[0], _session_changed_event(key, None, reason)))
+    return owner
+
+
+def _owner_elsewhere_locked(key: HostKey, session_id: str) -> HostKey | None:
+    """The key a tab owner with this session moved to by a re-home, if any."""
+    session_id = _clean_id(session_id)
+    if not session_id:
+        return None
+    for other, owner in _sessions.items():
+        if (other != key and other[0] == key[0] and owner.get("host_mode") == "tab"
+                and owner.get("session_id") == session_id and key[1] in owner.get("former_host_ids", ())):
+            return other
+    return None
+
+
+def _rehomed_reclaim_key_locked(key: HostKey, secret: str) -> HostKey | None:
+    """The key a re-home moved this tab's owner to, when the tab claims its old key
+    with its secret: the owner names the old key among its former ones, and the
+    reclaim record that moved with it holds the same secret."""
+    for other, owner in _sessions.items():
+        if other == key or other[0] != key[0] or owner.get("host_mode") != "tab":
+            continue
+        if key[1] not in owner.get("former_host_ids", ()):
+            continue
+        reclaim = _tab_reclaims.get(other)
+        if reclaim and _secrets_match(secret, reclaim.get("secret", "")):
+            return other
+    return None
+
+
+def _set_owner_locked(key: HostKey, owner: dict[str, Any]) -> dict[str, Any]:
+    """Every claim goes through here: a new owner ends the last release's reason."""
+    _sessions[key] = owner
+    _last_release.pop(key, None)
     return owner
 
 
@@ -496,6 +602,8 @@ def _evict_stale_host_locked(key: HostKey, events: list[tuple[str, dict[str, Any
             ttl=CANVAS_HOST_TTL_SECONDS,
         )
         events.append((key[0], _host_presence_event(key, None)))
+        # Its tab may belong to a canvas that registered while this one lingered.
+        _rehome_tab_projects_locked(events, trigger="evict")
 
 
 async def _emit_events(events: list[tuple[str, dict[str, Any]]]) -> None:
@@ -545,8 +653,15 @@ def _reclaim_tab_locked(
         _widget_state[key] = {**reclaim["widget_state"], **_widget_state.get(key, {})}
     if reclaim.get("widget_source"):
         _widget_sources.setdefault(key, reclaim["widget_source"])
-    reclaim.update(released_at=None, widget_state=None, widget_source="")
-    _sessions[key] = _make_owner(key[0], key[1], session_id, "tab", info)
+    # The tab's workflow: the live canvas's, else what the tab held before.
+    anchor = (_anchor_from_host(_canvas_hosts.get(key)) or (owner or {}).get("anchor")
+              or reclaim.get("anchor") or {})
+    opener = ((owner or {}).get("opener_instance_id") or reclaim.get("opener_instance_id")
+              or anchor.get("canvas_instance_id", ""))
+    former = list((owner or {}).get("former_host_ids") or ())
+    reclaim.update(released_at=None, widget_state=None, widget_source="", anchor=None, opener_instance_id="")
+    _set_owner_locked(key, {**_make_owner(key[0], key[1], session_id, "tab", info), "anchor": dict(anchor),
+                            "opener_instance_id": opener, "former_host_ids": former})
     _record_debug_event("claim", key, session_id=session_id, host_mode="tab", source_node_id=info.get("source_node_id", ""))
     _record_diag_event(
         "claim_ok", key,
@@ -605,6 +720,14 @@ async def claim_session(
         _drop_expired_reclaims_locked()
         owner = _sessions.get(key)
         reclaim = _tab_reclaims.get(key)
+        requested_key = key
+        if reclaim_secret and not (reclaim and _secrets_match(reclaim_secret, reclaim["secret"])):
+            # The tab reloaded before it heard of its own re-home: its record moved.
+            moved = _rehomed_reclaim_key_locked(key, reclaim_secret)
+            if moved:
+                key = moved
+                owner = _sessions.get(key)
+                reclaim = _tab_reclaims.get(key)
 
         if (reclaim_secret and reclaim and _secrets_match(reclaim_secret, reclaim["secret"])
                 and (not owner or owner.get("host_mode") == "tab")):
@@ -633,9 +756,15 @@ async def claim_session(
                 _handoffs.pop(handoff_key, None)
                 if owner.get("session_id") != session_id:
                     _clear_controls_locked(key)
-                _sessions[key] = _make_owner(project_id, host_id, session_id, host_mode, info)
+                new_owner = _make_owner(project_id, host_id, session_id, host_mode, info)
+                if host_mode == "tab":
+                    # The workflow this tab belongs to, from the canvas that handed it over.
+                    new_owner["anchor"] = _anchor_from_host(_canvas_hosts.get(key))
+                    new_owner["opener_instance_id"] = new_owner["anchor"].get("canvas_instance_id", "")
+                _set_owner_locked(key, new_owner)
                 if reclaim_secret:
-                    _tab_reclaims[key] = {"secret": reclaim_secret, "released_at": None, "widget_state": None, "widget_source": ""}
+                    _tab_reclaims[key] = {"secret": reclaim_secret, "released_at": None, "widget_state": None,
+                                          "widget_source": "", "anchor": None}
                 else:
                     _tab_reclaims.pop(key, None)
                 _record_debug_event("claim", key, session_id=session_id, host_mode=host_mode, source_node_id=info.get("source_node_id", ""))
@@ -658,7 +787,7 @@ async def claim_session(
         else:
             if not owner:
                 _clear_controls_locked(key)
-            _sessions[key] = _make_owner(project_id, host_id, session_id, host_mode, info)
+            _set_owner_locked(key, _make_owner(project_id, host_id, session_id, host_mode, info))
             # Another host took this one: a tab reloading now reads the refusal.
             _tab_reclaims.pop(key, None)
             _record_debug_event("claim", key, session_id=session_id, host_mode=host_mode, source_node_id=info.get("source_node_id", ""))
@@ -670,6 +799,15 @@ async def claim_session(
             )
             result = {"ok": True, "owner": _public_owner(_sessions[key]), "session_tag": session_tag(session_id)}
             events.append((project_id, _session_changed_event(key, _sessions[key])))
+        if result.get("ok") and host_mode == "tab":
+            # A tab reloading while its canvas reopened elsewhere follows it now:
+            # no host event will come for it later.
+            _rehome_project_locked(project_id, events, trigger="claim")
+            moved_to = _owner_elsewhere_locked(key, session_id)
+            if moved_to:
+                result = {**result, "owner": _public_owner(_sessions[moved_to]), "host_id": moved_to[1]}
+            elif key != requested_key and key in _sessions:
+                result = {**result, "host_id": key[1]}
 
     _schedule_events(events)
     return result
@@ -681,7 +819,7 @@ async def _claim_sdk_session(project_id: str, session_id: str, host_id: str, inf
     async with _lock:
         _advance_owner_lifecycle_locked(key, events)
         previous = _sessions.get(key)
-        _sessions[key] = _make_owner(project_id, host_id, session_id, "sdk", info)
+        _set_owner_locked(key, _make_owner(project_id, host_id, session_id, "sdk", info))
         listener = _sdk_claim_listener
         if listener is not None:
             try:
@@ -727,9 +865,16 @@ async def heartbeat_session(project_id: str, session_id: str, host_id: str = "",
                 else:
                     _advance_owner_lifecycle_locked(key, events)
                     owner = _sessions.get(key)
-            if not owner:
+            moved_to = _owner_elsewhere_locked(key, session_id) if not owner else None
+            if moved_to:
+                # This tab was re-homed under another key: it follows, it is not released.
+                _record_diag_event("heartbeat_reject", key, code="rehomed", session_id=session_id, new_host_id=moved_to[1])
+                result = {"ok": False, "code": "rehomed", "owner": _public_owner(_sessions[moved_to]),
+                          "host_id": moved_to[1]}
+            elif not owner:
                 _record_diag_event("heartbeat_reject", key, code="no_owner", session_id=session_id)
-                result = {"ok": False, "code": "no_owner", "owner": None}
+                result = {"ok": False, "code": "no_owner", "owner": None,
+                          "reason": (_last_release.get(key) or {}).get("reason", "")}
             elif owner.get("session_id") != session_id:
                 _record_debug_event("heartbeat_locked", key, session_id=session_id, owner_session_id=owner.get("session_id", ""))
                 _record_diag_event(
@@ -1413,9 +1558,18 @@ async def seed_widget_state(
         _evict_stale_host_locked(key, events, trigger="seed_widget_state")
         if source_node_id:
             _widget_sources[key] = _clean_id(source_node_id)
-        _widget_state[key] = dict(cleaned)
-        payload = _widget_state_payload(key, session_id, cleaned, source_node_id)
-    events.append((key[0], {"type": "widget_state_changed", **payload}))
+        owner = _sessions.get(key)
+        if key in _widget_state and owner and owner.get("host_mode") == "tab":
+            # A mounted tab owns these values: a canvas that (re)opens never seeds
+            # over them. It reads them from this answer and applies them, so its
+            # graph never holds values a later Run would serialize (Phase 1b.1).
+            stored = dict(_widget_state[key])
+            payload = {**_widget_state_payload(key, session_id, stored, source_node_id), "kept": True}
+            _record_diag_event("widget_seed_kept", key, session_id=session_id, field_count=len(stored))
+        else:
+            _widget_state[key] = dict(cleaned)
+            payload = _widget_state_payload(key, session_id, cleaned, source_node_id)
+            events.append((key[0], {"type": "widget_state_changed", **payload}))
     _schedule_events(events)
     return payload
 
@@ -1473,6 +1627,16 @@ async def update_widget_state(
                 "code": "canvas_host_disconnected",
                 "owner": _public_owner(owner),
             }
+        elif session_id and not owner and not is_canvas_host_session and _owner_elsewhere_locked(key, session_id):
+            # A publish sent under the key this tab was re-homed from: it republishes there.
+            moved_to = _owner_elsewhere_locked(key, session_id)
+            _record_diag_event("widget_update_reject", key, code="rehomed", session_id=session_id)
+            result = {
+                **_widget_state_payload(key, session_id, {}, source_node_id),
+                "ok": False,
+                "code": "rehomed",
+                "rehomed_host_id": moved_to[1],
+            }
         elif session_id and not owner and not is_canvas_host_session:
             code = "no_owner" if host else "canvas_host_disconnected"
             _record_diag_event("widget_update_reject", key, code=code, session_id=session_id, has_host=bool(host))
@@ -1520,6 +1684,229 @@ async def clear_widget_state(project_id: str, source_node_id: str | None = None,
         _clear_project_widget_state_locked(key[0], key[1] or None)
 
 
+# ── Re-home (Run cutoff Phase 1b.1, bug C) ─────────────────────────────────
+#
+# A mounted tab's host key names one canvas page, one workflow tab on it and one
+# node. A canvas reopened in a new browser tab gets a new page id, so a new key;
+# the tab's owner moves to it when exactly one tab and exactly one canvas match:
+# the same project, node and workflow (`root_graph_id`, and the same file when both
+# sides know it), the tab's own canvas gone (a host in its departure grace counts as
+# gone), nobody owning the new key or reloading at it, and the new page opened after
+# the tab's own page was last seen, or the tab's own page itself.
+# A tab whose workflow is still open on its own page, shown or not, belongs to that
+# workflow and never moves into another one (bug B); a page that names no workflow
+# tab (an older page after an update) never takes one. Otherwise nothing moves and
+# the card offers Reconnect it, where the user's click chooses.
+
+REHOME_FORMER_IDS_MAX = 8
+
+
+def _workflow_still_open_locked(anchor: dict[str, Any]) -> bool:
+    """The tab's own page is live and still has its workflow open, shown or not.
+    Only the shown workflow registers a host, so any live host of that page, in any
+    project, can say so. A page showing no Editor cannot, and is not asked."""
+    instance = anchor.get("canvas_instance_id")
+    tab_id = anchor.get("workflow_tab_id")
+    if not instance or not tab_id:
+        return False
+    return any(host.get("canvas_instance_id") == instance
+               and not _host_gone(host)
+               and tab_id in (host.get("open_workflow_tab_ids") or ())
+               for host in _canvas_hosts.values())
+
+
+def _key_occupied_locked(key: HostKey) -> bool:
+    """An owner holds the key, or the tab that last held it is reloading."""
+    reclaim = _tab_reclaims.get(key)
+    return key in _sessions or bool(reclaim and reclaim.get("released_at") is not None
+                                    and _now() - reclaim["released_at"] <= TAB_RECLAIM_TTL_SECONDS)
+
+
+def _page_opened_after_locked(host: dict[str, Any], anchor: dict[str, Any]) -> bool:
+    """The host's page was first seen after the tab's own page was last seen: a
+    reopen, not a page that was already open while the tab's page reloaded. The
+    tab's own page qualifies too: it has said its workflow tab is closed, so the
+    file shown there now was opened again."""
+    instance = anchor.get("canvas_instance_id")
+    if not instance or host.get("canvas_instance_id") == instance:
+        return True
+    first = _page_first_seen.get(str(host.get("canvas_instance_id") or ""))
+    return first is not None and first > _page_last_seen.get(instance, 0)
+
+
+def _note_page_seen_locked(host: dict[str, Any] | None) -> None:
+    global _page_seen_count
+    instance = str((host or {}).get("canvas_instance_id") or "")
+    if not instance:
+        return
+    _page_seen_count += 1
+    _page_first_seen.setdefault(instance, _page_seen_count)
+    _page_last_seen[instance] = _page_seen_count
+    _page_seen_at[instance] = _now()
+
+
+def _prune_pages_locked() -> None:
+    """Forget a page no host and no tab names any more, once it is long gone."""
+    named = {str(host.get("canvas_instance_id") or "") for host in _canvas_hosts.values()}
+    named |= {str((owner.get("anchor") or {}).get("canvas_instance_id") or "") for owner in _sessions.values()}
+    now = _now()
+    for instance, seen_at in list(_page_seen_at.items()):
+        if instance not in named and now - seen_at > ORPHAN_TTL_SECONDS:
+            for table in (_page_seen_at, _page_last_seen, _page_first_seen):
+                table.pop(instance, None)
+
+
+def _stranded_tabs_locked(host_key: HostKey) -> list[HostKey]:
+    """Tab owners that could belong to this live canvas host, ignoring ties."""
+    host = _canvas_hosts.get(host_key)
+    if _host_gone(host) or _key_occupied_locked(host_key):
+        return []
+    root_graph_id = str(host.get("workflow_id") or "")
+    if not root_graph_id:
+        return []
+    # A page that names no workflow tab (an older page still open after an update)
+    # cannot say whether the tab's workflow is still open on it: it never takes one.
+    if not host.get("workflow_tab_id") or not host.get("canvas_instance_id"):
+        return []
+    found = []
+    for key, owner in _sessions.items():
+        if key == host_key or key[0] != host_key[0] or owner.get("host_mode") != "tab":
+            continue
+        anchor = owner.get("anchor") or {}
+        if (str(owner.get("source_node_id") or "") != str(host.get("source_node_id") or "")
+                or anchor.get("root_graph_id") != root_graph_id
+                or not _host_gone(_canvas_hosts.get(key))
+                or _workflow_still_open_locked(anchor)):
+            continue
+        found.append(key)
+    return sorted(found)
+
+
+def _rehome_choice_locked(host_key: HostKey) -> HostKey | None:
+    """The one tab owner this host takes on its own. A tab whose workflow file is
+    known moves only to that file: a copy of the graph saved under another name is
+    another workflow, which only Reconnect it may choose. The path also breaks a tie.
+    Only a page opened after the tab's own page was last seen takes it: one that was
+    already open (the tab's page reloading, rebuilding its graph) only offers it."""
+    host = _canvas_hosts[host_key]
+    candidates = [key for key in _stranded_tabs_locked(host_key)
+                  if _page_opened_after_locked(host, _sessions[key].get("anchor") or {})]
+    path = str(host.get("workflow_path") or "")
+
+    def path_fits(key: HostKey) -> bool:
+        anchored = str((_sessions[key].get("anchor") or {}).get("workflow_path") or "")
+        return not anchored or not path or anchored == path
+
+    candidates = [key for key in candidates if path_fits(key)]
+    if len(candidates) > 1:
+        candidates = [key for key in candidates
+                      if path and (_sessions[key].get("anchor") or {}).get("workflow_path") == path]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _move_owner_locked(old: HostKey, new: HostKey, events: list[tuple[str, dict[str, Any]]], *, trigger: str) -> None:
+    """Everything a mounted tab owns moves at once: owner, reclaim record, widget
+    state and source, pending run requests. The Controls relay starts fresh, as on
+    any new canvas session; a pending handoff at the old key is dropped."""
+    owner = _sessions.pop(old)
+    host = _canvas_hosts.get(new)
+    owner["host_id"] = new[1]
+    owner["anchor"] = _anchor_from_host(host)
+    owner["former_host_ids"] = ([old[1]] + [h for h in owner.get("former_host_ids", [])
+                                            if h not in (old[1], new[1])])[:REHOME_FORMER_IDS_MAX]
+    _set_owner_locked(new, owner)
+    # Another tab's reload window at the new key ends: this owner holds it now.
+    _tab_reclaims.pop(new, None)
+    for table in (_tab_reclaims, _widget_state, _widget_sources, _run_requests):
+        if old in table:
+            table[new] = table.pop(old)
+    _clear_controls_locked(old)
+    _clear_controls_locked(new)
+    _last_release.pop(old, None)
+    for token, handoff in list(_handoffs.items()):
+        if handoff.get("project_id") == old[0] and handoff.get("host_id") == old[1]:
+            _handoffs.pop(token, None)
+    _record_debug_event("rehome", new, old_host_id=old[1], trigger=trigger)
+    _record_diag_event("owner_rehome", new, old_host_id=old[1], trigger=trigger,
+                       session_id=owner.get("session_id", ""))
+    events.append((new[0], {"type": "session_rehomed", "project_id": new[0], "old_host_id": old[1],
+                            "new_host_id": new[1], "source_node_id": owner.get("source_node_id", "")}))
+    events.append((new[0], _session_changed_event(new, owner)))
+    events.append((new[0], _host_presence_event(new, host)))
+
+
+def _rehome_project_locked(project_id: str, events: list[tuple[str, dict[str, Any]]], *, trigger: str) -> int:
+    """Move every tab that exactly one live canvas takes, and that takes only it."""
+    choices: dict[HostKey, list[HostKey]] = {}
+    for host_key, host in list(_canvas_hosts.items()):
+        if host_key[0] != project_id or _host_gone(host):
+            continue
+        choice = _rehome_choice_locked(host_key)
+        if choice:
+            choices.setdefault(choice, []).append(host_key)
+    moved = 0
+    for owner_key, host_keys in sorted(choices.items()):
+        if len(host_keys) == 1 and owner_key in _sessions and not _key_occupied_locked(host_keys[0]):
+            _move_owner_locked(owner_key, host_keys[0], events, trigger=trigger)
+            moved += 1
+    return moved
+
+
+def _rehome_tab_projects_locked(events: list[tuple[str, dict[str, Any]]], *, trigger: str) -> int:
+    """After a page lets go of a workflow (a host gone, a workflow tab closed), every
+    project with a mounted tab is tried: that page's hosts in any project could have
+    been what held a tab back."""
+    projects = sorted({key[0] for key, owner in _sessions.items() if owner.get("host_mode") == "tab"})
+    return sum(_rehome_project_locked(project_id, events, trigger=trigger) for project_id in projects)
+
+
+def _refresh_anchor_locked(key: HostKey, host: dict[str, Any]) -> None:
+    """A canvas re-registering its own tab's key (a rename, Save As in place) keeps
+    the tab's workflow current."""
+    owner = _sessions.get(key)
+    if owner and owner.get("host_mode") == "tab":
+        owner["anchor"] = _anchor_from_host(host)
+
+
+async def get_stranded_tabs(project_id: str, host_id: str, source_node_id: str = "") -> list[dict[str, Any]]:
+    """What the node card lists under Reconnect it: tab owners of this node and
+    workflow whose canvas is gone, which the live host here could take."""
+    key = _host_key(project_id, host_id, source_node_id)
+    async with _lock:
+        return [{
+            "session_tag": session_tag(_sessions[other].get("session_id", "")),
+            "workflow_label": _workflow_name((_sessions[other].get("anchor") or {}).get("workflow_path", ""))
+            or _sessions[other].get("workflow_label", ""),
+            "status": _sessions[other].get("status", "active"),
+        } for other in _stranded_tabs_locked(key)]
+
+
+async def reconnect_tab(project_id: str, host_id: str, session_id: str, owner_tag: str = "") -> dict[str, Any]:
+    """Reconnect it: the live canvas host here takes the stranded tab owner the
+    user chose (by its public tag), or the only one."""
+    key = _host_key(project_id, host_id)
+    events: list[tuple[str, dict[str, Any]]] = []
+    async with _lock:
+        _evict_stale_host_locked(key, events, trigger="reconnect_tab")
+        host = _canvas_hosts.get(key)
+        if not host or not session_id or host.get("session_id") != _clean_id(session_id):
+            result = {"ok": False, "code": "not_canvas_host"}
+        elif key in _sessions:
+            result = {"ok": False, "code": "owner_exists", "owner": _public_owner(_sessions[key])}
+        else:
+            candidates = _stranded_tabs_locked(key)
+            if owner_tag:
+                candidates = [other for other in candidates
+                              if _secrets_match(session_tag(_sessions[other].get("session_id", "")), owner_tag)]
+            if len(candidates) != 1:
+                result = {"ok": False, "code": "no_tab" if not candidates else "choose_tab"}
+            else:
+                _move_owner_locked(candidates[0], key, events, trigger="reconnect")
+                result = {"ok": True, "owner": _public_owner(_sessions[key])}
+    _schedule_events(events)
+    return result
+
+
 async def register_canvas_host(
     project_id: str,
     source_node_id: str,
@@ -1527,6 +1914,7 @@ async def register_canvas_host(
     workflow_id: str = "",
     workflow_label: str = "",
     host_id: str = "",
+    workflow_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     key = _host_key(project_id, host_id, source_node_id)
     events: list[tuple[str, dict[str, Any]]] = []
@@ -1538,8 +1926,11 @@ async def register_canvas_host(
         if previous and previous.get("session_id") != session_id:
             _clear_controls_locked(key)
         _widget_sources[key] = _clean_id(source_node_id)
-        host = _make_host(key[0], key[1], source_node_id, session_id, workflow_id, workflow_label)
+        host = _make_host(key[0], key[1], source_node_id, session_id, workflow_id, workflow_label, workflow_info)
         _canvas_hosts[key] = host
+        _note_page_seen_locked(host)
+        _refresh_anchor_locked(key, host)
+        _rehome_project_locked(key[0], events, trigger="register")
         _record_debug_event("canvas_host_register", key, session_id=session_id, source_node_id=source_node_id)
         _record_diag_event(
             "canvas_host_register", key,
@@ -1554,7 +1945,8 @@ async def register_canvas_host(
     return {"ok": True, **event}
 
 
-async def refresh_canvas_host(project_id: str, host_id: str, source_node_id: str, session_id: str = "") -> dict[str, Any]:
+async def refresh_canvas_host(project_id: str, host_id: str, source_node_id: str, session_id: str = "",
+                              workflow_info: dict[str, Any] | None = None) -> dict[str, Any]:
     key = _host_key(project_id, host_id, source_node_id)
     events: list[tuple[str, dict[str, Any]]] = []
     async with _lock:
@@ -1574,6 +1966,17 @@ async def refresh_canvas_host(project_id: str, host_id: str, source_node_id: str
         else:
             previous_last_seen = float(host.get("last_seen", 0.0) or 0.0)
             host["last_seen"] = _now()
+            _note_page_seen_locked(host)
+            if workflow_info is not None:
+                # A rename or Save As in place changes the path; tabs open and close.
+                info = _clean_workflow_info(workflow_info)
+                host["workflow_path"] = info["workflow_path"] or host.get("workflow_path", "")
+                closed = set(host.get("open_workflow_tab_ids") or ()) - set(info["open_workflow_tab_ids"])
+                host["open_workflow_tab_ids"] = info["open_workflow_tab_ids"]
+                _refresh_anchor_locked(key, host)
+                if closed:
+                    # A workflow tab closed on this page: its tab may belong elsewhere now.
+                    _rehome_tab_projects_locked(events, trigger="workflow_closed")
             _record_diag_event(
                 "canvas_host_refresh_ok", key,
                 session_id=session_id,
@@ -1593,6 +1996,15 @@ async def unregister_departed_canvas_host(project_id: str, source_node_id: str, 
     later. Unregistering matches on session, so a re-registration within the
     grace survives and the mounted tab never flashes "Canvas not connected".
     """
+    key = _host_key(project_id, host_id, source_node_id)
+    async with _lock:
+        host = _canvas_hosts.get(key)
+        if host and (not session_id or host.get("session_id") == session_id):
+            # Gone for a re-home's test already: a canvas reopened in another
+            # browser tab within the grace takes this host's tab (Phase 1b.1). A page
+            # opened before now was open beside this one, and only offers it.
+            host["departing"] = True
+            _note_page_seen_locked(host)
     await asyncio.sleep(CANVAS_HOST_DEPARTURE_GRACE_SECONDS)
     return await unregister_canvas_host(project_id, source_node_id, session_id, host_id=host_id)
 
@@ -1603,6 +2015,9 @@ async def unregister_canvas_host(project_id: str, source_node_id: str, session_i
         host = _canvas_hosts.get(key)
         if host and (not session_id or host.get("session_id") == session_id):
             _canvas_hosts.pop(key, None)
+            # The page was here until now: a page that registered in the meantime
+            # was already open and only offers its tab.
+            _note_page_seen_locked(host)
             _clear_controls_locked(key)
             _record_debug_event("canvas_host_unregister", key, session_id=session_id, source_node_id=source_node_id)
             _record_diag_event(
@@ -1620,8 +2035,13 @@ async def unregister_canvas_host(project_id: str, source_node_id: str, session_i
             )
             removed = False
         event = _host_presence_event(key, None if removed else _canvas_hosts.get(key))
+        events: list[tuple[str, dict[str, Any]]] = []
+        if removed:
+            # A canvas that registered while this one was still here takes its tab now.
+            _rehome_tab_projects_locked(events, trigger="unregister")
     if removed:
         schedule_project_event(key[0], event)
+    _schedule_events(events)
     return {"ok": True, **event}
 
 
@@ -1780,11 +2200,16 @@ async def sweep_stale_sessions_once() -> int:
         sessions_count = len(_sessions)
         hosts_count = len(_canvas_hosts)
         _drop_expired_reclaims_locked()
+        for key, record in list(_last_release.items()):
+            if _now() - float(record.get("at") or 0.0) > ORPHAN_TTL_SECONDS:
+                _last_release.pop(key, None)
         for key in list(_sessions.keys()):
             evicted += _advance_owner_lifecycle_locked(key, events)
+        evicted_projects: set[str] = set()
         for key, host in list(_canvas_hosts.items()):
             if not _is_host_stale(host):
                 continue
+            evicted_projects.add(key[0])
             last_seen = float(host.get("last_seen", 0.0) or 0.0)
             _canvas_hosts.pop(key, None)
             _clear_controls_locked(key)
@@ -1799,6 +2224,9 @@ async def sweep_stale_sessions_once() -> int:
             )
             events.append((key[0], _host_presence_event(key, None)))
             evicted += 1
+        if evicted_projects:
+            _rehome_tab_projects_locked(events, trigger="sweeper")
+        _prune_pages_locked()
     if _DEBUG_SESSION_ENABLED:
         _record_diag_event(
             "sweeper_run", None,

@@ -261,6 +261,9 @@ export function createMountedControlsHost({
     // "" when this tab may write, else a key of WRITE_REFUSALS.
     writeBlock = () => "",
 }) {
+    // Read live: a mounted tab's host id changes when it follows a reopened canvas
+    // (Phase 1b.1); `hostId` may be a string or a function.
+    const currentHostId = () => (typeof hostId === "function" ? hostId() : hostId);
     let view = idle(),
         // The server says no canvas holds this host. Presence decides, not a read.
         canvasGone = false,
@@ -297,7 +300,7 @@ export function createMountedControlsHost({
         const response = await fetchImpl(path(suffix), {
             method: suffix === "control_changes" ? "POST" : "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ host_id: hostId, session_id: sessionId, ...body }),
+            body: JSON.stringify({ host_id: currentHostId(), session_id: sessionId, ...body }),
         });
         return { ok: response.ok, payload: await response.json() };
     };
@@ -344,7 +347,7 @@ export function createMountedControlsHost({
         readStamp = stamp;
         read = (async () => {
             try {
-                const response = await fetchImpl(path("controls") + `?host_id=${encodeURIComponent(hostId)}`);
+                const response = await fetchImpl(path("controls") + `?host_id=${encodeURIComponent(currentHostId())}`);
                 const payload = await response.json();
                 if (destroyed || stamp !== epoch) return view;
                 if (!response.ok) throw Error("Controls could not be loaded.");
@@ -439,7 +442,7 @@ export function createMountedControlsHost({
             }, options);
         },
         presence(payload = {}) {
-            if (payload.host_id && payload.host_id !== hostId) return;
+            if (payload.host_id && payload.host_id !== currentHostId()) return;
             let reread = false;
             if (payload.canvas_host_connected === false && !canvasGone) {
                 canvasGone = true;
@@ -477,7 +480,7 @@ export function createMountedControlsHost({
             }
         },
         changed: event => {
-            if (!event.host_id || event.host_id === hostId) void refresh();
+            if (!event.host_id || event.host_id === currentHostId()) void refresh();
         },
         applyChanges(changes, { expect = null } = {}) {
             const owned = { ...changes };
