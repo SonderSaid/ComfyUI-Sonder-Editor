@@ -62,7 +62,7 @@ RAW_RUN_READING = {
     ("editor_widget.js", "/scenes/{}/restore"): "diagnosticInit",  # the Undo/Redo unit
     ("editor_widget.js", "/render_timeline"): "excluded",  # a deferred export: never sealed
     ("editor_session_client.js", "/widget_state"): "excluded",  # relay publish on the canvas
-    ("tab_entry.js", "/widget_state"): "excluded",  # the mounted tab: Phase 1b
+    ("tab_entry.js", "/widget_state"): "excluded",  # the mounted tab's relay publish (1b.2 refinement 6)
     ("project_create.js", "/sonder-editor/project"): "floor",  # creating a project
     ("project_create.js", "/scenes"): "floor",
 }

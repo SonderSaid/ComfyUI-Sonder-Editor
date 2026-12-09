@@ -1376,6 +1376,7 @@ def _page_gone_locked(page: dict[str, Any], now: float) -> bool:
         gone = closed_for >= CUTOFF_GRACE_SEC
     if gone:
         page["gone_at"] = now
+        _tab_page_gone_locked(page, now)
     return gone
 
 
@@ -1384,6 +1385,9 @@ def _new_fact() -> dict[str, Any]:
         "kind": "", "commits": {}, "last": 0, "writes": 0, "max_ordinal": 0, "active": 0, "attempts": 0,
         "ended": {}, "last_end": None, "page_state": "", "reported": False, "subs": set(),
         "touched": time.time(), "pushed": "", "evicted": False,
+        # The gesture kind a mounted tab reports with the item (Phase 1b.2), so a
+        # lost-edits record can name what a crashed tab never saved.
+        "label": "",
     }
 
 
@@ -1404,11 +1408,16 @@ def _fact_locked(page: dict[str, Any], edit_id: str, *, create: bool) -> dict[st
 
 def _trim_facts_locked(page: dict[str, Any], now: float) -> None:
     """Unreferenced facts are kept 10 minutes, at most 2,048 per page, oldest first.
-    A fact a submission references is never dropped."""
+    A fact a submission references is never dropped, nor one a bound tab page reported
+    and has not ended (Phase 1b.2: its item may stay open behind a slow save longer
+    than that, and the next canvas Run, or a lost-edits record, needs it)."""
     facts = page["facts"]
     over = len(facts) - CUTOFF_MAX_FACTS_PER_PAGE
+    tab_page = page["page_id"] in _TAB_PAGE_INDEX
     for edit_id, fact in list(facts.items()):
         if fact["subs"] or fact["active"]:
+            continue
+        if tab_page and fact["reported"] and fact["page_state"] in (ITEM_OPEN, ITEM_SENT):
             continue
         if over > 0 or now - fact["touched"] > CUTOFF_FACT_RETENTION_SEC:
             del facts[edit_id]
@@ -1742,7 +1751,10 @@ def cutoff_hello(page_id: Any, resume: Any = "", open_sent=()) -> dict[str, Any]
         events = _changed_locked(page, [], now)
         answer = {"page_id": page_id, "resume": resume, "ids": ids, "incarnation": CUTOFF_INCARNATION,
                   "outcomes": outcomes, "seq": page["acked_seq"], "resumed": resumed,
-                  "conn": page["conn"]}
+                  "conn": page["conn"],
+                  # Asks this page has not answered (Phase 1b.2), restated as outcomes are;
+                  # the channel sends them after `cutoff_ready`.
+                  "asks": _open_asks_locked(page_id) if resumed else []}
     _emit(events)
     return answer
 
@@ -1828,6 +1840,11 @@ def _new_submission_locked(sub_id: str, page_id: str, kind: str, state: str, now
         # Sonder App session items (Part 1.4 R3): item id -> category. Only the
         # Generate waits for them by scope; the node read is unchanged.
         "session_items": {}, "session_failures": [],
+        # Mounted tabs the server invited into this run (Phase 1b.2): page id (or a
+        # host wait's key) -> invite. Their lists are joined to the origin's.
+        "invites": {},
+        # Lost-edits records of tabs that died with unsaved edits, read once.
+        "lost": [],
     }
     _CUTOFF_SUBMISSIONS[sub_id] = sub
     return sub
@@ -1928,10 +1945,11 @@ def _note_writes_locked(fact: dict[str, Any], state: str, writes: Any) -> None:
         fact["writes"] = max(fact["writes"], writes)
 
 
-def cutoff_item_state(page_id: Any, item_id: Any, state: Any, writes: Any = None) -> bool:
+def cutoff_item_state(page_id: Any, item_id: Any, state: Any, writes: Any = None, label: Any = None) -> bool:
     """A page-side state change for an item, listed or not (a listed item's later state,
     or a lost reply the page wants the outcome of). The item becomes *reported*: its
-    terminal outcome is pushed. ``writes`` is a unit's write count at ``sent_ended``."""
+    terminal outcome is pushed. ``writes`` is a unit's write count at ``sent_ended``.
+    ``label`` is the gesture kind a mounted tab sends with each item it opens (1b.2)."""
     page_id, item_id = _uuid(page_id), _uuid(item_id)
     if not page_id or not item_id or state not in ITEM_STATES:
         return False
@@ -1948,6 +1966,8 @@ def cutoff_item_state(page_id: Any, item_id: Any, state: Any, writes: Any = None
             fact = _fact_locked(page, item_id, create=True)
             fact["page_state"] = state
             fact["reported"] = True
+            if label is not None and not fact["label"]:
+                fact["label"] = _clean_label(label)
             _note_writes_locked(fact, state, writes)
             if state == ITEM_SENT:
                 page["sent_ids"].add(item_id)
@@ -2142,6 +2162,22 @@ def _settle_check_locked(sub: dict[str, Any], now: float) -> None:
             if item_id in sub["session_items"]:
                 session_failures.append((sub["labels"].get(item_id, ""), outcome, code,
                                          sub["session_items"][item_id]))
+    # Invited tabs (Phase 1b.2): settled only once each listed and its items are
+    # terminal, or it failed (gone before its list, no answer: decided by the read).
+    for invite in sub["invites"].values():
+        if invite["failed"] is not None:
+            label, outcome, code = invite["failed"]
+            failures.append((invite["project_dir"], invite["project"], label, outcome, code))
+            continue
+        if not invite["listed"]:
+            return
+        invite_page = _CUTOFF_PAGES.get(invite["page_id"])
+        for item_id, (item_dir, item_project) in invite["items"].items():
+            outcome, code = _outcome_locked(invite_page, item_id, now)
+            if outcome == OUTCOME_WAIT:
+                return
+            if outcome != OUTCOME_COMMITTED:
+                failures.append((item_dir, item_project, invite["labels"].get(item_id, ""), outcome, code))
     sub["settled"] = failures
     sub["session_failures"] = session_failures
     _drop_item_refs_locked(sub)
@@ -2149,12 +2185,19 @@ def _settle_check_locked(sub: dict[str, Any], now: float) -> None:
 
 def _drop_item_refs_locked(sub: dict[str, Any]) -> None:
     page = _CUTOFF_PAGES.get(sub["page_id"])
-    if page is None:
-        return
-    for item_id in sub["item_kinds"]:
-        fact = page["facts"].get(item_id)
-        if fact is not None:
-            fact["subs"].discard(sub["id"])
+    if page is not None:
+        for item_id in sub["item_kinds"]:
+            fact = page["facts"].get(item_id)
+            if fact is not None:
+                fact["subs"].discard(sub["id"])
+    for invite in sub["invites"].values():
+        invite_page = _CUTOFF_PAGES.get(invite["page_id"]) if invite["page_id"] else None
+        if invite_page is None:
+            continue
+        for item_id in invite["items"]:
+            fact = invite_page["facts"].get(item_id)
+            if fact is not None:
+                fact["subs"].discard(sub["id"])
 
 
 def _release_id_locked(sub_id: str, page_id: str) -> None:
@@ -2171,13 +2214,25 @@ def _release_id_locked(sub_id: str, page_id: str) -> None:
         _CUTOFF_RELEASED.popitem(last=False)
 
 
+def _cancel_asks_locked(sub: dict[str, Any]) -> None:
+    """The run left before its invited tabs answered: their asks are withdrawn (an
+    answer already on its way is refused ``not_invited``)."""
+    events = [{"type": "join_cancel", "page_id": invite["page_id"], "submission": sub["id"]}
+              for invite in sub["invites"].values()
+              if invite["page_id"] and not invite["listed"] and invite["failed"] is None]
+    _emit(events)  # the listeners only hand events to their sockets' loops
+
+
 def _release_submission_locked(sub: dict[str, Any]) -> None:
+    _cancel_asks_locked(sub)
     _drop_item_refs_locked(sub)
     _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
-    _release_id_locked(sub["id"], sub["page_id"])
+    if sub["page_id"]:
+        _release_id_locked(sub["id"], sub["page_id"])
 
 
 def _abandon_submission_locked(sub: dict[str, Any]) -> None:
+    _cancel_asks_locked(sub)
     _drop_item_refs_locked(sub)
     _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
     page = _CUTOFF_PAGES.get(sub["page_id"])
@@ -2207,12 +2262,452 @@ def _cutoff_sweep_locked(now: float, force: bool = False) -> None:
             _abandon_submission_locked(sub)
             continue
         _settle_check_locked(sub, now)
+    _expire_lost_locked(now)
     for page_id, page in list(_CUTOFF_PAGES.items()):
+        if page_id in _TAB_PAGE_INDEX:
+            _page_gone_locked(page, now)  # a bound tab page: decide it, so its binding follows
         _trim_facts_locked(page, now)
         if (page["channel"] != CHANNEL_OPEN and not page["submissions"]
                 and (page["channel"] == CHANNEL_NONE or _page_gone_locked(page, now))
                 and now - page["seen_at"] > CUTOFF_GONE_PAGE_RETENTION_SEC):
             _drop_page_locked(page_id)
+
+
+# -- mounted tabs (Run cutoff Phase 1b.2) ---------------------------------------------
+#
+# A mounted tab makes edits; its canvas page makes the Run. The server decides which
+# tabs a run waits for (refinement 1): at ``put``, every Editor whose stamp names a
+# host (``h``) with a bound tab page, or an active tab owner not bound yet, invites
+# those pages into the run's submission. Each invited page is asked over its channel
+# (``cutoff_join_ask``) and answers with its own list (``cutoff_join``); the read waits
+# for that list and its items as it does for the origin's. Which pages a host has is a
+# snapshot `session_registry` keeps here (``put`` cannot take the registry's asyncio
+# lock). An ask not answered in 30 s fails the read, naming the tab (refinement 4); a
+# page gone before it listed fails it too. A bound page that goes away with unsaved
+# edits leaves a lost-edits record on its host, which the next read of that project
+# tells once (audit M9).
+
+CODE_TAB_GONE_BEFORE_LIST = "tab_gone_before_list"
+CODE_TAB_NO_ANSWER = "tab_no_answer"
+CODE_LOST_EDITS = "lost_edits"
+# How long an invited tab may take to list its edits, from the ask (or from the
+# invitation, for an owner whose page has not bound yet). Not a progress estimate:
+# it ends a wait on a page that cannot be shown to be working (refinement 4).
+CUTOFF_TAB_ASK_TIMEOUT_SEC = 30.0
+CUTOFF_MAX_INVITES_PER_SUBMISSION = 32
+# A lost-edits record ends when a read tells it, or after this long (the registry's
+# orphan lifetime: by then its owner is gone too).
+CUTOFF_LOST_RETENTION_SEC = 30 * 60
+CUTOFF_MAX_LOST_PER_HOST = 8
+
+# host id -> project key -> {"pages": {page_id: {"draining", "project_dir"}},
+# "owner_unbound", "label", "project_dir"}. Written only by `session_registry`.
+_TAB_HOSTS: dict[str, dict[str, dict[str, Any]]] = {}
+# page id -> (host id, project key), for the pages above.
+_TAB_PAGE_INDEX: dict[str, tuple[str, str]] = {}
+# host id -> lost-edits records.
+_CUTOFF_LOST: dict[str, list[dict[str, Any]]] = {}
+# Told when a page is decided gone; each only schedules work on its own loop.
+_PAGE_GONE_LISTENERS: list[Callable[[str], None]] = []
+
+
+def add_page_gone_listener(listener: Callable[[str], None]) -> Callable[[], None]:
+    """Call ``listener(page_id)`` (under the lock, from any thread) when a page is gone.
+    It must not block or take a lock. Returns a remover."""
+    with _LOCK:
+        _PAGE_GONE_LISTENERS.append(listener)
+
+    def remove() -> None:
+        with _LOCK:
+            if listener in _PAGE_GONE_LISTENERS:
+                _PAGE_GONE_LISTENERS.remove(listener)
+
+    return remove
+
+
+def cutoff_page_alive(page_id: Any) -> bool:
+    """Whether a page's channel is known and not gone (a bind checks this)."""
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(_uuid(page_id))
+        return page is not None and page["channel"] != CHANNEL_NONE and not _page_gone_locked(page, time.time())
+
+
+def _clean_tab_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    pages = {}
+    for page_id, info in dict(entry.get("pages") or {}).items():
+        page_id = _uuid(page_id)
+        if page_id:
+            info = info if isinstance(info, dict) else {}
+            pages[page_id] = {"draining": bool(info.get("draining")),
+                              "project_dir": str(info.get("project_dir") or "")}
+    return {"pages": pages, "owner_unbound": bool(entry.get("owner_unbound")),
+            "label": _clean_label(entry.get("label")), "project_dir": str(entry.get("project_dir") or "")}
+
+
+def cutoff_set_tab_host(project_key: Any, host_id: Any, entry: dict[str, Any] | None) -> None:
+    """The registry's view of one host key: its bound tab pages (live or draining) and
+    whether an active tab owner has bound none yet; None when it has neither."""
+    project_key, host_id = str(project_key or "")[:256], str(host_id or "")[:256]
+    if not host_id:
+        return
+    now = time.time()
+    with _LOCK:
+        hosts = _TAB_HOSTS.setdefault(host_id, {})
+        for page_id in (hosts.get(project_key) or {}).get("pages", {}):
+            if _TAB_PAGE_INDEX.get(page_id) == (host_id, project_key):
+                _TAB_PAGE_INDEX.pop(page_id, None)
+        clean = _clean_tab_entry(entry) if entry else None
+        if clean and (clean["pages"] or clean["owner_unbound"]):
+            hosts[project_key] = clean
+            for page_id in clean["pages"]:
+                _TAB_PAGE_INDEX[page_id] = (host_id, project_key)
+        else:
+            hosts.pop(project_key, None)
+        if not hosts:
+            _TAB_HOSTS.pop(host_id, None)
+        events = _invite_bound_waits_locked(host_id, project_key, now)
+        _end_stranded_waits_locked(host_id, project_key, now)
+        _notify_changed_locked()
+    _emit(events)
+
+
+def cutoff_move_tab_host(old_host_id: Any, new_host_id: Any) -> None:
+    """A re-home moved a tab owner: its lost-edits records follow it, and so does any
+    run waiting for its page to bind. Called before the registry syncs either key."""
+    old_host_id, new_host_id = str(old_host_id or "")[:256], str(new_host_id or "")[:256]
+    if not old_host_id or not new_host_id or old_host_id == new_host_id:
+        return
+    with _LOCK:
+        moved = _CUTOFF_LOST.pop(old_host_id, [])
+        if moved:
+            records = _CUTOFF_LOST.setdefault(new_host_id, [])
+            records.extend(moved)
+            del records[:-CUTOFF_MAX_LOST_PER_HOST]
+            for record in records:
+                record["host_id"] = new_host_id
+        prefix = f"host:{old_host_id}\x00"
+        for sub in _CUTOFF_SUBMISSIONS.values():
+            for wait_key in [key for key in sub["invites"] if key.startswith(prefix)]:
+                invite = sub["invites"].pop(wait_key)
+                invite["host_id"] = new_host_id
+                sub["invites"].setdefault(_host_wait_key(new_host_id, invite["project"]), invite)
+
+
+def _end_stranded_waits_locked(host_id: str, project_key: str, now: float) -> None:
+    """A run waiting for a host's page to bind stops waiting when the host no longer
+    has an active tab owner that could bind (released, or ended before its page
+    bound): no tab of it can have edits, so it counts as an empty list."""
+    entry = _TAB_HOSTS.get(host_id, {}).get(project_key)
+    if entry is not None and (entry["owner_unbound"]
+                              or any(not info["draining"] for info in entry["pages"].values())):
+        return
+    wait_key = _host_wait_key(host_id, project_key)
+    for sub in list(_CUTOFF_SUBMISSIONS.values()):
+        invite = sub["invites"].get(wait_key)
+        if sub["settled"] is not None or invite is None or invite["listed"] or invite["failed"] is not None:
+            continue
+        invite["listed"] = True
+        _settle_check_locked(sub, now)
+
+
+def _ask_event(sub: dict[str, Any], invite: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "join_ask", "page_id": invite["page_id"], "submission": sub["id"],
+            "host_id": invite["host_id"], "project_id": invite["project"]}
+
+
+def _new_invite(page_id: str, host_id: str, project_key: str, entry: dict[str, Any], now: float) -> dict[str, Any]:
+    info = (entry["pages"].get(page_id) or {}) if page_id else {}
+    return {"page_id": page_id, "host_id": host_id, "project": project_key,
+            "project_dir": info.get("project_dir") or entry.get("project_dir") or "",
+            "label": entry.get("label", ""), "invited_at": now, "asked_at": now if page_id else 0.0,
+            "listed": False, "items": {}, "labels": {}, "failed": None}
+
+
+def _host_wait_key(host_id: str, project_key: str) -> str:
+    return f"host:{host_id}\x00{project_key}"
+
+
+def _invite_tabs_locked(sub: dict[str, Any], host_id: str, editor_project: str, now: float,
+                        events: list[dict[str, Any]]) -> bool:
+    """Invite a host's tab pages into ``sub`` (refinement 1); attach its lost-edits
+    records for the Editor's project. Returns whether anything was added."""
+    added = False
+    for project_key, entry in list(_TAB_HOSTS.get(host_id, {}).items()):
+        for page_id in entry["pages"]:
+            if page_id in sub["invites"] or page_id == sub["page_id"]:
+                continue
+            page = _CUTOFF_PAGES.get(page_id)
+            if page is None or _page_gone_locked(page, now):
+                continue  # gone: its unsaved edits, if any, are a lost-edits record
+            if len(sub["invites"]) >= CUTOFF_MAX_INVITES_PER_SUBMISSION:
+                logger.warning("Run cutoff: too many editor tabs invited into one run; the rest are not waited for")
+                break
+            invite = sub["invites"][page_id] = _new_invite(page_id, host_id, project_key, entry, now)
+            events.append(_ask_event(sub, invite))
+            added = True
+        wait_key = _host_wait_key(host_id, project_key)
+        if entry["owner_unbound"] and wait_key not in sub["invites"]:
+            # An active tab owner whose page has not bound yet: wait for its bind,
+            # then ask it. Never "nothing pending" while a tab is mounted (H1).
+            sub["invites"][wait_key] = _new_invite("", host_id, project_key, entry, now)
+            added = True
+    for record in _CUTOFF_LOST.get(host_id, ()):
+        if record["done"] or record in sub["lost"]:
+            continue  # its project is matched at the read, by directory
+        sub["lost"].append(record)
+        added = True
+    return added
+
+
+def _invite_bound_waits_locked(host_id: str, project_key: str, now: float) -> list[dict[str, Any]]:
+    """A host's page bound: every unsettled submission waiting for that host's bind
+    invites the new page and asks it; its clock starts now."""
+    events: list[dict[str, Any]] = []
+    entry = _TAB_HOSTS.get(host_id, {}).get(project_key)
+    wait_key = _host_wait_key(host_id, project_key)
+    for sub in _CUTOFF_SUBMISSIONS.values():
+        if sub["settled"] is not None or wait_key not in sub["invites"]:
+            continue
+        if sub["invites"][wait_key]["failed"] is not None or entry is None:
+            continue
+        fresh = [page_id for page_id, info in entry["pages"].items()
+                 if not info["draining"] and page_id not in sub["invites"]]
+        if not fresh:
+            continue
+        del sub["invites"][wait_key]
+        for page_id in fresh:
+            invite = sub["invites"][page_id] = _new_invite(page_id, host_id, project_key, entry, now)
+            events.append(_ask_event(sub, invite))
+    return events
+
+
+def cutoff_join(page_id: Any, sub_id: Any, items: Any) -> str:
+    """An invited page's list for a run (``cutoff_join``): accepted once, only from a
+    page the server invited into that submission; anything else is ``not_invited``
+    (a stale answer after a takeover, a page that was never asked). A list that cannot
+    be taken whole fails that tab's part of the run (``malformed``)."""
+    page_id = _uuid(page_id)
+    sub_id = sub_id if is_cutoff_id(sub_id) else ""
+    now = time.time()
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(sub_id) if sub_id else None
+        invite = sub["invites"].get(page_id) if sub is not None and page_id else None
+        page = _CUTOFF_PAGES.get(page_id) if page_id else None
+        if invite is None or invite["listed"] or invite["failed"] is not None or page is None:
+            return "not_invited"
+        if _malformed_items(items):
+            invite["listed"] = True
+            invite["failed"] = (invite["label"], OUTCOME_UNKNOWN, "malformed_list")
+            _settle_check_locked(sub, now)
+            _notify_changed_locked()
+            return "malformed"
+        touched = []
+        for raw in items:
+            item_id = _uuid(raw.get("id"))
+            state = raw.get("state") if raw.get("state") in ITEM_STATES else ITEM_SENT
+            fact = _fact_locked(page, item_id, create=True)
+            if raw.get("kind") == "unit":
+                fact["kind"] = "unit"
+            elif not fact["kind"]:
+                fact["kind"] = "write"
+            fact["page_state"] = state
+            _note_writes_locked(fact, state, raw.get("writes"))
+            fact["reported"] = True
+            fact["subs"].add(sub["id"])
+            if state == ITEM_SENT:
+                page["sent_ids"].add(item_id)
+            else:
+                page["sent_ids"].discard(item_id)
+            invite["labels"][item_id] = _clean_label(raw.get("label"))
+            invite["items"][item_id] = (str(raw.get("project_dir") or ""), str(raw.get("project") or "")[:256])
+            touched.append(item_id)
+        invite["listed"] = True
+        events = _changed_locked(page, touched, now)
+        _settle_check_locked(sub, now)
+        _notify_changed_locked()
+    _emit(events)
+    return "ok"
+
+
+def _open_asks_locked(page_id: str) -> list[dict[str, Any]]:
+    """The asks a page has not answered: restated when it resumes."""
+    events = []
+    for sub in _CUTOFF_SUBMISSIONS.values():
+        invite = sub["invites"].get(page_id)
+        if sub["settled"] is None and invite is not None and not invite["listed"] and invite["failed"] is None:
+            events.append(_ask_event(sub, invite))
+    return events
+
+
+def _invites_read_locked(sub: dict[str, Any], directory: str,
+                         now: float) -> tuple[list[str], list[tuple[str, str, str]], str | None]:
+    """``(waiting labels, failures, tab label or None)`` of a read's invited tabs.
+
+    The tab label is set while a tab this read waits for has not listed its edits.
+    A tab whose project resolved to another directory does not hold the read.
+    """
+    waiting: list[str] = []
+    failures: list[tuple[str, str, str]] = []
+    tab_waiting: str | None = None
+    for invite in sub["invites"].values():
+        if invite["failed"] is None and not invite["listed"]:
+            if invite["project_dir"] and not _matches(directory, invite["project_dir"]):
+                continue
+            page = _CUTOFF_PAGES.get(invite["page_id"]) if invite["page_id"] else None
+            if invite["page_id"] and (page is None or _page_gone_locked(page, now)):
+                invite["failed"] = (invite["label"], OUTCOME_UNKNOWN, CODE_TAB_GONE_BEFORE_LIST)
+            elif now - (invite["asked_at"] or invite["invited_at"]) >= CUTOFF_TAB_ASK_TIMEOUT_SEC:
+                invite["failed"] = (invite["label"], OUTCOME_UNKNOWN, CODE_TAB_NO_ANSWER)
+            else:
+                tab_waiting = tab_waiting or invite["label"]
+                continue
+        if invite["failed"] is not None:
+            if _matches(directory, invite["project_dir"]):
+                failures.append(invite["failed"])
+            continue
+        page = _CUTOFF_PAGES.get(invite["page_id"])
+        for item_id, (item_dir, _item_project) in invite["items"].items():
+            if not _matches(directory, item_dir):
+                continue
+            outcome, code = _outcome_locked(page, item_id, now)
+            if outcome == OUTCOME_COMMITTED:
+                continue
+            label = invite["labels"].get(item_id, "")
+            if outcome == OUTCOME_WAIT:
+                waiting.append(label)
+            else:
+                failures.append((label, outcome, code))
+    return waiting, failures, tab_waiting
+
+
+def _lost_read_locked(sub: dict[str, Any], directory: str, now: float,
+                      base: dict[str, Any]) -> dict[str, Any] | None:
+    """The lost-edits records this read tells: a wait while one of their edits still
+    has a request in flight, a failure (once) when any did not commit, None otherwise.
+    A record a read decided is done: later runs read the live project."""
+    waiting, lost = [], 0
+    deciding = []
+    for record in sub["lost"]:
+        if record["done"] or not _matches(directory, record["project_dir"]):
+            continue
+        page = _CUTOFF_PAGES.get(record["page_id"])
+        left = bad = 0
+        for item_id in record["items"]:
+            outcome, _code = _outcome_locked(page, item_id, now)
+            if outcome == OUTCOME_WAIT:
+                left += 1
+                waiting.append(record["labels"].get(item_id, ""))
+            elif outcome != OUTCOME_COMMITTED:
+                bad += 1
+        if not left:
+            deciding.append(record)
+            lost += bad
+    if waiting:
+        return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
+    for record in deciding:
+        _end_lost_record_locked(record)
+    if lost:
+        failures = [(str(lost), OUTCOME_UNKNOWN, CODE_LOST_EDITS)]
+        return {**base, "state": READ_FAIL, "verdict": OUTCOME_UNKNOWN, "message": _failure_message(failures)}
+    return None
+
+
+def _end_lost_record_locked(record: dict[str, Any]) -> None:
+    record["done"] = True
+    page = _CUTOFF_PAGES.get(record["page_id"])
+    if page is not None:
+        for item_id in record["items"]:
+            fact = page["facts"].get(item_id)
+            if fact is not None:
+                fact["subs"].discard(record["pin"])
+    records = _CUTOFF_LOST.get(record["host_id"])
+    if records and record in records:
+        records.remove(record)
+        if not records:
+            _CUTOFF_LOST.pop(record["host_id"], None)
+
+
+def _fact_saved(fact: dict[str, Any]) -> bool:
+    if fact["page_state"] == ITEM_NOOP_ENDED:
+        return True
+    needed = _needed_ordinals(fact)
+    return needed is not None and all(ordinal in fact["commits"] for ordinal in needed)
+
+
+def _tab_page_gone_locked(page: dict[str, Any], now: float) -> None:
+    """A page was just decided gone: tell the registry, and when it was a bound tab
+    page with edits it never saw saved, leave a lost-edits record on its host (M9)."""
+    page_id = page["page_id"]
+    for listener in list(_PAGE_GONE_LISTENERS):
+        try:
+            listener(page_id)
+        except Exception:
+            logger.debug("A page-gone listener failed", exc_info=True)
+    where = _TAB_PAGE_INDEX.get(page_id)
+    if where is None:
+        return
+    host_id, project_key = where
+    entry = _TAB_HOSTS.get(host_id, {}).get(project_key) or {}
+    info = (entry.get("pages") or {}).get(page_id) or {}
+    # What the tab reported open or sent and the server never saw saved, and what it
+    # ended sent whose outcome it never learned (a request still in flight, or an
+    # outcome not yet told to it). An item it ended refused or skipped, or ended sent
+    # and was told, was told by its own editor.
+    def unsaved(fact: dict[str, Any], item_id: str) -> bool:
+        if not fact["reported"] or _fact_saved(fact):
+            return False
+        if fact["page_state"] in (ITEM_OPEN, ITEM_SENT):
+            return True
+        if fact["page_state"] != ITEM_SENT_ENDED:
+            return False
+        if fact["active"]:
+            return True
+        outcome, _code = _outcome_locked(page, item_id, now)
+        return outcome != OUTCOME_COMMITTED and fact["pushed"] != outcome
+    lost = [item_id for item_id, fact in page["facts"].items() if unsaved(fact, item_id)]
+    lost = lost[:CUTOFF_MAX_ITEMS_PER_SUBMISSION]
+    if not lost:
+        return
+    pin = f"lost:{page_id}"
+    for item_id in lost:
+        page["facts"][item_id]["subs"].add(pin)  # kept until the record is told
+    record = {"page_id": page_id, "host_id": host_id, "project": project_key,
+              "project_dir": info.get("project_dir") or entry.get("project_dir") or "",
+              "items": lost,
+              "labels": {item_id: page["facts"][item_id]["label"] for item_id in lost},
+              "created_at": now, "done": False, "pin": pin}
+    records = _CUTOFF_LOST.setdefault(host_id, [])
+    records.append(record)
+    while len(records) > CUTOFF_MAX_LOST_PER_HOST:
+        _end_lost_record_locked(records[0])
+        records = _CUTOFF_LOST.get(host_id, [])
+    logger.info("Run cutoff: an editor tab closed with %d unsaved edit(s); the next run of its project says so",
+                len(lost))
+
+
+def _expire_lost_locked(now: float) -> None:
+    for records in list(_CUTOFF_LOST.values()):
+        for record in list(records):
+            if now - record["created_at"] >= CUTOFF_LOST_RETENTION_SEC:
+                _end_lost_record_locked(record)
+
+
+def cutoff_sweep() -> None:
+    """The registry's periodic sweep: decides gone pages (so their bindings and records
+    follow) even when no run is put."""
+    with _LOCK:
+        _cutoff_sweep_locked(time.time(), force=True)
+
+
+def cutoff_tab_state() -> dict[str, Any]:
+    """Diagnostics and tests: the tab snapshot and the lost-edits records."""
+    with _LOCK:
+        return {
+            "hosts": {host: {key: {**entry, "pages": dict(entry["pages"])} for key, entry in projects.items()}
+                      for host, projects in _TAB_HOSTS.items()},
+            "lost": {host: [{k: v for k, v in record.items() if k != "labels"} for record in records]
+                     for host, records in _CUTOFF_LOST.items()},
+        }
 
 
 # -- binding at put (contract 5) --------------------------------------------------------
@@ -2239,6 +2734,45 @@ def cutoff_stamp(node: Any) -> tuple[str, int, int | None] | None:
     child = stamp.get("child")
     child = child if isinstance(child, int) and not isinstance(child, bool) and child >= 0 else None
     return sub_id[:96], p, child
+
+
+_CUTOFF_BIND_FAILED: "collections.OrderedDict[str, float]" = collections.OrderedDict()
+CUTOFF_MAX_BIND_FAILED = 256
+
+
+def cutoff_bind_failed(prompt_id: Any) -> None:
+    """``put``'s guard: binding this prompt's stamps raised. A ``p: 0`` stamp naming a
+    host must then not read live (H4): nothing says whether its tab was invited."""
+    prompt_id = str(prompt_id or "")[:256]
+    if not prompt_id:
+        return
+    with _LOCK:
+        _CUTOFF_BIND_FAILED[prompt_id] = time.time()
+        while len(_CUTOFF_BIND_FAILED) > CUTOFF_MAX_BIND_FAILED:
+            _CUTOFF_BIND_FAILED.popitem(last=False)
+
+
+def cutoff_bind_did_fail(prompt_id: Any) -> bool:
+    with _LOCK:
+        return str(prompt_id or "")[:256] in _CUTOFF_BIND_FAILED
+
+
+def cutoff_stamp_host(node: Any) -> str:
+    """The canvas host an Editor's stamp names (``h``, Phase 1b.2), or ``""``. It is the
+    public host id (durable rule), used only to find the tabs the run waits for."""
+    stamp = _stamp_of(node)
+    host = stamp.get("h") if stamp is not None else None
+    return host[:256] if isinstance(host, str) else ""
+
+
+def _server_submission_locked(now: float) -> dict[str, Any]:
+    """A submission the server makes for a run whose page had nothing pending but whose
+    Editor's host has a tab (refinement 1). It has no origin page and no origin items."""
+    _CUTOFF_ISSUED_COUNT[0] += 1
+    sub_id = f"{CUTOFF_ID_PREFIX}.{CUTOFF_INCARNATION}.{_CUTOFF_ISSUED_COUNT[0]}.{secrets.token_hex(4)}"
+    sub = _new_submission_locked(sub_id, "", "canvas", "bound", now)
+    sub["items_known"] = True
+    return sub
 
 
 def _freshness_locked(sub_id: str, p: int, prompt_id: str, child: int | None, now: float) -> tuple[str, dict | None]:
@@ -2302,18 +2836,36 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
         if stamp is not None:
             inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
             project = inputs.get("project")
-            stamps.append((str(editor_key), stamp, project if isinstance(project, str) else ""))
+            stamps.append((str(editor_key), stamp, project if isinstance(project, str) else "",
+                           cutoff_stamp_host(node)))
     if not stamps:
         return 0
     now = time.time()
+    events: list[dict[str, Any]] = []
     with _LOCK:
         _cutoff_sweep_locked(now)
         already = any(key[0] == prompt_id for key in _CUTOFF_BINDINGS)
-        for editor_key, (sub_id, p, child), project in stamps:
+        # One server-made submission per prompt, for its Editors whose page had
+        # nothing pending (or a replay) but whose host has tabs (Phase 1b.2).
+        made = None
+        for editor_key, (sub_id, p, child), project, host in stamps:
             if already:
                 verdict, sub = VERDICT_DUPLICATE, None
             else:
                 verdict, sub = _freshness_locked(sub_id, p, prompt_id, child, now)
+            if host and not already and (host in _TAB_HOSTS or host in _CUTOFF_LOST):
+                # The server decides which tabs this run waits for (refinement 1):
+                # the host's bound pages and an owner not bound yet, even when this
+                # page had nothing pending.
+                if verdict == VERDICT_OK and sub is not None:
+                    _invite_tabs_locked(sub, host, project, now, events)
+                elif verdict == VERDICT_LEGACY:
+                    target = made if made is not None else _server_submission_locked(now)
+                    if _invite_tabs_locked(target, host, project, now, events) or target is made:
+                        made = target
+                        sub, sub_id, verdict = target, target["id"], VERDICT_OK
+                    else:
+                        _CUTOFF_SUBMISSIONS.pop(target["id"], None)  # nothing to wait for
             # A legacy `p = 1` stamp still binds, as `legacy`, which the gate reads live:
             # a replay of a released id must not fail as unrecorded (audit H-1). A
             # `p = 0` one needs none: the gate never looks.
@@ -2335,7 +2887,9 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
                 if key[0] == prompt_id:
                     binding["verdict"] = VERDICT_DUPLICATE
         _notify_changed_locked()
-        return sum(1 for key in _CUTOFF_BINDINGS if key[0] == prompt_id)
+        count = sum(1 for key in _CUTOFF_BINDINGS if key[0] == prompt_id)
+    _emit(events)
+    return count
 
 
 def release_cutoff_prompts(prompt_ids) -> int:
@@ -2442,7 +2996,7 @@ def cutoff_read_state(prompt_id: Any, editor_key: Any, directory: str) -> dict[s
                         if item_dir == "*" or _matches(directory, item_dir)]
             if failures:
                 return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
-            return {**base, "state": READ_READY}
+            return _lost_read_locked(sub, directory, now, base) or {**base, "state": READ_READY}
         page = _CUTOFF_PAGES.get(sub["page_id"])
         if not sub["items_known"]:
             if page is None or _page_gone_locked(page, now):
@@ -2461,11 +3015,19 @@ def cutoff_read_state(prompt_id: Any, editor_key: Any, directory: str) -> dict[s
                 waiting.append(label)
             else:
                 failures.append((label, outcome, code))
+        # The tabs the server invited (Phase 1b.2): their lists and items.
+        invite_waiting, invite_failures, tab_waiting = _invites_read_locked(sub, directory, now)
+        failures.extend(invite_failures)
         if failures:
             return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
+        if tab_waiting is not None:
+            # A tab has not listed yet: how many edits it holds is not known.
+            return {**base, "state": READ_WAIT, "left": None, "kinds": sorted(set(filter(None, waiting))),
+                    "tab": tab_waiting}
+        waiting.extend(invite_waiting)
         if waiting:
             return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
-        return {**base, "state": READ_READY}
+        return _lost_read_locked(sub, directory, now, base) or {**base, "state": READ_READY}
 
 
 def wait_for_cutoff_change(timeout: float) -> None:
@@ -2496,6 +3058,19 @@ _CODE_WORDS = {
 def _failure_message(failures: list[tuple[str, str, str]]) -> str:
     """A node error naming the edit (``(label, outcome, code)``): never the live project."""
     label, outcome, code = failures[0]
+    # A mounted tab's failures (Phase 1b.2) name the tab, not an edit; the label is
+    # the tab's workflow name (or, for lost edits, how many).
+    if code == CODE_TAB_GONE_BEFORE_LIST:
+        return "The editor tab closed before it listed its edits; the Editor did not read the project."
+    if code == CODE_TAB_NO_ANSWER:
+        named = f" ({label})" if label else ""
+        return (f"The editor tab{named} did not answer; the Editor did not read the project. "
+                "Switch to it and run again, or close it.")
+    if code == CODE_LOST_EDITS:
+        count = int(label) if label.isdigit() else 0
+        noun, verb = ("edit", "was") if count == 1 else ("edits", "were")
+        return (f"The editor tab closed with {count or 'some'} {noun} that {verb} never saved; "
+                "the Editor did not read the project. Run it again to use the project as it is.")
     what = (label[:1].upper() + label[1:]) if label else "An edit"
     if code == "not_sent":
         # Ended on the page with nothing sent for it: an edit given up before its
@@ -2565,5 +3140,9 @@ def reset_for_tests() -> None:
         _CUTOFF_TOMBSTONES.clear()
         _CUTOFF_WAKERS.clear()
         _CUTOFF_HOLDS.clear()
+        _TAB_HOSTS.clear()
+        _TAB_PAGE_INDEX.clear()
+        _CUTOFF_LOST.clear()
+        _CUTOFF_BIND_FAILED.clear()
         _CUTOFF_ISSUED_COUNT[0] = 0
         _CUTOFF_LAST_SWEEP[0] = 0.0

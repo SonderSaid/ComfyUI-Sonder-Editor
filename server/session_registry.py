@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from aiohttp import web
 
-from . import control_descriptors, control_rows, control_views, validation_refusal
+from . import control_descriptors, control_rows, control_views, sdk_runs, validation_refusal
 
 logger = logging.getLogger("sonder_editor")
 
@@ -113,6 +113,17 @@ _last_release: dict[HostKey, dict[str, Any]] = {}
 # Ephemeral transport only. The canvas graph owns the values. Pending requests
 # survive poll/socket interruptions until the canvas acknowledges them.
 _controls_relay: dict[HostKey, dict[str, Any]] = {}
+# Run cutoff Phase 1b.2: the cutoff-channel pages of mounted tabs, per host key:
+# page id -> {"session_id", "project_dir"}. A page binds while its tab owns the
+# host; it stays (draining) after the owner leaves its session, until it says it
+# has nothing unsettled (`unbind_tab_page`) or its channel is gone. The cutoff
+# store reads a copy (`_sync_tab_host_locked`): a run's `put` cannot take `_lock`.
+_tab_pages: dict[HostKey, dict[str, dict[str, Any]]] = {}
+# Per host key: the tab session whose bound page went away (closed, crashed,
+# discarded). Its owner stays active until its heartbeat goes stale, but no page of
+# it will bind again: a run does not wait for it (what it left unsaved is a
+# lost-edits record). Ends when that session binds again or another owns the key.
+_tab_gone_sessions: dict[HostKey, str] = {}
 _debug_events: deque[dict[str, Any]] = deque(maxlen=120)
 _diag_events: deque[dict[str, Any]] = deque(maxlen=2048)
 _diag_boot: dict[str, Any] | None = None
@@ -453,6 +464,8 @@ def _release_owner_locked(
     if not owner:
         return None
     _sessions.pop(key, None)
+    _tab_gone_sessions.pop(key, None)
+    _sync_tab_host_locked(key)
     _clear_controls_locked(key)
     reclaim = _tab_reclaims.get(key)
     if reclaim is not None:
@@ -521,13 +534,119 @@ def _set_owner_locked(key: HostKey, owner: dict[str, Any]) -> dict[str, Any]:
     """Every claim goes through here: a new owner ends the last release's reason."""
     _sessions[key] = owner
     _last_release.pop(key, None)
+    if _tab_gone_sessions.get(key) not in (None, owner.get("session_id")):
+        _tab_gone_sessions.pop(key, None)
+    _sync_tab_host_locked(key)
     return owner
+
+
+def _sync_tab_host_locked(key: HostKey) -> None:
+    """Tell the cutoff store which tab pages a host has (Phase 1b.2): every bound
+    page (draining when its session no longer owns the host) and whether an active
+    tab owner has bound none yet, so a run waits for its bind (audit H1)."""
+    owner = _sessions.get(key)
+    tab_owner = owner if owner and owner.get("host_mode") == "tab" else None
+    session_id = str(tab_owner.get("session_id") or "") if tab_owner else ""
+    pages = _tab_pages.get(key) or {}
+    entry_pages = {page_id: {"project_dir": info.get("project_dir", ""),
+                             "draining": not session_id or info.get("session_id") != session_id}
+                   for page_id, info in pages.items()}
+    owner_unbound = bool(tab_owner and (tab_owner.get("status") or "active") == "active"
+                         and _tab_gone_sessions.get(key) != session_id
+                         and not any(not info["draining"] for info in entry_pages.values()))
+    label = ""
+    if tab_owner:
+        label = (_workflow_name((tab_owner.get("anchor") or {}).get("workflow_path", ""))
+                 or str(tab_owner.get("workflow_label") or ""))
+    entry = None
+    if entry_pages or owner_unbound:
+        entry = {"pages": entry_pages, "owner_unbound": owner_unbound, "label": label}
+    try:
+        sdk_runs.cutoff_set_tab_host(key[0], key[1], entry)
+    except Exception:
+        logger.exception("Run cutoff: could not record a host's editor tab pages")
+
+
+async def bind_tab_page(project_id: str, host_id: str, session_id: str, page_id: str, project_dir: str = "") -> str:
+    """A mounted tab's cutoff-channel page binds to the host its tab owns (Phase 1b.2):
+    ``ok``, or ``not_owner`` (no tab owner with this session at that key) or
+    ``page_unknown`` (no live channel with that page id)."""
+    key = (str(project_id or ""), str(host_id or ""))
+    session_id, page_id = str(session_id or ""), str(page_id or "")
+    if not key[0] or not key[1] or not session_id or not page_id:
+        return "invalid"
+    if not sdk_runs.cutoff_page_alive(page_id):
+        return "page_unknown"
+    async with _lock:
+        owner = _sessions.get(key)
+        if not owner or owner.get("host_mode") != "tab" or owner.get("session_id") != session_id:
+            return "not_owner"
+        for other_key, pages in list(_tab_pages.items()):
+            if other_key != key and page_id in pages:
+                pages.pop(page_id, None)  # bound at an older key: one binding per page
+                if not pages:
+                    _tab_pages.pop(other_key, None)
+                _sync_tab_host_locked(other_key)
+        pages = _tab_pages.setdefault(key, {})
+        for other_id, info in list(pages.items()):
+            if other_id != page_id and info.get("session_id") == session_id:
+                pages.pop(other_id, None)  # the same tab's earlier channel page
+        pages[page_id] = {"session_id": session_id, "project_dir": str(project_dir or "")}
+        if _tab_gone_sessions.get(key) == session_id:
+            _tab_gone_sessions.pop(key, None)  # the same tab came back on a new channel
+        _sync_tab_host_locked(key)
+    return "ok"
+
+
+async def unbind_tab_page(project_id: str, host_id: str, session_id: str, page_id: str) -> str:
+    """A released or displaced tab with nothing unsettled lets go of its host: ``ok``
+    or ``not_bound``. Found wherever a re-home moved it."""
+    session_id, page_id = str(session_id or ""), str(page_id or "")
+    async with _lock:
+        for key, pages in list(_tab_pages.items()):
+            info = pages.get(page_id)
+            if info is None or info.get("session_id") != session_id:
+                continue
+            pages.pop(page_id, None)
+            if not pages:
+                _tab_pages.pop(key, None)
+            _sync_tab_host_locked(key)
+            return "ok"
+    return "not_bound"
+
+
+async def _drop_gone_tab_page(page_id: str) -> None:
+    async with _lock:
+        for key, pages in list(_tab_pages.items()):
+            info = pages.pop(page_id, None)
+            if info is not None:
+                if not pages:
+                    _tab_pages.pop(key, None)
+                owner = _sessions.get(key)
+                if owner and owner.get("session_id") == info.get("session_id"):
+                    _tab_gone_sessions[key] = str(info.get("session_id") or "")
+                _sync_tab_host_locked(key)
+
+
+def _on_cutoff_page_gone(page_id: str) -> None:
+    """Told by the cutoff store, under its lock and from any thread: only schedules."""
+    loop = _event_loop
+    if loop is None or loop.is_closed():
+        return
+    try:
+        loop.call_soon_threadsafe(lambda: loop.create_task(_drop_gone_tab_page(page_id)))
+    except RuntimeError:
+        pass
+
+
+sdk_runs.add_page_gone_listener(_on_cutoff_page_gone)
 
 
 def _orphan_owner_locked(key: HostKey, owner: dict[str, Any], events: list[tuple[str, dict[str, Any]]]) -> None:
     last_seen = float(owner.get("last_seen", 0.0) or 0.0)
     owner["status"] = "orphaned"
     owner["orphan_expires_at"] = _now() + ORPHAN_TTL_SECONDS
+    _sync_tab_host_locked(key)
     _record_debug_event(
         "orphan",
         key,
@@ -550,6 +669,7 @@ def _reactivate_owner_locked(key: HostKey, owner: dict[str, Any], events: list[t
     owner["status"] = "active"
     owner["orphan_expires_at"] = 0.0
     owner["last_seen"] = _now()
+    _sync_tab_host_locked(key)
     _record_debug_event(
         "reactivate",
         key,
@@ -1820,6 +1940,17 @@ def _move_owner_locked(old: HostKey, new: HostKey, events: list[tuple[str, dict[
     for table in (_tab_reclaims, _widget_state, _widget_sources, _run_requests):
         if old in table:
             table[new] = table.pop(old)
+    # The tab's cutoff pages and lost-edits records follow it (Phase 1b.2).
+    moved_pages = _tab_pages.pop(old, None)
+    if moved_pages:
+        _tab_pages.setdefault(new, {}).update(moved_pages)
+    if old in _tab_gone_sessions:
+        _tab_gone_sessions[new] = _tab_gone_sessions.pop(old)
+    # Moved first: a run waiting for the tab's bind must follow it, not end at the
+    # old key's sync.
+    sdk_runs.cutoff_move_tab_host(old[1], new[1])
+    _sync_tab_host_locked(old)
+    _sync_tab_host_locked(new)
     _clear_controls_locked(old)
     _clear_controls_locked(new)
     _last_release.pop(old, None)
@@ -1865,7 +1996,10 @@ def _refresh_anchor_locked(key: HostKey, host: dict[str, Any]) -> None:
     the tab's workflow current."""
     owner = _sessions.get(key)
     if owner and owner.get("host_mode") == "tab":
+        before = (owner.get("anchor") or {}).get("workflow_path", "")
         owner["anchor"] = _anchor_from_host(host)
+        if owner["anchor"].get("workflow_path", "") != before:
+            _sync_tab_host_locked(key)  # the tab's name in a run's wait text
 
 
 async def get_stranded_tabs(project_id: str, host_id: str, source_node_id: str = "") -> list[dict[str, Any]]:
@@ -2191,6 +2325,12 @@ async def _broadcast_after(project_id: str, event: dict[str, Any], delay: float)
 
 
 async def sweep_stale_sessions_once() -> int:
+    # Gone cutoff pages are decided here too, so a closed tab's binding ends even
+    # when no run is put (the store tells `_on_cutoff_page_gone`).
+    try:
+        sdk_runs.cutoff_sweep()
+    except Exception:
+        logger.exception("Run cutoff: the page sweep failed")
     events: list[tuple[str, dict[str, Any]]] = []
     evicted = 0
     sweep_started_at = time.monotonic() * 1000.0

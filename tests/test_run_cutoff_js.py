@@ -842,3 +842,146 @@ out.push([
 ]);
 """)
     assert urls == ["ws://127.0.0.1:8188/api/sonder-editor/ws?role=page", "wss://host.example/sonder-editor/ws?role=page"]
+
+
+# -- Phase 1b.2: a mounted tab's check -------------------------------------------------------
+
+TAB = """
+const tabCheck = cut.createRunCutoff({ socketFactory: FakeWS, now, mintId, log: () => {}, reportAll: true,
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimer: () => {} });
+tabCheck._start();
+await Promise.resolve();
+const tws = sockets[sockets.length - 1];
+const tdeliver = (message) => tws.onmessage({ data: JSON.stringify(message) });
+const tready = (extra = {}) => tdeliver({ type: "cutoff_ready", page_id: "page-T", resume: "secret",
+    incarnation: "inc-1", ids, seq: 0, resumed: false, outcomes: [], ...extra });
+const tsent = (type) => tws.sent.filter((message) => message.type === type);
+"""
+
+
+def test_a_tab_reports_every_item_with_its_label_when_it_opens():
+    (states,) = _run(TAB + """
+tready();
+const item = tabCheck.open({ projectId: "Proj", label: "prompt edit" });
+item.end();
+out.push(tsent("cutoff_state").map((m) => [m.state, m.label || ""]));
+""")
+    # Known from its open: the end is reported too, the label only once.
+    assert states == [["open", "prompt edit"], ["unsent_ended", ""]]
+
+
+def test_a_canvas_check_still_reports_only_what_it_listed():
+    (states,) = _run("""
+ready();
+const item = check.open({ projectId: "Proj", label: "x" });
+item.end();
+out.push(sentOf("cutoff_state").length);
+""")
+    assert states == 0
+
+
+def test_a_tab_binds_on_every_ready_and_unbinds_when_asked():
+    (counts,) = _run(TAB + """
+const ackAll = () => { for (const m of [...tws.sent]) if (Number.isInteger(m.seq)) tdeliver({ type: "cutoff_ack", seq: m.seq, result: "ok" }); };
+// One message per number: a bind sent during the ready may also go out in its resend.
+const binds = () => new Set(tsent("cutoff_bind").map((m) => m.seq)).size;
+const counts = [];
+tabCheck.bindTab({ projectId: "Proj", hostId: "H", sessionId: "tab-1" });
+tready(); ackAll(); counts.push(binds());
+let mark = binds();
+tready({ resumed: true, seq: 99 }); ackAll(); counts.push(binds() - mark);
+tabCheck.unbindTab(); ackAll();
+mark = binds();
+tready({ resumed: true, seq: 99 }); ackAll(); counts.push(binds() - mark);
+counts.push(tsent("cutoff_unbind").map((m) => [m.project_id, m.host_id, m.session_id]));
+out.push(counts);
+""")
+    # Bound before the first ready (queued; the ready clears the old identity's
+    # outbox and binds again), once more per ready, none after the unbind.
+    assert counts[0] >= 1
+    assert counts[1] == 1
+    assert counts[2] == 0
+    assert counts[3] == [["Proj", "H", "tab-1"]]
+
+
+def test_an_ask_is_answered_with_the_tabs_unsettled_items():
+    (joins,) = _run(TAB + """
+tready();
+const open = tabCheck.open({ projectId: "Proj", label: "prompt edit" });
+const done = tabCheck.open({ projectId: "Proj", label: "clip move" });
+done.end();
+tdeliver({ type: "cutoff_join_ask", submission: "c1.x.1.y", project_id: "Proj", host_id: "H" });
+out.push(tsent("cutoff_join").map((m) => [m.submission, (m.items || []).map((i) => [i.id === open.id, i.state, i.label])]));
+""")
+    assert joins == [["c1.x.1.y", [[True, "open", "prompt edit"]]]]
+
+
+def test_an_ask_with_nothing_unsettled_answers_empty_without_touching_the_queues():
+    (joins, sealed) = _run(TAB + """
+tready();
+let sealedCount = 0;
+tabCheck.registerQueue({ sealCoalescing: () => { sealedCount += 1; } });
+tdeliver({ type: "cutoff_join_ask", submission: "c1.x.1.y" });
+out.push(tsent("cutoff_join").map((m) => m.items));
+out.push(sealedCount);
+""")
+    assert joins == [[]]
+    assert sealed == 0
+
+
+def test_an_ask_commits_focused_fields_and_seals_coalescing_when_something_is_pending():
+    (joins, sealed) = _run(TAB + """
+tready();
+let sealedCount = 0;
+tabCheck.registerQueue({ sealCoalescing: () => { sealedCount += 1; } });
+tabCheck.registerHost({ commitFocused: () => { tabCheck.open({ projectId: "Proj", label: "prompt edit" }); } });
+tdeliver({ type: "cutoff_join_ask", submission: "c1.x.1.y" });
+out.push(tsent("cutoff_join").map((m) => m.items.map((i) => i.label)));
+out.push(sealedCount);
+""")
+    assert joins == [["prompt edit"]]
+    assert sealed == 1
+
+
+def test_a_draining_tab_unbinds_only_once_everything_settled():
+    (before, after) = _run(TAB + """
+tready();
+tabCheck.bindTab({ projectId: "Proj", hostId: "H", sessionId: "tab-1" });
+const item = tabCheck.open({ projectId: "Proj", label: "x" });
+const { token } = (() => { const h = new Headers(item.headers()); return { token: tabCheck.observeSend("POST", `${P}/queue`, h) }; })();
+tabCheck.unbindTabWhenSettled();
+out.push(tsent("cutoff_unbind").length);
+tabCheck.observeReply(token, { status: 200, headers: new Headers({ "Content-Type": "application/json" }) });
+item.end();
+await tick();
+out.push(tsent("cutoff_unbind").length);
+""")
+    assert before == 0
+    assert after == 1
+
+
+def test_a_draining_tab_waits_for_a_save_still_queued_behind_another():
+    """1b.2 audit finding 1: a save waiting behind a running one has no item yet; the
+    host's `busy()` keeps the page bound until it is sent and settled."""
+    (first, second, third, unbound) = _run(TAB + """
+tready();
+tabCheck.bindTab({ projectId: "Proj", hostId: "H", sessionId: "tab-1" });
+let waiting = true;
+let unboundCalls = 0;
+tabCheck.unbindTabWhenSettled({ busy: () => waiting, onUnbound: () => { unboundCalls += 1; } });
+await new Promise(r => setTimeout(r, 300));
+out.push(tsent("cutoff_unbind").length);
+// The waiting save is sent now: its item opens before the busy flag clears.
+const item = tabCheck.open({ projectId: "Proj", label: "prompt edit" });
+waiting = false;
+await new Promise(r => setTimeout(r, 300));
+out.push(tsent("cutoff_unbind").length);
+const h = new Headers(item.headers());
+const token = tabCheck.observeSend("POST", `${P}/queue`, h);
+tabCheck.observeReply(token, { status: 200, headers: new Headers({ "Content-Type": "application/json" }) });
+item.end();
+await tick();
+out.push(tsent("cutoff_unbind").length);
+out.push(unboundCalls);
+""")
+    assert (first, second, third, unbound) == (0, 0, 1, 1)

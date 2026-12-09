@@ -56,7 +56,8 @@ export const SESSION_SCOPED = Object.freeze(new Set([
 export const CANVAS_EXCLUSIONS = Object.freeze({
     // The graph widget is the run's input and is set synchronously on the canvas
     // page; these PUTs only publish it to mounted tabs (Phase 1 refinement 5). A
-    // mounted tab's own publishes are Phase 1b.
+    // mounted tab's own publishes are left out too (Phase 1b.2 refinement 6): the
+    // canvas applies them through its relay, and a Run reads the canvas widget.
     [`POST ${P}/control_changes`]: "relay publish; the canvas widget is the run's input",
     [`PUT ${P}/widget_state`]: "relay publish; the canvas widget is the run's input",
     // A deferred job: accepted is not committed, and a run never waits on an export.

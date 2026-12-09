@@ -31,13 +31,22 @@ the first identity's connection (into its grace) before it opens the new one.
   by the routes' own resolver; an item that does not resolve holds every Editor of
   the submission. A list that cannot be taken whole (not a list, over 512 items, an
   entry without a UUID id) fails the submission: answered ``malformed``.
-* ``cutoff_state {id, state, writes?}`` (``writes``: a unit's write count when it ends
-  ``sent_ended``; ``noop_ended`` is the page's verified no-op), ``cutoff_release {submission}``,
+* ``cutoff_state {id, state, writes?, label?}`` (``writes``: a unit's write count when it
+  ends ``sent_ended``; ``noop_ended`` is the page's verified no-op; ``label``: the gesture
+  kind a mounted tab sends with each item it opens), ``cutoff_release {submission}``,
   ``cutoff_posted {submission, prompt_id | null}``.
+* **A mounted tab** (Phase 1b.2): ``cutoff_bind {project_id, host_id, session_id}`` on
+  every ``cutoff_ready`` and after a re-home, checked by `session_registry` against the
+  host's tab owner (``ok``, or why not); ``cutoff_unbind {project_id, host_id,
+  session_id}`` once a released or displaced tab has nothing unsettled;
+  ``cutoff_join {submission, items}``, an invited page's list, resolved as
+  ``cutoff_items`` is (``ok``, ``not_invited``, ``malformed``).
 
 **Server to page.** ``cutoff_ping``; ``cutoff_outcome {id, outcome, code}``;
 ``cutoff_wait {submission, prompt_id, left, kinds}``; ``cutoff_failed {submission,
-prompt_id, reason}``. Outcomes are restated on resume, not acknowledged.
+prompt_id, reason}``; ``cutoff_join_ask {submission, project_id, host_id}`` and
+``cutoff_join_cancel {submission}`` (Phase 1b.2).
+Outcomes and asks are restated on resume, not acknowledged.
 """
 
 from __future__ import annotations
@@ -60,7 +69,8 @@ PING_EVERY_SEC = 10.0
 MAX_PROJECTS_PER_LIST = 32
 MAX_MESSAGE_BYTES = 512 * 1024
 
-_EVENT_TYPES = {"outcome": "cutoff_outcome", "wait": "cutoff_wait", "failed": "cutoff_failed"}
+_EVENT_TYPES = {"outcome": "cutoff_outcome", "wait": "cutoff_wait", "failed": "cutoff_failed",
+                "join_ask": "cutoff_join_ask", "join_cancel": "cutoff_join_cancel"}
 
 
 def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -70,6 +80,11 @@ def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
     if message_type == "cutoff_outcome":
         return {"type": message_type, "id": event.get("id", ""), "outcome": event.get("outcome", ""),
                 "code": event.get("code", "")}
+    if message_type == "cutoff_join_cancel":
+        return {"type": message_type, "submission": event.get("submission", "")}
+    if message_type == "cutoff_join_ask":
+        return {"type": message_type, "submission": event.get("submission", ""),
+                "project_id": event.get("project_id", ""), "host_id": event.get("host_id", "")}
     if message_type == "cutoff_wait":
         return {"type": message_type, "submission": event.get("submission", ""),
                 "prompt_id": event.get("prompt_id", ""), "left": event.get("left"),
@@ -117,10 +132,14 @@ async def resolve_items(items: Any, resolve: Callable[[str], Awaitable[str | Non
     return resolved
 
 
-async def serve_page(request: web.Request, resolve: Callable[[str], Awaitable[str | None]]) -> web.WebSocketResponse:
+async def serve_page(request: web.Request, resolve: Callable[[str], Awaitable[str | None]],
+                     tabs: Any = None) -> web.WebSocketResponse:
     """Serve one page's cutoff channel until it closes.
 
     ``resolve(project)`` answers a project id's directory, or None, off the event loop.
+    ``tabs`` binds and unbinds mounted tab pages (`session_registry`; Phase 1b.2): its
+    ``bind_tab_page(project_id, host_id, session_id, page_id, project_dir)`` and
+    ``unbind_tab_page(project_id, host_id, session_id, page_id)`` are awaited.
     """
     ws = web.WebSocketResponse(heartbeat=HEARTBEAT_SEC, max_msg_size=MAX_MESSAGE_BYTES)
     await ws.prepare(request)
@@ -168,7 +187,7 @@ async def serve_page(request: web.Request, resolve: Callable[[str], Awaitable[st
             if not isinstance(data, dict):
                 continue
             try:
-                reply = await _handle(data, state, resolve)
+                reply = await _handle(data, state, resolve, tabs)
             except Exception:
                 logger.exception("Cutoff channel message failed")
                 reply = None
@@ -184,7 +203,7 @@ async def serve_page(request: web.Request, resolve: Callable[[str], Awaitable[st
 
 
 async def _handle(data: dict[str, Any], state: dict[str, Any],
-                  resolve: Callable[[str], Awaitable[str | None]]) -> list[dict[str, Any]]:
+                  resolve: Callable[[str], Awaitable[str | None]], tabs: Any = None) -> list[dict[str, Any]]:
     message_type = str(data.get("type") or "")
     if message_type == "cutoff_hello":
         if state["page_id"]:
@@ -193,9 +212,11 @@ async def _handle(data: dict[str, Any], state: dict[str, Any],
             sdk_runs.cutoff_channel_closed(state["page_id"], None, state["conn"])
         answer = sdk_runs.cutoff_hello(data.get("page_id"), data.get("resume"), data.get("open_sent") or ())
         state["page_id"], state["conn"] = answer["page_id"], answer["conn"]
-        return [{"type": "cutoff_ready", "page_id": answer["page_id"], "resume": answer["resume"],
-                 "ids": answer["ids"], "incarnation": answer["incarnation"], "outcomes": answer["outcomes"],
-                 "seq": answer["seq"], "resumed": answer["resumed"]}]
+        ready = [{"type": "cutoff_ready", "page_id": answer["page_id"], "resume": answer["resume"],
+                  "ids": answer["ids"], "incarnation": answer["incarnation"], "outcomes": answer["outcomes"],
+                  "seq": answer["seq"], "resumed": answer["resumed"]}]
+        # Asks the page has not answered, after its ready (Phase 1b.2).
+        return ready + [message for message in map(_event_message, answer.get("asks") or ()) if message]
     page_id = state["page_id"]
     if not page_id:
         return [{"type": "cutoff_error", "code": "no_hello"}]
@@ -203,20 +224,39 @@ async def _handle(data: dict[str, Any], state: dict[str, Any],
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
         return [{"type": "cutoff_ack", "seq": seq, "result": "invalid_seq"}]
     items = None
-    if message_type == "cutoff_items":
+    project_dir = ""
+    if message_type in ("cutoff_items", "cutoff_join"):
         # Resolved before the sequence number is taken: the resolve awaits, and a
         # message is accepted only once it can be applied whole.
         items = await resolve_items(data.get("items"), resolve)
+    elif message_type == "cutoff_bind":
+        project_dir = (await resolve_items([{"id": "", "project": data.get("project_id")}], resolve) or [{}])[0]
+        project_dir = str((project_dir or {}).get("project_dir") or "")
     taken = sdk_runs.cutoff_accept_seq(page_id, seq)
     if taken != sdk_runs.SEQ_OK:
         return [{"type": "cutoff_ack", "seq": seq, "result": taken}]
     try:
+        if message_type in ("cutoff_bind", "cutoff_unbind"):
+            result = await _bind(message_type, data, page_id, project_dir, tabs)
+            return [{"type": "cutoff_ack", "seq": seq, "result": result}]
         return _apply(message_type, data, page_id, seq, items)
     except Exception:
         # Not applied: give the number back so the resend is taken (audit L-2).
         sdk_runs.cutoff_rewind_seq(page_id, seq)
         logger.exception("Cutoff channel message failed")
         return [{"type": "cutoff_ack", "seq": seq, "result": "error"}]
+
+
+async def _bind(message_type: str, data: dict[str, Any], page_id: str, project_dir: str, tabs: Any) -> str:
+    """A mounted tab's page binds to (or lets go of) its host (Phase 1b.2)."""
+    if tabs is None:
+        return "ignored"
+    project_id = str(data.get("project_id") or "")[:256]
+    host_id = str(data.get("host_id") or "")[:256]
+    session_id = str(data.get("session_id") or "")[:256]
+    if message_type == "cutoff_bind":
+        return await tabs.bind_tab_page(project_id, host_id, session_id, page_id, project_dir)
+    return await tabs.unbind_tab_page(project_id, host_id, session_id, page_id)
 
 
 def _apply(message_type: str, data: dict[str, Any], page_id: str, seq: int, items: Any) -> list[dict[str, Any]]:
@@ -228,7 +268,9 @@ def _apply(message_type: str, data: dict[str, Any], page_id: str, seq: int, item
                                        kind="sdk" if data.get("kind") == "sdk" else "canvas")
     elif message_type == "cutoff_state":
         result = "ok" if sdk_runs.cutoff_item_state(page_id, data.get("id"), data.get("state"),
-                                                    data.get("writes")) else "ignored"
+                                                    data.get("writes"), data.get("label")) else "ignored"
+    elif message_type == "cutoff_join":
+        result = sdk_runs.cutoff_join(page_id, data.get("submission"), items)
     elif message_type == "cutoff_release":
         result = "ok" if sdk_runs.cutoff_release_submission(page_id, data.get("submission")) else "ignored"
     elif message_type == "cutoff_posted":

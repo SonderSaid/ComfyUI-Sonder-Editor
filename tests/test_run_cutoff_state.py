@@ -996,7 +996,7 @@ def test_a_message_that_fails_to_apply_is_answered_error_and_its_resend_is_taken
     state = {"page_id": "", "conn": None}
     calls = []
 
-    def flaky(page_id, item_id, item_state, writes=None):
+    def flaky(page_id, item_id, item_state, writes=None, label=None):
         calls.append(item_id)
         if len(calls) == 1:
             raise RuntimeError("boom")

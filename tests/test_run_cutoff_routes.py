@@ -220,9 +220,11 @@ HELPER_RUN_READING = sorted(set(HELPER_ROUTES) & RUN_READING)
 # Run-reading routes no page seals in Phase 1, with when that ends.
 EXEMPT = {
     # Refinement 5: on the canvas page the graph widget is the run's input; these only
-    # publish it. Expiry: Phase 1b seals a mounted tab's publishes and records them.
-    f"PUT {P}/widget_state": "mirror; Phase 1b",
-    f"POST {P}/control_changes": "mirror; Phase 1b",
+    # publish it. A mounted tab's publishes stay unsealed too (Phase 1b.2 refinement
+    # 6): the canvas applies them through its relay, a canvas Run waits for a relay
+    # cycle in flight (`controls_run_wait.js`), and the run reads the canvas widget.
+    f"PUT {P}/widget_state": "mirror; the canvas widget is the run's input",
+    f"POST {P}/control_changes": "mirror; the canvas relay cycle is waited for",
     # A deferred job: accepted is not committed, and a run never waits on an export.
     f"POST {P}/render_timeline": "never sealed",
 }

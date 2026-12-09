@@ -17714,7 +17714,9 @@ if routes is not None:
         if request.query.get("role") == "page":
             # The page's cutoff channel (Run Marks the Cutoff): page-scoped, no project
             # subscription, heartbeat on; the project sockets below keep their settings.
-            return await cutoff_channel.serve_page(request, _resolve_cutoff_project)
+            from . import session_registry as _tab_bindings
+
+            return await cutoff_channel.serve_page(request, _resolve_cutoff_project, _tab_bindings)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         # SwarmUI's ComfyBackendDirect proxy needs a Comfy-style sid to close cleanly.

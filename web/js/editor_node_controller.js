@@ -48,7 +48,7 @@ import { createCanvasControlsHost } from "./controls_host_canvas.js";
 import { createCanvasControlsRelay } from "./controls_canvas_relay.js";
 import { createRunOutputsClient } from "./run_outputs_client.js";
 import { BRANCH_WAIT_MS, runBranch } from "./run_registration.js";
-import { waitForControls } from "./controls_run_wait.js";
+import { registerControlsRelay, waitForControls } from "./controls_run_wait.js";
 import { getRunCutoff } from "./run_cutoff.js";
 import { createCanvasViewsHost } from "./views_hosts.js";
 import { viewPathState } from "./control_bindings.js";
@@ -2048,6 +2048,8 @@ export class EditorNodeController {
     }
 
     _teardownProjectSync({ preserveRetry = false } = {}) {
+        this._unregisterControlsRelay?.();
+        this._unregisterControlsRelay = null;
         this._controlsRelay?.destroy();
         this._controlsRelay = null;
         this.runOutputs?.dispose();
@@ -2187,6 +2189,9 @@ export class EditorNodeController {
             identity: () => ({ projectId: this._projectId(), hostId: this._hostId(), sessionId: this._editorSessionId }),
             connected: () => this._syncSubscribed && this.state.syncConnectionState === "open",
         });
+        // A canvas Run waits for a relay cycle in flight (Run cutoff Phase 1b.2).
+        this._unregisterControlsRelay?.();
+        this._unregisterControlsRelay = registerControlsRelay(this._controlsRelay);
         // Observed outputs of the runs this canvas host registers (data only;
         // Output Views read it). Canvas and fullscreen share this owner scope;
         // reads name this node's workflow, so another workflow tab whose Editor

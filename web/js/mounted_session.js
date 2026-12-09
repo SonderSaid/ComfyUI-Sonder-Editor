@@ -159,6 +159,7 @@ export function createPageDisplacement({
     destroyEditor,
     show,
     showReleased = () => {},
+    afterDrain = () => {},
     blockKeys = () => () => {},
     drainTimeoutMs = DISPLACED_DRAIN_TIMEOUT_MS,
     setTimer = (fn, ms) => setTimeout(fn, ms),
@@ -183,6 +184,8 @@ export function createPageDisplacement({
             Promise.resolve().then(drain),
             new Promise(resolve => setTimer(resolve, drainTimeoutMs)),
         ]).catch(() => {}).finally(() => {
+            // Before the editor closes, so the host can still see what it holds.
+            attempt("After the drain", afterDrain);
             attempt("Closing the editor", destroyEditor);
             if (unblockKeys) attempt("Releasing keys", unblockKeys);
         });

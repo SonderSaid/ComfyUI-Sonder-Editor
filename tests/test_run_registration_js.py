@@ -501,7 +501,8 @@ for (const order of ["sonder-inner", "sonder-outer"]) {
 """)
     for row in result:
         assert row["keys"] == ["1"]
-        assert row["stamp"] == {"id": "s1", "p": 1}
+        # `h`: the canvas host the Editor runs on (Phase 1b.2).
+        assert row["stamp"] == {"id": "s1", "p": 1, "h": "page:1"}
 
 
 # -- Run cutoff Part 1.3: a call the Controls wait did not start --------------------------
@@ -541,3 +542,40 @@ def test_the_seal_has_no_barrier_hook_and_app_queue_prompt_is_left_to_the_contro
     source = (ROOT / "web" / "js" / "run_registration.js").read_text(encoding="utf-8")
     assert "barrierRefusal" not in source
     assert "app.queuePrompt = " not in source and "app.queuePrompt=" not in source
+
+
+# -- Run cutoff Phase 1b.2: every Editor names its canvas host ----------------------------
+
+
+def test_each_editor_is_stamped_with_its_host_and_nothing_pending_stamps_p_0():
+    (pending, nothing) = _run(FAKE_CUTOFF + """
+const data = { output: { "1": { class_type: "SonderEditor", inputs: {} },
+    "5:7": { class_type: "SonderEditor", inputs: {} }, "9": { class_type: "KSampler", inputs: {} } } };
+const hostFor = mod.editorHostFor(root);
+const a = mod.sealRun(data, fakeCutoff({ submission: "s1", pending: true }), hostFor);
+const b = mod.sealRun(data, fakeCutoff({ submission: null, pending: false }), hostFor);
+const stamps = (r) => Object.fromEntries(Object.entries(r.data.output).map(([k, n]) => [k, n._meta?.sonder_cutoff || null]));
+out.push(stamps(a), [stamps(b), b.submission]);
+""")
+    assert pending == {"1": {"id": "s1", "p": 1, "h": "page:1"}, "5:7": {"id": "s1", "p": 1, "h": "page:7"},
+                       "9": None}
+    assert nothing == [{"1": {"p": 0, "h": "page:1"}, "5:7": {"p": 0, "h": "page:7"}, "9": None}, None]
+
+
+def test_an_editor_with_no_host_and_nothing_pending_stays_unstamped():
+    (result,) = _run(FAKE_CUTOFF + """
+const data = { output: { "1": { class_type: "SonderEditor", inputs: {} } } };
+const r = mod.sealRun(data, fakeCutoff({ submission: null, pending: false }));
+out.push(r.data === data);
+""")
+    assert result is True
+
+
+def test_the_host_needs_no_session_on_the_canvas():
+    (result,) = _run("""
+const bare = { _nodes: [{ id: 1, _sonderController: { _hostId: () => "page:1" } },
+                        { id: 2, _sonderController: { _hostId: () => "page:2", _destroyed: true } }] };
+const hostFor = mod.editorHostFor(bare);
+out.push([hostFor("1"), hostFor("2"), hostFor("3")]);
+""")
+    assert result == ["page:1", "", ""]

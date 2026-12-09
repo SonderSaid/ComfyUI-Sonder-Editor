@@ -1424,6 +1424,10 @@ def _bind_queued_item(item) -> None:
         sdk_runs.bind_cutoff(prompt_id, prompt, str(extra_data.get("client_id") or ""))
     except Exception:
         logger.exception("Binding a queued prompt's cutoff stamp failed")
+        try:
+            sdk_runs.cutoff_bind_failed(prompt_id)
+        except Exception:
+            logger.exception("Recording a failed cutoff binding failed")
     bound = sdk_runs.bind_queued(prompt_id, prompt, roots,
                                  workflow_id=str(workflow_id or ""), client_id=str(extra_data.get("client_id") or ""))
     if bound is not None:

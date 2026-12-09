@@ -32,7 +32,7 @@ export const REFILL_BELOW = 8;
 export const MAX_ERROR_RESENDS = 3;
 
 const DROP_RESULTS = new Set(["ok", "duplicate", "ignored", "not_issued", "duplicate_list", "other_page",
-    "malformed", "unknown_type"]);
+    "malformed", "unknown_type", "not_owner", "page_unknown", "not_bound", "not_invited", "invalid"]);
 const QUIET_RESULTS = new Set(["ok", "duplicate"]);
 // Fills the number of a message dropped after repeated errors.
 const FILLER_TYPE = "cutoff_skip";

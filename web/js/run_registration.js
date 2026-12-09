@@ -159,16 +159,36 @@ export function hasEditor(output) {
  * Pure: `data` with every Editor in `output` stamped `_meta.sonder_cutoff = {id,
  * p: 1}`, on shallow copies. Without a submission, `data` comes back unchanged.
  */
-export function stampCutoff(data, submission) {
+export function stampCutoff(data, submission, hostFor = () => "") {
     const output = data?.output;
-    if (!submission || !output || typeof output !== "object") return data;
+    if (!output || typeof output !== "object") return data;
     let stamped = null;
     for (const [key, node] of Object.entries(output)) {
         if (node?.class_type !== EDITOR_CLASS) continue;
+        // `h`: the canvas host this Editor runs on (Phase 1b.2). The server finds that
+        // host's mounted tab from it and decides whether the run waits for it; with
+        // nothing pending here the stamp is `{p: 0, h}`, and an Editor with no host
+        // and nothing pending is left unstamped (Phase 1's path).
+        let host = "";
+        try { host = String(hostFor(key) || ""); } catch (_error) { host = ""; }
+        let stamp;
+        if (submission) stamp = { id: String(submission), p: 1, ...(host ? { h: host } : {}) };
+        else if (host) stamp = { p: 0, h: host };
+        else continue;
         stamped = stamped || { ...output };
-        stamped[key] = { ...node, _meta: { ...(node._meta || {}), sonder_cutoff: { id: String(submission), p: 1 } } };
+        stamped[key] = { ...node, _meta: { ...(node._meta || {}), sonder_cutoff: stamp } };
     }
     return stamped ? { ...data, output: stamped } : data;
+}
+
+/** The host id of the Editor a prompt key names on this page's graph, or "". */
+export function editorHostFor(rootGraph) {
+    return (key) => {
+        // Only the host id: an Editor whose tab is mounted may hold no session here.
+        const controller = nodeForPromptKey(rootGraph, key)?._sonderController;
+        if (!controller || controller._destroyed) return "";
+        return String(controller._hostId?.() || "");
+    };
 }
 
 /**
@@ -176,7 +196,7 @@ export function stampCutoff(data, submission) {
  * submission to report after the post (null when nothing is pending, or when the
  * prompt holds no Editor). Throws the Run's refusal when the seal fails.
  */
-export function sealRun(data, cutoff = getRunCutoff()) {
+export function sealRun(data, cutoff = getRunCutoff(), hostFor = () => "") {
     if (!hasEditor(data?.output)) return { data, submission: null };
     let sealed;
     try {
@@ -187,8 +207,8 @@ export function sealRun(data, cutoff = getRunCutoff()) {
         failure.cause = error;
         throw failure;
     }
-    if (!sealed?.pending || !sealed.submission) return { data, submission: null };
-    return { data: stampCutoff(data, sealed.submission), submission: String(sealed.submission) };
+    if (!sealed?.pending || !sealed.submission) return { data: stampCutoff(data, null, hostFor), submission: null };
+    return { data: stampCutoff(data, sealed.submission, hostFor), submission: String(sealed.submission) };
 }
 
 /** What the server is told once ComfyUI answered the post (or did not). */
@@ -362,7 +382,7 @@ export function installRunRegistration({
         if (intent) intent.seen = true;
         let sealed;
         try {
-            sealed = sealRun(data, cutoff);
+            sealed = sealRun(data, cutoff, editorHostFor(app?.graph || app?.rootGraph));
         } catch (error) {
             // A rejected promise, as any refused post: a View pane's Run settles
             // refused at once instead of waiting 30 s for `unconfirmed` (audit L4).

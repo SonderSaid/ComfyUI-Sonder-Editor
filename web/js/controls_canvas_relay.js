@@ -148,7 +148,17 @@ export function createCanvasControlsRelay({ host, identity, api, connected = () 
         // view's identity says it is new. The canvas host replaces its view
         // only when it adopts a describe.
         publishedView = null,
-        publicationSource = null;
+        publicationSource = null,
+        // A trailing cycle queued for the next microtask (Phase 1b.2: still busy).
+        owed = false;
+    // Run cutoff Phase 1b.2: Runs waiting for this relay to go idle.
+    const idleWaiters = new Set();
+    const busy = () => !destroyed && (!!active || trailing || owed);
+    const settleIdle = () => {
+        if (busy()) return;
+        for (const resolve of [...idleWaiters]) resolve();
+        idleWaiters.clear();
+    };
     const processed = new Map(),
         allowedHashes = new Set();
     const path = suffix => {
@@ -259,7 +269,10 @@ export function createCanvasControlsRelay({ host, identity, api, connected = () 
         }
         const id = identity(),
             stamp = epoch;
-        if (!id.projectId || !id.hostId || !id.sessionId) return;
+        if (!id.projectId || !id.hostId || !id.sessionId) {
+            settleIdle();
+            return;
+        }
         active = (async () => {
             try {
                 const queue = await request("GET", "control_changes");
@@ -344,7 +357,13 @@ export function createCanvasControlsRelay({ host, identity, api, connected = () 
             active = null;
             if (trailing && !destroyed) {
                 trailing = false;
-                queueMicrotask(() => void cycle());
+                owed = true;
+                queueMicrotask(() => {
+                    owed = false;
+                    void cycle();
+                });
+            } else {
+                settleIdle();
             }
         }
     }
@@ -356,9 +375,19 @@ export function createCanvasControlsRelay({ host, identity, api, connected = () 
     }, 2000);
     return {
         cycle,
+        /**
+         * Run cutoff Phase 1b.2: null when no cycle is in flight or owed, else a
+         * promise that settles once none is. A tab's Controls change reaches the
+         * graph through a cycle, so a canvas Run started during one waits for it.
+         */
+        whenIdle() {
+            if (!busy()) return null;
+            return new Promise(resolve => idleWaiters.add(resolve));
+        },
         destroy() {
             destroyed = true;
             epoch++;
+            settleIdle();
             clearInterval(timer);
             unsubscribe();
             host.setMountedManage?.(false, "");

@@ -88,6 +88,7 @@ out.released_text = Object.fromEntries(["fullscreen", "force_release", "orphan_e
         blockKeys: () => { log.push("block"); return () => log.push("unblock"); },
         stopWork: () => log.push("stop"),
         drain: () => { log.push("drain"); },
+        afterDrain: () => log.push("after-drain"),
         destroyEditor: () => log.push("destroy"),
         show: () => log.push("show-take-over"),
         showReleased: (reason) => log.push(`released:${reason}`),
@@ -299,7 +300,8 @@ def test_a_release_ends_the_page_once_and_says_why(results):
     assert text["orphan_expired"]["more"] == text["other"]["more"] == "Open the editor again from the canvas."
     assert results["release"] == {
         "before": "", "first": True, "again": False, "twice": False, "endedAs": "released", "displaced": True,
-        "log": ["block", "stop", "released:force_release", "drain", "destroy", "unblock"]}
+        # The host is let go after the drain, before the editor closes (1b.2 audit 1).
+        "log": ["block", "stop", "released:force_release", "drain", "after-drain", "destroy", "unblock"]}
 
 
 def test_a_run_end_always_reads_the_queue_and_a_burst_reads_once(results):
@@ -367,6 +369,12 @@ def test_both_tab_pages_handle_displacement_and_the_back_forward_cache():
         assert "event.persisted && !displace.isDisplaced()" in page
         assert "blockKeys: () => blockEditorKeys(registerKeyboardConsumer, KEYBOARD_PRIORITY)," in page
     assert 'if (state === "displaced") displace();' in app
+    # Phase 1b.2 audit 1: the mounted tab lets go of its host only after the drain,
+    # and not while a prompt save waits behind another; never in stopPageWork.
+    stop = main[main.index("function stopPageWork()"):main.index("failProjectLoad = (status)")]
+    assert "unbindTab" not in stop
+    assert "afterDrain: () => runCutoff.unbindTabWhenSettled({" in main
+    assert "busy: () => [...(editor?._promptToolDrafts?.values?.() || [])].some((row) => Boolean(row?.pending))," in main
     assert "const action = heartbeatAction(result);" in main
     assert "const action = ownerChangeAction(owner, sessionTag);" in main
     assert main.count('action === "displaced"') == 2

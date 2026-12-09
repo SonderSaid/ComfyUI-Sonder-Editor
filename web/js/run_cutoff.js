@@ -153,6 +153,10 @@ export function createRunCutoff({
     channel: injectedChannel = null,
     mintId = randomUuid,
     log = (...args) => console.warn("[Sonder] run cutoff:", ...args),
+    // A mounted tab (Phase 1b.2) reports every item when it opens, with its label: a
+    // canvas Run it never sealed may still wait for it, and a tab that dies leaves
+    // the server a record of what it never saved.
+    reportAll = false,
 } = {}) {
     const items = new Map();       // id -> record, unsettled first; settled ones bounded
     const settledOrder = [];
@@ -163,6 +167,7 @@ export function createRunCutoff({
     const reservations = new WeakMap(); // gesture -> handle
     const reservationsById = new Map(); // gestureId -> handle, while it is live
     let relistPending = false;     // R4: re-list items sent under a lost identity
+    let tabBinding = null;         // Phase 1b.2: {project_id, host_id, session_id}
     const floorCounts = { helper: 0, patch: 0 };
 
     const channel = injectedChannel || createCutoffChannel({
@@ -209,6 +214,7 @@ export function createRunCutoff({
     const report = (record, state = wireState(record)) => {
         const message = { type: "cutoff_state", id: record.id, state };
         if (state === "sent_ended" && record.unit && writesOf(record) > 0) message.writes = writesOf(record);
+        if (reportAll && !record.known) message.label = record.label;
         record.known = true;
         record.reportedState = state;
         channel.send(message);
@@ -471,7 +477,9 @@ export function createRunCutoff({
             handle: null,
         };
         items.set(record.id, record);
-        return makeHandle(record);
+        const handle = makeHandle(record);
+        if (reportAll) report(record);
+        return handle;
     }
 
     // ── reservations (R6) ──────────────────────────────────────────────────
@@ -512,6 +520,15 @@ export function createRunCutoff({
 
     function handleReady({ identityChanged, outcomes }) {
         for (const outcome of outcomes || []) applyOutcome(outcome);
+        // A mounted tab binds again on every ready: a fresh identity is a new page.
+        sendBind();
+        if (identityChanged && reportAll) {
+            // A tab's items are known from their open: under the new identity they
+            // are reported again (below, after the re-list marks).
+            queueMicrotask(() => {
+                for (const record of items.values()) if (!record.settled && !record.known) report(record);
+            });
+        }
         if (identityChanged) {
             // R4: the server holds no fact for what this page sent before. Every
             // unsettled item that was sent at least once is re-listed in the next
@@ -541,7 +558,92 @@ export function createRunCutoff({
             case "cutoff_outcome": applyOutcome(message); break;
             case "cutoff_wait": emit("waiting", message); break;
             case "cutoff_failed": emit("failed", message); break;
+            case "cutoff_join_ask": answerJoin(message); break;
+            case "cutoff_join_cancel": break; // an answer already sent is refused `not_invited`
             default: break;
+        }
+    }
+
+    // ── a mounted tab (Phase 1b.2) ─────────────────────────────────────────
+
+    function sendBind() {
+        if (tabBinding) channel.send({ type: "cutoff_bind", ...tabBinding });
+    }
+
+    /** Bind this page to the canvas host its tab owns; again after a re-home or reclaim. */
+    function bindTab({ projectId = "", hostId = "", sessionId = "" } = {}) {
+        if (!projectId || !hostId || !sessionId) return;
+        tabBinding = { project_id: String(projectId), host_id: String(hostId), session_id: String(sessionId) };
+        sendBind();
+    }
+
+    /** A released or displaced tab with nothing unsettled lets go of its host. */
+    function unbindTab() {
+        const binding = tabBinding;
+        tabBinding = null;
+        if (binding) channel.send({ type: "cutoff_unbind", ...binding });
+    }
+
+    /** Draining (audit H3): unbind once every item has settled, never on a clock.
+     *  Marks nothing told: the tab's own teller still says what failed. */
+    /** Let go of the host once nothing is unsettled. Call it after the page's drain
+     *  (a save still waiting to be sent has no item yet): `busy()` says the host
+     *  still has such work, and is asked again every 250 ms while it does;
+     *  `onUnbound` runs once the page let go. */
+    function unbindTabWhenSettled({ busy = null, onUnbound = null } = {}) {
+        const binding = tabBinding;
+        if (!binding) {
+            onUnbound?.();
+            return;
+        }
+        let timer = null;
+        const stop = () => {
+            listeners.change.delete(check);
+            if (timer !== null) clearTimeout(timer);
+            timer = null;
+        };
+        function check() {
+            if (tabBinding !== binding) {
+                stop();
+                return;
+            }
+            if ([...items.values()].some((record) => !record.settled)) return;
+            let stillBusy = false;
+            try {
+                stillBusy = Boolean(busy?.());
+            } catch (_err) {}
+            if (stillBusy) {
+                if (timer === null) timer = setTimeout(() => { timer = null; check(); }, 250);
+                return;
+            }
+            stop();
+            unbindTab();
+            try {
+                onUnbound?.();
+            } catch (_err) {}
+        }
+        listeners.change.add(check);
+        check();
+    }
+
+    /** The server invited this page into a canvas Run: its list, sent at once. */
+    function answerJoin(message) {
+        const submission = String(message?.submission || "");
+        if (!submission) return;
+        const endAfterListing = [];
+        try {
+            const sealed = collectSealItems(endAfterListing, "", { quiet: true });
+            if (sealed.length > MAX_SEALED_ITEMS) {
+                channel.send({ type: "cutoff_join", submission, items: null });
+                return;
+            }
+            channel.send({ type: "cutoff_join", submission, items: sealed.map(sealEntry) });
+            relistPending = false;
+        } catch (error) {
+            log("could not list this tab's edits", error?.message || error);
+            channel.send({ type: "cutoff_join", submission, items: null });
+        } finally {
+            for (const handle of endAfterListing) handle.end();
         }
     }
 
@@ -557,11 +659,9 @@ export function createRunCutoff({
         }
     }
 
-    function sealItems(endAfterListing, kind) {
+    function collectSealItems(endAfterListing, kind, { quiet = false } = {}) {
         // 1. Focused fields commit their text, without blurring (Drafts).
         for (const host of hosts) host.commitFocused?.();
-        // 2. A later edit never merges into a write this Run waits for.
-        for (const queue of queues) queue.sealCoalescing?.();
         // 3. Draft rows with text no save holds yet get a row item each.
         for (const host of hosts) host.rowItems?.(endAfterListing);
         // 4. Every unsettled item on the page, whatever its project. A Sonder App
@@ -570,6 +670,28 @@ export function createRunCutoff({
         // Exit still waits for them (`whenSettled`).
         const sealed = [...items.values()].filter((record) => !record.settled
             && !(kind === "sdk" && record.category === SDK_VALUES_CATEGORY));
+        // 2. A later edit never merges into a write this Run waits for. A tab's
+        // answer with nothing unsettled leaves its queues alone (audit M13).
+        if (sealed.length || !quiet) for (const queue of queues) queue.sealCoalescing?.();
+        return sealed;
+    }
+
+    function sealEntry(record) {
+        const state = wireState(record);
+        const entry = { id: record.id, kind: record.unit ? "unit" : "write", label: record.label,
+            project: record.projectId, state };
+        if (record.scope) {
+            entry.scope = record.scope;
+            entry.category = record.category;
+        }
+        if (state === "sent_ended" && record.unit && writesOf(record) > 0) entry.writes = writesOf(record);
+        record.known = true;
+        record.reportedState = state;
+        return entry;
+    }
+
+    function sealItems(endAfterListing, kind) {
+        const sealed = collectSealItems(endAfterListing, kind);
         if (!sealed.length) return { submission: null, pending: false };
         if (sealed.length > MAX_SEALED_ITEMS) throw new Error(TOO_MANY_MESSAGE);
         // 6. An unconfirmed channel: the run is stamped with an id the server never
@@ -582,19 +704,7 @@ export function createRunCutoff({
             submission,
             // A Sonder App Generate's: its children bind by index, never `duplicate`.
             ...(kind ? { kind } : {}),
-            items: sealed.map((record) => {
-                const state = wireState(record);
-                const entry = { id: record.id, kind: record.unit ? "unit" : "write", label: record.label,
-                    project: record.projectId, state };
-                if (record.scope) {
-                    entry.scope = record.scope;
-                    entry.category = record.category;
-                }
-                if (state === "sent_ended" && record.unit && writesOf(record) > 0) entry.writes = writesOf(record);
-                record.known = true;
-                record.reportedState = state;
-                return entry;
-            }),
+            items: sealed.map(sealEntry),
         });
         relistPending = false;
         return { submission, pending: true };
@@ -778,6 +888,10 @@ export function createRunCutoff({
             return () => queues.delete(queue);
         },
         seal,
+        bindTab,
+        unbindTab,
+        unbindTabWhenSettled,
+        tabBinding: () => (tabBinding ? { ...tabBinding } : null),
         release(submission) {
             if (!submission || String(submission).startsWith("page.")) return;
             channel.send({ type: "cutoff_release", submission });

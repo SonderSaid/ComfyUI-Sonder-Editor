@@ -138,3 +138,40 @@ console.log('ok');
 
 def test_relay_marks_an_acknowledgement_whose_view_may_be_stale(tmp_path):
     run(RELAY, tmp_path, 'fresh-view-relay', {'RELAY_URL': 'controls_canvas_relay.js'})
+
+
+RELAY_IDLE = r'''
+import assert from 'node:assert/strict';
+const {createCanvasControlsRelay}=await import(RELAY_URL);
+const current={state:'ready',bindings:[],notes:[]};
+const host={getView:()=>current,setMountedVisible(){},setMountedManage(){},refresh:async()=>current,getPromptHash:async()=>'h',
+    freshView:async()=>({view:current,fresh:true}),subscribe(){return()=>{};},async applyChanges(){return {ok:true,rejected:[]};}};
+const gets=[];
+const relay=createCanvasControlsRelay({host,identity:()=>({projectId:'P',hostId:'h',sessionId:'canvas'}),connected:()=>true,api:{fetchApi:(path,init)=>{
+    if(init.method!=='GET')return Promise.resolve({ok:true,json:async()=>({ok:true})});
+    let resolve;const p=new Promise(r=>{resolve=r;});gets.push(()=>resolve({ok:true,json:async()=>({pending:[],controls_view_seq:1})}));return p;
+}}});
+// Run cutoff Phase 1b.2: idle, nothing to wait for.
+assert.equal(relay.whenIdle(),null);
+const first=relay.cycle();
+const idle=relay.whenIdle();
+assert.ok(idle&&typeof idle.then==='function','a cycle in flight is waited for');
+let settled=false;idle.then(()=>{settled=true;});
+// An event arrives during the cycle: a trailing one is owed, still busy after the first.
+void relay.cycle();
+gets.shift()();await first;
+for(let i=0;i<20;i++)await Promise.resolve();
+assert.equal(settled,false,'the owed cycle is still part of the wait');
+assert.equal(gets.length,1,'the owed cycle started');
+gets.shift()();
+for(let i=0;i<40;i++)await Promise.resolve();
+assert.equal(settled,true);
+assert.equal(relay.whenIdle(),null);
+// Destroyed while busy: its waiters go.
+void relay.cycle();const last=relay.whenIdle();relay.destroy();await last;
+console.log('ok');
+'''
+
+
+def test_relay_says_when_it_is_idle(tmp_path):
+    run(RELAY_IDLE, tmp_path, 'relay-idle', {'RELAY_URL': 'controls_canvas_relay.js'})

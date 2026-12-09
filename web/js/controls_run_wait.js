@@ -46,6 +46,9 @@ const releasedItems = new WeakSet();
 let usedUpHook = null;
 // Mounted panels: `{commitForRun}`.
 const panels = new Set();
+// Canvas Controls relays (Run cutoff Phase 1b.2): `{whenIdle}`. A mounted tab's
+// Controls change reaches the graph through its canvas relay's cycle.
+const relays = new Set();
 
 let generation = 0;
 let installed = null;
@@ -83,6 +86,13 @@ export function registerControlsPanel(panel) {
     if (!panel || typeof panel.commitForRun !== "function") return () => {};
     panels.add(panel);
     return () => panels.delete(panel);
+}
+
+/** A canvas Controls relay; returns its unregister. */
+export function registerControlsRelay(relay) {
+    if (!relay || typeof relay.whenIdle !== "function") return () => {};
+    relays.add(relay);
+    return () => relays.delete(relay);
 }
 
 /** A graph was configured (a load, a workflow tab switch): runs waiting across it do not start. */
@@ -130,9 +140,21 @@ export function commitPanelsForRun() {
 }
 
 function collect() {
+    const writes = [...hostWrites].filter(work => !releasedItems.has(work));
+    // A relay cycle in flight, or owed because a tab's change was announced: the
+    // tab's Controls change made before the Run lands on the graph first (1b.2).
+    for (const relay of [...relays]) {
+        let idle = null;
+        try {
+            idle = relay.whenIdle();
+        } catch (_error) {
+            idle = null;
+        }
+        if (idle && typeof idle.then === "function") writes.push(idle);
+    }
     return {
         saves: [...runSaves].filter(work => !releasedItems.has(work)),
-        writes: [...hostWrites].filter(work => !releasedItems.has(work)),
+        writes,
     };
 }
 
@@ -376,6 +398,7 @@ export function resetControlsRunWaitForTests() {
     runSaves.clear();
     hostWrites.clear();
     panels.clear();
+    relays.clear();
     if (wait) endWait(wait);
     wait = null;
     chain.length = 0;

@@ -7,7 +7,9 @@ ComfyUI job at once. The page stamps each Editor node with ``_meta.sonder_cutoff
 the Editor's ``load_project``, the run waits until every item of that submission for
 this Editor's project has committed, and fails visibly if one did not.
 
-* **No stamp, or ``p = 0``:** returns at once; the cost is one dict lookup.
+* **No stamp, or ``p = 0``:** returns at once; the cost is one dict lookup. A ``p = 0``
+  stamp that names its canvas host (``h``, Phase 1b.2) also looks up its binding: the
+  server binds one only when it invited that host's mounted tab into the run.
 * **A stamp with ``p = 1`` and no binding:** raises. A ``put`` that failed to bind
   never reads live (H4).
 * **A binding whose verdict is not ``ok``,** or a refused, unknown or skipped item of
@@ -17,7 +19,8 @@ this Editor's project has committed, and fails visibly if one did not.
   checks ComfyUI's interrupt each time, sends progress text once a second to the
   run's own client (never broadcast: an empty ``sid`` would reach every client, L4),
   notes the ``waiting_for_edits`` stage, and pushes ``cutoff_wait`` to the page at
-  most four times a second when what it waits for changes.
+  most four times a second when what it waits for changes. While an invited tab has
+  not listed its edits, the text names the tab.
 
 It holds nothing: no claim, no lease, no project lock, and it keeps no state of its
 own; everything it reads lives in `sdk_runs`.
@@ -71,8 +74,12 @@ def _send_progress_text(text: str, node_id: str, client_id: str) -> None:
             logger.debug("Could not send cutoff progress text", exc_info=True)
 
 
-def _wait_text(left: int | None, elapsed: float) -> str:
+def _wait_text(left: int | None, elapsed: float, tab: str | None = None) -> str:
     seconds = int(elapsed)
+    if tab is not None:
+        # A mounted tab the server asked has not listed its edits yet (Phase 1b.2).
+        named = f" ({tab})" if tab else ""
+        return f"Waiting for the editor tab{named} to list its edits ({seconds} s)"
     if left is None:
         return f"Waiting for this run's edits to be recorded ({seconds} s)"
     noun = "edit" if left == 1 else "edits"
@@ -94,7 +101,13 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
     editor_key = str(editor_key or "")
     node = prompt.get(editor_key) if isinstance(prompt, dict) else None
     stamp = sdk_runs.cutoff_stamp(node)
-    if stamp is None or stamp[1] == 0:
+    if stamp is None:
+        return
+    # Nothing pending on the page: it reads at once, unless the stamp names a canvas
+    # host, whose mounted tab the server may have invited into the run (Phase 1b.2);
+    # then a binding says so, and no binding reads at once.
+    nothing_pending = stamp[1] == 0
+    if nothing_pending and not sdk_runs.cutoff_stamp_host(node):
         return
     # The id may be given lazily: a run with no stamp never pays for resolving it.
     prompt_id = str((prompt_id() if callable(prompt_id) else prompt_id) or "")
@@ -111,6 +124,8 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
         if kind == sdk_runs.READ_READY:
             return
         if kind == sdk_runs.READ_UNBOUND:
+            if nothing_pending and not sdk_runs.cutoff_bind_did_fail(prompt_id):
+                return  # no tab was invited: Phase 1's no-stamp read
             raise CutoffReadError(NOT_RECORDED_MESSAGE)
         if kind == sdk_runs.READ_FAIL:
             message = str(state.get("message") or NOT_RECORDED_MESSAGE)
@@ -130,7 +145,7 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
                 except Exception:
                     logger.debug("Could not note the waiting stage", exc_info=True)
             last_progress = now
-            send(_wait_text(left, now - started), editor_key, str(state.get("client_id") or ""))
+            send(_wait_text(left, now - started, state.get("tab")), editor_key, str(state.get("client_id") or ""))
         signature = (left, tuple(state.get("kinds") or ()))
         if signature != last_signature:
             pending_signature = signature

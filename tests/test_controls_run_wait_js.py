@@ -745,3 +745,38 @@ def test_the_canvas_page_installs_the_wait_with_the_branch_refusal_and_counts_gr
     assert "noteGraphConfigured();" in source[hook:hook + 120]
     host = (ROOT / "web" / "js" / "controls_host_canvas.js").read_text(encoding="utf-8")
     assert "return noteHostWrite(run);" in host
+
+
+# ── Run cutoff Phase 1b.2: a canvas relay cycle in flight ──────────────────────
+
+
+def test_a_run_waits_for_a_relay_cycle_in_flight_and_goes_at_once_when_idle():
+    (result,) = _run("""
+let cycle = deferred();
+let busy = true;
+const unregister = mod.registerControlsRelay({ whenIdle: () => (busy ? cycle.promise : null) });
+const first = app.queuePrompt(0, 1, {});
+await flush();
+const held = calls.length;
+busy = false;
+cycle.resolve();
+await flush();
+const released = calls.length;
+await app.queuePrompt(0, 1, {});
+const idle = calls.length;
+unregister();
+busy = true;
+cycle = deferred();
+await app.queuePrompt(0, 1, {});
+out.push({ held, released, idle, unregistered: calls.length, first: await first });
+""")
+    assert result == {"held": 0, "released": 1, "idle": 2, "unregistered": 3, "first": True}
+
+
+def test_a_relay_that_throws_holds_nothing():
+    (result,) = _run("""
+mod.registerControlsRelay({ whenIdle: () => { throw new Error('boom'); } });
+await app.queuePrompt(0, 1, {});
+out.push(calls.length);
+""")
+    assert result == 1

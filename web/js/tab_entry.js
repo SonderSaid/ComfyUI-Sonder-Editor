@@ -397,6 +397,20 @@ function sendReleaseBeacon(projectId, body, release) {
     }
 }
 
+// While a mounted tab owns its host it holds a Web Lock named for its cutoff page
+// (Phase 1b.2, audit L8): Chrome does not freeze a page holding one, so the server's
+// ask is answered from a background tab. Never released: the page ending ends it.
+// Returns the lock's release (a no-op when the browser has no Web Locks).
+function holdCutoffPageLock(pageId) {
+    let release = () => {};
+    try {
+        if (!pageId || typeof navigator === "undefined" || !navigator.locks?.request) return release;
+        const held = new Promise((resolve) => { release = resolve; });
+        navigator.locks.request(`sonder-cutoff-page:${pageId}`, () => held).catch(() => {});
+    } catch (_err) {}
+    return () => release();
+}
+
 // From a tab's claim until its own pagehide handler exists (the editor module is
 // still loading), a tab closed or navigated away still gives its claim back:
 // otherwise the session stays held by a page that is gone, and the canvas, which
@@ -976,6 +990,17 @@ async function main() {
         () => releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {}),
     );
 
+    // The page's run cutoff check (Run cutoff Phase 1b.2), before the editor module
+    // loads, so the editor's queues and hosts register with it and its writes carry
+    // the cutoff headers. A canvas Run on this tab's host waits for the edits made
+    // here before it: the server asks this page for its list. Every item is
+    // reported when it opens, so a tab that dies leaves a record of what it lost.
+    const runCutoff = installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)), reportAll: true });
+    installOutcomeTeller(runCutoff, (title, detail) =>
+        notifyWarning(title, { detail, source: "run-cutoff-told" }));
+    runCutoff.bindTab({ projectId, hostId, sessionId });
+    const releaseCutoffPageLock = holdCutoffPageLock(runCutoff.pageId());
+
     // Nothing else holds this claim yet: a tab that can't go on gives it back, and
     // its values wait for a reload. It must not start on defaults and publish them.
     let initialState;
@@ -998,6 +1023,7 @@ async function main() {
         if (!initialState?.http_ok) throw new Error(`widget state ${initialState?.status}`);
     } catch (err) {
         disarmEarlyRelease();
+        runCutoff.unbindTab(); // no editor ran: nothing was edited here
         await releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {});
         setStatus("The editor could not load. Reload this tab to try again.");
         return;
@@ -1103,6 +1129,13 @@ async function main() {
             stopPageWork();
         },
         drain: () => editor._drainProjectMutations?.("tab_displaced"),
+        // Draining (Phase 1b.2): a run still waits for what this page sent until it
+        // settles, and for a prompt save still waiting behind another; then the page
+        // lets go of the host and of its Web Lock. The channel stays open.
+        afterDrain: () => runCutoff.unbindTabWhenSettled({
+            busy: () => [...(editor?._promptToolDrafts?.values?.() || [])].some((row) => Boolean(row?.pending)),
+            onUnbound: releaseCutoffPageLock,
+        }),
         destroyEditor: () => editor.destroy(),
         show: () => {
             setStatus("");
@@ -1455,6 +1488,8 @@ async function main() {
         hostId = next;
         host.hostId = next;
         writeHostIdToUrl(next);
+        // The server moved the binding with the owner; binding again makes sure.
+        runCutoff.bindTab({ projectId, hostId, sessionId });
         sync.resubscribe();
         refreshCanvasPresence();
         void controlsHost.refresh(true);
@@ -1544,6 +1579,8 @@ async function main() {
         runReads.stop();
         runFeedback.destroy();
         sync.close();
+        // The host is let go after the drain (`afterDrain` above), not here: a save
+        // the drain sends opens its item only then (audit 1b.2 finding 1).
     }
 
     // The editor could not read the project (a folder removed, a server error):
@@ -1557,6 +1594,7 @@ async function main() {
         host.setPublishingEnabled(false);
         stopPageWork();
         try { editor.destroy(); } catch (_err) {}
+        runCutoff.unbindTabWhenSettled({ onUnbound: releaseCutoffPageLock });
         blocker.remove();
         statusPill.remove();
         document.body.classList.remove("ready");

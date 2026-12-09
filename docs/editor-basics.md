@@ -45,6 +45,10 @@ ComfyUI again with that workflow reconnects the editor tab. When the card can't
 tell which editor tab is its own, it offers **Reconnect it**, or **Reconnect**
 and the workflow's name for each of several tabs.
 
+A Run on the canvas uses what you changed in the tab before you pressed it: the
+Sonder Editor node waits for those edits to save. If the tab is frozen, the run
+stops after 30 seconds with an error naming it.
+
 After **Force Release** on the card, the mounted tab stops editing; close it.
 
 Reloading the tab keeps your scene and any run in progress.
