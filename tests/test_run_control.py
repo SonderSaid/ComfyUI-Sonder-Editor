@@ -34,6 +34,8 @@ class Queue:
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.setattr(sr, "_run_requests", {})
+    monkeypatch.setattr(sr, "_controls_confirmed", {})
+    monkeypatch.setattr(sr, "_widget_revs", {})
     sdk_runs.reset_for_tests()
     run_control.reset_for_tests()
     yield
@@ -130,24 +132,39 @@ def test_cancel_route_needs_the_owner_and_an_owned_prompt(monkeypatch):
 # --- Mounted run lane ----------------------------------------------------------------------
 
 REQUEST = "aaaaaaaa-1111-4111-8111-000000000001"
+# The canvas page's cutoff channel page (Phase 1b.3): a claim names it.
+CANVAS_PAGE = "cccccccc-1111-4111-8111-000000000001"
+
+
+async def lane_hosts():
+    await setup_hosts()
+    sdk_runs.cutoff_hello(CANVAS_PAGE)
+
+
+def claim(session=CANVAS, **kw):
+    return sr.claim_run_requests(PID, HID, session, page_id=CANVAS_PAGE, **kw)
+
+
+def report(request_id, outcome, session=CANVAS, page=CANVAS_PAGE):
+    return sr.report_run_request(PID, HID, session, request_id, outcome, page_id=page)
 
 
 def test_the_tab_posts_the_canvas_claims_once_and_retries_answer_the_outcome():
     async def scenario():
-        await setup_hosts()
+        await lane_hosts()
         refused = await sr.post_run_request(PID, HID, CANVAS, REQUEST, "4")
         posted = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
         again = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
         conflict = await sr.post_run_request(PID, HID, TAB, REQUEST, "5")
-        tab_claim = await sr.claim_run_requests(PID, HID, TAB)
-        claimed = await sr.claim_run_requests(PID, HID, CANVAS)
-        claimed_again = await sr.claim_run_requests(PID, HID, CANVAS)
+        tab_claim = await claim(TAB)
+        claimed = await claim()
+        claimed_again = await claim()
         in_flight = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
         # ComfyUI's put binds the run under the request id, registered at claim.
         receipt = sdk_runs.receipt_state(REQUEST)
         sdk_runs.bind_queued("p9", {"ed": {"class_type": "SonderEditor", "inputs": {}, "_meta": {"sonder_receipt": REQUEST}}}, ["ed"])
         bound = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
-        reported = await sr.report_run_request(PID, HID, CANVAS, REQUEST, {"state": "queued", "prompt_id": "p9"})
+        reported = await report(REQUEST, {"state": "queued", "prompt_id": "p9"})
         final = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
         return locals()
 
@@ -165,20 +182,20 @@ def test_the_tab_posts_the_canvas_claims_once_and_retries_answer_the_outcome():
 
 def test_mounted_refusal_details_are_bounded_and_stay_with_the_requesting_tab():
     async def scenario():
-        await setup_hosts()
+        await lane_hosts()
         other = "aaaaaaaa-1111-4111-8111-000000000002"
         queued = "aaaaaaaa-1111-4111-8111-000000000003"
         for rid in (REQUEST, other, queued):
             assert (await sr.post_run_request(PID, HID, TAB, rid, "4"))["state"] == "pending"
-            assert (await sr.claim_run_requests(PID, HID, CANVAS))["requests"] == [
+            assert (await claim())["requests"] == [
                 {"request_id": rid, "target": "4"}
             ]
         payload = {"state": "refused", "code": "prompt_outputs_failed_validation",
                    "problems": ["Schedule\u202e\n option", {"secret": 1}, "x" * 301, "Sampler"]}
-        wrong_role = await sr.report_run_request(PID, HID, TAB, REQUEST, payload)
-        assert (await sr.report_run_request(PID, HID, CANVAS, REQUEST, payload))["ok"]
-        assert (await sr.report_run_request(PID, HID, CANVAS, other, {**payload, "problems": ["x"] * 8}))["ok"]
-        assert (await sr.report_run_request(PID, HID, CANVAS, queued, {**payload, "state": "queued"}))["ok"]
+        wrong_role = await report(REQUEST, payload, session=TAB)
+        assert (await report(REQUEST, payload))["ok"]
+        assert (await report(other, {**payload, "problems": ["x"] * 8}))["ok"]
+        assert (await report(queued, {**payload, "state": "queued"}))["ok"]
         original = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
         retry = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
         invalid = await sr.post_run_request(PID, HID, TAB, other, "4")
@@ -189,40 +206,47 @@ def test_mounted_refusal_details_are_bounded_and_stay_with_the_requesting_tab():
         handoff = await sr.create_handoff(PID, "other-fs", host_id=HID)
         assert (await sr.claim_session(PID, "other-tab", "tab", info, handoff_token=handoff["token"]))["ok"]
         replacement = await sr.post_run_request(PID, HID, "other-tab", REQUEST, "4")
-        assert (await sr.claim_run_requests(PID, HID, CANVAS))["requests"] == []
+        assert (await claim())["requests"] == []
         return wrong_role, original, retry, invalid, accepted, replacement
 
     wrong_role, original, retry, invalid, accepted, replacement = run(scenario())
-    assert wrong_role["code"] == "not_canvas_host"
+    # Only the page that claimed a request reports it (audit M6).
+    assert wrong_role["code"] == "not_claimer"
     assert original == retry and original["problems"] == ["Schedule option", "Sampler"]
     assert invalid["state"] == "refused" and "problems" not in invalid
     assert accepted["state"] == "queued" and "problems" not in accepted
     assert replacement == {key: value for key, value in original.items() if key != "problems"}
 
 
-def test_a_claim_lost_with_its_canvas_reads_unknown_and_is_never_handed_out_again():
+def test_a_claim_lost_with_its_canvas_reads_unknown_only_once_its_page_is_gone(monkeypatch):
     async def scenario():
-        await setup_hosts()
+        await lane_hosts()
         await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
-        await sr.claim_run_requests(PID, HID, CANVAS)
+        await claim()
+        # No grace any more: while the claiming page lives, the request is claimed.
+        sr._run_requests[sr._host_key(PID, HID)][REQUEST]["claimed_at"] -= 3600
+        alive = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
         # The canvas reloads before queueing or reporting; nothing bound the receipt.
-        sr._run_requests[sr._host_key(PID, HID)][REQUEST]["claimed_at"] -= sr.RUN_REQUEST_CLAIM_GRACE_SEC + 1
+        monkeypatch.setattr(sdk_runs, "cutoff_page_alive", lambda page: page != CANVAS_PAGE)
         answer = await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
-        reclaim = await sr.claim_run_requests(PID, HID, CANVAS)
-        return answer, reclaim
+        late = await report(REQUEST, {"state": "queued", "prompt_id": "late"})
+        reclaim = await sr.claim_run_requests(PID, HID, CANVAS, page_id="dddddddd-1111-4111-8111-000000000001")
+        return alive, answer, late, reclaim
 
-    answer, reclaim = run(scenario())
-    assert answer["state"] == "unknown" and reclaim["requests"] == []
+    alive, answer, late, reclaim = run(scenario())
+    assert alive["state"] == "claimed"
+    assert answer["state"] == "unknown" and late == {"ok": True, "already": True}
+    assert reclaim["ok"] and reclaim["requests"] == []
 
 
 def test_the_lane_is_bounded_and_validates():
     async def scenario():
-        await setup_hosts()
+        await lane_hosts()
         bad_id = await sr.post_run_request(PID, HID, TAB, "not-an-id", "4")
         bad_target = await sr.post_run_request(PID, HID, TAB, REQUEST, "")
         results = [await sr.post_run_request(PID, HID, TAB, f"aaaaaaaa-1111-4111-8111-00000000000{i}", "4")
                    for i in range(sr.RUN_REQUESTS_MAX_PENDING + 1)]
-        bad_report = await sr.report_run_request(PID, HID, CANVAS, REQUEST, {"state": "landed"})
+        bad_report = await report(REQUEST, {"state": "landed"})
         return bad_id, bad_target, results, bad_report
 
     bad_id, bad_target, results, bad_report = run(scenario())
@@ -301,10 +325,10 @@ def test_an_older_comfyui_without_atomic_cancel_is_refused_not_flagged():
 
 def test_the_canvas_claims_one_request_at_a_time():
     async def scenario():
-        await setup_hosts()
+        await lane_hosts()
         for index in range(3):
             await sr.post_run_request(PID, HID, TAB, f"aaaaaaaa-1111-4111-8111-00000000000{index}", str(index))
-        claims = [await sr.claim_run_requests(PID, HID, CANVAS) for _ in range(4)]
+        claims = [await claim() for _ in range(4)]
         return [claim["requests"] for claim in claims]
 
     claims = run(scenario())

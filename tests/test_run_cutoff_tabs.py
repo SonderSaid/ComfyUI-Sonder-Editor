@@ -171,6 +171,28 @@ def test_the_origin_list_and_the_tabs_list_are_joined(clock):
     assert read("p1")["state"] == runs.READ_READY
 
 
+def test_a_tab_invited_after_the_origin_list_settled_is_still_waited_for(clock):
+    # Phase 1b.3 audit of 1b.2: the canvas's own edit saved between the seal and the
+    # put, so its submission had settled; the tab invited at the put still holds
+    # the read until it lists, and its unsaved edit until it saves.
+    canvas, tab = page(), page()
+    sub_id = _ANSWERS[canvas]["ids"][0]
+    mine, theirs = eid(), eid()
+    assert runs.cutoff_items(canvas, sub_id, [item(mine)]) == "ok"
+    commit(canvas, mine)
+    runs.cutoff_item_state(canvas, mine, "sent_ended")
+    bind_tab(tab)
+    seen = events()
+    runs.bind_cutoff("p1", stamp(sub_id, p=1))
+    assert asks(seen)[0]["submission"] == sub_id
+    assert read("p1")["state"] == runs.READ_WAIT and read("p1")["tab"] == LABEL
+    runs.cutoff_join(tab, sub_id, [item(theirs)])
+    assert read("p1")["state"] == runs.READ_WAIT and read("p1")["left"] == 1
+    commit(tab, theirs)
+    runs.cutoff_item_state(tab, theirs, "sent_ended")
+    assert read("p1")["state"] == runs.READ_READY
+
+
 def test_a_refused_tab_save_fails_the_run_naming_it(clock):
     tab = page()
     held = eid()

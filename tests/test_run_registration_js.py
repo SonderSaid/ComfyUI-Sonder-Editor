@@ -392,7 +392,9 @@ console.log("RESULT=" + JSON.stringify({{ unsaved, queued, ids: [...ids], order,
     assert out["queued"] == {"state": "queued", "prompt_id": "p1"}
     assert out["order"][:4] == ["flush", "post", "post", "post"]
     assert out["ids"] == ["id-0"]  # the queued request posted three times under one id
-    assert out["first"] == {"host_id": "h", "session_id": "tab", "request_id": "id-0", "target": "4"}
+    # Phase 1b.3: what the run needs, named at the post.
+    assert out["first"] == {"host_id": "h", "session_id": "tab", "request_id": "id-0", "target": "4",
+                            "needs": {"widget_rev": 0, "controls": []}}
     assert out["refused"] == {"state": "refused", "code": "not_owner"}
     assert out["detailed"] == {"state": "refused", "code": "prompt_outputs_failed_validation",
                                "problems": ["Check Scheduler", "Check Sampler"]}

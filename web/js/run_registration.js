@@ -211,6 +211,27 @@ export function sealRun(data, cutoff = getRunCutoff(), hostFor = () => "") {
     return { data: stampCutoff(data, sealed.submission, hostFor), submission: String(sealed.submission) };
 }
 
+/**
+ * A mounted tab's View pane Run (Phase 1b.3): the tab sealed its edits under
+ * `submission` and the server invited this page into it at the claim. This page
+ * lists its own unsettled edits into the same submission (`joinRun`) and stamps
+ * every Editor with it, so each waits for both pages' edits. Nothing is reported
+ * after the post: the submission is the tab's, held by the server for the request.
+ * Throws the Run's refusal when this page's edits cannot be listed.
+ */
+export function joinTabRun(data, submission, cutoff = getRunCutoff(), hostFor = () => "") {
+    if (!hasEditor(data?.output)) return { data, submission: null };
+    try {
+        cutoff.joinRun(String(submission));
+    } catch (error) {
+        const message = error?.message === TOO_MANY_MESSAGE ? TOO_MANY_MESSAGE : SEAL_FAILED_MESSAGE;
+        const failure = new Error(message);
+        failure.cause = error;
+        throw failure;
+    }
+    return { data: stampCutoff(data, String(submission), hostFor), submission: null };
+}
+
 /** What the server is told once ComfyUI answered the post (or did not). */
 export function reportPost(cutoff, submission, outcome) {
     if (!submission || String(submission).startsWith("page.")) return;
@@ -274,7 +295,8 @@ function defaultIsOutputNode(classType) {
 
 // Resolves to {state: "queued", prompt_id} | {state: "refused", code, problems?} |
 // {state: "unconfirmed"} | {state: "busy"} | {state: "unsupported", code}.
-export async function runBranch(target, { receipt = "", hostId = "" } = {}) {
+// `cutoff`: a mounted tab's request's `{submission}` (Phase 1b.3), joined at the post.
+export async function runBranch(target, { receipt = "", hostId = "", cutoff = null } = {}) {
     if (!installed) return { state: "unsupported", code: "not_installed" };
     const allowed = await branchCapability();
     if (!allowed.ok) return { state: "unsupported", code: allowed.reason || "unsupported" };
@@ -296,6 +318,7 @@ export async function runBranch(target, { receipt = "", hostId = "" } = {}) {
     return new Promise((resolve) => {
         const intent = {
             target, receipt: String(receipt || ""), hostId: String(hostId || ""), seen: false, settled: false, timer: null,
+            cutoff: cutoff?.submission ? { submission: String(cutoff.submission) } : null,
             settle(value) {
                 if (intent.settled) return;
                 intent.settled = true;
@@ -382,11 +405,15 @@ export function installRunRegistration({
         if (intent) intent.seen = true;
         let sealed;
         try {
-            sealed = sealRun(data, cutoff, editorHostFor(app?.graph || app?.rootGraph));
+            const hostFor = editorHostFor(app?.graph || app?.rootGraph);
+            // A mounted tab's run (Phase 1b.3) joins the tab's submission instead
+            // of sealing one of its own.
+            sealed = intent?.cutoff ? joinTabRun(data, intent.cutoff.submission, cutoff, hostFor)
+                : sealRun(data, cutoff, hostFor);
         } catch (error) {
             // A rejected promise, as any refused post: a View pane's Run settles
             // refused at once instead of waiting 30 s for `unconfirmed` (audit L4).
-            intent?.settle({ state: "refused", code: "cutoff_seal_failed" });
+            intent?.settle({ state: "refused", code: intent?.cutoff ? "cutoff_join_failed" : "cutoff_seal_failed" });
             return Promise.reject(error);
         }
         const { data: sealedData, submission } = sealed;
@@ -430,7 +457,59 @@ export function installRunRegistration({
     return true;
 }
 
+// ── Mounted run request reports (Phase 1b.3) ─────────────────────────────
+//
+// What became of a mounted tab's request this page claimed, told to the server by
+// the page, not the controller: retried until the server acknowledges it or
+// answers that no retry can land, through the controller's destruction or a
+// workflow switch. The server accepts it only from
+// the session and cutoff page that claimed the request.
+
+const REPORT_RETRY_MS = [500, 1000, 2000, 4000, 8000];
+const reports = new Map(); // request id -> {done}
+
+export function reportRunRequest({ projectId, hostId, sessionId, pageId, requestId, outcome }, {
+    fetchImpl = installed?.fetchImpl || globalThis.fetch?.bind(globalThis),
+    apiURL = installed?.api?.apiURL ? (path) => installed.api.apiURL(path) : (path) => path,
+    setTimer = (fn, ms) => setTimeout(fn, ms),
+} = {}) {
+    const id = String(requestId || "");
+    if (!id) return Promise.resolve(false);
+    if (reports.has(id)) return reports.get(id).done;
+    let tries = 0;
+    const report = {};
+    report.done = new Promise((resolve) => {
+        const attempt = async () => {
+            let answer = null, status = 0;
+            try {
+                const resp = await fetchImpl(apiURL(`/sonder-editor/project/${encodeURIComponent(projectId)}/runs/requests/${encodeURIComponent(id)}/report`), {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ host_id: hostId, session_id: sessionId, page_id: pageId, outcome }),
+                });
+                status = Number(resp?.status) || 0;
+                answer = await resp.json().catch(() => null);
+            } catch (_error) {
+                answer = null;
+            }
+            // Acknowledged, or refused (any 4xx but a timeout or a rate limit, with
+            // or without a JSON reason): done either way. No answer, or a server
+            // error, retries.
+            if (answer?.ok || (status >= 400 && status < 500 && status !== 408 && status !== 429)) {
+                reports.delete(id);
+                resolve(!!answer?.ok);
+                return;
+            }
+            setTimer(attempt, REPORT_RETRY_MS[Math.min(tries++, REPORT_RETRY_MS.length - 1)]);
+        };
+        void attempt();
+    });
+    reports.set(id, report);
+    return report.done;
+}
+
 export function resetBranchRunsForTests() {
+    reports.clear();
     pendingIntent = null;
     capability = null;
 }

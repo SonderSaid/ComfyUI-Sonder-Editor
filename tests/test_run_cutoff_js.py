@@ -985,3 +985,22 @@ out.push(tsent("cutoff_unbind").length);
 out.push(unboundCalls);
 """)
     assert (first, second, third, unbound) == (0, 0, 1, 1)
+
+
+# -- a mounted tab's run (Phase 1b.3) -----------------------------------------------------
+
+def test_join_run_lists_this_pages_open_items_into_the_tabs_submission():
+    (joined, empty, missing) = _run("""
+ready();
+const handle = check.open({ projectId: "Proj", label: "clip move" });
+check.joinRun("c1.tab.1.aa");
+out.push(sentOf("cutoff_join"));
+handle.end();
+check.joinRun("c1.tab.2.bb");
+out.push(sentOf("cutoff_join").slice(-1));
+try { check.joinRun(""); out.push("no throw"); } catch (error) { out.push(error.message); }
+""")
+    assert joined == [{"type": "cutoff_join", "submission": "c1.tab.1.aa", "seq": 1, "items": [
+        {"id": "id-2", "kind": "write", "label": "clip move", "project": "Proj", "state": "open"}]}]
+    assert empty[0]["submission"] == "c1.tab.2.bb" and empty[0]["items"] == []
+    assert missing == "Sonder could not record this run's pending edits"

@@ -1473,3 +1473,43 @@ console.log('RESULT=' + JSON.stringify(out));
     assert out["outside"] == [True, 30, 1]
     assert out["playedOn"] == 40
     assert out["stopped"] == [5, 0]
+
+
+def test_a_mounted_run_says_what_it_waits_for_cancels_while_waiting_and_never_times_out():
+    # Run cutoff Phase 1b.3: the tab's request has no deadline; the pane shows each
+    # answer, offers Cancel until the canvas claims it, and its ends are worded.
+    out = run_coordinator("""
+host.mode = 'mounted';
+let progress = null;
+const finish = [], cancels = [];
+host.runBranch = (path, opts) => new Promise(resolve => { progress = opts.onProgress; finish.push(resolve); });
+host.cancel = async outcome => (cancels.push(outcome.request?.request_id), { ok: true, code: '' });
+c.setVisible(true); c.setLayout({count: 2}); c.assign(1, {kind: 'view', viewId: 'a'}); await settle();
+const waiting = c.run(1); await settle();
+progress({state: 'pending', waiting: 'canvas', workflow: 'Flow', request_id: 'r1'});
+out.canvas = [c.paneModel(1).chip, c.paneModel(1).cancellable];
+clock += 10 * 60 * 1000;  // ten minutes: no clock settles a waiting run
+client.hint(); await settle();
+progress({state: 'pending', waiting: 'changes', request_id: 'r1'});
+out.changes = [c.paneModel(1).chip, c.paneModel(1).outcome.settled];
+await c.cancel(1);
+out.cancels = cancels.slice();
+finish.shift()({state: 'cancelled'}); await waiting;
+out.cancelled = [c.paneModel(1).chip, c.paneModel(1).outcome?.settled, c.paneModel(1).runnable?.enabled];
+const second = c.run(1); await settle();
+progress({state: 'claimed', request_id: 'r2'});
+out.claimed = [c.paneModel(1).chip, c.paneModel(1).cancellable];
+finish.shift()({state: 'unknown'}); await second;
+out.unknown = [c.paneModel(1).chip, c.paneModel(1).outcome?.settled];
+const third = c.run(1); await settle();
+finish.shift()({state: 'queued', promptId: 'p7'}); await third;
+out.queued = [c.paneModel(1).outcome?.promptId, c.paneModel(1).outcome?.at === clock];
+""")
+    assert out["canvas"][0] == 'Open "Flow" on the ComfyUI page to run'
+    assert out["canvas"][1] == {"show": True, "enabled": True, "reason": "Cancel this run"}
+    assert out["changes"] == ["Waiting for the canvas to apply your changes", False]
+    assert out["cancels"] == ["r1"]
+    assert out["cancelled"] == ["Canceled", True, True]
+    assert out["claimed"][0] == "Starting on the canvas" and out["claimed"][1]["enabled"] is False
+    assert out["unknown"] == ["The canvas closed while starting this run. Check ComfyUI's queue.", True]
+    assert out["queued"] == ["p7", True]

@@ -274,6 +274,7 @@ ROUTES: dict[str, WriteRoute] = {
     f"POST {P}/runs/requests": _none(_RUNS, run_reads=False),
     f"POST {P}/runs/requests/claim": _none(_RUNS, run_reads=False),
     f"POST {P}/runs/requests/{{request_id}}/report": _none(_RUNS, run_reads=False),
+    f"DELETE {P}/runs/requests/{{request_id}}": _none(_RUNS, run_reads=False),
     f"POST {P}/runs/{{prompt_id}}/cancel": _none(_RUNS, run_reads=False),
 }
 

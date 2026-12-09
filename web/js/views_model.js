@@ -249,14 +249,42 @@ export function normalizeOutcome(raw, mode) {
     if (state === "queued") return raw.prompt_id ? { state, promptId: String(raw.prompt_id) } : { state: "unconfirmed" };
     if (state === "refused") {
         const problems = readBranchProblems(raw.problems);
-        return { state, code: String(raw.code || state), ...(problems.length ? { problems } : {}) };
+        // A Controls change the canvas refused (Phase 1b.3): its reason, worded.
+        const reason = typeof raw.change?.reason === "string" ? raw.change.reason.trim().slice(0, 300) : "";
+        return { state, code: String(raw.code || state), ...(problems.length ? { problems } : {}),
+            ...(reason ? { message: `A Controls change was refused: ${reason}` } : {}) };
     }
     if (state === "unsupported") return { state, code: String(raw.code || state) };
     if (state === "busy") return { state: "busy" };
-    // Mounted: the canvas has not answered yet, or went away with the request.
+    // Mounted (Phase 1b.3): the tab canceled the request before the canvas took it,
+    // or the canvas page that took it closed before ComfyUI queued anything.
+    if (state === "cancelled") return { state: "cancelled" };
+    if (mode === "mounted" && state === "unknown") return { state: "unknown" };
     if (state === "pending" || state === "claimed") return { state: "pending" };
     if (state === "unknown" || state === "unconfirmed") return { state: "unconfirmed" };
     return { state: "refused", code: String(raw.code || "refused") };
+}
+
+// A mounted View pane run's ends that are not a refusal: said once, never settled
+// on a clock (Phase 1b.3).
+export const REQUEST_NOTICES = {
+    unknown: "The canvas closed while starting this run. Check ComfyUI's queue.",
+    unconfirmed: "ComfyUI has not confirmed this run. Check ComfyUI's queue.",
+};
+
+// The chip of a mounted View pane run the canvas has not started: what it waits
+// for, from the server's answer (`{state, waiting, workflow}`).
+export function requestChip(request) {
+    if (!request) return null;
+    if (request.state === "reconnecting") return "Reconnecting…";
+    if (request.state === "claimed") return "Starting on the canvas";
+    if (request.state !== "pending") return null;
+    if (request.waiting === "canvas") {
+        return request.workflow ? `Open "${request.workflow}" on the ComfyUI page to run`
+            : "Open its workflow on the ComfyUI page to run";
+    }
+    if (request.waiting === "changes") return "Waiting for the canvas to apply your changes";
+    return "Waiting for the canvas";
 }
 
 const REFUSALS = {
@@ -277,6 +305,16 @@ const REFUSALS = {
     not_owner: "This tab no longer owns the editor.",
     canvas_host_disconnected: "The canvas is not connected.",
     queue_full: "Too many requests are waiting. Try again in a moment.",
+    // Mounted View pane runs (Phase 1b.3).
+    owner_changed: "Another editor took over before the canvas ran it.",
+    controls_rejected: "The canvas refused a Controls change this run needed.",
+    controls_unknown: "A Controls change this run needed was lost before the canvas applied it.",
+    controls_not_applied: "The canvas did not apply a Controls change this run needed.",
+    cutoff_not_issued: "Sonder could not record this tab's pending edits. Try again.",
+    cutoff_seal_failed: "Sonder could not record this tab's pending edits. Try again.",
+    cutoff_lost: "The record of this tab's pending edits was lost. Try again.",
+    cutoff_join_failed: "Sonder could not record the canvas page's pending edits. Try again.",
+    dispatch_failed: "The canvas could not start this run. Try again.",
 };
 // The server's last line when it left some out: "+3 more. The ComfyUI console…".
 const MORE_LINE = /^\+(\d+) more\b/;
@@ -451,6 +489,12 @@ export function runAvailability({ view = null, capability = null, outcome = null
 // has given the run an id.
 export function cancelAvailability(outcome) {
     if (!outcome || outcome.settled) return { show: false };
+    // A mounted request the canvas has not started (Phase 1b.3): the tab cancels it;
+    // once the canvas has it, ComfyUI's queue controls apply.
+    if (!outcome.promptId && outcome.request?.state === "pending") return { show: true, enabled: true, reason: "Cancel this run" };
+    if (!outcome.promptId && outcome.request?.state === "claimed") {
+        return { show: true, enabled: false, reason: "The canvas is starting this run" };
+    }
     if (!outcome.promptId && !outcome.runId) return { show: true, enabled: false, reason: "Waiting for ComfyUI to accept the run" };
     return { show: true, enabled: true, reason: "Cancel this run" };
 }

@@ -54,6 +54,7 @@ export const MAX_SEALED_ITEMS = 512;
 // treats any non-number as no edit).
 const SLOT_PREFIX = "slot:";
 export const TOO_MANY_MESSAGE = "Sonder could not record this run's pending edits (too many)";
+const SEAL_FAILED_TEXT = "Sonder could not record this run's pending edits";
 const LABEL_RE = /[^A-Za-z0-9 -]/g;
 // Recent save durations kept per project, for the notice's estimate only.
 const ESTIMATE_SAMPLES = 8;
@@ -90,6 +91,7 @@ function createStub() {
         registerHost: () => () => {},
         registerQueue: () => () => {},
         seal: () => ({ submission: null, pending: false }),
+        joinRun() {},
         release() {},
         posted() {},
         saveEstimate: () => null,
@@ -647,6 +649,28 @@ export function createRunCutoff({
         }
     }
 
+    /**
+     * A mounted tab's View pane Run, posted by this canvas page (Phase 1b.3): the
+     * server invited this page into the tab's submission when it claimed the
+     * request. This page lists its own unsettled edits into it, sealed as a Run
+     * seals them (coalescing included), in the same task as the post. Throws when
+     * they cannot be listed, so the run is refused rather than read without them;
+     * a list the channel then drops fails that run at its read (30 s rule).
+     */
+    function joinRun(submission) {
+        submission = String(submission || "");
+        if (!submission) throw new Error(SEAL_FAILED_TEXT);
+        const endAfterListing = [];
+        try {
+            const sealed = collectSealItems(endAfterListing, "");
+            if (sealed.length > MAX_SEALED_ITEMS) throw new Error(TOO_MANY_MESSAGE);
+            channel.send({ type: "cutoff_join", submission, items: sealed.map(sealEntry) });
+            relistPending = false;
+        } finally {
+            for (const handle of endAfterListing) handle.end();
+        }
+    }
+
     // ── the seal ───────────────────────────────────────────────────────────
 
     function seal({ kind = "" } = {}) {
@@ -888,6 +912,7 @@ export function createRunCutoff({
             return () => queues.delete(queue);
         },
         seal,
+        joinRun,
         bindTab,
         unbindTab,
         unbindTabWhenSettled,

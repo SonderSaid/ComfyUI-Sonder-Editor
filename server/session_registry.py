@@ -124,6 +124,18 @@ _tab_pages: dict[HostKey, dict[str, dict[str, Any]]] = {}
 # it will bind again: a run does not wait for it (what it left unsaved is a
 # lost-edits record). Ends when that session binds again or another owns the key.
 _tab_gone_sessions: dict[HostKey, str] = {}
+# Run cutoff Phase 1b.3. Per host key: a counter bumped by every change of the shared
+# widget state (`rev`), never reset while the process lives, so a canvas applies the
+# tab's values in order and a mounted run names the values it needs. And the last
+# Controls outcomes the canvas published (request id -> {"rejected": [...]}), kept
+# apart from the relay state: `_clear_controls_locked` runs on every new canvas
+# session, and a run must not read an applied change as unknown after it. Moved with
+# the tab on a re-home; dropped with the owner's final release.
+_widget_revs: dict[HostKey, int] = {}
+# Revisions restart with the process: pages compare this to know (audit M2).
+WIDGET_REV_EPOCH = uuid.uuid4().hex[:16]
+_controls_confirmed: dict[HostKey, dict[str, dict[str, Any]]] = {}
+CONTROLS_CONFIRMED_MAX = 64
 _debug_events: deque[dict[str, Any]] = deque(maxlen=120)
 _diag_events: deque[dict[str, Any]] = deque(maxlen=2048)
 _diag_boot: dict[str, Any] | None = None
@@ -428,6 +440,9 @@ def _widget_state_payload(
         "source_tag": session_tag(session_id),
         "values": dict(state if values is None else values),
         "state": state,
+        # Phase 1b.3: the state's revision; the canvas applies revisions in order.
+        "rev": _widget_revs.get(key, 0),
+        "rev_epoch": WIDGET_REV_EPOCH,
         **_controls_presence_locked(key),
         "canvas_host_connected": bool(host),
         "host": _public_host(host),
@@ -441,6 +456,12 @@ def _clear_project_widget_state_locked(project_id: str, host_id: str | None = No
         if key[0] == project_id and (host_id is None or key[1] == host_id):
             _widget_state.pop(key, None)
             _widget_sources.pop(key, None)
+            _bump_widget_rev_locked(key)
+
+
+def _bump_widget_rev_locked(key: HostKey) -> int:
+    _widget_revs[key] = _widget_revs.get(key, 0) + 1
+    return _widget_revs[key]
 
 
 def _matching_session_key_locked(project_id: str, host_id: str = "", source_node_id: str = "") -> HostKey | None:
@@ -480,9 +501,12 @@ def _release_owner_locked(
             reclaim["opener_instance_id"] = owner.get("opener_instance_id", "")
         else:
             _tab_reclaims.pop(key, None)
+    if not (_tab_reclaims.get(key) or {}).get("released_at"):
+        _controls_confirmed.pop(key, None)  # nobody can reclaim what it confirmed
     if clear_widget_state:
         _clear_project_widget_state_locked(key[0], key[1])
     _last_release[key] = {"reason": reason, "at": _now()}
+    _check_run_requests_locked(key, events)
     _record_debug_event(
         reason,
         key,
@@ -537,7 +561,14 @@ def _set_owner_locked(key: HostKey, owner: dict[str, Any]) -> dict[str, Any]:
     if _tab_gone_sessions.get(key) not in (None, owner.get("session_id")):
         _tab_gone_sessions.pop(key, None)
     _sync_tab_host_locked(key)
+    _check_run_requests_locked(key)
     return owner
+
+
+def _lineage(secret: str) -> str:
+    """A mounted tab's lineage: a digest of its reclaim secret, which its reloads and
+    duplicates share (Phase 1b.3). Never the secret itself."""
+    return hashlib.sha256(("sonder-tab-lineage:" + str(secret or "")).encode("utf-8")).hexdigest()[:32] if secret else ""
 
 
 def _sync_tab_host_locked(key: HostKey) -> None:
@@ -753,6 +784,9 @@ def _drop_expired_reclaims_locked() -> None:
         released_at = reclaim.get("released_at")
         if released_at is not None and now - released_at > TAB_RECLAIM_TTL_SECONDS:
             _tab_reclaims.pop(key, None)
+            if key not in _sessions:
+                _controls_confirmed.pop(key, None)
+            _check_run_requests_locked(key)  # the tab's reload window ended
 
 
 def _reclaim_tab_locked(
@@ -779,9 +813,12 @@ def _reclaim_tab_locked(
     opener = ((owner or {}).get("opener_instance_id") or reclaim.get("opener_instance_id")
               or anchor.get("canvas_instance_id", ""))
     former = list((owner or {}).get("former_host_ids") or ())
+    if reclaim.get("widget_state"):
+        _bump_widget_rev_locked(key)
     reclaim.update(released_at=None, widget_state=None, widget_source="", anchor=None, opener_instance_id="")
     _set_owner_locked(key, {**_make_owner(key[0], key[1], session_id, "tab", info), "anchor": dict(anchor),
-                            "opener_instance_id": opener, "former_host_ids": former})
+                            "opener_instance_id": opener, "former_host_ids": former,
+                            "lineage": _lineage(reclaim.get("secret", ""))})
     _record_debug_event("claim", key, session_id=session_id, host_mode="tab", source_node_id=info.get("source_node_id", ""))
     _record_diag_event(
         "claim_ok", key,
@@ -881,6 +918,8 @@ async def claim_session(
                     # The workflow this tab belongs to, from the canvas that handed it over.
                     new_owner["anchor"] = _anchor_from_host(_canvas_hosts.get(key))
                     new_owner["opener_instance_id"] = new_owner["anchor"].get("canvas_instance_id", "")
+                    # A new handoff is a new tab: another lineage (Phase 1b.3).
+                    new_owner["lineage"] = _lineage(reclaim_secret)
                 _set_owner_locked(key, new_owner)
                 if reclaim_secret:
                     _tab_reclaims[key] = {"secret": reclaim_secret, "released_at": None, "widget_state": None,
@@ -1365,6 +1404,18 @@ async def publish_controls_view(project_id: str, host_id: str, session_id: str, 
                     rid = request["request_id"]
                     if rid in acknowledged:
                         outcomes.append({"request_id": rid, "rejected": refusals.get(rid, [])})
+                        # The confirmed ring (Phase 1b.3): a run's needs read it after
+                        # the tab's receipts removed the outcome (`seen`).
+                        ring = _controls_confirmed.setdefault(key, {})
+                        ring.pop(rid, None)
+                        ring[rid] = {"rejected": list(refusals.get(rid, []))}
+                        while len(ring) > CONTROLS_CONFIRMED_MAX:
+                            ring.pop(next(iter(ring)))
+                if any(r["state"] == "pending" and any(rid in acknowledged for rid in r["needs"]["controls"])
+                       for r in _run_requests.get(key, {}).values()):
+                    # A waiting run needed one of these (audit L2): claim again now.
+                    events.append((key[0], {"type": "run_requests_pending", "project_id": key[0],
+                                           "host_id": key[1]}))
                 state.update(view=publication["view"], view_seq=publication["view_seq"],
                              prompt_hash=publication["prompt_hash"], publication=publication,
                              pending=[r for r in state["pending"] if r["request_id"] not in acknowledged],
@@ -1478,112 +1529,330 @@ async def run_owner_gate(project_id: str, host_id: str, session_id: str, *, canv
 # request with its own id; the canvas claims it once and runs the branch with
 # that id as the run's receipt, registered here at claim, so ComfyUI's ``put``
 # binds the run to this host even if the canvas reloads before reporting. A
-# retry with the same id answers the stored outcome; a claimed request is never
+# retry with the same id answers the stored state; a claimed request is never
 # handed out again. Same gate and bounds style as the Controls relay, its own
 # lane: no view, descriptors or prompt hash.
+#
+# Run cutoff Phase 1b.3: a request names what it needs (`needs`): the widget
+# revision the tab's values reached and every Controls change it posted that the
+# canvas had not answered; and the cutoff submission its edits were sealed under
+# (`cutoff`), which the server holds while the request lives. The canvas claims a
+# request only once each Controls change it needs has an outcome: a rejected one
+# refuses it, one the server has no record of refuses it, one still pending asks
+# the canvas to run its relay (`relay_now`). The claim answers the widget state when
+# the canvas's own is older than the need, and invites the canvas page into the
+# tab's submission, so the run waits for both pages' edits. A request belongs to
+# its tab's lineage (`_lineage`): the tab's reload keeps it, another owner refuses
+# it (`owner_changed`). No deadline: it waits until the canvas takes it, the tab
+# cancels it or the owner changes; a claimed request reads `unknown` only once
+# the page that claimed it is gone with no run bound to it.
 
 RUN_REQUESTS_MAX_PENDING = 4
+# A follow-up of a request still waiting its turn re-sends `run_requests_pending`
+# at most this often.
+RUN_REQUEST_NUDGE_SEC = 5.0
+# Ended rows are kept this long after they ended, for a follower's last read.
 RUN_REQUESTS_RETENTION_SEC = 10 * 60
-RUN_REQUEST_CLAIM_GRACE_SEC = 60.0
 _run_requests: dict[HostKey, dict[str, dict[str, Any]]] = {}
 _RUN_REQUEST_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_CONTROL_REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
 _RUN_TARGET_MAX_CHARS = 200
+RUN_REQUEST_STATES = ("pending", "claimed", "queued", "refused", "cancelled", "unknown", "unconfirmed")
+
+
+def _clean_run_needs(raw: Any) -> dict[str, Any] | None:
+    """``{"widget_rev": int, "controls": [ids]}`` or None when malformed."""
+    if raw is None:
+        return {"widget_rev": 0, "controls": []}
+    if not isinstance(raw, dict) or set(raw) - {"widget_rev", "controls"}:
+        return None
+    rev = raw.get("widget_rev", 0)
+    if not isinstance(rev, int) or isinstance(rev, bool) or rev < 0 or rev > CONTROLS_MAX_SEQ:
+        return None
+    controls = raw.get("controls", [])
+    if (not isinstance(controls, list) or len(controls) > CONTROLS_ACK_HISTORY
+            or not all(isinstance(rid, str) and _CONTROL_REQUEST_ID.match(rid) for rid in controls)):
+        return None
+    return {"widget_rev": rev, "controls": list(dict.fromkeys(controls))}
+
+
+def _run_event(key: HostKey, request: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    return (key[0], {"type": "run_request_changed", "project_id": key[0], "host_id": key[1],
+                     "request_id": request["request_id"]})
+
+
+def _emit_locked(events: list | None, item: tuple[str, dict[str, Any]]) -> None:
+    if events is None:
+        _schedule_events([item])
+    else:
+        events.append(item)
+
+
+def _unhold_run_request_locked(request: dict[str, Any]) -> None:
+    if not request.get("held"):
+        return
+    request["held"] = False
+    try:
+        sdk_runs.cutoff_unhold(request["cutoff"])
+    except Exception:
+        logger.exception("Run cutoff: could not let go of a run request's edits")
+
+
+def _end_run_request_locked(key: HostKey, request: dict[str, Any], outcome: dict[str, Any],
+                            events: list | None) -> None:
+    """A request's terminal state. Its submission is let go of, except after
+    `unconfirmed`: ComfyUI may still queue that run, which must not read live."""
+    request["state"], request["outcome"], request["ended"] = "done", outcome, time.time()
+    if outcome.get("state") != "unconfirmed":
+        _unhold_run_request_locked(request)
+    _emit_locked(events, _run_event(key, request))
+
+
+def _check_run_requests_locked(key: HostKey, events: list | None = None) -> None:
+    """Refuse a pending request whose tab no longer owns the host (audit M5): another
+    lineage or a non-tab owner holds it, or nobody does and no reload of the tab can
+    still reclaim it. The tab's own reload and a re-home keep it."""
+    requests = _run_requests.get(key)
+    if not requests:
+        return
+    owner = _sessions.get(key)
+    reclaim = _tab_reclaims.get(key)
+    for request in requests.values():
+        if request["state"] != "pending":
+            continue
+        lineage = request["lineage"]
+        if owner is not None:
+            if owner.get("host_mode") == "tab" and (
+                    (lineage and owner.get("lineage") == lineage)
+                    or (not lineage and owner.get("session_id") == request["session_id"])):
+                continue
+        elif (lineage and reclaim and reclaim.get("released_at") is not None
+              and _lineage(reclaim.get("secret", "")) == lineage):
+            continue
+        _end_run_request_locked(key, request, {"state": "refused", "code": "owner_changed"}, events)
 
 
 def _prune_run_requests_locked(key: HostKey, now: float) -> dict[str, dict[str, Any]]:
     requests = _run_requests.get(key, {})
     for rid, request in list(requests.items()):
-        if now - request["created"] > RUN_REQUESTS_RETENTION_SEC:
+        if request["state"] == "done" and now - request["ended"] > RUN_REQUESTS_RETENTION_SEC:
+            _unhold_run_request_locked(request)  # an `unconfirmed` run's last hold
             del requests[rid]
+    if not requests:
+        _run_requests.pop(key, None)
     return requests
 
 
-def _run_request_answer(request: dict[str, Any], now: float, session_id: str) -> dict[str, Any]:
-    from . import sdk_runs
+def _settle_claimed_locked(key: HostKey, request: dict[str, Any], events: list | None) -> None:
+    """A claimed request becomes `queued` once its receipt is bound, and `unknown`
+    once the page that claimed it is gone with nothing bound and nothing reported."""
+    if request["state"] != "claimed":
+        return
+    receipt = sdk_runs.receipt_state(request["request_id"]) or {}
+    if receipt.get("prompt_id"):
+        # Bound at put: queued, whether or not the canvas lived to report it.
+        _end_run_request_locked(key, request, {"state": "queued", "prompt_id": str(receipt["prompt_id"])}, events)
+    elif not sdk_runs.cutoff_page_alive((request.get("claimer") or {}).get("page_id", "")):
+        _end_run_request_locked(key, request, {"state": "unknown"}, events)
+
+
+def _controls_needs_locked(key: HostKey, request: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """``("ok", None)``, ``("pending", None)`` or ``("refused", outcome)``."""
+    confirmed = _controls_confirmed.get(key, {})
+    pending = {row["request_id"] for row in (_controls_relay.get(key) or {}).get("pending", [])}
+    waiting = False
+    for rid in request["needs"]["controls"]:
+        outcome = confirmed.get(rid)
+        if outcome is not None:
+            if outcome["rejected"]:
+                row = outcome["rejected"][0]
+                return "refused", {"state": "refused", "code": "controls_rejected",
+                                   "change": {"target": row["target"], "reason": row["reason"]}}
+            continue
+        if rid in pending:
+            waiting = True
+            continue
+        return "refused", {"state": "refused", "code": "controls_unknown"}
+    return ("pending", None) if waiting else ("ok", None)
+
+
+def _run_request_answer(key: HostKey, request: dict[str, Any], now: float, session_id: str,
+                        events: list | None = None) -> dict[str, Any]:
+    _settle_claimed_locked(key, request, events)
     if request["outcome"] is not None:
         answer = {"ok": True, "request_id": request["request_id"], **request["outcome"]}
         if request["session_id"] != session_id:
             # The new owner can read the run state, while the old tab's input
             # feedback belongs to the session that requested this branch.
             answer.pop("problems", None)
-        elif "problems" in answer:
-            answer["problems"] = list(answer["problems"])
+            answer.pop("change", None)
+        else:
+            if "problems" in answer:
+                answer["problems"] = list(answer["problems"])
+            if "change" in answer:
+                answer["change"] = dict(answer["change"])
         return answer
-    if request["state"] == "pending":
-        return {"ok": True, "request_id": request["request_id"], "state": "pending"}
-    receipt = sdk_runs.receipt_state(request["request_id"]) or {}
-    if receipt.get("prompt_id"):
-        # Bound at put: queued, whether or not the canvas lived to report it.
-        return {"ok": True, "request_id": request["request_id"], "state": "queued", "prompt_id": receipt["prompt_id"]}
-    if now - request["claimed_at"] > RUN_REQUEST_CLAIM_GRACE_SEC:
-        # Claimed, never queued, never reported: the canvas went away with it.
-        return {"ok": True, "request_id": request["request_id"], "state": "unknown"}
-    return {"ok": True, "request_id": request["request_id"], "state": "claimed"}
+    if request["state"] == "claimed":
+        return {"ok": True, "request_id": request["request_id"], "state": "claimed"}
+    # Pending: what it waits for, so the tab can say so.
+    host = _canvas_hosts.get(key)
+    owner = _sessions.get(key) or {}
+    label = _workflow_name((owner.get("anchor") or {}).get("workflow_path", "")) or str(owner.get("workflow_label") or "")
+    if not host or _host_gone(host):
+        waiting = "canvas"
+    elif _controls_needs_locked(key, request)[0] == "pending":
+        waiting = "changes"
+    else:
+        waiting = "turn"
+    if waiting != "canvas" and now - request.get("nudged", request["created"]) >= RUN_REQUEST_NUDGE_SEC:
+        # A connected canvas that has not claimed it (its drain gave up waiting for
+        # its cutoff page, or missed an event) drains again (audit L2).
+        request["nudged"] = now
+        _emit_locked(events, (key[0], {"type": "run_requests_pending", "project_id": key[0], "host_id": key[1]}))
+    return {"ok": True, "request_id": request["request_id"], "state": "pending", "waiting": waiting,
+            **({"workflow": label} if label else {})}
 
 
-async def post_run_request(project_id: str, host_id: str, session_id: str, request_id: Any, target: Any) -> dict:
-    """The owner tab asks its canvas host to run one output branch (idempotent by id)."""
+async def post_run_request(project_id: str, host_id: str, session_id: str, request_id: Any, target: Any,
+                           needs: Any = None, cutoff: Any = None, follow: Any = False) -> dict:
+    """The owner tab asks its canvas host to run one output branch (idempotent by id).
+
+    The session that made a request reads its row whatever the owner gate says
+    (audit M1): the canvas away, the tab's own owner orphaned after a sleep, or a
+    duplicate of the tab that took over leave that row waiting, so the tab keeps
+    following it. A follow-up (``follow``) never creates a row: one already pruned
+    answers ``unknown_request`` instead of running twice (audit L5)."""
     if not isinstance(request_id, str) or not _RUN_REQUEST_ID.match(request_id):
         return {"ok": False, "code": "invalid_request"}
     if not isinstance(target, str) or not target or len(target) > _RUN_TARGET_MAX_CHARS:
         return {"ok": False, "code": "invalid_target"}
+    cleaned_needs = _clean_run_needs(needs)
+    if cleaned_needs is None:
+        return {"ok": False, "code": "invalid_needs"}
+    submission = ""
+    if cutoff is not None:
+        submission = cutoff.get("submission") if isinstance(cutoff, dict) else None
+        if not sdk_runs.is_cutoff_id(submission):
+            return {"ok": False, "code": "cutoff_not_issued"}
     key, events = _host_key(project_id, host_id), []
     now = time.time()
     async with _lock:
-        code = _controls_gate_locked(key, session_id, "tab", events)
+        requests = _prune_run_requests_locked(key, now)
+        existing = requests.get(request_id)
+        own = existing is not None and existing["session_id"] == str(session_id or "")
+        code = "" if own else _controls_gate_locked(key, session_id, "tab", events)
+        owner = _sessions.get(key) or {}
         if code:
             result = {"ok": False, "code": code}
         else:
-            requests = _prune_run_requests_locked(key, now)
-            existing = requests.get(request_id)
             if existing is not None:
-                result = (_run_request_answer(existing, now, session_id) if existing["target"] == target
+                result = (_run_request_answer(key, existing, now, session_id, events) if existing["target"] == target
                           else {"ok": False, "code": "request_conflict"})
+            elif follow is True:
+                result = {"ok": False, "code": "unknown_request"}
             elif sum(1 for r in requests.values() if r["state"] == "pending") >= RUN_REQUESTS_MAX_PENDING:
                 result = {"ok": False, "code": "queue_full"}
+            elif submission and (_tab_pages.get(key, {}).get(sdk_runs.cutoff_submission_page(submission))
+                                 or {}).get("session_id") != session_id:
+                # Only a submission issued to a page this tab bound: anything else
+                # would read without the edits it names, or another page's.
+                result = {"ok": False, "code": "cutoff_not_issued"}
             else:
-                requests[request_id] = {"request_id": request_id, "target": target, "state": "pending",
-                                        "outcome": None, "created": now, "claimed_at": 0.0, "session_id": session_id}
+                cleaned_needs["widget_rev"] = min(cleaned_needs["widget_rev"], _widget_revs.get(key, 0))
+                held = bool(submission) and sdk_runs.cutoff_hold(submission)
+                request = {"request_id": request_id, "target": target, "state": "pending", "outcome": None,
+                           "created": now, "ended": 0.0, "claimed_at": 0.0, "session_id": session_id,
+                           "lineage": str(owner.get("lineage") or ""), "cutoff": submission, "held": held,
+                           "needs": cleaned_needs, "claimer": None}
+                requests[request_id] = request
                 _run_requests[key] = requests
-                result = {"ok": True, "request_id": request_id, "state": "pending"}
+                result = _run_request_answer(key, request, now, session_id, events)
                 events.append((key[0], {"type": "run_requests_pending", "project_id": key[0], "host_id": key[1]}))
     _schedule_events(events)
     return result
 
 
-async def claim_run_requests(project_id: str, host_id: str, session_id: str) -> dict:
-    """The canvas host takes the oldest pending request, once; its id becomes a registered receipt.
+async def claim_run_requests(project_id: str, host_id: str, session_id: str, page_id: Any = "",
+                             widget_rev: Any = 0, not_applied: Any = "") -> dict:
+    """The canvas host takes the oldest pending request whose Controls needs have an
+    outcome, once; its id becomes a registered receipt.
 
-    One at a time: the canvas runs requests in turn, and a claim's grace for
-    reading ``unknown`` must start when that request starts, not while it waits
-    behind others. The canvas claims again after each one.
+    One at a time: the canvas runs requests in turn and claims again after each.
+    ``page_id`` is the canvas page's cutoff page (it joins the tab's edits and is the
+    claim's witness for `unknown`), ``widget_rev`` the widget revision it applied.
+    ``relay_now`` lists requests waiting for a Controls change still pending: the
+    canvas runs its relay and claims again; after its last try it names one in
+    ``not_applied`` and that request is refused ``controls_not_applied``.
     """
-    from . import sdk_runs
+    runs = sdk_runs
     key, events = _host_key(project_id, host_id), []
     now = time.time()
+    rev = widget_rev if isinstance(widget_rev, int) and not isinstance(widget_rev, bool) and widget_rev >= 0 else 0
+    not_applied = not_applied if isinstance(not_applied, str) else ""
     async with _lock:
         code = _controls_gate_locked(key, session_id, "canvas", events)
-        claimed = []
+        if not code and not runs.cutoff_page_alive(page_id):
+            code = "page_unknown"
+        claimed, relay_now = [], []
         if not code:
-            for request in _prune_run_requests_locked(key, now).values():
+            requests = _prune_run_requests_locked(key, now)
+            _check_run_requests_locked(key, events)
+            for request in sorted(requests.values(), key=lambda r: r["created"]):
                 if request["state"] != "pending":
                     continue
-                registered, _prompt = sdk_runs.register_receipt(request["request_id"], ("host", key[0], key[1]),
-                                                                 purpose="branch")
-                if registered != sdk_runs.REGISTER_OK:
-                    request["state"] = "done"
-                    request["outcome"] = {"state": "refused", "code": registered}
+                verdict, refusal = _controls_needs_locked(key, request)
+                if verdict == "pending" and request["request_id"] == not_applied:
+                    verdict, refusal = "refused", {"state": "refused", "code": "controls_not_applied"}
+                if verdict == "refused":
+                    _end_run_request_locked(key, request, refusal, events)
+                    continue
+                if verdict == "pending":
+                    relay_now.append(request["request_id"])
+                    continue
+                if request["cutoff"]:
+                    invited = runs.cutoff_invite_claimer(request["cutoff"], page_id, key[1], key[0])
+                    if invited != "ok":
+                        _end_run_request_locked(key, request, {"state": "refused", "code": "cutoff_lost"}, events)
+                        continue
+                registered, _prompt = runs.register_receipt(request["request_id"], ("host", key[0], key[1]),
+                                                            purpose="branch")
+                if registered != runs.REGISTER_OK:
+                    _end_run_request_locked(key, request, {"state": "refused", "code": registered}, events)
                     continue
                 request["state"], request["claimed_at"] = "claimed", now
-                claimed.append({"request_id": request["request_id"], "target": request["target"]})
+                request["claimer"] = {"session_id": session_id, "page_id": str(page_id), "at": now}
+                row = {"request_id": request["request_id"], "target": request["target"]}
+                if request["cutoff"]:
+                    row["cutoff"] = {"submission": request["cutoff"]}
+                if request["needs"]["widget_rev"] > rev:
+                    # The canvas has not applied the values this run needs: the
+                    # whole state, applied before the run serializes the graph.
+                    values = dict(_widget_state.get(key, {}))
+                    reclaim = _tab_reclaims.get(key) or {}
+                    if (reclaim.get("released_at") is not None and reclaim.get("widget_state")
+                            and request["lineage"] and _lineage(reclaim.get("secret", "")) == request["lineage"]):
+                        # The tab is reloading: its values wait in the reclaim record,
+                        # merged as its reclaim will merge them (audit M2).
+                        values = {**reclaim["widget_state"], **values}
+                    row["widget_state"] = {"rev": _widget_revs.get(key, 0), "rev_epoch": WIDGET_REV_EPOCH,
+                                           "values": values}
+                claimed.append(row)
+                events.append(_run_event(key, request))
                 break
     _schedule_events(events)
-    return {"ok": False, "code": code} if code else {"ok": True, "requests": claimed}
+    if code:
+        return {"ok": False, "code": code}
+    return {"ok": True, "requests": claimed, **({"relay_now": relay_now} if relay_now and not claimed else {})}
 
 
-async def report_run_request(project_id: str, host_id: str, session_id: str, request_id: Any, outcome: Any) -> dict:
-    """The canvas host says what became of a claimed request."""
+async def report_run_request(project_id: str, host_id: str, session_id: str, request_id: Any, outcome: Any,
+                             page_id: Any = "") -> dict:
+    """The page that claimed a request says what became of it. Gated on that page's
+    session and page only, not on a live canvas host (audit M6): an outcome learned
+    before a workflow switch or a controller's end still lands."""
     key, events = _host_key(project_id, host_id), []
+    if not key[0] or not key[1]:
+        return {"ok": False, "code": "invalid_host"}
     if not isinstance(outcome, dict) or outcome.get("state") not in {"queued", "refused", "unconfirmed"}:
         return {"ok": False, "code": "invalid_outcome"}
     clean = {"state": outcome["state"]}
@@ -1595,19 +1864,59 @@ async def report_run_request(project_id: str, host_id: str, session_id: str, req
         if problems:
             clean["problems"] = problems
     async with _lock:
-        code = _controls_gate_locked(key, session_id, "canvas", events)
         request = _run_requests.get(key, {}).get(str(request_id or ""))
-        if code:
-            result = {"ok": False, "code": code}
-        elif request is None or request["state"] != "claimed":
+        if request is None:
+            # Re-homed after the claim (Save As, a rename): the row moved with its
+            # owner, while the canvas reports under the key it claimed from (audit L1).
+            for other, rows in _run_requests.items():
+                if other[0] == key[0] and str(request_id or "") in rows:
+                    key, request = other, rows[str(request_id or "")]
+                    break
+        claimer = (request or {}).get("claimer") or {}
+        if request is None:
             result = {"ok": False, "code": "unknown_request"}
+        elif claimer.get("session_id") != str(session_id or "") or claimer.get("page_id") != str(page_id or ""):
+            result = {"ok": False, "code": "not_claimer"}
+        elif request["state"] == "done":
+            result = {"ok": True, "already": True}  # a retry, or settled by its bound receipt
         else:
-            request["state"], request["outcome"] = "done", clean
+            _end_run_request_locked(key, request, clean, events)
             result = {"ok": True}
-            events.append((key[0], {"type": "run_request_changed", "project_id": key[0], "host_id": key[1],
-                                   "request_id": request["request_id"]}))
     _schedule_events(events)
     return result
+
+
+async def cancel_run_request(project_id: str, host_id: str, session_id: str, request_id: Any) -> dict:
+    """The owner tab cancels a request the canvas has not claimed. Once claimed,
+    ComfyUI's queue controls apply (``already_claimed``)."""
+    key, events = _host_key(project_id, host_id), []
+    now = time.time()
+    async with _lock:
+        owner = _sessions.get(key)
+        request = _run_requests.get(key, {}).get(str(request_id or ""))
+        if not key[0] or not key[1] or not session_id:
+            result = {"ok": False, "code": "invalid_host"}
+        elif not owner or owner.get("host_mode") != "tab" or owner.get("session_id") != session_id:
+            result = {"ok": False, "code": "not_owner"}
+        elif request is None:
+            result = {"ok": False, "code": "unknown_request"}
+        elif request["state"] == "pending":
+            _end_run_request_locked(key, request, {"state": "cancelled"}, events)
+            result = _run_request_answer(key, request, now, session_id, events)
+        else:
+            result = {**_run_request_answer(key, request, now, session_id, events), "ok": False,
+                      "code": "already_claimed" if request["state"] == "claimed" else "already_ended"}
+    _schedule_events(events)
+    return result
+
+
+def _sweep_run_requests_locked(events: list) -> None:
+    now = time.time()
+    for key in list(_run_requests):
+        _check_run_requests_locked(key, events)
+        for request in list(_run_requests.get(key, {}).values()):
+            _settle_claimed_locked(key, request, events)
+        _prune_run_requests_locked(key, now)
 
 
 async def get_control_changes(project_id: str, host_id: str, session_id: str) -> dict:
@@ -1688,6 +1997,7 @@ async def seed_widget_state(
             _record_diag_event("widget_seed_kept", key, session_id=session_id, field_count=len(stored))
         else:
             _widget_state[key] = dict(cleaned)
+            _bump_widget_rev_locked(key)
             payload = _widget_state_payload(key, session_id, cleaned, source_node_id)
             events.append((key[0], {"type": "widget_state_changed", **payload}))
     _schedule_events(events)
@@ -1770,6 +2080,8 @@ async def update_widget_state(
                 _widget_sources[key] = _clean_id(source_node_id)
             state = _widget_state.setdefault(key, {})
             state.update(cleaned)
+            if cleaned:
+                _bump_widget_rev_locked(key)
             payload = _widget_state_payload(key, session_id, cleaned, source_node_id)
             result = payload
             _record_diag_event(
@@ -1937,9 +2249,16 @@ def _move_owner_locked(old: HostKey, new: HostKey, events: list[tuple[str, dict[
     _set_owner_locked(new, owner)
     # Another tab's reload window at the new key ends: this owner holds it now.
     _tab_reclaims.pop(new, None)
-    for table in (_tab_reclaims, _widget_state, _widget_sources, _run_requests):
+    for table in (_tab_reclaims, _widget_state, _widget_sources, _run_requests, _controls_confirmed):
         if old in table:
             table[new] = table.pop(old)
+    # The moved values are a new revision at the new key, above anything its canvas
+    # applied there; a waiting run needs at least them (Phase 1b.3).
+    _widget_revs[new] = max(_widget_revs.pop(old, 0), _widget_revs.get(new, 0)) + 1
+    for request in _run_requests.get(new, {}).values():
+        needs = request.get("needs")
+        if request.get("state") == "pending" and isinstance(needs, dict):
+            needs["widget_rev"] = max(int(needs.get("widget_rev") or 0), _widget_revs[new])
     # The tab's cutoff pages and lost-edits records follow it (Phase 1b.2).
     moved_pages = _tab_pages.pop(old, None)
     if moved_pages:
@@ -2367,6 +2686,7 @@ async def sweep_stale_sessions_once() -> int:
         if evicted_projects:
             _rehome_tab_projects_locked(events, trigger="sweeper")
         _prune_pages_locked()
+        _sweep_run_requests_locked(events)
     if _DEBUG_SESSION_ENABLED:
         _record_diag_event(
             "sweeper_run", None,

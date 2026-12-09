@@ -103,7 +103,8 @@ out.worded = {outcome: worded, text: M.refusalText(worded), detail: M.refusalDet
     assert [(i["label"], i["detail"]) for i in sections["add"]] == [("Preview", ""), ("SaveVideo", "Inside Pass two, which is bypassed")]
     assert out["outcomes"] == [
         {"state": "queued", "promptId": "p1"}, {"state": "unconfirmed"}, {"state": "refused", "code": "branch_not_output"},
-        {"state": "busy"}, {"state": "pending"}, {"state": "unconfirmed"}, {"state": "queued", "runId": "run-1"},
+        # A mounted request whose canvas closed while starting it stays worded (Phase 1b.3).
+        {"state": "busy"}, {"state": "pending"}, {"state": "unknown"}, {"state": "queued", "runId": "run-1"},
         {"state": "unconfirmed", "runId": "run-2"}, {"state": "refused", "code": "branch_not_output", "message": "Only an output…"},
         {"state": "refused", "code": "no_answer"}]
     assert out["refusal"][0].startswith("A Controls edit") and out["refusal"][1] == "The output did not run." and out["refusal"][2] == "Server said"

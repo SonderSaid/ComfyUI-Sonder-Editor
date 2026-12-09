@@ -674,7 +674,7 @@ def test_the_real_panel_and_canvas_host_serialize_the_held_value_once_per_run_in
 
 def test_the_controller_runs_a_branch_after_the_controls_wait_and_maps_each_outcome():
     source = (ROOT / "web" / "js" / "editor_node_controller.js").read_text(encoding="utf-8")
-    start = source.index("    async runBranch(target) {")
+    start = source.index("    async runBranch(target, { receipt = \"\", cutoff = null } = {}) {")
     body = source[start:source.index("\n    }\n", start)]
     assert "flushControlsPanel" not in body
     assert body.index("await waitForControls()") < body.index("return runBranch(target")
@@ -703,8 +703,8 @@ console.log("RESULT=" + JSON.stringify({{ codes: CONTROLS_WAIT_CODES, words }}))
 def test_the_controller_branch_run_follows_the_wait_outcome():
     # Audit: the source-order test alone passes with the refusal line deleted.
     source = (ROOT / "web" / "js" / "editor_node_controller.js").read_text(encoding="utf-8")
-    start = source.index("    async runBranch(target) {")
-    body = source[source.index("{", start) + 1:source.index("\n    }\n", start)]
+    start = source.index("    async runBranch(target, { receipt = \"\", cutoff = null } = {}) {")
+    body = source[source.index(") {", start) + 3:source.index("\n    }\n", start)]
     line = next(l for l in source.splitlines() if l.startswith("const CONTROLS_WAIT_CODES = "))
     node = shutil.which("node")
     if not node:
@@ -715,7 +715,7 @@ let waited = 'ok'; const ran = [];
 const waitForControls = async () => waited;
 const runBranch = async (target, opts) => {{ ran.push([target, opts]); return {{ state: 'queued' }}; }};
 const method = new Function('waitForControls', 'runBranch', 'CONTROLS_WAIT_CODES',
-    'return async function (target) {{' + {json.dumps(body)} + '}};')(waitForControls, runBranch, CONTROLS_WAIT_CODES);
+    'return async function (target, {{ receipt = "", cutoff = null }} = {{}}) {{' + {json.dumps(body)} + '}};')(waitForControls, runBranch, CONTROLS_WAIT_CODES);
 const self = {{ _hostId: () => 'host-1' }};
 const results = [];
 for (const w of ['ok', 'refused', 'cancelled', 'workflow_changed', 'odd']) {{ waited = w; results.push(await method.call(self, '42')); }}
@@ -724,7 +724,7 @@ console.log("RESULT=" + JSON.stringify({{ results, ran }}));
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stderr
     out = json.loads(next(l for l in result.stdout.splitlines() if l.startswith("RESULT="))[len("RESULT="):])
-    assert out["ran"] == [["42", {"hostId": "host-1"}]], "only an ok wait runs the branch"
+    assert out["ran"] == [["42", {"hostId": "host-1", "receipt": "", "cutoff": None}]], "only an ok wait runs the branch"
     assert out["results"] == [
         {"state": "queued"},
         {"state": "refused", "code": "controls_unsaved"},

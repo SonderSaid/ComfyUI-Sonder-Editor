@@ -49,6 +49,11 @@ A Run on the canvas uses what you changed in the tab before you pressed it: the
 Sonder Editor node waits for those edits to save. If the tab is frozen, the run
 stops after 30 seconds with an error naming it.
 
+A View pane's **Run** in the tab works the same way: it uses what you changed
+in the tab before you pressed it, including Controls and the scene. It waits
+for the canvas with no time limit; until the canvas starts it, **Cancel**
+stops it.
+
 After **Force Release** on the card, the mounted tab stops editing; close it.
 
 Reloading the tab keeps your scene and any run in progress.

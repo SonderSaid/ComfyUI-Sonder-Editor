@@ -31,8 +31,8 @@
 // fetch at a time; a 409 (a newer run took the node) reads once more, and a
 // refused preview is never asked for twice.
 import {
-    MAX_PANES, assignSource, cancelAvailability, mediaStatus, normalizeLayout, paneCount, refusalDetail, refusalText,
-    runAvailability, sameSource, samplingMediaStatus, samplingPaneStatus, viewPaneStatus,
+    MAX_PANES, REQUEST_NOTICES, assignSource, cancelAvailability, mediaStatus, normalizeLayout, paneCount, refusalDetail,
+    refusalText, requestChip, runAvailability, sameSource, samplingMediaStatus, samplingPaneStatus, viewPaneStatus,
 } from "./views_model.js";
 import { TIMELINE } from "./audio_ownership.js";
 import { mintId } from "./controls_manage.js";
@@ -42,7 +42,9 @@ import { VIEW_FEED_SAMPLING, viewFeed } from "./control_targets.js";
 
 export const POLL_MS = 5000;
 export const KEEPALIVE_MS = 10 * 60 * 1000;
-// A run ComfyUI never confirmed stops waiting after this.
+// A canvas or Sonder App run ComfyUI never confirmed stops waiting after this. A
+// mounted tab's run never gets here: its request follows the server with no clock
+// and ends worded (Phase 1b.3).
 export const UNCONFIRMED_MS = 60000;
 // While the editor plays, Previous context is checked at most this often.
 export const PREVIOUS_CONTEXT_PLAYING_MS = 500;
@@ -373,7 +375,10 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
             } else if (outcome.finalState) {
                 // A Sonder App run that ended before it was observed (canceled while queued).
                 pane.outcome = { ...outcome, settled: true, removed: !run && outcome.finalState === "canceled" };
-            } else if (!outcome.promptId && !outcome.runId && now() - outcome.at > UNCONFIRMED_MS) {
+            } else if (!outcome.promptId && !outcome.runId && now() - outcome.at > UNCONFIRMED_MS
+                && !(outcome.state === "starting" && current()?.mode === "mounted")) {
+                // A mounted run still waiting for its canvas follows its request,
+                // which ends worded and never on a clock (Phase 1b.3).
                 pane.outcome = { ...outcome, settled: true };
             } else {
                 pane.outcome = outcome;
@@ -390,11 +395,27 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
         const runToken = Symbol();
         panes[index].outcome = { state: "starting", settled: false, at, runToken };
         changed();
-        const outcome = await adapter.runBranch(view.path);
+        // A mounted run says what it waits for while the canvas has not started it
+        // (Phase 1b.3): each answer of its request lands on the pane.
+        const onProgress = (request) => {
+            const current = panes[index].outcome;
+            if (destroyed || current?.runToken !== runToken || current.settled) return;
+            panes[index].outcome = { ...current, request };
+            changed();
+        };
+        const outcome = await adapter.runBranch(view.path, { onProgress });
         const starting = panes[index].outcome;
         if (destroyed || starting?.runToken !== runToken) return;
-        if (outcome.state === "queued" || outcome.state === "unconfirmed" || outcome.state === "pending") {
-            panes[index].outcome = { ...outcome, settled: false, at, runToken };
+        const mounted = adapter.mode === "mounted";
+        if (outcome.state === "cancelled") {
+            panes[index].outcome = { state: "cancelled", settled: true, removed: true, at, runToken };
+        } else if (mounted && REQUEST_NOTICES[outcome.state]) {
+            // Not a refusal and not on a clock: said once, worded.
+            panes[index].outcome = { ...outcome, settled: true, at, runToken, notice: REQUEST_NOTICES[outcome.state] };
+        } else if (outcome.state === "queued" || outcome.state === "unconfirmed" || outcome.state === "pending") {
+            // A mounted run may have waited long for its canvas: its clocks count
+            // from the queue, not from the click.
+            panes[index].outcome = { ...outcome, settled: false, at: mounted ? now() : at, runToken };
         } else if (starting.suppressRefusal) {
             panes[index].outcome = null;
         } else {
@@ -417,7 +438,8 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
         if (destroyed) return;
         if (!result.ok && panes[index].outcome?.runToken === outcome.runToken) {
             panes[index].outcome = { ...panes[index].outcome, canceling: false };
-            notify("The run could not be canceled.");
+            notify(result.code === "already_claimed" ? "The canvas already started this run. Cancel it in ComfyUI's queue."
+                : "The run could not be canceled.");
         }
         changed();
         scheduleRead();
@@ -497,11 +519,15 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
         const media = state.condition ? mediaStatus(state.condition, { takeSaved: !!status.result?.run?.saved_to_project }) : null;
         const runMessage = state.outcome?.settled ? state.outcome.message : null;
         let chip = media?.chip || status.chip, chipTitle = "";
+        const waitingChip = state.outcome && !state.outcome.settled && !state.outcome.promptId
+            ? requestChip(state.outcome.request) : null;
         if (state.outcome?.canceling && !state.outcome.settled) chip = "Canceling…";
         else if (runMessage) {
             chip = `Didn't run: ${runMessage}`;
             chipTitle = state.outcome.detail || "";  // the worded problems after the first, on hover
         }
+        else if (state.outcome?.settled && state.outcome.notice) chip = state.outcome.notice;
+        else if (waitingChip) chip = waitingChip;  // a mounted run the canvas has not started
         else if (state.outcome && !state.outcome.settled && !chip) chip = "Running";
         if (state.released && !state.held) chip = chip || "Released";
         const adapter = current();
@@ -513,7 +539,7 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
         let linkChip = null;
         if (linked && link.previous === "changed") linkChip = "Previous context";
         else if (link && !linked && link.reason !== "off" && link.text) linkChip = `Unlinked: ${link.text}`;
-        if (!media?.chip && !runMessage) {
+        if (!media?.chip && !runMessage && !waitingChip && !state.outcome?.notice) {
             if (catching) chip = "Catching up";
             else if (linkChip) chip = chip ? `${linkChip} · ${chip}` : linkChip;
         }

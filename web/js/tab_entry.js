@@ -259,8 +259,25 @@ class TabWidgetHost {
         }
     }
 
+    /**
+     * Run cutoff Phase 1b.3: resolves to the highest widget revision the server
+     * answered for this tab's values, once no publish is in flight. A View pane Run
+     * names it, and the canvas applies at least that revision before the run.
+     */
+    async whenPublished() {
+        while (this.inflight?.size) await Promise.allSettled([...this.inflight]);
+        return this.rev || 0;
+    }
+
     _publish(values) {
-        fetch(api.apiURL(`/sonder-editor/project/${encodeURIComponent(this.projectId)}/widget_state`), {
+        this.inflight = this.inflight || new Set();
+        const sent = this._send(values);
+        this.inflight.add(sent);
+        sent.finally(() => this.inflight.delete(sent));
+    }
+
+    _send(values) {
+        return fetch(api.apiURL(`/sonder-editor/project/${encodeURIComponent(this.projectId)}/widget_state`), {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -270,11 +287,15 @@ class TabWidgetHost {
                 values,
             }),
         }).then(async (resp) => {
-            if (resp.ok) return;
             let payload = {};
             try {
                 payload = await resp.json();
             } catch (_err) {}
+            if (resp.ok) {
+                const rev = Number(payload?.rev);
+                if (Number.isSafeInteger(rev) && rev > (this.rev || 0)) this.rev = rev;
+                return;
+            }
             this.onPublishRejected?.(payload?.code || `http_${resp.status}`, payload);
         }).catch((err) => {
             console.warn("[Sonder] Failed to publish tab widget state:", err);
@@ -1070,10 +1091,18 @@ async function main() {
     });
     const runRequests = createRunRequestClient({
         apiURL: path => api.apiURL(path), identity: () => ({ projectId, hostId, sessionId }),
-        // The panel's focused edits first, then the posted writes, as Generate.
-        flush: async () => (await editor.flushControlsPanel()) !== false && controlsHost.flush(),
+        // The panel's focused edits first (Phase 1b.3): then what the run needs is
+        // named, and the server holds the run until the canvas has it, on no clock.
+        flush: async () => (await editor.flushControlsPanel()) !== false,
+        needs: async () => {
+            const [controls, widgetRev] = await Promise.all([controlsHost.sentIds(), host.whenPublished()]);
+            return { controls, widget_rev: widgetRev };
+        },
+        // The tab's project edits, sealed as a Run seals the canvas page's.
+        seal: () => getRunCutoff().seal(),
+        release: submission => getRunCutoff().release(submission),
     });
-    editor.runBranch = target => runRequests.runBranch(target);
+    editor.runBranch = (target, options) => runRequests.runBranch(target, options);
     const viewsHost = createMountedViewsHost({
         workflowId: canvasWorkflowId, editorKey: rootEditorKey, runOutputs: () => editor.runOutputs, runRequests: () => runRequests,
         controlsHost: () => controlsHost, apiURL: path => api.apiURL(path),

@@ -522,6 +522,14 @@ export function createMountedControlsHost({
         // A run this tab asks for must not overtake its own Controls edits: wait
         // until every posted change is sent and the canvas answered it. False
         // when some are still unanswered at the deadline.
+        // Run cutoff Phase 1b.3: every change this tab posted that the canvas has
+        // not answered, once each post is sent (audit L2: not only this flush's).
+        // A View pane Run names them; the server claims it only once each has an
+        // outcome, so the run neither overtakes them nor waits on a clock.
+        async sentIds() {
+            await postTail;
+            return destroyed ? [] : [...waiting.keys()];
+        },
         async flush({ timeoutMs = 10000 } = {}) {
             const deadline = Date.now() + timeoutMs;
             await postTail;

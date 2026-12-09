@@ -47,7 +47,7 @@ import { runProxyAction } from "./proxy_actions.js";
 import { createCanvasControlsHost } from "./controls_host_canvas.js";
 import { createCanvasControlsRelay } from "./controls_canvas_relay.js";
 import { createRunOutputsClient } from "./run_outputs_client.js";
-import { BRANCH_WAIT_MS, runBranch } from "./run_registration.js";
+import { BRANCH_WAIT_MS, reportRunRequest, runBranch } from "./run_registration.js";
 import { registerControlsRelay, waitForControls } from "./controls_run_wait.js";
 import { getRunCutoff } from "./run_cutoff.js";
 import { createCanvasViewsHost } from "./views_hosts.js";
@@ -2279,7 +2279,10 @@ export class EditorNodeController {
             // so a Run never serializes the values this canvas held (audit H2).
             if (seed && payload?.kept && !this._destroyed && projectId === this._projectId() && hostId === this._hostId()) {
                 const kept = payload.values && typeof payload.values === "object" ? payload.values : {};
-                this._applyRemoteWidgetState(kept, "seed_kept", "");
+                if (this._widgetRevFresh(payload.rev, payload.rev_epoch)) {
+                    this._applyRemoteWidgetState(kept, "seed_kept", "");
+                    this._noteWidgetRev(payload.rev, { whole: true });
+                }
             }
         }).catch((error) => {
             // A failed seed leaves the server's values as they were: read them.
@@ -2389,7 +2392,11 @@ export class EditorNodeController {
             const values = payload?.state && typeof payload.state === "object"
                 ? payload.state
                 : (payload?.values && typeof payload.values === "object" ? payload.values : {});
+            // An answer older than a revision this page already applied is stale
+            // (the socket delivered newer while it was in flight; audit M2).
+            if (!this._widgetRevFresh(payload?.rev, payload?.rev_epoch)) return;
             this._applyRemoteWidgetState(values, "poll", payload?.source_tag || "");
+            if (payload?.state && typeof payload.state === "object") this._noteWidgetRev(payload?.rev, { whole: true });
         }).catch((error) => {
             this._recordDiagEvent("widget_state_poll_error", {
                 duration_ms: performance.now() - sentAt,
@@ -2434,7 +2441,27 @@ export class EditorNodeController {
         if (!event || event.project_id !== this._projectId()) return;
         if (String(event.host_id || "") !== this._hostId()) return;
         if (String(event.source_node_id || "") !== this._sourceNodeId()) return;
-        if (event.source_tag && event.source_tag === this._editorSessionTag) return;
+        const own = !!event.source_tag && event.source_tag === this._editorSessionTag;
+        // Run cutoff Phase 1b.3: revisions apply in order. A gap (a missed event)
+        // takes the whole state the event carries, so the revision this page claims
+        // with is one it holds. Its own echo only advances an in-order revision.
+        this._widgetRevFresh(undefined, event.rev_epoch);
+        const rev = Number(event.rev);
+        const known = Number.isSafeInteger(rev);
+        const inOrder = known && rev === this._widgetRevFor() + 1;
+        if (own) {
+            if (inOrder) this._noteWidgetRev(rev);
+            return;
+        }
+        // Older than, or the same as, a revision this page holds: its values are
+        // already superseded here (audit M2).
+        if (known && rev <= this._widgetRevFor()) return;
+        if (!inOrder && Number.isSafeInteger(rev) && rev > this._widgetRevFor()
+            && event.state && typeof event.state === "object") {
+            this._applyRemoteWidgetState(event.state, "ws_gap", event.source_tag || "");
+            this._noteWidgetRev(rev, { whole: true });
+            return;
+        }
         const values = event.values && typeof event.values === "object" ? event.values : {};
         this._recordDiagEvent("ws_widget_state_changed", {
             remote_source_tag: event.source_tag || "",
@@ -2442,6 +2469,38 @@ export class EditorNodeController {
             fields: Object.keys(values).sort(),
         });
         this._applyRemoteWidgetState(values, "ws", event.source_tag || "");
+        if (inOrder) this._noteWidgetRev(rev);
+    }
+
+    /**
+     * Whether a whole widget state at `rev` may be applied: not older than the
+     * revision this page holds (audit M2). A new `epoch` (the server restarted, its
+     * revisions with it) forgets the old count first.
+     */
+    _widgetRevFresh(rev, epoch) {
+        if (typeof epoch === "string" && epoch && epoch !== this._widgetRevEpoch) {
+            this._widgetRevEpoch = epoch;
+            this._widgetRevHost = this._hostId();
+            this._widgetRev = 0;
+        }
+        const value = Number(rev);
+        return !Number.isSafeInteger(value) || value >= this._widgetRevFor();
+    }
+
+    /** The widget revision this page applied for its current host key (0 when unknown). */
+    _widgetRevFor() {
+        return this._widgetRevHost === this._hostId() ? (this._widgetRev || 0) : 0;
+    }
+
+    /** Records a revision this page now holds: the next in order, or a whole state. */
+    _noteWidgetRev(value, { whole = false } = {}) {
+        const rev = Number(value);
+        if (!Number.isSafeInteger(rev) || rev < 0) return;
+        if (this._widgetRevHost !== this._hostId()) {
+            this._widgetRevHost = this._hostId();
+            this._widgetRev = 0;
+        }
+        if (whole ? rev > this._widgetRev : rev === this._widgetRev + 1) this._widgetRev = rev;
     }
 
     _ownsSession(owner) {
@@ -3239,18 +3298,29 @@ export class EditorNodeController {
 
     // Run one output branch from this page (canvas or fullscreen); see
     // run_registration.js for the outcome shapes.
-    async runBranch(target) {
+    // A mounted tab's request passes its `receipt` and `cutoff` (Phase 1b.3).
+    async runBranch(target, { receipt = "", cutoff = null } = {}) {
         // The Controls changes made before the click land first (Part 1.3): the
         // same commit and wait as a Run, with no time limit, so the eligibility
         // read sees a Mode that mutes or unmutes the target. Its app.queuePrompt
         // then normally takes the wait's fast path.
         const waited = await waitForControls();
         if (waited !== "ok") return { state: "refused", code: CONTROLS_WAIT_CODES[waited] || "controls_unsaved" };
-        return runBranch(target, { hostId: this._hostId() });
+        return runBranch(target, { hostId: this._hostId(), receipt, cutoff });
     }
 
     // The mounted tab's run lane: claim its requests once, run each in turn under
     // the request id (registered at claim as the run's receipt), report the outcome.
+    //
+    // Run cutoff Phase 1b.3: the claim names this page's cutoff page and the widget
+    // revision it applied. The server hands out a request only once the Controls
+    // changes it needs have an outcome; `relay_now` says some are still to apply,
+    // and this page runs its relay and claims again (250 ms doubling to 4 s); after
+    // RELAY_TRIES it names the request in `not_applied` and the server refuses it.
+    // A claimed row brings the whole widget state when this page is behind, applied
+    // before the run serializes the graph, and the tab's cutoff submission, which
+    // the post joins. The outcome is reported by the page (`reportRunRequest`),
+    // which keeps retrying after this controller is gone.
     async _drainRunRequests() {
         if (this._destroyed || !this._projectId() || !this._syncSubscribed) return;
         if (this._drainingRunRequests) {
@@ -3265,27 +3335,73 @@ export class EditorNodeController {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ host_id: hostId, session_id: sessionId, ...body }),
         }).then(resp => resp.json()).catch(() => ({ ok: false }));
+        const pageId = () => getRunCutoff().pageId?.() || "";
+        const RELAY_TRIES = 5;
         try {
-            // One claim per request: the server's claim grace starts when it runs.
-            let claimed = true;
+            // One claim per request; claim again after each.
+            let claimed = true, relayTries = 0, relayDelay = 250, relayFirst = "", pageWaits = 0;
             while ((claimed || this._runRequestsAgain) && !this._destroyed) {
                 this._runRequestsAgain = false;
-                const claim = await post("/claim", {});
+                if (projectId !== this._projectId() || hostId !== this._hostId()) break;
+                const notApplied = relayTries >= RELAY_TRIES ? relayFirst : "";
+                const claimPage = pageId();
+                const claim = await post("/claim", { page_id: claimPage, widget_rev: this._widgetRevFor(),
+                    ...(notApplied ? { not_applied: notApplied } : {}) });
+                if (notApplied) relayTries = 0;
+                // This page's cutoff channel has not said hello yet (a fresh load):
+                // the claim needs it to join the tab's edits. Ask again shortly.
+                if (claim.code === "page_unknown" && pageWaits < 30) {
+                    pageWaits += 1;
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    claimed = true;
+                    continue;
+                }
                 const request = claim.ok ? (claim.requests || [])[0] : null;
                 claimed = !!request;
-                if (!request) continue;
-                let result = await runBranch(request.target, { receipt: request.request_id, hostId });
-                // This page's own branch is still waiting for ComfyUI: wait for it
-                // rather than refuse the tab's request.
-                for (let waited = 0; result.state === "busy" && waited < BRANCH_WAIT_MS && !this._destroyed; waited += 500) {
-                    await new Promise(resolve => setTimeout(resolve, 500));
-                    result = await runBranch(request.target, { receipt: request.request_id, hostId });
+                if (!request) {
+                    const waiting = claim.ok && Array.isArray(claim.relay_now) ? claim.relay_now : [];
+                    if (!waiting.length) { relayTries = 0; relayDelay = 250; relayFirst = ""; continue; }
+                    // A Controls change a waiting run needs is not applied yet.
+                    if (waiting[0] !== relayFirst) { relayFirst = waiting[0]; relayTries = 0; relayDelay = 250; }
+                    await this._controlsRelay?.cycle?.();
+                    await new Promise(resolve => setTimeout(resolve, relayDelay));
+                    relayDelay = Math.min(relayDelay * 2, 4000);
+                    relayTries += 1;
+                    claimed = true;
+                    continue;
+                }
+                relayTries = 0; relayDelay = 250; relayFirst = "";
+                let result;
+                // Claimed: whatever happens here, the request gets a report (audit L1).
+                try {
+                    if (request.widget_state && typeof request.widget_state === "object") {
+                        const values = request.widget_state.values && typeof request.widget_state.values === "object"
+                            ? request.widget_state.values : {};
+                        // Only when not older than what this page holds by now: events
+                        // that landed while the claim was in flight are newer (audit M2).
+                        if (this._widgetRevFresh(request.widget_state.rev, request.widget_state.rev_epoch)) {
+                            this._applyRemoteWidgetState(values, "run_claim", "");
+                            this._noteWidgetRev(request.widget_state.rev, { whole: true });
+                        }
+                    }
+                    const cutoff = request.cutoff?.submission ? { submission: String(request.cutoff.submission) } : null;
+                    const dispatch = () => this.runBranch(request.target, { receipt: request.request_id, cutoff });
+                    result = await dispatch();
+                    // This page's own branch is still waiting for ComfyUI: wait for it
+                    // rather than refuse the tab's request.
+                    for (let waited = 0; result.state === "busy" && waited < BRANCH_WAIT_MS && !this._destroyed; waited += 500) {
+                        await new Promise(resolve => setTimeout(resolve, 500));
+                        result = await dispatch();
+                    }
+                } catch (error) {
+                    console.warn("[Sonder] A mounted tab's run could not start:", error);
+                    result = { state: "refused", code: "dispatch_failed" };
                 }
                 const outcome = result.state === "queued" ? { state: "queued", prompt_id: result.prompt_id }
                     : result.state === "unconfirmed" ? { state: "unconfirmed" }
                         : { state: "refused", code: result.code || result.state,
                             ...(result.problems?.length ? { problems: result.problems } : {}) };
-                await post(`/${encodeURIComponent(request.request_id)}/report`, { outcome });
+                void reportRunRequest({ projectId, hostId, sessionId, pageId: claimPage, requestId: request.request_id, outcome });
             }
         } finally {
             this._drainingRunRequests = false;

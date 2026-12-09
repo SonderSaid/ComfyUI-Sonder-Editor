@@ -2427,6 +2427,14 @@ def _host_wait_key(host_id: str, project_key: str) -> str:
     return f"host:{host_id}\x00{project_key}"
 
 
+def _mark_late_locked(sub: dict[str, Any], invite: dict[str, Any]) -> None:
+    """An invite added to a submission that already settled (its own items all saved
+    before the put, or before a mounted tab's request was claimed): the settled
+    record cannot hold it, so the read checks it itself (Phase 1b.3)."""
+    if sub["settled"] is not None:
+        invite["late"] = True
+
+
 def _invite_tabs_locked(sub: dict[str, Any], host_id: str, editor_project: str, now: float,
                         events: list[dict[str, Any]]) -> bool:
     """Invite a host's tab pages into ``sub`` (refinement 1); attach its lost-edits
@@ -2443,6 +2451,7 @@ def _invite_tabs_locked(sub: dict[str, Any], host_id: str, editor_project: str, 
                 logger.warning("Run cutoff: too many editor tabs invited into one run; the rest are not waited for")
                 break
             invite = sub["invites"][page_id] = _new_invite(page_id, host_id, project_key, entry, now)
+            _mark_late_locked(sub, invite)
             events.append(_ask_event(sub, invite))
             added = True
         wait_key = _host_wait_key(host_id, project_key)
@@ -2450,6 +2459,7 @@ def _invite_tabs_locked(sub: dict[str, Any], host_id: str, editor_project: str, 
             # An active tab owner whose page has not bound yet: wait for its bind,
             # then ask it. Never "nothing pending" while a tab is mounted (H1).
             sub["invites"][wait_key] = _new_invite("", host_id, project_key, entry, now)
+            _mark_late_locked(sub, sub["invites"][wait_key])
             added = True
     for record in _CUTOFF_LOST.get(host_id, ()):
         if record["done"] or record in sub["lost"]:
@@ -2530,13 +2540,71 @@ def cutoff_join(page_id: Any, sub_id: Any, items: Any) -> str:
 
 
 def _open_asks_locked(page_id: str) -> list[dict[str, Any]]:
-    """The asks a page has not answered: restated when it resumes."""
+    """The asks a page has not answered: restated when it resumes. A claimer's
+    invite (Phase 1b.3) was never asked: the canvas lists its edits when it posts
+    the run, so a resumed channel must not list them earlier."""
     events = []
     for sub in _CUTOFF_SUBMISSIONS.values():
         invite = sub["invites"].get(page_id)
-        if sub["settled"] is None and invite is not None and not invite["listed"] and invite["failed"] is None:
+        if (sub["settled"] is None and invite is not None and not invite["listed"] and invite["failed"] is None
+                and not invite.get("claimer")):
             events.append(_ask_event(sub, invite))
     return events
+
+
+# -- a mounted tab's own run (Phase 1b.3) -----------------------------------------------
+#
+# The tab seals its edits under a submission issued to its page and posts a run
+# request naming it. The server holds that submission while the request waits
+# (`cutoff_hold`): a request has no deadline, and the unbound TTL must not release
+# it. The canvas page that claims the request is invited into the submission as its
+# *claimer*: it joins with its own edits when it posts the run and stamps every
+# Editor with the tab's submission, so each Editor waits for both pages' edits.
+
+CODE_CANVAS_GONE_BEFORE_LIST = "canvas_gone_before_list"
+CODE_CANVAS_NO_ANSWER = "canvas_no_answer"
+
+
+def cutoff_submission_page(sub_id: Any) -> str:
+    """The page a cutoff id was issued to, while it is live (issued, or a submission
+    not released); ``""`` otherwise."""
+    if not is_cutoff_id(sub_id):
+        return ""
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(sub_id)
+        if sub is not None:
+            return str(sub["page_id"] or "")
+        return str(_CUTOFF_ISSUED.get(sub_id) or "")
+
+
+def cutoff_invite_claimer(sub_id: Any, page_id: Any, host_id: Any, project_key: Any) -> str:
+    """Invite the canvas page that claimed a tab's run request into the tab's
+    submission: ``ok``, or ``not_issued`` (the id is not live), ``page_unknown``.
+    Idempotent. Creates the submission when only its id was issued (the tab's list
+    may arrive after the claim, as it may after a put)."""
+    page_id = _uuid(page_id)
+    sub_id = sub_id if is_cutoff_id(sub_id) else ""
+    now = time.time()
+    with _LOCK:
+        page = _CUTOFF_PAGES.get(page_id) if page_id else None
+        if page is None or _page_gone_locked(page, now):
+            return "page_unknown"
+        sub = _CUTOFF_SUBMISSIONS.get(sub_id) if sub_id else None
+        if sub is None:
+            owner = _CUTOFF_ISSUED.get(sub_id) if sub_id else None
+            if owner is None:
+                return "not_issued"
+            sub = _new_submission_locked(sub_id, owner, "canvas", "sealed", now)
+            sub["capped"] = _over_cap_locked(owner)
+        if page_id == sub["page_id"] or page_id in sub["invites"]:
+            return "ok"
+        invite = _new_invite(page_id, str(host_id or "")[:256], str(project_key or "")[:256],
+                             {"pages": {}, "project_dir": "", "label": "ComfyUI page"}, now)
+        invite["claimer"] = True
+        sub["invites"][page_id] = invite
+        _mark_late_locked(sub, invite)
+        _notify_changed_locked()
+    return "ok"
 
 
 def _invites_read_locked(sub: dict[str, Any], directory: str,
@@ -2554,10 +2622,13 @@ def _invites_read_locked(sub: dict[str, Any], directory: str,
             if invite["project_dir"] and not _matches(directory, invite["project_dir"]):
                 continue
             page = _CUTOFF_PAGES.get(invite["page_id"]) if invite["page_id"] else None
+            claimer = bool(invite.get("claimer"))
             if invite["page_id"] and (page is None or _page_gone_locked(page, now)):
-                invite["failed"] = (invite["label"], OUTCOME_UNKNOWN, CODE_TAB_GONE_BEFORE_LIST)
+                invite["failed"] = (invite["label"], OUTCOME_UNKNOWN,
+                                    CODE_CANVAS_GONE_BEFORE_LIST if claimer else CODE_TAB_GONE_BEFORE_LIST)
             elif now - (invite["asked_at"] or invite["invited_at"]) >= CUTOFF_TAB_ASK_TIMEOUT_SEC:
-                invite["failed"] = (invite["label"], OUTCOME_UNKNOWN, CODE_TAB_NO_ANSWER)
+                invite["failed"] = (invite["label"], OUTCOME_UNKNOWN,
+                                    CODE_CANVAS_NO_ANSWER if claimer else CODE_TAB_NO_ANSWER)
             else:
                 tab_waiting = tab_waiting or invite["label"]
                 continue
@@ -2874,6 +2945,12 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
             if sub is not None and verdict in (VERDICT_OK, VERDICT_CAPPED):
                 sub["prompt_ids"].add(prompt_id)
                 sub["state"] = "bound"
+                for invite in sub["invites"].values():
+                    if invite.get("claimer") and not invite["listed"]:
+                        # A claimer lists its edits as it posts (Phase 1b.3): its
+                        # 30 s count from the put, not from a claim that may have
+                        # waited for Controls with no limit.
+                        invite["asked_at"] = now
                 if child is not None:
                     sub["children"].setdefault(prompt_id, child)
             _CUTOFF_BINDINGS[(prompt_id, editor_key)] = {
@@ -2994,8 +3071,18 @@ def cutoff_read_state(prompt_id: Any, editor_key: Any, directory: str) -> dict[s
         if sub["settled"] is not None:
             failures = [(label, outcome, code) for item_dir, item_project, label, outcome, code in sub["settled"]
                         if item_dir == "*" or _matches(directory, item_dir)]
+            # Invites added after it settled: their lists and items (Phase 1b.3).
+            late = {key: invite for key, invite in sub["invites"].items() if invite.get("late")}
+            late_waiting, late_failures, tab_waiting = (_invites_read_locked({"invites": late}, directory, now)
+                                                        if late else ([], [], None))
+            failures.extend(late_failures)
             if failures:
                 return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
+            if tab_waiting is not None:
+                return {**base, "state": READ_WAIT, "left": None, "kinds": [], "tab": tab_waiting}
+            if late_waiting:
+                return {**base, "state": READ_WAIT, "left": len(late_waiting),
+                        "kinds": sorted(set(filter(None, late_waiting)))}
             return _lost_read_locked(sub, directory, now, base) or {**base, "state": READ_READY}
         page = _CUTOFF_PAGES.get(sub["page_id"])
         if not sub["items_known"]:
@@ -3066,6 +3153,11 @@ def _failure_message(failures: list[tuple[str, str, str]]) -> str:
         named = f" ({label})" if label else ""
         return (f"The editor tab{named} did not answer; the Editor did not read the project. "
                 "Switch to it and run again, or close it.")
+    if code == CODE_CANVAS_GONE_BEFORE_LIST:
+        return "The ComfyUI page closed before it listed its edits; the Editor did not read the project."
+    if code == CODE_CANVAS_NO_ANSWER:
+        return ("The ComfyUI page did not list its edits for this run; the Editor did not read the project. "
+                "Run it again.")
     if code == CODE_LOST_EDITS:
         count = int(label) if label.isdigit() else 0
         noun, verb = ("edit", "was") if count == 1 else ("edits", "were")

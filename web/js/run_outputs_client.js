@@ -38,6 +38,11 @@ export function publishRunEvent(projectId, event) {
     }
 }
 
+// Follow-up answers that end a tab's run: the request itself is malformed or
+// another one holds its id. Anything else keeps following (audit M1).
+const FOLLOW_FINAL_CODES = new Set(["request_conflict", "invalid_request", "invalid_target", "invalid_needs",
+    "invalid_host"]);
+
 async function json(resp) {
     let payload = {};
     try { payload = await resp.json(); } catch (_error) { payload = {}; }
@@ -169,25 +174,41 @@ export function createRunOutputsClient({ mode, identity, apiURL, fetchImpl = glo
 // ── Mounted run requests ───────────────────────────────────────────────────
 //
 // The mounted tab cannot queue; it asks its canvas host through the run lane
-// (session_registry). Its pending Controls writes go first, as Generate's do, so
-// the branch runs with them. A request id is minted once and every retry reuses
-// it: the server answers the stored outcome and never dispatches it twice.
+// (session_registry). A request id is minted once and every retry reuses it: the
+// server answers the stored state and never dispatches it twice.
+//
+// Run cutoff Phase 1b.3: the request names what the run needs, and the server
+// holds it until the canvas has it. Before posting, the tab
+// 1. commits the panel's focused edits (`flush`) and waits for its posted Controls
+//    changes and widget values to be sent (`needs`: the Controls ids the canvas
+//    has not answered, every one of them, and the widget revision reached);
+// 2. seals its project edits (`seal`, the page's cutoff: `{submission, pending}`).
+// Then it follows the request with no deadline: woken by `run_request_changed`,
+// polled every REQUEST_POLL_MS. Each answer is passed to `onProgress` (pending
+// with what it waits for, claimed), so the pane can say so and offer Cancel. On a
+// refusal, a cancel or an unknown end the tab lets go of its sealed submission
+// (audit L3); the server lets go too.
 
-const REQUEST_TERMINAL = new Set(["queued", "refused", "unconfirmed", "unknown"]);
-export const REQUEST_WAIT_MS = 60000;
+const REQUEST_TERMINAL = new Set(["queued", "refused", "unconfirmed", "unknown", "cancelled"]);
+export const REQUEST_POLL_MS = 5000;
 
 function mintId() {
     return randomUuid();
 }
 
 export function createRunRequestClient({
-    identity, apiURL, flush = async () => true, fetchImpl = globalThis.fetch?.bind(globalThis),
-    waitMs = REQUEST_WAIT_MS, pollMs = 1000, mint = mintId,
+    identity, apiURL, flush = async () => true, needs = async () => ({ widget_rev: 0, controls: [] }),
+    seal = () => null, release = () => {}, fetchImpl = globalThis.fetch?.bind(globalThis),
+    pollMs = REQUEST_POLL_MS, mint = mintId,
 }) {
+    const lane = (suffix = "") => {
+        const id = identity() || {};
+        return apiURL(`/sonder-editor/project/${encodeURIComponent(id.projectId || "")}/runs/requests${suffix}`);
+    };
     const post = async (body) => {
         const id = identity() || {};
         try {
-            const resp = await fetchImpl(apiURL(`/sonder-editor/project/${encodeURIComponent(id.projectId || "")}/runs/requests`), {
+            const resp = await fetchImpl(lane(), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ host_id: id.hostId || "", session_id: id.sessionId || "", ...body }),
@@ -197,38 +218,78 @@ export function createRunRequestClient({
             return { ok: false, code: "unreachable" };
         }
     };
+    const strip = ({ ok: _ok, http_ok: _h, status: _s, ...rest }) => rest;
     return {
-        // Resolves to {state: "queued", prompt_id} | {state: "refused", code, problems?} |
-        // {state: "unconfirmed" | "unknown" | "pending" | "claimed"} (the last two: still waiting at the deadline).
-        async runBranch(target) {
+        // Resolves to {state: "queued", prompt_id} | {state: "refused", code, problems?, change?} |
+        // {state: "cancelled" | "unconfirmed" | "unknown"}. Never on a clock.
+        async runBranch(target, { onProgress = null } = {}) {
             if ((await flush()) === false) return { state: "refused", code: "controls_unsaved" };
-            const body = { request_id: mint(), target: String(target ?? "") };
-            const deadline = Date.now() + waitMs;
-            let answer = await post(body);
-            if (!answer.ok && answer.code !== "unreachable") return { state: "refused", code: answer.code || "refused" };
-            let wake = null;
-            const stop = (() => {
-                const relay = (projectId, event) => {
-                    if (event?.type === "run_request_changed" && event.request_id === body.request_id) wake?.();
-                };
-                hintListeners.add(relay);
-                return () => hintListeners.delete(relay);
-            })();
+            let need;
             try {
-                while (!(answer.ok && REQUEST_TERMINAL.has(answer.state)) && Date.now() < deadline) {
+                need = await needs();
+            } catch (_error) {
+                return { state: "refused", code: "controls_unsaved" };
+            }
+            let sealed = null;
+            try {
+                sealed = seal();
+            } catch (_error) {
+                return { state: "refused", code: "cutoff_seal_failed" };
+            }
+            const submission = sealed?.pending && sealed.submission ? String(sealed.submission) : "";
+            const body = {
+                request_id: mint(), target: String(target ?? ""),
+                needs: { widget_rev: Number(need?.widget_rev) || 0, controls: [...(need?.controls || [])] },
+                ...(submission ? { cutoff: { submission } } : {}),
+            };
+            const progress = (answer) => {
+                try { onProgress?.(answer); } catch (_error) { /* the pane's problem, not the run's */ }
+            };
+            const finish = (outcome) => {
+                if (submission && !["queued", "unconfirmed"].includes(outcome.state)) release(submission);
+                return outcome;
+            };
+            let answer = await post(body);
+            if (!answer.ok && answer.code !== "unreachable") return finish({ state: "refused", code: answer.code || "refused" });
+            let wake = null;
+            const relay = (projectId, event) => {
+                if (event?.type === "run_request_changed" && event.request_id === body.request_id) wake?.();
+            };
+            hintListeners.add(relay);
+            try {
+                while (!(answer.ok && REQUEST_TERMINAL.has(answer.state))) {
+                    progress(answer.ok ? strip(answer) : { state: "reconnecting", request_id: body.request_id });
                     await new Promise((resolve) => {
                         wake = resolve;
                         setTimeout(resolve, pollMs);
                     });
-                    answer = await post(body);  // same id: answers, never re-dispatches
-                    if (!answer.ok && answer.code !== "unreachable") return { state: "refused", code: answer.code || "refused" };
+                    wake = null;
+                    answer = await post({ ...body, follow: true });  // same id: answers, never re-dispatches
+                    // The row ends the follow, not the gate (audit M1): this session's
+                    // own row is answered whatever the owner gate says, so another code
+                    // or a reply without JSON is the server's moment, not the run's end.
+                    if (!answer.ok && answer.code === "unknown_request") return finish({ state: "unknown" });
+                    if (!answer.ok && FOLLOW_FINAL_CODES.has(answer.code)) return finish({ state: "refused", code: answer.code });
+                    if (!answer.ok) answer = { ok: false, code: "unreachable" };
                 }
             } finally {
-                stop();
+                hintListeners.delete(relay);
             }
-            if (!answer.ok) return { state: "unknown", code: answer.code || "unreachable" };
-            const { ok: _ok, http_ok: _h, status: _s, request_id: _r, ...outcome } = answer;
-            return outcome;
+            const { request_id: _r, ...outcome } = strip(answer);
+            return finish(outcome);
+        },
+        // Cancel a request the canvas has not claimed. {ok, code, state}.
+        async cancel(requestId) {
+            const id = identity() || {};
+            const query = new URLSearchParams({ host_id: id.hostId || "", session_id: id.sessionId || "" });
+            try {
+                const resp = await fetchImpl(`${lane(`/${encodeURIComponent(String(requestId || ""))}`)}?${query}`,
+                    { method: "DELETE" });
+                const answer = await json(resp);
+                return { ok: !!answer.ok, code: String(answer.code || ""), state: String(answer.state || "") };
+            } catch (_error) {
+                return { ok: false, code: "unreachable" };
+            }
         },
     };
 }

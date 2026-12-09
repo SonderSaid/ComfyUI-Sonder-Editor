@@ -488,6 +488,7 @@ The text beside the source button says what is happening:
 | **Didn't run:** and the reason | **Run** couldn't start, for example because another output is waiting for ComfyUI. |
 | **This View is no longer in the workflow** | Its node was deleted. Pick another source, or delete the View in **Manage**. |
 | **Disconnected** | In a mounted tab: the canvas page is closed or reloading. |
+| **Waiting for the canvas** | In a mounted tab: the canvas hasn't started this run yet. With another workflow on the canvas, the pane names the one to open. **Cancel** stops it. |
 
 ### Following the timeline
 

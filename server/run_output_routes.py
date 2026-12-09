@@ -408,8 +408,12 @@ def register_run_output_routes(routes) -> None:
         body = await body_of(request)
         project_id, host_id, session_id = (_clean_id(request.match_info.get("project_id")), _clean_id(body.get("host_id")),
                                            _clean_id(body.get("session_id")))
+        # Phase 1b.3: what the run needs (widget revision, Controls ids) and the
+        # cutoff submission the tab sealed its edits under.
         result = await session_registry.post_run_request(project_id, host_id, session_id,
-                                                         body.get("request_id"), body.get("target"))
+                                                         body.get("request_id"), body.get("target"),
+                                                         needs=body.get("needs"), cutoff=body.get("cutoff"),
+                                                         follow=body.get("follow") is True)
         return web.json_response(result, status=200 if result.get("ok") else (
             403 if result.get("code") in {"not_owner", "not_canvas_host"} else 409))
 
@@ -417,7 +421,9 @@ def register_run_output_routes(routes) -> None:
     async def api_run_request_claim(request: web.Request) -> web.Response:
         body = await body_of(request)
         result = await session_registry.claim_run_requests(
-            _clean_id(request.match_info.get("project_id")), _clean_id(body.get("host_id")), _clean_id(body.get("session_id")))
+            _clean_id(request.match_info.get("project_id")), _clean_id(body.get("host_id")), _clean_id(body.get("session_id")),
+            page_id=_clean_id(body.get("page_id")), widget_rev=body.get("widget_rev", 0),
+            not_applied=body.get("not_applied", ""))
         return web.json_response(result, status=200 if result.get("ok") else 403)
 
     @routes.post("/sonder-editor/project/{project_id}/runs/requests/{request_id}/report")
@@ -425,8 +431,19 @@ def register_run_output_routes(routes) -> None:
         body = await body_of(request)
         result = await session_registry.report_run_request(
             _clean_id(request.match_info.get("project_id")), _clean_id(body.get("host_id")), _clean_id(body.get("session_id")),
-            request.match_info.get("request_id", ""), body.get("outcome"))
+            request.match_info.get("request_id", ""), body.get("outcome"), page_id=_clean_id(body.get("page_id")))
         return web.json_response(result, status=200 if result.get("ok") else 409)
+
+    @routes.delete("/sonder-editor/project/{project_id}/runs/requests/{request_id}")
+    async def api_run_request_cancel(request: web.Request) -> web.Response:
+        """The owner tab cancels a request the canvas has not claimed (Phase 1b.3).
+        Cross-origin requests are refused by the global origin middleware."""
+        query = request.rel_url.query
+        result = await session_registry.cancel_run_request(
+            _clean_id(request.match_info.get("project_id")), _clean_id(query.get("host_id")),
+            _clean_id(query.get("session_id")), request.match_info.get("request_id", ""))
+        return web.json_response(result, status=200 if result.get("ok") else (
+            403 if result.get("code") == "not_owner" else 409))
 
     @routes.post("/sonder-editor/project/{project_id}/runs/{prompt_id}/cancel")
     async def api_run_cancel(request: web.Request) -> web.Response:

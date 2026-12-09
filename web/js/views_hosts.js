@@ -112,12 +112,20 @@ export function createMountedViewsHost({ workflowId = "", editorKey = "", runOut
         workflowKey: () => (workflowId ? `c:${workflowId}` : ""),
         capability: () => branchCapability(apiURL, fetchImpl),
         runOutputs: () => runOutputs() || null,
-        async runBranch(path) {
-            try { return normalizeOutcome(await runRequests().runBranch(path), "mounted"); }
+        // `onProgress` hears each answer while the canvas has not started the run.
+        async runBranch(path, { onProgress = null } = {}) {
+            try { return normalizeOutcome(await runRequests().runBranch(path, { onProgress }), "mounted"); }
             catch (_error) { return { state: "refused", code: "failed" }; }
         },
-        cancel: outcome => (outcome?.promptId ? cancelBy(runOutputs(), { promptId: outcome.promptId })
-            : Promise.resolve({ ok: false, code: "no_prompt" })),
+        // A queued run through the owner-scoped cancel route; a request the canvas
+        // has not taken yet through the run lane (Phase 1b.3).
+        cancel(outcome) {
+            if (outcome?.promptId) return cancelBy(runOutputs(), { promptId: outcome.promptId });
+            const requestId = outcome?.request?.request_id;
+            if (!requestId) return Promise.resolve({ ok: false, code: "no_prompt" });
+            return Promise.resolve(runRequests().cancel(requestId))
+                .then(result => ({ ok: !!result?.ok, code: String(result?.code || "") }), () => ({ ok: false, code: "unreachable" }));
+        },
         resolve: outcome => outcome,
         setViewsDemand: on => controlsHost()?.setViewsDemand?.(!!on),
         nodeState: () => null,
