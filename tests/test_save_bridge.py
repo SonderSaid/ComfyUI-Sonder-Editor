@@ -29,7 +29,8 @@ def test_save_bridge_resolves_completed_split_queue_job(tmp_path, monkeypatch):
         params={"snapshot_version": 1}, prompt_sections=[{"prompt": "kept"}])]
     pm.save_project(project, notify=False)
     loaded = pm.load_project(project.project_dir)
-    resolved = io_nodes._find_queue_job(loaded, "terminal")
+    storage = importlib.import_module(f"{TEST_PACKAGE}.server.project_storage")
+    resolved = storage.resolve_queue_job(loaded, "terminal")
     assert resolved.status == "completed"
     assert resolved.prompt_sections == [{"prompt": "kept"}]
 
@@ -651,7 +652,7 @@ def test_bridge_terminal_marks_queue_complete_after_registration(tmp_path, monke
     monkeypatch.setattr(io_nodes, "save_project", lambda project_obj: (observed.append((project_obj.generation_queue[0].status, len(project_obj.assets), project_obj.generation_queue[0].result_asset_id)), actual_save(project_obj)))
     # A run without a base commits through the generated commit (write pipeline 1c),
     # routed here through the save fake above.
-    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
+    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (importlib.import_module(f"{TEST_PACKAGE}.server.project_commit").apply_job_outcomes(project, k.get("job_outcomes") or []), io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
 
     bridge = io_nodes.SonderSaveBridge()
     output_dir, _ = bridge.prepare_output(project, mark_queue_complete=True, prompt={}, unique_id="bridge-1")
@@ -756,7 +757,7 @@ def _leased_bridge_run(tmp_path, monkeypatch, *, with_file=False, job_status="ru
     if with_file:
         _write_png(Path(output_dir) / "partial.png")
     key = next(iter(io_nodes._BRIDGE_REGISTRY.keys()))[0]
-    runs.open_release(key, "prompt-x")
+    _open_bridge_run(io_nodes, key, "prompt-x")
     runs.note_project(key, project.project_dir, ["p"])
     if leased:
         runs.take_lease(key, project.project_dir, "job-1")
@@ -910,11 +911,12 @@ def test_multi_terminal_first_wins(tmp_path, monkeypatch):
     queue_job = timeline_state.GenerationJob(job_id="job-1", status="running")
     project = timeline_state.TimelineProject(generation_queue=[queue_job])
 
-    first = io_nodes._mark_queue_job_completed(project, "job-1", "asset-a")
-    second = io_nodes._mark_queue_job_completed(project, "job-1", "asset-b")
+    commit = importlib.import_module(f"{TEST_PACKAGE}.server.project_commit")
+    first = commit.apply_job_outcomes(project, io_nodes._job_outcome("job-1", "", "completed", result_asset_id="asset-a"))
+    second = commit.apply_job_outcomes(project, io_nodes._job_outcome("job-1", "", "completed", result_asset_id="asset-b"))
 
-    assert first is True
-    assert second is False
+    assert first == ["job-1"]
+    assert second == []
     assert project.generation_queue[0].status == "completed"
     assert project.generation_queue[0].result_asset_id == "asset-a"
 
@@ -1094,7 +1096,7 @@ def test_save_video_sanitizes_prefix_to_project_media(tmp_path, monkeypatch):
     monkeypatch.setattr(io_nodes, "save_project", lambda _project: None)
     # A run without a base commits through the generated commit (write pipeline 1c),
     # routed here through the save fake above.
-    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
+    monkeypatch.setattr(io_nodes, "save_generated_project", lambda project, *a, **k: (importlib.import_module(f"{TEST_PACKAGE}.server.project_commit").apply_job_outcomes(project, k.get("job_outcomes") or []), io_nodes.save_project(project), setattr(project, "_asset_id_remap", {})) and project)
 
     result = io_nodes.SonderSaveVideo().save_video(
         project,
@@ -1294,6 +1296,18 @@ def _add_bridge(io_nodes, project, prompt, node_id, *, files=1, mark=False, fold
     return output_dir
 
 
+def _open_bridge_run(io_nodes, key, prompt_id):
+    """Open the run's record and stamp its key on the Bridges already registered.
+
+    A real run opens its record before any node runs, so each Bridge records the
+    trusted run key it settles its job under (Run cutoff Phase 2); these tests
+    register Bridges first, so they stamp what the real order would have."""
+    io_nodes.sdk_runs.open_release(key, prompt_id)
+    for (entry_key, _node_id), entry in io_nodes._BRIDGE_REGISTRY.items():
+        if entry_key == key:
+            entry["run_key"] = key
+
+
 def _registry_key(io_nodes):
     keys = {key for (key, _node_id) in io_nodes._BRIDGE_REGISTRY.keys()}
     assert len(keys) == 1
@@ -1320,9 +1334,10 @@ def _count_group_commits(monkeypatch, io_nodes):
     calls = []
     real = io_nodes._save_generated_project
 
-    def counted(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None):
+    def counted(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None, job_outcomes=None):
         calls.append(base_modified_at)
-        return real(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids)
+        return real(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids,
+                    job_outcomes=job_outcomes)
 
     monkeypatch.setattr(io_nodes, "_save_generated_project", counted)
     return calls
@@ -1403,7 +1418,7 @@ def test_group_two_spellings_of_one_project_form_one_group_and_settle_the_lease(
     _add_bridge(io_nodes, alias, prompt, "a")
     _add_bridge(io_nodes, project, prompt, "b", mark=True)
     key = _registry_key(io_nodes)
-    runs.open_release(key, "prompt-3")
+    _open_bridge_run(io_nodes, key, "prompt-3")
     runs.take_lease(key, editor_spelling, "job-1")
     commits = _count_group_commits(monkeypatch, io_nodes)
 
@@ -1491,17 +1506,22 @@ def test_group_an_entry_whose_apply_raises_falls_back_and_only_it_fails(tmp_path
 
     io_nodes._finalize_prompt_bridges(_registry_key(io_nodes))
 
-    assert failed == ["b"]
-    assert len(commits) == 2  # a and c, one each, through the fallback
     restored = _load_saved_project(project_manager, project)
     names = sorted(a.name for a in restored.assets)
-    assert "a_stem_0001.png" in names and "c_stem_0001.png" in names
     _assert_no_duplicates(restored)
     if unreadable == "job":
-        assert "b_stem_0001.png" not in names
-        assert restored.generation_queue[0].status == "running"
-    else:
-        assert [a.asset_id for a in restored.assets if a.path.replace("\\", "/") == "media/b_stem_0001.png"] == ["sync-placeholder"]
+        # Run cutoff Phase 2: a job outcome writes only the job's inline status
+        # fields on live, by id, so an unreadable job component no longer blocks
+        # the group: every entry registered, the job completed. Two commits: a was
+        # registered on the version before the job was saved, b and c after it.
+        assert failed == [] and len(commits) == 2
+        assert {"a_stem_0001.png", "b_stem_0001.png", "c_stem_0001.png"} <= set(names)
+        assert restored.generation_queue[0].status == "completed"
+        return
+    assert failed == ["b"]
+    assert len(commits) == 2  # a and c, one each, through the fallback
+    assert "a_stem_0001.png" in names and "c_stem_0001.png" in names
+    assert [a.asset_id for a in restored.assets if a.path.replace("\\", "/") == "media/b_stem_0001.png"] == ["sync-placeholder"]
 
 
 def test_group_merge_keeps_every_entry_and_a_concurrent_edit_without_resurrecting(tmp_path, monkeypatch, caplog):
@@ -1516,14 +1536,15 @@ def test_group_merge_keeps_every_entry_and_a_concurrent_edit_without_resurrectin
         _add_bridge(io_nodes, project, prompt, node_id)
     real_commit = io_nodes._save_generated_project
 
-    def edit_then_commit(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None):
+    def edit_then_commit(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None, job_outcomes=None):
         current = project_manager.load_project(project.project_dir)
         current.remove_asset("earlier-take")
         current.assets.append(timeline_state.Asset(asset_id="user-import", name="user.png", asset_type="image",
                                                    path=os.path.join("media", "user.png")))
         current.metadata["edited_concurrently"] = True
         project_manager.save_project(current)
-        return real_commit(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids)
+        return real_commit(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids,
+                           job_outcomes=job_outcomes)
 
     monkeypatch.setattr(io_nodes, "_save_generated_project", edit_then_commit)
     caplog.set_level("INFO", logger="sonder_editor")
@@ -1572,7 +1593,7 @@ def test_group_no_files_on_a_leased_job_after_error_stays_running(tmp_path, monk
     _add_bridge(io_nodes, project, prompt, "a", files=0, mark=True)
     _add_bridge(io_nodes, project, prompt, "b")
     key = _registry_key(io_nodes)
-    runs.open_release(key, "prompt-9")
+    _open_bridge_run(io_nodes, key, "prompt-9")
     runs.take_lease(key, project.project_dir, "job-1")
 
     io_nodes._finalize_prompt_bridges(key, source="task_done", outcome=outcome)
@@ -1621,7 +1642,7 @@ def test_group_commit_that_wrote_then_raised_registers_nothing_twice(tmp_path, m
     for node_id in ("b", "c"):
         _add_bridge(io_nodes, project, prompt, node_id)
     key = _registry_key(io_nodes)
-    runs.open_release(key, "prompt-10")
+    _open_bridge_run(io_nodes, key, "prompt-10")
     runs.take_lease(key, project.project_dir, "job-1")
     state = _write_then_raise_once(monkeypatch, commit)
     commits = _count_group_commits(monkeypatch, io_nodes)
@@ -1800,12 +1821,13 @@ def test_group_placeholder_remap_reaches_every_entry_thumbnail(tmp_path, monkeyp
     _add_bridge(io_nodes, project, prompt, "b")
     real_commit = io_nodes._save_generated_project
 
-    def sync_then_commit(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None):
+    def sync_then_commit(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None, job_outcomes=None):
         current = project_manager.load_project(project.project_dir)
         current.assets.append(timeline_state.Asset(asset_id="sync-placeholder", name="b_stem_0001.png",
                                                    asset_type="image", path=os.path.join("media", "b_stem_0001.png")))
         project_manager.save_project(current)
-        return real_commit(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids)
+        return real_commit(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids,
+                           job_outcomes=job_outcomes)
 
     monkeypatch.setattr(io_nodes, "_save_generated_project", sync_then_commit)
 
@@ -1992,6 +2014,97 @@ def test_group_render_queue_real_editor_consume_merges_once_and_settles(tmp_path
     runs.reset_for_tests()
 
 
+def test_a_pinned_run_claims_completes_and_commits_on_live_by_id(tmp_path, monkeypatch):
+    """Run cutoff Phase 2, Part 2.2: the Editor reads a pin (what Part 2.3 will hand
+    it). Every write of the run goes to live by id: the claim, the Bridges' outputs
+    and the job's completion. Edits made on live after the pin survive, a job staged
+    after it is never claimed, and nothing tries to save the pinned model."""
+    from test_editor_node import _import_editor_node, _prompt_graph, _prompt_node
+    from PIL import Image
+
+    editor_node = _import_editor_node(tmp_path, monkeypatch)
+    io_nodes = _import_io_nodes(tmp_path, monkeypatch)
+    timeline_state = importlib.import_module(f"{TEST_PACKAGE}.server.timeline_state")
+    project_manager = importlib.import_module(f"{TEST_PACKAGE}.server.project_manager")
+    run_pins = importlib.import_module(f"{TEST_PACKAGE}.server.project_run_pins")
+    thumbnail_service = importlib.import_module(f"{TEST_PACKAGE}.server.thumbnail_service")
+    runs = io_nodes.sdk_runs
+    runs.reset_for_tests()
+    monkeypatch.setattr(run_pins, "_PROJECTS", {})
+    monkeypatch.setattr(run_pins, "_NAMES_CACHE", {})
+    monkeypatch.setattr(thumbnail_service, "ensure_thumbnail", lambda *args, **kwargs: None)
+    monkeypatch.setattr(io_nodes, "schedule_project_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(io_nodes, "_schedule_bridge_preview_cleanup", lambda *args, **kwargs: None)
+
+    base_dir = tmp_path / "sonder-projects"
+    base_dir.mkdir(exist_ok=True)
+    project = project_manager.create_project("Bridge_Pin", base_dir=str(base_dir))
+    project.add_scene(timeline_state.Scene(scene_id="scene-1", name="Scene 1", duration_frames=24))
+    project.generation_queue.append(timeline_state.GenerationJob(
+        job_id="job-1", scene_id="scene-1", selection_start=0, selection_end=24, status="pending",
+        prompt="queued prompt"))
+    project_manager.save_project(project)
+    project_dir = project.project_dir
+    pin = run_pins.take(project_dir, "run-pin")
+
+    def after_the_pin(live):
+        live.generation_queue.insert(0, timeline_state.GenerationJob(
+            job_id="job-0", scene_id="scene-1", selection_start=0, selection_end=24, status="pending"))
+        live.metadata["edited_after_pin"] = True
+    live = project_manager.load_project(project_dir)
+    after_the_pin(live)
+    project_manager.save_project(live)
+
+    monkeypatch.setattr(editor_node, "_get_projects_base_dir", lambda: str(base_dir))
+    monkeypatch.setattr(editor_node, "load_project", lambda d: project_manager.load_pinned_project(d, pin))
+    # Only the Editor's read is the pin: its queue writes read live themselves.
+    project_commit = importlib.import_module(f"{TEST_PACKAGE}.server.project_commit")
+    for helper in ("claim_queue_job", "fail_queue_job"):
+        monkeypatch.setattr(project_commit, helper, getattr(project_commit, helper)._original)
+    monkeypatch.setattr(editor_node.SonderEditor, "_render_scene_frames",
+                        lambda *args, **kwargs: pytest.fail("project-only execution rendered frames"))
+    monkeypatch.setattr(editor_node.SonderEditor, "_load_scene_audio",
+                        lambda *args, **kwargs: pytest.fail("project-only execution mixed audio"))
+    _clear_bridge_state(io_nodes)
+    monkeypatch.setattr(io_nodes, "_ensure_prompt_bridge_watcher", lambda *args, **kwargs: None)
+
+    prompt = _prompt_graph({
+        "editor-1": _prompt_node("SonderEditor"),
+        "bridge-1": _prompt_node("SonderSaveBridge", {"project": ["editor-1", 0], "mark_queue_complete": True}),
+    })
+    key = "prompt-pin"
+    io_nodes._set_bridge_prompt_key_for_object(key, prompt)
+    runs.open_release(key, key, prompt)
+
+    proj_after_editor = editor_node.SonderEditor().execute(
+        project=os.path.basename(project_dir), project_name="Ignored", fps=24.0, width=768, height=512,
+        prompt=prompt, unique_id="editor-1")[0]
+    assert proj_after_editor._sonder_run_pin is pin
+    context = proj_after_editor._execution_context
+    assert context["queue_job_id"] == "job-1"
+    claimed = project_manager.load_project(project_dir)
+    assert {j.job_id: j.status for j in claimed.generation_queue} == {"job-0": "pending", "job-1": "running"}
+    assert claimed.metadata["edited_after_pin"] is True
+    assert runs.lease_holder(project_dir, "job-1") == key
+
+    output_dir, _ = io_nodes.SonderSaveBridge().prepare_output(
+        proj_after_editor, mark_queue_complete=True, prompt=prompt, unique_id="bridge-1")
+    Image.new("RGB", (2, 2), color=(10, 20, 30)).save(Path(output_dir) / "bridge-1.png")
+    io_nodes._finalize_prompt_bridges(key, source="task_done", outcome="success")
+    io_nodes._release_prompt_run(key, types.SimpleNamespace(status_str="success", messages=[]))
+
+    restored = project_manager.load_project(project_dir)
+    assert restored.metadata["edited_after_pin"] is True
+    assert {j.job_id: j.status for j in restored.generation_queue} == {"job-0": "pending", "job-1": "completed"}
+    job = next(j for j in restored.generation_queue if j.job_id == "job-1")
+    assert restored.get_asset(job.result_asset_id) is not None
+    assert len(restored.assets) == 1
+    assert runs.lease_holder(project_dir, "job-1") == ""
+    del proj_after_editor
+    run_pins.release_all()
+    runs.reset_for_tests()
+
+
 def test_apply_works_on_copies_so_a_failed_attempt_never_changes_the_next(tmp_path, monkeypatch):
     """Apply's contract (no plan number): what one attempt does to its project's
     assets never reaches the staged assets a later attempt applies."""
@@ -2055,7 +2168,7 @@ def test_group_with_external_links_keeps_two_spellings_of_one_project_apart(tmp_
     _add_bridge(io_nodes, project, prompt, "a")
     _add_bridge(io_nodes, alias, prompt, "b", mark=True)
     key = _registry_key(io_nodes)
-    runs.open_release(key, "prompt-links")
+    _open_bridge_run(io_nodes, key, "prompt-links")
     runs.take_lease(key, str(alias_dir), "job-1")
     groups = []
     real_group = io_nodes._finalize_bridge_group
@@ -2123,12 +2236,13 @@ def test_group_fallback_after_a_merge_onto_a_placeholder_keeps_one_record(tmp_pa
     _add_bridge(io_nodes, project, prompt, "b")
     real_commit = io_nodes._save_generated_project
 
-    def sync_then_commit(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None):
+    def sync_then_commit(project_obj, base_modified_at="", created_ids=None, auto_placement_ids=None, job_outcomes=None):
         current = project_manager.load_project(project.project_dir)
         current.assets.append(timeline_state.Asset(asset_id="sync-placeholder", name="b_stem_0001.png",
                                                    asset_type="image", path=os.path.join("media", "b_stem_0001.png")))
         project_manager.save_project(current)
-        return real_commit(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids)
+        return real_commit(project_obj, base_modified_at, created_ids=created_ids, auto_placement_ids=auto_placement_ids,
+                           job_outcomes=job_outcomes)
 
     monkeypatch.setattr(io_nodes, "_save_generated_project", sync_then_commit)
     state = _write_then_raise_once(monkeypatch, commit)  # the merge's save writes, then raises

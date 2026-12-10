@@ -52,16 +52,9 @@ def _resolve_prompt_window(project, scene):
 
 
 def _find_ref_job(project):
-    """The pending/running job this execution rendered (peek OR consume)."""
-    ctx = getattr(project, "_execution_context", None) or {}
-    job_id = ctx.get("queue_job_ref_id", "") or ""
-    if not job_id:
-        return None
-    for job in getattr(project, "generation_queue", []) or []:
-        if getattr(job, "job_id", "") == job_id:
-            from ..server.project_storage import hydrate_job
-            return hydrate_job(project, job)
-    return None
+    """The pending/running job this execution rendered (peek OR consume), as the Editor resolved it."""
+    from ..server.project_storage import execution_queue_job
+    return execution_queue_job(project)
 
 
 def _snapshot_version(queue_job) -> int:

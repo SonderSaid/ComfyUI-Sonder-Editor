@@ -170,6 +170,8 @@ def digest_result(result) -> list:
 def context_of(project) -> dict:
     context = dict(getattr(project, "_execution_context", None) or {})
     context.pop("base_modified_at", None)
+    context.pop("_input_modified_at", None)  # the version the Editor read: a save time
+    context.pop("_queue_job", None)  # the claimed job handed to the bridges (Part 2.2); its state is recorded apart
     return _jsonable(context)
 
 

@@ -47,6 +47,7 @@ from ..server.project_commit import (
     _remap_generation_params,
     _same_path_placeholder_can_upgrade,
     created_ids_since,
+    outcome_applies,
     retry_while_busy,
     save_generated_project,
     snapshot_item_ids,
@@ -152,19 +153,18 @@ def _copy_execution_context(project) -> dict:
     return dict(context) if isinstance(context, dict) else {}
 
 
-def _settle_after_save(project, queue_job_id: str) -> None:
-    """Queue a job's lease for settling once this project's save succeeds.
+def _job_outcome(queue_job_id: str, run_key: str, status: str, *, error: str = "", result_asset_id: str = ""):
+    """One job outcome for `save_generated_project` (``[]`` without a job id).
 
-    Settling before the save would leave a job that is `running` on disk with no
-    lease when the save fails, so nothing would return it.
+    A save never marks its job on the model it was handed, which may be a run's pin
+    whose job is still ``pending``: the outcome is applied to the live project by id at
+    the commit (Run cutoff Phase 2). ``run_key`` is the trusted key of the run that
+    leased the job, ``""`` when untrusted (then it applies only to an unleased job).
     """
     if not queue_job_id:
-        return
-    pending = getattr(project, "_sonder_settle_after_save", None)
-    if not isinstance(pending, list):
-        pending = []
-        project._sonder_settle_after_save = pending
-    pending.append(str(queue_job_id))
+        return []
+    return [{"job_id": str(queue_job_id), "run_key": str(run_key or ""), "status": status,
+             "error": str(error or ""), "result_asset_id": str(result_asset_id or "")}]
 
 
 def _build_take_proxy(committed_project, asset_id: str) -> None:
@@ -201,14 +201,17 @@ def _build_take_proxy(committed_project, asset_id: str) -> None:
         logger.warning("Take proxy step failed; the take is saved", exc_info=True)
 
 
-def _save_generated_project(project, base_modified_at: str = "", created_ids=None, auto_placement_ids=None):
+def _save_generated_project(project, base_modified_at: str = "", created_ids=None, auto_placement_ids=None,
+                            job_outcomes=None):
     # The run's base, `""` included: a versionless base is a precondition, never a bare
     # save (a recovered orphan bridge carries `""` and merges onto the current version).
     committed = save_generated_project(
-        project, str(base_modified_at or ""), created_ids, auto_placement_ids=auto_placement_ids)
-    for job_id in getattr(project, "_sonder_settle_after_save", None) or []:
+        project, str(base_modified_at or ""), created_ids, auto_placement_ids=auto_placement_ids,
+        job_outcomes=job_outcomes)
+    # Leases settle only after the commit, and only for outcomes it applied: settling
+    # first would leave a job `running` on disk with no lease if the save failed.
+    for job_id in getattr(committed, "_applied_job_ids", None) or []:
         sdk_runs.settle_lease(getattr(project, "project_dir", ""), job_id)
-    project._sonder_settle_after_save = []
     return committed
 
 
@@ -220,6 +223,8 @@ def _note_saved_to_project(run_key, committed, *, placed=(), gallery=()) -> None
     ``sdk_runs.note_saved_to_project``); run notifications word the outcome from
     them. Silent without a trusted key.
     """
+    if getattr(committed, "_generated_commit_noop", False):
+        return  # the commit found nothing of this run's left to write (Run cutoff Phase 2)
     if run_key:
         sdk_runs.note_saved_to_project(run_key, str(getattr(committed, "modified_at", "") or ""),
                                        placed=placed, gallery=gallery)
@@ -543,93 +548,6 @@ def _file_metadata_payload(prompt, workflow, editor_export: dict) -> dict[str, s
     if workflow is not None:
         payload["workflow"] = _json_dumps_compact(workflow)
     return payload
-
-
-def _find_queue_job(project, queue_job_id: str):
-    if not project or not queue_job_id:
-        return None
-    for job in getattr(project, "generation_queue", []) or []:
-        if getattr(job, "job_id", "") == queue_job_id:
-            from ..server.project_storage import hydrate_job
-            return hydrate_job(project, job)
-    return None
-
-
-def _mark_later_batch_jobs_failed(project, queue_job):
-    batch_id = str(getattr(queue_job, "batch_id", "") or "")
-    if not project or not batch_id:
-        return
-
-    queue = getattr(project, "generation_queue", []) or []
-    failed_queue_index = None
-    failed_job_id = str(getattr(queue_job, "job_id", "") or "")
-    failed_batch_index = int(getattr(queue_job, "batch_index", 0) or 0)
-
-    for idx, job in enumerate(queue):
-        if job is queue_job or (failed_job_id and getattr(job, "job_id", "") == failed_job_id):
-            failed_queue_index = idx
-            break
-
-    skip_error = f"Skipped after earlier batch failure ({failed_job_id or 'unknown job'})"
-    for idx, job in enumerate(queue):
-        if job is queue_job:
-            continue
-        if str(getattr(job, "batch_id", "") or "") != batch_id:
-            continue
-        if (getattr(job, "status", "pending") or "pending").lower() != "pending":
-            continue
-
-        job_batch_index = int(getattr(job, "batch_index", 0) or 0)
-        is_later_chunk = job_batch_index > failed_batch_index
-        if failed_queue_index is not None and idx > failed_queue_index:
-            is_later_chunk = True
-        if not is_later_chunk:
-            continue
-
-        job.status = "failed"
-        job.error = skip_error
-        job.progress = 0.0
-
-
-def _mark_queue_job_failed(project, queue_job_id: str, error_message: str) -> bool:
-    queue_job = _find_queue_job(project, queue_job_id)
-    if not queue_job:
-        return False
-    if (queue_job.status or "pending").lower() != "running":
-        logger.info(
-            "Queue fail skipped for %s because status=%s",
-            queue_job_id,
-            getattr(queue_job, "status", ""),
-        )
-        return False
-    queue_job.status = "failed"
-    queue_job.error = str(error_message)
-    queue_job.progress = 0.0
-    queue_job.completed_at = ""
-    queue_job.result_asset_id = ""
-    _mark_later_batch_jobs_failed(project, queue_job)
-    _settle_after_save(project, queue_job_id)
-    return True
-
-
-def _mark_queue_job_completed(project, queue_job_id: str, result_asset_id: str) -> bool:
-    queue_job = _find_queue_job(project, queue_job_id)
-    if not queue_job:
-        return False
-    if (queue_job.status or "pending").lower() != "running":
-        logger.info(
-            "Queue completion skipped for %s because status=%s",
-            queue_job_id,
-            getattr(queue_job, "status", ""),
-        )
-        return False
-    queue_job.status = "completed"
-    queue_job.progress = 1.0
-    queue_job.error = ""
-    queue_job.completed_at = datetime.now().isoformat()
-    queue_job.result_asset_id = result_asset_id
-    _settle_after_save(project, queue_job_id)
-    return True
 
 
 def _require_project_media_root(project) -> str:
@@ -1300,6 +1218,11 @@ def _return_leased_job_to_pending(project_dir: str, job_id: str, note: str) -> b
         job = next((item for item in getattr(project, "generation_queue", []) or []
                     if getattr(item, "job_id", "") == job_id), None)
         if job is None or (job.status or "pending").lower() != "running":
+            return False
+        if sdk_runs.lease_holder(project_dir, job_id):
+            # The released run's record is closed, so any lease on the job is another
+            # open run's: it claimed the job after this run let it go. Checked after
+            # the read; a claim landing before this save makes the save conflict.
             return False
         job.status = "pending"
         job.progress = 0.0
@@ -2230,19 +2153,23 @@ def _asset_holding_registration(project, source: Asset):
 def _apply_staged_bridge(project, staged: dict) -> bool:
     """Register a staged Bridge's assets and queue result in ``project``.
 
-    Publishes and writes nothing, but may hydrate (the queue job, a placeholder)
-    and so raise ``ProjectStorageError``. Works on copies of the staged assets
-    (same ids), so a failed attempt never changes the next attempt's input. It is
-    idempotent: an asset ``project`` already holds, under its own id or as a
-    same-path record carrying its registration (``_asset_holding_registration``),
-    is not added again, which lets the per-entry fallback run after a group commit
-    that reached disk before it raised. Returns whether ``project`` changed.
+    Publishes and writes nothing, but may hydrate (a placeholder) and so raise
+    ``ProjectStorageError``. Works on copies of the staged assets (same ids), so a
+    failed attempt never changes the next attempt's input. It is idempotent: an
+    asset ``project`` already holds, under its own id or as a same-path record
+    carrying its registration (``_asset_holding_registration``), is not added again,
+    which lets the per-entry fallback run after a group commit that reached disk
+    before it raised. The queue job is not marked here: its outcome goes to
+    ``staged["job_outcomes"]``, which the commit applies by id to the project it
+    commits (`save_generated_project`). Returns whether there is anything to commit.
     """
     entry = staged["entry"]
     items = staged["items"]
     queue_job_id = staged["queue_job_id"]
+    run_key = str(entry.get("run_key") or "")
     applied_ids = []
     staged["applied_ids"] = applied_ids
+    staged["job_outcomes"] = []
     changed = False
     held_ids = {asset.asset_id for asset in getattr(project, "assets", []) or []}
     for item in items:
@@ -2271,10 +2198,11 @@ def _apply_staged_bridge(project, staged: dict) -> bool:
 
     mark_queue_complete = staged["mark_queue_complete"]
     outcome = staged["outcome"]
+    job_outcomes = []
     if mark_queue_complete and not queue_job_id:
         pass  # Logged at stage; nothing to mark.
     elif items and mark_queue_complete:
-        changed = _mark_queue_job_completed(project, queue_job_id, applied_ids[0]) or changed
+        job_outcomes = _job_outcome(queue_job_id, run_key, "completed", result_asset_id=applied_ids[0])
     elif (mark_queue_complete and not items and outcome in ("error", "interrupted")
           and sdk_runs.holds_lease(entry.get("project_dir", ""), queue_job_id)):
         # The run did not finish, so no files is not the Bridge's failure: leave
@@ -2290,14 +2218,29 @@ def _apply_staged_bridge(project, staged: dict) -> bool:
             entry.get("bridge_node_id"),
         )
     elif mark_queue_complete and not items:
-        changed = _mark_queue_job_failed(project, queue_job_id, "Bridge terminal produced no files") or changed
+        job_outcomes = _job_outcome(queue_job_id, run_key, "failed", error="Bridge terminal produced no files")
     elif not items:
         logger.info(
             "Bridge produced no files for prompt=%s node=%s",
             entry.get("prompt_key"),
             entry.get("bridge_node_id"),
         )
+    if job_outcomes:
+        # Only an outcome that applies to this (live) read is worth a commit; the
+        # commit checks it again on the project it writes.
+        job = next((item for item in getattr(project, "generation_queue", []) or []
+                    if getattr(item, "job_id", "") == queue_job_id), None)
+        if outcome_applies(project, job, run_key):
+            staged["job_outcomes"] = job_outcomes
+            changed = True
+        else:
+            logger.info("Bridge queue %s for %s skipped: the job is %s", job_outcomes[0]["status"], queue_job_id,
+                        str(getattr(job, "status", "") or "pending") if job is not None else "gone")
     return changed
+
+
+def _staged_job_outcomes(staged_entries) -> list[dict]:
+    return [outcome for staged in staged_entries for outcome in staged.get("job_outcomes") or []]
 
 
 def _complete_bridge_entry(project, staged: dict, asset_id_remap) -> None:
@@ -2371,7 +2314,8 @@ def _finalize_bridge_entry(entry: dict, outcome: str = "") -> list[Asset]:
     try:
         asset_id_remap = None
         if _apply_staged_bridge(project, staged):
-            committed_project = _save_generated_project(project, entry.get("base_modified_at", ""), created_ids=created_ids_since(_pre_item_ids, project))
+            committed_project = _save_generated_project(project, entry.get("base_modified_at", ""), created_ids=created_ids_since(_pre_item_ids, project),
+                                                        job_outcomes=_staged_job_outcomes([staged]))
             _note_saved_to_project(entry.get("prompt_key", ""), committed_project, gallery=_bridge_output_ids([staged]))
             asset_id_remap = getattr(committed_project, "_asset_id_remap", {}) if committed_project is not None else {}
         _complete_bridge_entry(project, staged, asset_id_remap)
@@ -2417,9 +2361,12 @@ def _log_bridge_failure(entry: dict) -> None:
 
 
 def _bridge_group_key(entry: dict) -> tuple[str, str]:
-    """``(canonical project directory, base version)``. The canonical path only
+    """``(canonical project directory, version read)``. The canonical path only
     groups: loads, saves and leases keep an entry's own spelling, because
-    ``sdk_runs`` compares that string exactly.
+    ``sdk_runs`` compares that string exactly. The version is what the run's Editor
+    read (``input_modified_at``: a pin's, Run cutoff Phase 2), so Editors that claimed
+    different jobs from one read still commit once; an entry from before the field
+    groups by its commit base, as it did.
 
     It normalises as ``path_security.project_root`` does, because every entry of a
     group is staged against the project loaded under the first entry's spelling:
@@ -2427,7 +2374,7 @@ def _bridge_group_key(entry: dict) -> tuple[str, str]:
     project must stay two groups. A path that cannot be normalised keys on its raw
     string (marked so it never equals a normalised one) and fails alone.
     """
-    base_modified_at = str(entry.get("base_modified_at") or "")
+    base_modified_at = str(entry.get("input_modified_at") or entry.get("base_modified_at") or "")
     project_dir = ""
     try:
         project_dir = str(entry.get("project_dir") or "")
@@ -2483,8 +2430,9 @@ def _finalize_bridge_group(entries: list[dict], outcome: str = "") -> None:
         for staged in staged_entries:
             changed = _apply_staged_bridge(project, staged) or changed
         if changed:
-            settle_job_ids = list(getattr(project, "_sonder_settle_after_save", None) or [])
-            committed_project = _save_generated_project(project, base_modified_at, created_ids=created_ids_since(_pre_item_ids, project))
+            committed_project = _save_generated_project(project, base_modified_at, created_ids=created_ids_since(_pre_item_ids, project),
+                                                        job_outcomes=_staged_job_outcomes(staged_entries))
+            settle_job_ids = list(getattr(committed_project, "_applied_job_ids", None) or [])
     except ProjectBusyError:
         # Another process held the project for the whole wait. Each entry alone would
         # wait as long again; the files are in media/ already, so only their
@@ -2554,7 +2502,8 @@ def _finalize_staged_bridge_alone(staged: dict) -> None:
             _pre_item_ids = snapshot_item_ids(project)
             asset_id_remap = None
             if _apply_staged_bridge(project, staged):
-                committed_project = _save_generated_project(project, entry.get("base_modified_at", ""), created_ids=created_ids_since(_pre_item_ids, project))
+                committed_project = _save_generated_project(project, entry.get("base_modified_at", ""), created_ids=created_ids_since(_pre_item_ids, project),
+                                                            job_outcomes=_staged_job_outcomes([staged]))
                 _note_saved_to_project(entry.get("prompt_key", ""), committed_project,
                                        gallery=_bridge_output_ids([staged]))
                 asset_id_remap = getattr(committed_project, "_asset_id_remap", {}) or {}
@@ -2918,10 +2867,14 @@ class SonderSaveVideo:
                 asset_metadata,
                 file_metadata=file_metadata,
             )
+            job_outcomes = []
             if mark_queue_complete:
                 result_asset_id = png_assets[0].asset_id if png_assets else ""
-                _mark_queue_job_completed(project, str(execution_context.get("queue_job_id") or ""), result_asset_id)
-            committed_png = _save_generated_project(project, str(execution_context.get("base_modified_at") or ""), created_ids=created_ids_since(_pre_item_ids, project))
+                job_outcomes = _job_outcome(str(execution_context.get("queue_job_id") or ""),
+                                            sdk_runs.trusted_key_for_prompt(prompt), "completed",
+                                            result_asset_id=result_asset_id)
+            committed_png = _save_generated_project(project, str(execution_context.get("base_modified_at") or ""), created_ids=created_ids_since(_pre_item_ids, project),
+                                                    job_outcomes=job_outcomes)
             # One output per sequence, keyed by its first frame; none without frames.
             _note_saved_to_project(sdk_runs.trusted_key_for_prompt(prompt), committed_png,
                                    gallery=[png_assets[0].asset_id] if png_assets else ())
@@ -3207,11 +3160,14 @@ class SonderSaveVideo:
             else:
                 logger.warning("Take mode: scene_id '%s' not found, skipping auto-placement", ctx.get("scene_id", ""))
 
+        job_outcomes = []
         if mark_queue_complete:
             ctx = _copy_execution_context(project)
-            _mark_queue_job_completed(project, str(ctx.get("queue_job_id") or ""), asset.asset_id)
+            job_outcomes = _job_outcome(str(ctx.get("queue_job_id") or ""), sdk_runs.trusted_key_for_prompt(prompt),
+                                        "completed", result_asset_id=asset.asset_id)
 
-        committed_project = _save_generated_project(project, str(execution_context.get("base_modified_at") or ""), created_ids=created_ids_since(_pre_item_ids, project), auto_placement_ids=auto_placement_ids)
+        committed_project = _save_generated_project(project, str(execution_context.get("base_modified_at") or ""), created_ids=created_ids_since(_pre_item_ids, project), auto_placement_ids=auto_placement_ids,
+                                                    job_outcomes=job_outcomes)
         # Placed only when the committed scene still holds this save's take (Video
         # mode, an empty take range and a scene deleted mid-run are gallery-only).
         placed = _take_on_committed_timeline(committed_project, placement_scene_id, auto_placement_ids)
@@ -3318,6 +3274,10 @@ class SonderSaveBridge:
             "modes_run": _bridge_modes_run(prompt),
             "naming_stem": naming_stem,
             "base_modified_at": str(execution_context.get("base_modified_at") or ""),
+            # What the run's Editor read: the group key (see `_bridge_group_key`).
+            "input_modified_at": str(execution_context.get("_input_modified_at") or ""),
+            # The trusted key the Editor leased the job under, for the job outcome.
+            "run_key": sdk_runs.trusted_key_for_prompt(prompt),
             "guide_bleed_check": _guide_bleed_check_from_context(
                 execution_context, str(getattr(project, "project_id", "") or "")
             ),

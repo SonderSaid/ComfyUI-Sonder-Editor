@@ -25,6 +25,7 @@ from ..server import prompt_payload
 from ..server import run_outputs
 from ..server import run_cutoff
 from ..server import run_scope
+from ..server.run_takes import JoinReadError
 from ..server import sdk_runs
 from ..server import view_timing
 from .prompt_once import call_key as prompt_call_key, run_once_per_prompt
@@ -763,143 +764,63 @@ class SonderEditor:
         return None
 
     def _consume_queue_job(self, proj: TimelineProject):
-        last_conflict = None
-        for _attempt in range(3):
-            queue = getattr(proj, "generation_queue", []) or []
-            # Always a precondition: `""` is "this project has no version yet", and the
-            # claim gives it its first one (a versionless project is never refused).
-            base_modified_at = str(getattr(proj, "modified_at", "") or "")
-            # A new consume pass means a fresh ComfyUI prompt execution. Any prior
-            # running job therefore never completed and must be retried.
-            for job in queue:
-                if (job.status or "pending").lower() == "running":
-                    job.status = "pending"
-                    job.error = ""
-                    job.progress = 0.0
-            for job in queue:
-                if (job.status or "pending").lower() != "pending":
-                    continue
-                job.status = "running"
-                job.error = ""
-                job.progress = 0.0
-                job.base_modified_at = base_modified_at
-                # Lease before the claim is saved, so no window exists in which a
-                # saved `running` job has no run responsible for returning it.
-                lease_key = getattr(self, "_run_lease_key", "")
-                if lease_key:
-                    sdk_runs.take_lease(lease_key, getattr(proj, "project_dir", ""), job.job_id)
-                try:
-                    save_project(proj, expected_modified_at=base_modified_at)
-                except ProjectVersionConflict as exc:
-                    # The claim was not saved; a lease left on it could reset a
-                    # claim someone else saved in the meantime.
-                    if lease_key:
-                        sdk_runs.settle_lease(getattr(proj, "project_dir", ""), job.job_id)
-                    last_conflict = exc
-                    try:
-                        proj = load_project(proj.project_dir)
-                    except FileNotFoundError as missing:
-                        # A versioned project that was removed conflicts first ("" on disk).
-                        raise RuntimeError(
-                            "The project was removed while its queued job was being claimed.") from missing
-                    break
-                except ProjectBusyError:
-                    # Another process held the project, so nothing was saved: the same
-                    # rule. Any other failure can follow the commit and keeps the lease.
-                    if lease_key:
-                        sdk_runs.settle_lease(getattr(proj, "project_dir", ""), job.job_id)
-                    raise
-                except FileNotFoundError as exc:
-                    if _project_file_exists(proj):
-                        raise  # another file: it can follow the commit, so the lease stays
-                    # The project was removed, so nothing was saved and nothing is left
-                    # to return the job to.
-                    if lease_key:
-                        sdk_runs.settle_lease(getattr(proj, "project_dir", ""), job.job_id)
-                    raise RuntimeError(
-                        "The project was removed while its queued job was being claimed.") from exc
-                from ..server.project_storage import hydrate_job
-                return proj, hydrate_job(proj, job)
-            else:
-                return proj, None
-        raise RuntimeError("Queue job claim conflicted with an editor save; retry the prompt.") from last_conflict
+        """Claim this run's queue job on the live project; returns ``(proj, job)``.
 
-    def _mark_later_batch_jobs_failed(self, proj: TimelineProject, queue_job):
-        batch_id = str(getattr(queue_job, "batch_id", "") or "")
-        if not proj or not batch_id:
-            return
-
+        ``proj`` is returned unchanged: a conflict never swaps the model the Editor read
+        for a live reload (Run cutoff Phase 2). The candidates are the ``pending`` and
+        ``running`` jobs of that model, in its order; the claim runs on live by id
+        (`project_commit.claim_queue_job`), and the job is rendered from the model's
+        own record. The live version the claim was made against is set on that record
+        as ``base_modified_at`` (in memory). An unpinned model stands in for the first
+        live read, as before; a pinned one is never saved, so every attempt reads live.
+        """
+        from ..server.project_commit import claim_queue_job
+        from ..server.project_storage import hydrate_job
         queue = getattr(proj, "generation_queue", []) or []
-        failed_queue_index = None
-        failed_job_id = str(getattr(queue_job, "job_id", "") or "")
-        failed_batch_index = _coerce_int(getattr(queue_job, "batch_index", 0), 0)
+        candidates = [job.job_id for job in queue
+                      if (getattr(job, "status", "pending") or "pending").lower() in ("pending", "running")]
+        pinned = getattr(proj, "_sonder_run_pin", None) is not None
+        # A pinned run joins new takes from the live model its claim read and saved,
+        # so a Render Queue run reads live once (`_execute_once`).
+        live_out = [] if pinned else None
+        self._claimed_live = None
+        try:
+            job_id, base = claim_queue_job(
+                getattr(proj, "project_dir", ""), candidates,
+                run_key=getattr(self, "_run_lease_key", ""), first=None if pinned else proj,
+                live_out=live_out)
+        except ProjectVersionConflict as exc:
+            raise RuntimeError("Queue job claim conflicted with an editor save; retry the prompt.") from exc
+        except FileNotFoundError as exc:
+            if _project_file_exists(proj):
+                raise  # another file: it can follow the commit, so the lease stays
+            raise RuntimeError("The project was removed while its queued job was being claimed.") from exc
+        if live_out:
+            self._claimed_live = live_out[-1]
+        if not job_id:
+            return proj, None
+        job = next(job for job in queue if job.job_id == job_id)
+        job.base_modified_at = base
+        return proj, hydrate_job(proj, job)
 
-        for idx, job in enumerate(queue):
-            if job is queue_job or (failed_job_id and getattr(job, "job_id", "") == failed_job_id):
-                failed_queue_index = idx
-                break
+    def _mark_queue_job_failed(self, proj: TimelineProject, queue_job, error_message: str, run_key: str = ""):
+        """Mark this run's job failed on the live project, by id (`project_commit.fail_queue_job`).
 
-        skip_error = f"Skipped after earlier batch failure ({failed_job_id or 'unknown job'})"
-        for idx, job in enumerate(queue):
-            if job is queue_job:
-                continue
-            if str(getattr(job, "batch_id", "") or "") != batch_id:
-                continue
-            if (getattr(job, "status", "pending") or "pending").lower() != "pending":
-                continue
-
-            job_batch_index = _coerce_int(getattr(job, "batch_index", 0), 0)
-            is_later_chunk = job_batch_index > failed_batch_index
-            if failed_queue_index is not None and idx > failed_queue_index:
-                is_later_chunk = True
-            if not is_later_chunk:
-                continue
-
-            job.status = "failed"
-            job.error = skip_error
-            job.progress = 0.0
-
-    def _mark_queue_job_failed(self, proj: TimelineProject, queue_job, error_message: str):
+        Never saves ``proj``: it may be a pin. A job no longer ``running`` there, or
+        leased by another run, is left as it is.
+        """
+        from ..server.project_commit import fail_queue_job
         if not proj or not queue_job:
             return
-        job_id = str(getattr(queue_job, "job_id", "") or "")
-        last_conflict = None
-        for _attempt in range(3):
-            # Always a precondition, `""` included (see `_consume_queue_job`).
-            base_modified_at = str(getattr(proj, "modified_at", "") or "")
-            target = queue_job
-            if job_id:
-                target = next(
-                    (job for job in (getattr(proj, "generation_queue", []) or []) if getattr(job, "job_id", "") == job_id),
-                    queue_job,
-                )
-            target.status = "failed"
-            target.error = str(error_message)
-            target.progress = 0.0
-            self._mark_later_batch_jobs_failed(proj, target)
-            try:
-                save_project(proj, expected_modified_at=base_modified_at)
-                sdk_runs.settle_lease(getattr(proj, "project_dir", ""), target.job_id)
-                return
-            except ProjectVersionConflict as exc:
-                last_conflict = exc
-                try:
-                    proj = load_project(proj.project_dir)
-                except FileNotFoundError as missing:
-                    sdk_runs.settle_lease(getattr(proj, "project_dir", ""), target.job_id)
-                    raise RuntimeError(
-                        "The project was removed before its failed job could be recorded.") from missing
-            except ProjectBusyError as exc:
-                last_conflict = exc  # nothing was saved: the same save again
-            except FileNotFoundError as exc:
-                if _project_file_exists(proj):
-                    raise
-                # The project was removed: there is no job left to mark, and the lease
-                # must not outlive it.
-                sdk_runs.settle_lease(getattr(proj, "project_dir", ""), target.job_id)
-                raise RuntimeError(
-                    "The project was removed before its failed job could be recorded.") from exc
-        raise RuntimeError("Failed to mark queue job failed after concurrent editor saves.") from last_conflict
+        try:
+            fail_queue_job(getattr(proj, "project_dir", ""), str(getattr(queue_job, "job_id", "") or ""),
+                           str(error_message), run_key=run_key)
+        except (ProjectVersionConflict, ProjectBusyError) as exc:
+            raise RuntimeError("Failed to mark queue job failed after concurrent editor saves.") from exc
+        except FileNotFoundError as exc:
+            if _project_file_exists(proj):
+                raise
+            raise RuntimeError("The project was removed before its failed job could be recorded.") from exc
 
     @staticmethod
     def _project_aliases(proj: TimelineProject) -> list[str]:
@@ -991,7 +912,8 @@ class SonderEditor:
         try:
             self._mark_queue_job_failed(
                 proj, queue_job,
-                PROJECT_STORAGE_UNREADABLE_MESSAGE if isinstance(exc, ProjectStorageError) else str(exc))
+                PROJECT_STORAGE_UNREADABLE_MESSAGE if isinstance(exc, ProjectStorageError) else str(exc),
+                run_key=run_key)
         except Exception:
             logger.warning("Marking the queue job failed after a late render failure failed", exc_info=True)
 
@@ -1006,6 +928,9 @@ class SonderEditor:
                       take_keep_padding=False, defer=False):
         base_dir = _get_projects_base_dir()
         execute_started_at = time.perf_counter()
+        # The live model a pinned claim read (`_consume_queue_job`); never carried
+        # from one execution to the next.
+        self._claimed_live = None
         render_cache_requested = render_cache_max_bytes
         selection_start = max(0, _coerce_int(selection_start, 0))
         selection_end = max(0, _coerce_int(selection_end, 0))
@@ -1085,7 +1010,13 @@ class SonderEditor:
 
             proj_fps = proj.fps
             proj_w, proj_h = proj.resolution
-            execution_base_modified_at = getattr(proj, "modified_at", "")
+            # Two versions (Run cutoff Phase 2, contract 6). `input_modified_at` is
+            # what this Editor read (a pin's version, or live at the read): Output
+            # Views and the Save Bridge group key. `execution_base_modified_at` is the
+            # live version the take commit is compared against: the claim's base when
+            # this run claimed a job, else the version read.
+            input_modified_at = str(getattr(proj, "modified_at", "") or "")
+            execution_base_modified_at = input_modified_at
 
             run_key, run_token = self._bind_run(proj, prompt, unique_id)
             run_key = run_key or ""
@@ -1125,8 +1056,10 @@ class SonderEditor:
             # After a claim, the run's release returns the leased job to pending.
             interrupt.raise_if_set()
             snapshot_version = self._queue_snapshot_version(queue_job)
-            if queue_job:
-                execution_base_modified_at = getattr(queue_job, "base_modified_at", "") or getattr(proj, "modified_at", "")
+            if queue_job is not None and queue_job_consumed:
+                # The claim's live base (set by `_consume_queue_job`). A peeked job's
+                # stored base is from some earlier claim and says nothing about this run.
+                execution_base_modified_at = str(getattr(queue_job, "base_modified_at", "") or "") or input_modified_at
             if queue_job:
                 scene_id = queue_job.scene_id or scene_id
                 selection_start = max(0, _coerce_int(getattr(queue_job, "selection_start", 0), 0))
@@ -1158,6 +1091,15 @@ class SonderEditor:
 
             # --- Find active scene ---
             scene = None
+            claimed_live, self._claimed_live = getattr(self, "_claimed_live", None), None
+            if scene_id and getattr(proj, "_sonder_run_pin", None) is not None:
+                # New takes join (Run cutoff Phase 2, C2): takes that landed since the
+                # pin are added to this run's scene the way live has them now. Once,
+                # before anything reads the scene; the model stays pinned. A failed
+                # read raises `JoinReadError`, which never fails the claimed job.
+                from ..server import run_takes
+                run_takes.join_new_takes(proj, scene_id, live=claimed_live)
+            claimed_live = None
             if scene_id:
                 scene = proj.get_scene(scene_id)
 
@@ -1837,7 +1779,14 @@ class SonderEditor:
                 # terminal save) are the mainline relay workflow; keying off the
                 # consume-only handle would silently resolve LIVE prompt state.
                 "queue_job_ref_id": queue_job.job_id if queue_job else "",
+                # The job resolved above, for every bridge (never looked up again: a
+                # pinned run's job must be the record it read, and a missing one fails).
+                # The `_` prefix keeps it out of saved parameters.
+                "_queue_job": queue_job,
+                # The take commit's compare-and-swap base (live), and the version read
+                # (`_`: kept out of saved parameters, as it says nothing a take needs).
                 "base_modified_at": execution_base_modified_at,
+                "_input_modified_at": input_modified_at,
             }
             if editor_media.is_deferred(rendered_frames) or editor_media.is_deferred(audio):
                 # The settle writes the drift reference into this published context.
@@ -1862,7 +1811,7 @@ class SonderEditor:
                 run_outputs.note_editor_context(prompt, unique_id, {
                     "project_folder": os.path.basename(os.path.normpath(getattr(proj, "project_dir", "") or "")),
                     "scene_id": scene.scene_id,
-                    "start_modified_at": execution_base_modified_at,
+                    "start_modified_at": input_modified_at,
                     "fps": float(proj_fps or 0.0),
                     "generation_start": generation_start,
                     "generation_end": generation_end,
@@ -1927,7 +1876,9 @@ class SonderEditor:
                 e,
             )
             if (proj is not None and queue_job is not None and queue_job_consumed
-                    and not isinstance(e, cache_identity.SourceChanged)):
+                    and not isinstance(e, (cache_identity.SourceChanged, JoinReadError))):
+                # A failed join read (Run cutoff Phase 2) says nothing about the job:
+                # the release returns it to pending, like a read failure before the claim.
                 # `GenerationJob.error` is a serialized field: it is written into
                 # `project.json` and served by `GET /project/{id}/queue`. A path written
                 # here is permanent — no later redaction reaches a value already on
@@ -1937,7 +1888,8 @@ class SonderEditor:
                     self._mark_queue_job_failed(
                         proj, queue_job,
                         PROJECT_STORAGE_UNREADABLE_MESSAGE
-                        if isinstance(e, ProjectStorageError) else str(e))
+                        if isinstance(e, ProjectStorageError) else str(e),
+                        run_key=run_key)
                 except Exception:
                     # The run failed for `e`, whatever marking the job ran into; the
                     # run's release returns the job it still leases to pending.

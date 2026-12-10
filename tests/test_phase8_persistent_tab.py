@@ -200,7 +200,9 @@ def test_generated_commit_upgrades_same_path_auto_sync_placeholder_and_remaps_id
         ))
         save_project(current, expected_modified_at=base_version)
 
-        committed = save_generated_project(produced, base_version, created_ids=created)
+        # Run cutoff Phase 2: a job's outcome is applied by id, never copied from the model.
+        committed = save_generated_project(produced, base_version, created_ids=created, job_outcomes=[
+            {"job_id": "job-1", "status": "completed", "result_asset_id": "generated-video"}])
         restored = load_project(project.project_dir)
 
         same_path = [

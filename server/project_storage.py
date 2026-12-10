@@ -253,6 +253,29 @@ def resolve_queue_job(project, job_id):
                                      if job.job_id == job_id), None))
 
 
+def execution_queue_job(project):
+    """The queue job this run's Editor rendered (peek or consume), for its bridges.
+
+    The Editor hands it over in ``_execution_context["_queue_job"]`` beside
+    ``queue_job_ref_id``; a bridge never looks it up again (Run cutoff Phase 2,
+    contract 6). Without the hand-over (a context built elsewhere, an older Editor
+    result), an unpinned project falls back to finding the job by id, and a job not
+    found means no job (the scene's inputs, as before). A pinned project never falls
+    back: its job must be the record the run read, so a missing one is an error.
+    """
+    context = getattr(project, "_execution_context", None)
+    context = context if isinstance(context, dict) else {}
+    job_id = str(context.get("queue_job_ref_id", "") or "")
+    if not job_id:
+        return None
+    job = context.get("_queue_job")
+    if job is not None and str(getattr(job, "job_id", "") or "") == job_id:
+        return hydrate_job(project, job)
+    if getattr(project, "_sonder_run_pin", None) is not None:
+        raise RuntimeError(f"This run's queued job {job_id} was not handed to its bridges.")
+    return resolve_queue_job(project, job_id)
+
+
 class ProjectStorageError(Exception):
     """A durable component cannot safely be read or published.
 

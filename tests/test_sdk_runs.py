@@ -60,16 +60,39 @@ def test_a_save_with_no_outputs_still_marks_the_run_saved():
     assert record["saved_to_project"] is True and sdk_runs.saved_output_counts(record) == (0, 0)
 
 
-def test_a_lease_needs_an_open_release_and_a_retry_replaces_it():
+def test_a_lease_needs_an_open_release_and_a_retry_gives_up_only_its_own_job():
     assert not sdk_runs.take_lease("9", "dir-a", "job-1")
     sdk_runs.open_release("9", "prompt-9")
     assert sdk_runs.take_lease("9", "dir-a", "job-1")
-    # A conflict retry re-claims (possibly another job) under the same key.
+    # A second Editor of the same prompt on the same project keeps both leases.
     assert sdk_runs.take_lease("9", "dir-a", "job-2")
+    # A claim whose save did not land drops only the job it named.
+    assert sdk_runs.drop_lease("9", "dir-a", "job-2")
+    assert not sdk_runs.drop_lease("9", "dir-a", "job-2")
+    assert sdk_runs.take_lease("9", "dir-a", "job-3")
     sdk_runs.note_project("9", "dir-a", ["proj", "Folder Name", ""])
     record = sdk_runs.close_release("9")
-    assert record["leases"] == [{"project_dir": "dir-a", "job_id": "job-2"}]
+    assert record["leases"] == [{"project_dir": "dir-a", "job_id": "job-1"},
+                                {"project_dir": "dir-a", "job_id": "job-3"}]
     assert record["projects"] == {"dir-a": ["Folder Name", "proj"]}
+
+
+def test_a_job_has_at_most_one_lease():
+    sdk_runs.open_release("21", "prompt-21")
+    sdk_runs.open_release("22", "prompt-22")
+    sdk_runs.take_lease("21", "dir-a", "job-1")
+    sdk_runs.take_lease("21", "dir-a", "job-2")
+    assert sdk_runs.lease_holder("dir-a", "job-1") == "21"
+    # Another run claims job-1: the stale lease leaves run 21, whose other lease stays.
+    assert sdk_runs.take_lease("22", "dir-a", "job-1")
+    assert sdk_runs.lease_holder("dir-a", "job-1") == "22"
+    assert sdk_runs.lease_holder("dir-a", "job-2") == "21"
+    assert sdk_runs.lease_holder("dir-b", "job-1") == ""
+    # Dropping is per run: run 21 cannot drop run 22's lease.
+    assert not sdk_runs.drop_lease("21", "dir-a", "job-1")
+    assert sdk_runs.lease_holder("dir-a", "job-1") == "22"
+    assert sdk_runs.close_release("21")["leases"] == [{"project_dir": "dir-a", "job_id": "job-2"}]
+    assert sdk_runs.close_release("22")["leases"] == [{"project_dir": "dir-a", "job_id": "job-1"}]
 
 
 def test_a_settled_job_leaves_nothing_to_return():

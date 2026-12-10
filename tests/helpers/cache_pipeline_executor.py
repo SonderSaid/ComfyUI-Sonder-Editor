@@ -568,6 +568,8 @@ SonderEditor._consume_queue_job = instrumented_consume
 SonderEditor._render_scene_frames = instrumented_render
 SonderEditor._load_scene_audio = instrumented_load_audio
 editor_node.save_project = instrumented_save_project
+# The claim commits through `project_commit` (Run cutoff Phase 2, Part 2.2).
+sonder("server.project_commit").save_project = instrumented_save_project
 
 CACHE = {"classic": (execution.CacheType.CLASSIC, {}), "lru": (execution.CacheType.LRU, {"lru": 10}),
          "ram": (execution.CacheType.RAM_PRESSURE, {}), "none": (execution.CacheType.NONE, {})}[MODE]

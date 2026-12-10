@@ -1,6 +1,7 @@
 """Placement geometry, lane allocation and generated-commit ownership regressions."""
 from copy import deepcopy
 import importlib
+import os
 from pathlib import Path
 
 import pytest
@@ -475,3 +476,197 @@ def test_keep_padding_follows_the_editor_mask_at_a_clipped_scene_end(tmp_path, m
     assert (ctx["frame_count"], ctx["frame_count_padding"], ctx["mask_end_frame"]) == (175, 16, kept_end)
     kept = calculate_take_placement(dict(ctx, take_placement_mode="untrimmed", take_keep_padding=True), 175)
     assert kept["source_out_frame"] == (175 if kept_end == 175 else 159)
+
+
+def test_a_pinned_save_video_places_its_take_and_completes_its_job_on_live(tmp_path, monkeypatch):
+    """Run cutoff Phase 2, Part 2.2: Save Video on a run that read a pin. The take, its
+    placement and the job's completion land on live by id; the edits made on live
+    after the pin stay (a moved clip is not moved back), and the take lands once."""
+    from test_editor_node import (TEST_PACKAGE, _fake_encode_video_success, _import_editor_node,
+                                  _import_io_nodes, _patch_render_and_audio, _prompt_graph, _prompt_node)
+    editor = _import_editor_node(tmp_path, monkeypatch)
+    io = _import_io_nodes(tmp_path, monkeypatch)
+    torch = importlib.import_module("torch")
+    state = importlib.import_module(f"{TEST_PACKAGE}.server.timeline_state")
+    pm = importlib.import_module(f"{TEST_PACKAGE}.server.project_manager")
+    commit = importlib.import_module(f"{TEST_PACKAGE}.server.project_commit")
+    run_pins = importlib.import_module(f"{TEST_PACKAGE}.server.project_run_pins")
+    runs = io.sdk_runs
+    runs.reset_for_tests()
+    monkeypatch.setattr(run_pins, "_PROJECTS", {})
+    monkeypatch.setattr(run_pins, "_NAMES_CACHE", {})
+    thumbs = importlib.import_module(f"{TEST_PACKAGE}.server.thumbnail_service")
+    monkeypatch.setattr(thumbs, "ensure_thumbnail", lambda *a, **k: None)
+    monkeypatch.setattr(io, "encode_video", _fake_encode_video_success(io))
+    monkeypatch.setattr(io, "_build_take_proxy", lambda *a: None)
+    monkeypatch.setattr(io, "schedule_project_event", lambda *a, **k: None)
+
+    base_dir = tmp_path / "sonder-projects"
+    base_dir.mkdir()
+    project = pm.create_project("Pinned_Take", base_dir=str(base_dir))
+    project.add_scene(state.Scene(scene_id="scene-1", duration_frames=48, video_lane_count=1,
+                                  clips=[state.ClipReference(clip_id="user-clip", track_index=0,
+                                                             timeline_start_frame=24, timeline_end_frame=48)]))
+    project.generation_queue.append(state.GenerationJob(job_id="job-1", scene_id="scene-1", selection_start=0,
+                                                        selection_end=17, status="pending"))
+    pm.save_project(project)
+    project_dir = project.project_dir
+    pin = run_pins.take(project_dir, "run-pin")
+    live = pm.load_project(project_dir)
+    live.get_scene("scene-1").clips[0].timeline_start_frame = 30  # moved after the pin
+    pm.save_project(live)
+
+    monkeypatch.setattr(editor, "_get_projects_base_dir", lambda: str(base_dir))
+    monkeypatch.setattr(editor, "load_project", lambda d: pm.load_pinned_project(d, pin))
+    for helper in ("claim_queue_job", "fail_queue_job"):
+        monkeypatch.setattr(commit, helper, getattr(commit, helper)._original)
+    _patch_render_and_audio(editor, monkeypatch)
+    prompt = _prompt_graph({
+        "editor-1": _prompt_node("SonderEditor"),
+        "save-1": _prompt_node("SonderSaveVideo", {"project": ["editor-1", 0], "mark_queue_complete": True}),
+    })
+    runs.open_release("rk", "prompt-pin-take", prompt)
+
+    pinned = editor.SonderEditor().execute(project=os.path.basename(project_dir), project_name="Ignored",
+                                           fps=24.0, width=32, height=32, prompt=prompt, unique_id="editor-1")[0]
+    assert pinned._sonder_run_pin is pin and pinned._execution_context["queue_job_id"] == "job-1"
+    io.SonderSaveVideo().save_video(pinned, torch.zeros(17, 2, 2, 3), fps=24.0, mode="Take",
+                                    mark_queue_complete=True, prompt=prompt, unique_id="save-1")
+
+    restored = pm.load_project(project_dir)
+    scene = restored.get_scene("scene-1")
+    assert next(c for c in scene.clips if c.clip_id == "user-clip").timeline_start_frame == 30
+    takes = [c for c in scene.clips if c.clip_id != "user-clip"]
+    assert len(takes) == 1 and len(restored.assets) == 1
+    job = restored.generation_queue[0]
+    assert (job.status, job.result_asset_id) == ("completed", restored.assets[0].asset_id)
+    assert runs.lease_holder(project_dir, "job-1") == ""
+    del pinned
+    run_pins.release_all()
+    runs.reset_for_tests()
+
+
+def test_an_editor_that_reads_a_pin_renders_the_takes_that_landed_since(tmp_path, monkeypatch):
+    """C2 at the Editor: a take committed on live after the pin is part of what the run
+    renders; an edit made after the pin (the user clip's move) is not."""
+    from test_editor_node import TEST_PACKAGE, _import_editor_node, _patch_render_and_audio
+    editor = _import_editor_node(tmp_path, monkeypatch)
+    state = importlib.import_module(f"{TEST_PACKAGE}.server.timeline_state")
+    pm = importlib.import_module(f"{TEST_PACKAGE}.server.project_manager")
+    run_pins = importlib.import_module(f"{TEST_PACKAGE}.server.project_run_pins")
+    monkeypatch.setattr(run_pins, "_PROJECTS", {})
+    monkeypatch.setattr(run_pins, "_NAMES_CACHE", {})
+    base_dir = tmp_path / "sonder-projects"
+    base_dir.mkdir()
+    project = pm.create_project("Pinned_Join", base_dir=str(base_dir))
+    project.add_scene(state.Scene(scene_id="scene-1", duration_frames=48, video_lane_count=2,
+                                  video_lane_configs=[state.LaneConfig(lane_id="v0"), state.LaneConfig(lane_id="v1")],
+                                  clips=[state.ClipReference(clip_id="user-clip", track_index=0,
+                                                             timeline_start_frame=0, timeline_end_frame=24)]))
+    pm.save_project(project)
+    project_dir = project.project_dir
+    pin = run_pins.take(project_dir, "run-pin")
+    live = pm.load_project(project_dir)
+    live.get_scene("scene-1").clips[0].timeline_start_frame = 10
+    live.assets.append(state.Asset(asset_id="take", name="take", asset_type="video", path="media/take.mp4",
+                                   generation_params={"prompt": "chunk 1", "take_placement_policy": "authored_v1"}))
+    live.get_scene("scene-1").clips.append(state.ClipReference(
+        clip_id="take-clip", source_path="media/take.mp4", track_index=1, timeline_start_frame=0,
+        timeline_end_frame=24, is_generated=True))
+    pm.save_project(live)
+
+    monkeypatch.setattr(editor, "_get_projects_base_dir", lambda: str(base_dir))
+    monkeypatch.setattr(editor, "load_project", lambda d: pm.load_pinned_project(d, pin))
+    _patch_render_and_audio(editor, monkeypatch)
+    seen = {}
+    real_render = editor.SonderEditor._render_scene_frames
+
+    def render(self, proj, scene, start, end, **kwargs):
+        seen.update({c.clip_id: (c.track_index, c.timeline_start_frame) for c in scene.clips})
+        return real_render(self, proj, scene, start, end, **kwargs)
+
+    monkeypatch.setattr(editor.SonderEditor, "_render_scene_frames", render)
+    result = editor.SonderEditor().execute(project=os.path.basename(project_dir), project_name="Ignored", fps=24.0,
+                                           width=32, height=32, scene_id="scene-1", selection_start=0,
+                                           selection_end=24)
+    assert result[0]._sonder_run_pin is pin
+    assert seen == {"user-clip": (0, 0), "take-clip": (1, 0)}
+    del result
+    run_pins.release_all()
+
+
+@pytest.mark.parametrize("join_fails", [False, True])
+def test_a_pinned_queue_run_joins_from_its_claim_and_a_failed_join_never_fails_the_job(tmp_path, monkeypatch, join_fails):
+    """Audit 2.2, findings 2 and 3: a pinned Render Queue run joins new takes from the
+    live model its claim saved (no second read), and a join that fails after the
+    claim leaves the job leased for the release, never failed with its batch."""
+    from test_editor_node import (TEST_PACKAGE, _import_editor_node, _patch_render_and_audio,
+                                  _prompt_graph, _prompt_node)
+    editor = _import_editor_node(tmp_path, monkeypatch)
+    state = importlib.import_module(f"{TEST_PACKAGE}.server.timeline_state")
+    pm = importlib.import_module(f"{TEST_PACKAGE}.server.project_manager")
+    commit = importlib.import_module(f"{TEST_PACKAGE}.server.project_commit")
+    run_pins = importlib.import_module(f"{TEST_PACKAGE}.server.project_run_pins")
+    run_takes = importlib.import_module(f"{TEST_PACKAGE}.server.run_takes")
+    storage = importlib.import_module(f"{TEST_PACKAGE}.server.project_storage")
+    runs = editor.sdk_runs
+    runs.reset_for_tests()
+    monkeypatch.setattr(run_pins, "_PROJECTS", {})
+    monkeypatch.setattr(run_pins, "_NAMES_CACHE", {})
+    base_dir = tmp_path / "sonder-projects"
+    base_dir.mkdir()
+    project = pm.create_project("Pinned_Claim_Join", base_dir=str(base_dir))
+    project.add_scene(state.Scene(scene_id="scene-1", duration_frames=48, video_lane_count=2,
+                                  video_lane_configs=[state.LaneConfig(lane_id="v0"), state.LaneConfig(lane_id="v1")]))
+    for index in range(3):
+        project.generation_queue.append(state.GenerationJob(
+            job_id=f"job-{index}", scene_id="scene-1", selection_start=0, selection_end=17, status="pending",
+            batch_id="b", batch_index=index))
+    pm.save_project(project)
+    project_dir = project.project_dir
+    pin = run_pins.take(project_dir, "run-pin")
+    live = pm.load_project(project_dir)
+    live.assets.append(state.Asset(asset_id="take", name="take", asset_type="video", path="media/take.mp4",
+                                   generation_params={"prompt": "chunk 0", "take_placement_policy": "authored_v1"}))
+    live.get_scene("scene-1").clips.append(state.ClipReference(
+        clip_id="take-clip", source_path="media/take.mp4", track_index=1, timeline_start_frame=0,
+        timeline_end_frame=17, is_generated=True))
+    pm.save_project(live)
+
+    monkeypatch.setattr(editor, "_get_projects_base_dir", lambda: str(base_dir))
+    monkeypatch.setattr(editor, "load_project", lambda d: pm.load_pinned_project(d, pin))
+    for helper in ("claim_queue_job", "fail_queue_job"):
+        monkeypatch.setattr(commit, helper, getattr(commit, helper)._original)
+    monkeypatch.setattr(run_takes, "load_project", lambda _dir: pytest.fail("the join read live again"))
+    if join_fails:
+        def unreadable(*_args):
+            raise storage.ProjectStorageError("take component unreadable")
+        monkeypatch.setattr(run_takes, "merge_new_takes", unreadable)
+    _patch_render_and_audio(editor, monkeypatch)
+    prompt = _prompt_graph({
+        "editor-1": _prompt_node("SonderEditor"),
+        "save-1": _prompt_node("SonderSaveVideo", {"project": ["editor-1", 0], "mark_queue_complete": True}),
+    })
+    runs.open_release("rk", "prompt-claim-join", prompt)
+
+    def run():
+        return editor.SonderEditor().execute(project=os.path.basename(project_dir), project_name="Ignored",
+                                             fps=24.0, width=32, height=32, prompt=prompt, unique_id="editor-1")
+
+    if join_fails:
+        with pytest.raises(run_takes.JoinReadError):
+            run()
+        jobs = {j.job_id: j.status for j in pm.load_project(project_dir).generation_queue}
+        assert jobs == {"job-0": "running", "job-1": "pending", "job-2": "pending"}
+        assert runs.lease_holder(project_dir, "job-0") == "rk"  # the release returns it
+    else:
+        result = run()
+        joined = result[0].get_scene("scene-1")
+        assert {c.clip_id: c.track_index for c in joined.clips} == {"take-clip": 1}
+        assert result[0]._sonder_run_pin is pin
+        jobs = {j.job_id: j.status for j in pm.load_project(project_dir).generation_queue}
+        assert jobs == {"job-0": "running", "job-1": "pending", "job-2": "pending"}
+        del result, joined
+    run_pins.release_all()
+    runs.reset_for_tests()
+

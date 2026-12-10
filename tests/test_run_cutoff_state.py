@@ -816,8 +816,6 @@ def _calls_named(path, name):
 # The one render read is the Editor's; every other read is a write-side reload.
 LOAD_PROJECT_SITES = {
     ("editor_node.py", "SonderEditor._execute_once"): "the render read, behind the read gate",
-    ("editor_node.py", "SonderEditor._consume_queue_job"): "write-side reload: claims a queue job",
-    ("editor_node.py", "SonderEditor._mark_queue_job_failed"): "write-side reload: marks a job failed",
     ("io_nodes.py", "_return_leased_job_to_pending"): "write-side reload: returns a leased job",
     ("io_nodes.py", "_finalize_bridge_entry"): "write-side reload: commits a bridge's take",
     ("io_nodes.py", "_finalize_bridge_group"): "write-side reload: commits a bridge group",
@@ -831,6 +829,32 @@ def test_the_only_render_read_in_nodes_is_behind_the_gate():
     assert found == set(LOAD_PROJECT_SITES)
     gate = _calls_named(ROOT / "nodes" / "editor_node.py", "await_read")
     assert gate == ["SonderEditor._execute_once"]
+
+
+# The live reads the Editor makes through server helpers (Run cutoff Phase 2, Part
+# 2.2): its queue writes, and the new-take join of a pinned read. None of them is the
+# render read; the join is the only one that adds to what a run renders.
+EDITOR_HELPER_LIVE_READS = {
+    ("project_commit.py", "claim_queue_job"): "write-side: claims the job on live",
+    ("project_commit.py", "fail_queue_job"): "write-side: fails the job on live",
+    ("project_commit.py", "save_generated_project"): "write-side: the save nodes' generated commit merges onto live",
+    ("run_takes.py", "join_new_takes"): "the takes that landed since a pin (C2)",
+}
+
+
+def test_the_editors_helper_live_reads_are_inventoried_and_the_join_is_pinned_only():
+    """Audit 2.2, finding 4: a live read moved into a server helper stays visible."""
+    found = set()
+    for name in ("project_commit.py", "run_takes.py"):
+        found |= {(name, site) for site in _calls_named(ROOT / "server" / name, "load_project")}
+    assert found == set(EDITOR_HELPER_LIVE_READS)
+    callers = {(path.name, site) for path in sorted((ROOT / "nodes").glob("*.py"))
+               for site in _calls_named(path, "join_new_takes")}
+    assert callers == {("editor_node.py", "SonderEditor._execute_once")}
+    source = (ROOT / "nodes" / "editor_node.py").read_text(encoding="utf-8")
+    call = source.index("run_takes.join_new_takes(")
+    guard = source.rindex("if scene_id and getattr(proj, \"_sonder_run_pin\", None) is not None:", 0, call)
+    assert call - guard < 600, "the join must stay behind the pinned-read guard"
 
 
 def test_no_save_route_reaches_the_prompt_worker_wait():

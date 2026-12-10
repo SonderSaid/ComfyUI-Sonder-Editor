@@ -363,14 +363,15 @@ WRITERS: dict[str, Writer] = {
                "loaded, reached by every load that keeps `repair_missing_frames` on."
                + _EMPTY_VERSION),
     # -- node writers -------------------------------------------------------------
-    "nodes.editor_node:SonderEditor._consume_queue_job": Writer(
+    "server.project_commit:claim_queue_job": Writer(
         sites=1,
-        reason="Flips a job to running against the version it loaded; a removed project "
-               "settles the lease and refuses." + _EMPTY_VERSION),
-    "nodes.editor_node:SonderEditor._mark_queue_job_failed": Writer(
+        reason="The Editor's queue claim: flips one job to running on the live project, by "
+               "id, against the version it read (never a pin); a save that did not land "
+               "drops its lease." + _EMPTY_VERSION),
+    "server.project_commit:fail_queue_job": Writer(
         sites=1,
-        reason="Marks a job failed against the version it loaded; a removed project "
-               "settles the lease and refuses." + _EMPTY_VERSION),
+        reason="Marks a run's job failed on the live project, by id, against the version it "
+               "read; a removed project settles the lease and refuses." + _EMPTY_VERSION),
     "nodes.io_nodes:_return_leased_job_to_pending": Writer(
         sites=1, reason="Returns a leased job to pending against the version it loaded."
                         + _EMPTY_VERSION),

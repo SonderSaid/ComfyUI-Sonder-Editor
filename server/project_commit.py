@@ -1,7 +1,10 @@
 import logging
+import os
 import time
 from copy import deepcopy
+from datetime import datetime
 
+from . import sdk_runs
 from .project_file_lock import ProjectBusyError
 from .project_manager import ProjectVersionConflict, load_project, save_project
 from .lane_registry import VARIABLE_LANE_DESCRIPTORS, allocate_take_lane
@@ -243,22 +246,10 @@ def _merge_generated_outputs(current: TimelineProject, produced: TimelineProject
                 asset.generation_params = remapped
                 changed = True
 
-    current_jobs = {job.job_id: job for job in current.generation_queue}
-    for job in produced.generation_queue:
-        current_job = current_jobs.get(job.job_id)
-        if not current_job:
-            continue
-        produced_status = str(getattr(job, "status", "") or "").lower()
-        if produced_status not in {"running", "completed", "failed"}:
-            continue
-        current_job.status = job.status
-        current_job.progress = job.progress
-        current_job.error = job.error
-        current_job.completed_at = job.completed_at
-        current_job.result_asset_id = asset_id_remap.get(job.result_asset_id, job.result_asset_id)
-        if hasattr(current_job, "base_modified_at"):
-            current_job.base_modified_at = getattr(job, "base_modified_at", "")
-        changed = True
+    # Job statuses are never copied from `produced`: a run's own job outcome is applied
+    # to `current` by id (`apply_job_outcomes`), so another job's live status is never
+    # touched, and a run that read a pin (whose jobs are as they were at the cutoff)
+    # cannot roll one back (Run cutoff Phase 2).
 
     current_scenes = {scene.scene_id: scene for scene in current.scenes}
     for produced_scene in produced.scenes:
@@ -397,7 +388,8 @@ def retry_while_busy(save, deadline: float) -> None:
                 raise
 
 
-def save_generated_project(project: TimelineProject, base_modified_at: str | None = None, created_ids=None, auto_placement_ids=None) -> TimelineProject:
+def save_generated_project(project: TimelineProject, base_modified_at: str | None = None, created_ids=None,
+                           auto_placement_ids=None, job_outcomes=None) -> TimelineProject:
     """Save generated outputs without overwriting unrelated live editor changes.
 
     `created_ids` (optional {"clips","assets","audio"} → id sets, from
@@ -417,20 +409,41 @@ def save_generated_project(project: TimelineProject, base_modified_at: str | Non
     like any other ("the project had no version yet"): it commits a versionless project
     and merges onto one that has gained a version since. Only ``None`` saves bare. Expiry
     of that branch: no caller passes ``None`` (both callers pass their run's base, ``""``
-    included), so it goes once nothing outside the pack can call this without one."""
+    included), so it goes once nothing outside the pack can call this without one.
+
+    ``job_outcomes`` (``[{job_id, run_key, status, error, result_asset_id}]``) are the
+    run's own job results, applied by id to the project that is committed, with the
+    asset remap, under `apply_job_outcomes`' rule; `project`'s own job records are
+    never what decides a job's status. The returned project carries
+    ``_applied_job_ids``: the outcomes that committed, whose leases the caller settles.
+
+    A model read from a run pin (``_sonder_run_pin``) cannot be saved, so it skips the
+    direct save and always merges onto the live project (Run cutoff Phase 2)."""
     busy_deadline = time.monotonic() + GENERATED_SAVE_BUSY_SECONDS
+    outcomes = [dict(outcome) for outcome in (job_outcomes or []) if isinstance(outcome, dict)]
     if base_modified_at is None:
+        applied = apply_job_outcomes(project, outcomes)
         retry_while_busy(lambda: save_project(project), busy_deadline)
         setattr(project, "_asset_id_remap", {})
+        setattr(project, "_applied_job_ids", applied)
         return project
     base_modified_at = str(base_modified_at)
 
-    try:
-        retry_while_busy(lambda: save_project(project, expected_modified_at=base_modified_at), busy_deadline)
-        setattr(project, "_asset_id_remap", {})
-        return project
-    except ProjectVersionConflict as initial_exc:
-        last_exc = initial_exc
+    if getattr(project, "_sonder_run_pin", None) is not None:
+        from .project_manager import PinnedProjectError
+        last_exc = PinnedProjectError()
+    else:
+        try:
+            # `project` is the version the save expects, so its own job records decide
+            # here. If the save is refused, the outcomes it took stay on `project`
+            # harmlessly: the merge below never copies a job status from it.
+            applied = apply_job_outcomes(project, outcomes)
+            retry_while_busy(lambda: save_project(project, expected_modified_at=base_modified_at), busy_deadline)
+            setattr(project, "_asset_id_remap", {})
+            setattr(project, "_applied_job_ids", applied)
+            return project
+        except ProjectVersionConflict as initial_exc:
+            last_exc = initial_exc
 
     # Conflict path: a concurrent writer bumped the version between this run's load and
     # now. Re-merge our generated outputs onto the freshest version and retry a bounded
@@ -441,7 +454,17 @@ def save_generated_project(project: TimelineProject, base_modified_at: str | Non
         current = load_project(project.project_dir)
         asset_id_remap = {}
         changed = _merge_generated_outputs(current, project, created_ids, asset_id_remap=asset_id_remap, auto_placement_ids=auto_placement_ids)
+        applied = apply_job_outcomes(current, outcomes, asset_id_remap)
+        changed = changed or bool(applied)
         if not changed and not asset_id_remap:
+            if outcomes:
+                # Only job outcomes, and none applies any more (the job left `running`
+                # or another run leases it): nothing of this run's is left to write.
+                setattr(current, "_asset_id_remap", {})
+                setattr(current, "_applied_job_ids", [])
+                # Nothing was written: no caller may report this as the run's save.
+                setattr(current, "_generated_commit_noop", True)
+                return current
             raise last_exc
         if changed:
             try:
@@ -451,6 +474,232 @@ def save_generated_project(project: TimelineProject, base_modified_at: str | Non
                 last_exc = exc
                 continue
         setattr(current, "_asset_id_remap", asset_id_remap)
+        setattr(current, "_applied_job_ids", applied)
         logger.info("Merged generated outputs into newer project version at %s", project.project_dir)
         return current
     raise last_exc
+
+
+# --- Queue jobs on the live project, by id (Run cutoff Phase 2) ---------------------
+#
+# A run may have read a pin, a copy of the project as it was at its cutoff, which can
+# never be saved. Everything a run writes about its queue job therefore goes to the
+# live project by job id: the claim, a failure, a completion (as a job outcome of the
+# take commit) and the release's return to pending (`io_nodes`).
+
+def _status(job) -> str:
+    return str(getattr(job, "status", "") or "pending").lower()
+
+
+def outcome_applies(project, job, run_key: str = "") -> bool:
+    """Whether a run may complete or fail ``job`` on ``project``: the job is ``running``
+    and no open run other than ``run_key``'s leases it. An unleased job still applies,
+    so a claim taken without a trusted key (no lease) still completes."""
+    if job is None or _status(job) != "running":
+        return False
+    holder = sdk_runs.lease_holder(getattr(project, "project_dir", ""), getattr(job, "job_id", ""))
+    return not holder or holder == str(run_key or "")
+
+
+def fail_later_batch_siblings(project, failed_job) -> list[str]:
+    """Fail the ``pending`` jobs of ``failed_job``'s batch that come after it (by batch
+    index, or later in the queue), on ``project``. Returns their ids."""
+    batch_id = str(getattr(failed_job, "batch_id", "") or "")
+    if not project or not batch_id:
+        return []
+    queue = getattr(project, "generation_queue", []) or []
+    failed_job_id = str(getattr(failed_job, "job_id", "") or "")
+    try:
+        failed_batch_index = int(getattr(failed_job, "batch_index", 0) or 0)
+    except (TypeError, ValueError):
+        failed_batch_index = 0
+    failed_queue_index = next(
+        (index for index, job in enumerate(queue)
+         if job is failed_job or (failed_job_id and getattr(job, "job_id", "") == failed_job_id)),
+        None)
+    skip_error = f"Skipped after earlier batch failure ({failed_job_id or 'unknown job'})"
+    failed = []
+    for index, job in enumerate(queue):
+        if job is failed_job or (failed_job_id and getattr(job, "job_id", "") == failed_job_id):
+            continue
+        if str(getattr(job, "batch_id", "") or "") != batch_id or _status(job) != "pending":
+            continue
+        try:
+            job_batch_index = int(getattr(job, "batch_index", 0) or 0)
+        except (TypeError, ValueError):
+            job_batch_index = 0
+        if not (job_batch_index > failed_batch_index
+                or (failed_queue_index is not None and index > failed_queue_index)):
+            continue
+        job.status = "failed"
+        job.error = skip_error
+        job.progress = 0.0
+        failed.append(str(getattr(job, "job_id", "") or ""))
+    return failed
+
+
+def apply_job_outcomes(project, outcomes, asset_id_remap=None) -> list[str]:
+    """Apply a run's job outcomes to ``project`` by id; returns the ids applied.
+
+    Each outcome is ``{job_id, run_key, status: "completed" | "failed", error,
+    result_asset_id}``. It applies only under `outcome_applies`: a job that is gone,
+    no longer ``running`` or leased by another open run is left as it is. A failure
+    also fails the batch's later ``pending`` jobs, each rechecked on ``project``.
+    Mutates only those job records.
+    """
+    remap = asset_id_remap or {}
+    jobs = {getattr(job, "job_id", ""): job for job in getattr(project, "generation_queue", []) or []}
+    applied = []
+    for outcome in outcomes or []:
+        if not isinstance(outcome, dict):
+            continue
+        job_id = str(outcome.get("job_id") or "")
+        status = str(outcome.get("status") or "")
+        job = jobs.get(job_id) if job_id else None
+        if status not in ("completed", "failed") or job_id in applied:
+            continue
+        if not outcome_applies(project, job, str(outcome.get("run_key") or "")):
+            logger.info("Queue %s for %s skipped: the job is %s on the project%s", status, job_id,
+                        _status(job) if job is not None else "gone",
+                        " and leased by another run" if job is not None and _status(job) == "running" else "")
+            continue
+        if status == "completed":
+            result_asset_id = str(outcome.get("result_asset_id") or "")
+            job.status = "completed"
+            job.progress = 1.0
+            job.error = ""
+            job.completed_at = str(outcome.get("completed_at") or "") or datetime.now().isoformat()
+            job.result_asset_id = remap.get(result_asset_id, result_asset_id)
+        else:
+            job.status = "failed"
+            job.error = str(outcome.get("error") or "")
+            job.progress = 0.0
+            job.completed_at = ""
+            job.result_asset_id = ""
+            fail_later_batch_siblings(project, job)
+        applied.append(job_id)
+    return applied
+
+
+def _project_root_exists(project_dir: str) -> bool:
+    return os.path.isfile(os.path.join(str(project_dir or ""), "project.json"))
+
+
+def claim_queue_job(project_dir: str, candidate_ids, *, run_key: str = "", first=None,
+                    attempts: int = 3, live_out: list | None = None) -> tuple[str, str]:
+    """Claim the first of ``candidate_ids`` that is ``pending`` on the live project.
+
+    ``candidate_ids`` are the ``pending`` and ``running`` jobs of the model the Editor
+    read, in its order. Each attempt reads live (``first``, a model of the live
+    project, stands in for the first read; never a pinned model), returns to
+    ``pending`` every ``running`` job no open run in this process leases (a run that
+    never finished), then flips the first candidate still ``pending`` to ``running``
+    and saves against the version it read. The lease is taken before the save, so a
+    saved claim always has a run to return it; a save that did not land drops it
+    again. Returns ``(job_id, base)``, ``base`` being the live version the claim was
+    made against, or ``("", "")`` when no candidate is left.
+
+    Raises the last `ProjectVersionConflict` after ``attempts`` conflicts,
+    `ProjectBusyError` at once, and ``FileNotFoundError`` when the project is gone.
+
+    ``live_out``, when given, receives the live model of the attempt that decided: the
+    saved claim, or the read that found no candidate. A pinned run joins new takes
+    from it (`run_takes.join_new_takes`) instead of reading live again.
+    """
+    candidates = [str(job_id) for job_id in candidate_ids or [] if job_id]
+    if not candidates:
+        return "", ""
+    last_conflict = None
+    for attempt in range(max(1, int(attempts))):
+        live = first if attempt == 0 and first is not None else load_project(project_dir)
+        if getattr(live, "_sonder_run_pin", None) is not None:
+            raise ValueError("a queue claim must read the live project, never a pin")
+        # Always a precondition: `""` is "this project has no version yet", and the
+        # claim gives it its first one (a versionless project is never refused).
+        base = str(getattr(live, "modified_at", "") or "")
+        queue = getattr(live, "generation_queue", []) or []
+        for job in queue:
+            if _status(job) == "running" and not sdk_runs.lease_holder(project_dir, job.job_id):
+                job.status = "pending"
+                job.error = ""
+                job.progress = 0.0
+        by_id = {getattr(job, "job_id", ""): job for job in queue}
+        target = next((by_id[job_id] for job_id in candidates
+                       if job_id in by_id and _status(by_id[job_id]) == "pending"), None)
+        if target is None:
+            if live_out is not None:
+                live_out.append(live)
+            return "", ""
+        target.status = "running"
+        target.error = ""
+        target.progress = 0.0
+        target.base_modified_at = base
+        leased = bool(run_key) and sdk_runs.take_lease(run_key, project_dir, target.job_id)
+        try:
+            save_project(live, expected_modified_at=base)
+        except ProjectVersionConflict as exc:
+            # The claim was not saved; a lease left on it could keep a job someone
+            # else returned or claimed meanwhile from being reset.
+            if leased:
+                sdk_runs.drop_lease(run_key, project_dir, target.job_id)
+            last_conflict = exc
+            continue
+        except ProjectBusyError:
+            # Another process held the project, so nothing was saved.
+            if leased:
+                sdk_runs.drop_lease(run_key, project_dir, target.job_id)
+            raise
+        except FileNotFoundError:
+            # Another file can follow the commit, so its lease stays; a removed
+            # project saved nothing and leaves no job to return.
+            if leased and not _project_root_exists(project_dir):
+                sdk_runs.drop_lease(run_key, project_dir, target.job_id)
+            raise
+        if live_out is not None:
+            live_out.append(live)
+        return target.job_id, base
+    raise last_conflict
+
+
+def fail_queue_job(project_dir: str, job_id: str, error: str, *, run_key: str = "",
+                   attempts: int = 3) -> bool:
+    """Mark ``job_id`` failed on the live project, by id, with its later batch siblings.
+
+    Applies under `outcome_applies` on each fresh read, and settles the job's lease
+    once the save landed (or once the job turned out to be gone, or another run's).
+    Returns whether the failure was written. Retries a conflict or a busy project;
+    raises the last after ``attempts``, and ``FileNotFoundError`` when the project is
+    gone (its lease settled: nothing is left to return).
+    """
+    job_id = str(job_id or "")
+    if not job_id:
+        return False
+    outcome = {"job_id": job_id, "run_key": run_key, "status": "failed", "error": str(error)}
+    last_exc = None
+    for _attempt in range(max(1, int(attempts))):
+        try:
+            live = load_project(project_dir)
+            base = str(getattr(live, "modified_at", "") or "")
+            if not apply_job_outcomes(live, [outcome]):
+                return False
+            save_project(live, expected_modified_at=base)
+        except (ProjectVersionConflict, ProjectBusyError) as exc:
+            last_exc = exc  # nothing was saved: the same write again on a fresh read
+            continue
+        except FileNotFoundError:
+            # A removed project has no job left to mark or return, so no lease on it
+            # may outlive it, whoever holds it. Another missing file can follow the
+            # commit: the lease stays.
+            if not _project_root_exists(project_dir):
+                sdk_runs.settle_lease(project_dir, job_id)
+            raise
+        if _ours(project_dir, job_id, run_key):
+            sdk_runs.settle_lease(project_dir, job_id)
+        return True
+    raise last_exc
+
+
+def _ours(project_dir: str, job_id: str, run_key: str) -> bool:
+    """Whether settling this job's lease drops nothing another open run holds."""
+    holder = sdk_runs.lease_holder(project_dir, job_id)
+    return not holder or holder == str(run_key or "")

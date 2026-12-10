@@ -476,7 +476,7 @@ def test_a_late_failure_marks_a_job_failed_only_while_this_run_leases_it(tmp_pat
     m, _ffmpeg = load(tmp_path, monkeypatch)
     editor = m.editor_node.SonderEditor()
     marked = []
-    monkeypatch.setattr(editor, "_mark_queue_job_failed", lambda proj, job, message: marked.append(message))
+    monkeypatch.setattr(editor, "_mark_queue_job_failed", lambda proj, job, message, **_kw: marked.append(message))
     proj = types.SimpleNamespace(project_dir=str(tmp_path / "p"))
     job = _Job()
     key = "k-lease"

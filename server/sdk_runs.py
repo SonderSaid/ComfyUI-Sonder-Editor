@@ -215,21 +215,58 @@ def note_project(key: Any, project_dir: str, project_ids) -> None:
 def take_lease(key: Any, project_dir: str, job_id: str) -> bool:
     """Lease ``job_id`` to a trusted run. Call before the claim's save.
 
-    A retried claim (version conflict) re-leases under the same key, replacing the
-    lease for the job it gave up rather than adding to it.
+    A job has at most one lease (Run cutoff Phase 2): taking it drops it from every
+    other record. Claims run on ComfyUI's one prompt worker, and only a job that is
+    ``pending`` on live is claimed, so a lease another record still holds on it is
+    stale (its run no longer has the job ``running``); left there, that run's release
+    would return this run's claim to pending. The record's other leases stay, so two
+    Editors of one prompt on one project keep both; a claim whose save did not land
+    gives up only its own job (`drop_lease`).
     """
     key = _key(key)
+    project_dir, job_id = str(project_dir or ""), str(job_id or "")
     if not job_id or not project_dir:
         return False
     with _LOCK:
         record = _RELEASES.get(key)
         if record is None:
             return False
-        record["leases"] = [
-            lease for lease in record["leases"] if lease["project_dir"] != str(project_dir)
-        ]
-        record["leases"].append({"project_dir": str(project_dir), "job_id": str(job_id)})
+        for other in _RELEASES.values():
+            other["leases"] = [
+                lease for lease in other["leases"]
+                if not (lease["project_dir"] == project_dir and lease["job_id"] == job_id)
+            ]
+        record["leases"].append({"project_dir": project_dir, "job_id": job_id})
     return True
+
+
+def drop_lease(key: Any, project_dir: str, job_id: str) -> bool:
+    """Drop ``key``'s own lease on ``job_id`` (a claim whose save did not land).
+
+    Unlike `settle_lease`, it never touches another record's lease.
+    """
+    key = _key(key)
+    project_dir, job_id = str(project_dir or ""), str(job_id or "")
+    with _LOCK:
+        record = _RELEASES.get(key)
+        if record is None:
+            return False
+        kept = [lease for lease in record["leases"]
+                if not (lease["project_dir"] == project_dir and lease["job_id"] == job_id)]
+        dropped = len(kept) != len(record["leases"])
+        record["leases"] = kept
+    return dropped
+
+
+def lease_holder(project_dir: str, job_id: str) -> str:
+    """The key of the open run that leases this job, or ``""`` when none does."""
+    project_dir, job_id = str(project_dir or ""), str(job_id or "")
+    with _LOCK:
+        for record_key, record in _RELEASES.items():
+            if any(lease["project_dir"] == project_dir and lease["job_id"] == job_id
+                   for lease in record["leases"]):
+                return record_key
+    return ""
 
 
 def holds_lease(project_dir: str, job_id: str, key: Any = None) -> bool:

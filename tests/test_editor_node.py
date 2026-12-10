@@ -18,7 +18,9 @@ def _generated_commit_through_save(io_nodes):
     """The generated commit, through the test's `io_nodes.save_project` fake. These tests
     stub the save; a run without a base now commits through `save_generated_project`
     (an empty base is a precondition, never a bare save), so it is stubbed the same way."""
-    def commit(project, base_modified_at=None, created_ids=None, auto_placement_ids=None):
+    def commit(project, base_modified_at=None, created_ids=None, auto_placement_ids=None, job_outcomes=None):
+        project_commit = importlib.import_module(f"{TEST_PACKAGE}.server.project_commit")
+        project._applied_job_ids = project_commit.apply_job_outcomes(project, job_outcomes or [])
         io_nodes.save_project(project)
         project._asset_id_remap = {}
         return project
@@ -48,7 +50,34 @@ def _import_editor_node(tmp_path, monkeypatch):
         sys.modules[TEST_PACKAGE] = pkg
 
     importlib.invalidate_caches()
-    return importlib.import_module(f"{TEST_PACKAGE}.nodes.editor_node")
+    module = importlib.import_module(f"{TEST_PACKAGE}.nodes.editor_node")
+    _queue_writes_follow(monkeypatch, module)
+    return module
+
+
+def _queue_writes_follow(monkeypatch, module):
+    """The Editor's queue claim and failure write live through `project_commit` (Run
+    cutoff Phase 2). These tests fake the store by patching the Editor module's
+    `save_project`/`load_project`; route the helpers through whatever is patched there
+    at call time, so each test's fake still sees every queue write."""
+    project_commit = importlib.import_module(f"{TEST_PACKAGE}.server.project_commit")
+    for helper in ("claim_queue_job", "fail_queue_job"):
+        original = getattr(project_commit, helper)
+        if getattr(original, "_follows_editor_store", False):
+            original = original._original
+
+        def routed(*args, _original=original, **kwargs):
+            saved = (project_commit.save_project, project_commit.load_project)
+            project_commit.save_project = lambda *a, **k: module.save_project(*a, **k)
+            project_commit.load_project = lambda *a, **k: module.load_project(*a, **k)
+            try:
+                return _original(*args, **kwargs)
+            finally:
+                project_commit.save_project, project_commit.load_project = saved
+
+        routed._follows_editor_store = True
+        routed._original = original
+        monkeypatch.setattr(project_commit, helper, routed)
 
 
 def _import_io_nodes(tmp_path, monkeypatch):
@@ -2990,10 +3019,14 @@ def test_consume_queue_job_retries_conflict_instead_of_live_fallback(tmp_path, m
     node = editor_node.SonderEditor()
     project, consumed = node._consume_queue_job(first_project)
 
-    assert project is retry_project
-    assert consumed is retry_job
+    # Run cutoff Phase 2: the conflict never swaps the model the Editor read for the
+    # reload. The claim lands on live by id; the job renders from the read record,
+    # which carries the base the claim was made against.
+    assert project is first_project
+    assert consumed is first_job
     assert retry_job.status == "running"
     assert retry_job.base_modified_at == "new-version"
+    assert first_job.base_modified_at == "new-version"
     assert calls == {"save": 2, "load": 1}
 
 
@@ -3038,8 +3071,19 @@ def test_marking_a_failed_job_retries_a_busy_project(tmp_path, monkeypatch):
             raise editor_node.ProjectBusyError()
 
     monkeypatch.setattr(editor_node, "save_project", save)
+    # The failure is written to live by id, each attempt on a fresh read.
+    reads = []
+
+    def load(_dir):
+        live_job = types.SimpleNamespace(job_id="job-a", status="running", error="", progress=0.0)
+        reads.append(live_job)
+        return types.SimpleNamespace(project_dir="dir-a", modified_at="v1", generation_queue=[live_job])
+
+    monkeypatch.setattr(editor_node, "load_project", load)
     editor_node.SonderEditor()._mark_queue_job_failed(project, job, "render exploded")
-    assert len(attempts) == 3 and (job.status, job.error) == ("failed", "render exploded")
+    assert len(attempts) == 3 and len(reads) == 3
+    assert (reads[-1].status, reads[-1].error) == ("failed", "render exploded")
+    assert job.status == "running"  # the model the Editor read is never written
 
 
 def test_failing_to_mark_the_job_does_not_replace_the_runs_error(tmp_path, monkeypatch, caplog):
@@ -3085,9 +3129,11 @@ def test_mark_queue_job_failed_skips_later_batch_siblings(tmp_path, monkeypatch)
         error="",
         progress=0.0,
     )
-    project = types.SimpleNamespace(generation_queue=[job_a, job_b, job_c, job_d])
+    project = types.SimpleNamespace(project_dir="dir-a", modified_at="v1",
+                                    generation_queue=[job_a, job_b, job_c, job_d])
     save_states = []
 
+    monkeypatch.setattr(editor_node, "load_project", lambda _dir: project)
     monkeypatch.setattr(
         editor_node,
         "save_project",
@@ -4586,14 +4632,22 @@ def test_claim_is_leased_before_its_save(tmp_path, monkeypatch):
     runs.reset_for_tests()
 
 
-def test_claim_retry_re_leases_instead_of_adding(tmp_path, monkeypatch):
+@pytest.mark.parametrize("live_jobs, leased", [
+    # The read job is still pending on live: the retry leases it once.
+    (("job-b", "job-a"), ["job-a"]),
+    # It was deleted on live: skipped. job-b was staged after the read, so this run
+    # never claims it (Run cutoff Phase 2: candidates are the jobs the Editor read).
+    (("job-b",), []),
+])
+def test_claim_retry_re_leases_instead_of_adding(tmp_path, monkeypatch, live_jobs, leased):
     editor_node = _import_editor_node(tmp_path, monkeypatch)
     runs = _fresh_sdk_runs(editor_node)
     runs.open_release("13", "prompt-13")
     first = types.SimpleNamespace(project_dir="dir-a", modified_at="v1",
                                   generation_queue=[types.SimpleNamespace(job_id="job-a", status="pending", error="", progress=0.0)])
     retry = types.SimpleNamespace(project_dir="dir-a", modified_at="v2",
-                                  generation_queue=[types.SimpleNamespace(job_id="job-b", status="pending", error="", progress=0.0)])
+                                  generation_queue=[types.SimpleNamespace(job_id=job_id, status="pending", error="", progress=0.0)
+                                                    for job_id in live_jobs])
     saves = {"n": 0}
 
     def fake_save(proj, **kwargs):
@@ -4606,9 +4660,10 @@ def test_claim_retry_re_leases_instead_of_adding(tmp_path, monkeypatch):
     monkeypatch.setattr(editor_node, "load_project", lambda _dir: retry)
     node = editor_node.SonderEditor()
     node._run_lease_key = "13"
-    node._consume_queue_job(first)
+    _project, claimed = node._consume_queue_job(first)
 
-    assert runs.close_release("13")["leases"] == [{"project_dir": "dir-a", "job_id": "job-b"}]
+    assert (claimed.job_id if claimed else None) == (leased[0] if leased else None)
+    assert runs.close_release("13")["leases"] == [{"project_dir": "dir-a", "job_id": job_id} for job_id in leased]
 
 
 def test_bind_run_notes_the_project_for_a_trusted_prompt_only(tmp_path, monkeypatch):
@@ -4831,8 +4886,6 @@ def _release_fixture(io_nodes, monkeypatch, job_status):
     project = types.SimpleNamespace(project_dir="dir-a", modified_at="v1", generation_queue=[job])
     loads, saves, events = [], [], []
     monkeypatch.setattr(io_nodes, "load_project", lambda d: (loads.append(d), project)[1])
-    monkeypatch.setattr(io_nodes, "_find_queue_job",
-                        lambda proj, job_id: next((j for j in proj.generation_queue if j.job_id == job_id), None))
     monkeypatch.setattr(io_nodes, "save_project", lambda proj, **kw: saves.append(kw))
     monkeypatch.setattr(io_nodes, "schedule_project_event", lambda alias, event: events.append((alias, event)))
     return job, loads, saves, events
@@ -4949,9 +5002,10 @@ def test_a_completed_and_saved_job_is_settled_so_release_reads_nothing(tmp_path,
     monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     _open_leased_run(runs)
     project = types.SimpleNamespace(project_dir="dir-a", generation_queue=[job])
-    assert io_nodes._mark_queue_job_completed(project, "job-a", "asset-1")
-    io_nodes._save_generated_project(project)
+    io_nodes._save_generated_project(
+        project, job_outcomes=io_nodes._job_outcome("job-a", "5", "completed", result_asset_id="asset-1"))
     assert len(saves) == 1
+    assert (job.status, job.result_asset_id) == ("completed", "asset-1")
 
     io_nodes._release_prompt_run("5", types.SimpleNamespace(status_str="success", messages=[]))
     assert loads == []
@@ -5061,21 +5115,21 @@ def test_a_failed_completion_save_keeps_the_lease(tmp_path, monkeypatch):
     _open_leased_run(runs)
     job = types.SimpleNamespace(job_id="job-a", status="running", error="", progress=0.4)
     project = types.SimpleNamespace(project_dir="dir-a", generation_queue=[job])
-    monkeypatch.setattr(io_nodes, "_find_queue_job", lambda proj, job_id: job)
-    assert io_nodes._mark_queue_job_completed(project, "job-a", "asset-1")
+    outcomes = io_nodes._job_outcome("job-a", "5", "completed", result_asset_id="asset-1")
 
     def failing_save(proj):
         raise OSError("disk full")
 
     monkeypatch.setattr(io_nodes, "save_project", failing_save)
+    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
     with pytest.raises(OSError):
-        io_nodes._save_generated_project(project)
+        io_nodes._save_generated_project(project, job_outcomes=outcomes)
     with runs._LOCK:
         assert runs._RELEASES["5"]["leases"] == [{"project_dir": "dir-a", "job_id": "job-a"}]
 
+    job.status = "running"  # the failed commit wrote nothing
     monkeypatch.setattr(io_nodes, "save_project", lambda proj: None)
-    monkeypatch.setattr(io_nodes, "save_generated_project", _generated_commit_through_save(io_nodes))
-    io_nodes._save_generated_project(project)
+    io_nodes._save_generated_project(project, job_outcomes=outcomes)
     with runs._LOCK:
         assert runs._RELEASES["5"]["leases"] == []
 
@@ -5387,6 +5441,7 @@ def test_a_versionless_failed_job_is_marked_on_its_empty_version(tmp_path, monke
     project = types.SimpleNamespace(project_dir="dir-a", modified_at=None, generation_queue=[job])
     saves = []
     monkeypatch.setattr(editor_node, "save_project", lambda proj, **kwargs: saves.append(kwargs))
+    monkeypatch.setattr(editor_node, "load_project", lambda _dir: project)
 
     editor_node.SonderEditor()._mark_queue_job_failed(project, job, "render exploded")
 
@@ -5473,4 +5528,38 @@ def test_a_removed_versioned_project_refuses_clearly_with_the_real_save(tmp_path
         else:
             node._mark_queue_job_failed(project, job, "boom")
     assert runs.holds_lease(project.project_dir, "job-a") is False
+    runs.reset_for_tests()
+
+
+def test_a_late_release_after_a_reclaim_leaves_the_new_runs_job_running(tmp_path, monkeypatch):
+    """Run cutoff Phase 2: a job has one lease. Run 6 reclaimed run 5's job (taking
+    its lease), so run 5's late release has nothing of its own to return."""
+    io_nodes = _import_io_nodes(tmp_path, monkeypatch)
+    runs = _fresh_sdk_runs(io_nodes)
+    job, loads, saves, _events = _release_fixture(io_nodes, monkeypatch, "running")
+    _open_leased_run(runs, "5")
+    runs.open_release("6", "prompt-6")
+    runs.take_lease("6", "dir-a", "job-a")
+
+    io_nodes._release_prompt_run("5", types.SimpleNamespace(
+        status_str="error", messages=[("execution_interrupted", {})]))
+
+    assert job.status == "running" and saves == []
+    assert runs.lease_holder("dir-a", "job-a") == "6"
+    # Even a lease it still listed is refused while another open run holds the job.
+    assert io_nodes._return_leased_job_to_pending("dir-a", "job-a", "late") is False
+    runs.reset_for_tests()
+
+
+def test_a_generated_commit_that_wrote_nothing_is_never_noted_as_the_runs_save(tmp_path, monkeypatch):
+    """Audit 2.2, finding 8: an outcome-only commit whose job no longer applies writes
+    nothing, so the run is not told its output reached the project."""
+    io_nodes = _import_io_nodes(tmp_path, monkeypatch)
+    runs = _fresh_sdk_runs(io_nodes)
+    runs.open_release("7", "prompt-7")
+    noop = types.SimpleNamespace(modified_at="v9", _generated_commit_noop=True)
+    io_nodes._note_saved_to_project("7", noop, gallery=["a1"])
+    assert runs.record_snapshot("7")["saved_to_project"] is False
+    io_nodes._note_saved_to_project("7", types.SimpleNamespace(modified_at="v9"), gallery=["a1"])
+    assert runs.record_snapshot("7")["saved_to_project"] is True
     runs.reset_for_tests()

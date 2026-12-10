@@ -203,17 +203,12 @@ def _filtered_guides(project):
     if render_end <= render_start:
         return []
 
+    # Snapshot readers use the peek+consume reference (queue_job_ref_id), which the
+    # Editor resolves and hands over. queue_job_id is the consume-only completion
+    # handle and is deliberately empty on peek runs.
+    from ..server.project_storage import execution_queue_job
     ctx = getattr(project, "_execution_context", None) or {}
-    queue_job = None
-    # Snapshot readers use the peek+consume reference. queue_job_id is the
-    # consume-only completion handle and is deliberately empty on peek runs.
-    queue_job_id = ctx.get("queue_job_ref_id", "")
-    if queue_job_id:
-        for job in getattr(project, "generation_queue", []) or []:
-            if getattr(job, "job_id", "") == queue_job_id:
-                from ..server.project_storage import hydrate_job
-                queue_job = hydrate_job(project, job)
-                break
+    queue_job = execution_queue_job(project)
 
     snapshot_version = _queue_snapshot_version(queue_job) if queue_job else 0
     if queue_job and snapshot_version > 0:

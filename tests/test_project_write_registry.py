@@ -200,7 +200,9 @@ PROJECT_JSON_LITERALS = {
     "server.project_manager:verify_project_version": "Reads the root's version.",
     "server.project_manager:write_project_root": "The sink: publishes the root.",
     "server.project_repair:_Plan.__init__": "Reads the root for the repair check.",
+    "server.project_commit:_project_root_exists": "Tells a removed project from another missing file.",
     "server.project_run_pins:take": "Links (or copies) the root into a run pin; never writes it.",
+    "server.run_takes:live_is_pin": "Compares the live root's identity with a run pin's; never writes it.",
     "server.project_storage:assemble_for_save": "Reads the stored root during a save.",
     "server.project_storage:collect_unreferenced_components": "Reads the root for GC.",
     "server.project_storage:read_asset_provenance_batch": "Reads the root.",
@@ -259,8 +261,8 @@ FROZEN_WRITERS = {
         "server.routes:api_restore_scene",
         "server.routes:_load_project_from_request",
         "nodes.io_nodes:_return_leased_job_to_pending",
-        "nodes.editor_node:SonderEditor._consume_queue_job",
-        "nodes.editor_node:SonderEditor._mark_queue_job_failed",
+        "server.project_commit:claim_queue_job",
+        "server.project_commit:fail_queue_job",
     },
     "bare": {
         # Only its `None` base, which no caller passes.

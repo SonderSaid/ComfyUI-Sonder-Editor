@@ -96,12 +96,9 @@ def _snapshot_version(job) -> int:
 
 
 def _find_queue_job(project):
-    context = getattr(project, "_execution_context", None) or {}
-    job_id = str(context.get("queue_job_ref_id", "") or "")
-    if not job_id:
-        return None
-    from ..server.project_storage import resolve_queue_job
-    return resolve_queue_job(project, job_id)
+    """The job this execution rendered, as the Editor resolved it."""
+    from ..server.project_storage import execution_queue_job
+    return execution_queue_job(project)
 
 
 def _snapshot_catalog_project(project, job):
