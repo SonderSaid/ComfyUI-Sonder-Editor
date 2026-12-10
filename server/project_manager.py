@@ -259,6 +259,20 @@ def _read_project_json(project_file: str, *, signature_out=None, version_source=
     return data
 
 
+class PinnedProjectError(Exception):
+    """A model read from a run pin (`load_pinned_project`) was passed to `save_project`.
+
+    A pinned model holds the project as it was when a run's cutoff was taken; saving it
+    would roll the live project back. Its writes go to the live project by id instead
+    (Run Marks the Cutoff, Phase 2). Not a `ProjectVersionConflict`, so no conflict
+    handler silently reloads live and retries, and not a `ValueError`, `OSError` or
+    `RuntimeError`, for the reasons `project_storage.ProjectStorageError` gives.
+    """
+
+    def __init__(self):
+        super().__init__("A run's pinned copy of the project cannot be saved")
+
+
 class ProjectVersionConflict(RuntimeError):
     """Raised when a caller tries to save over a newer project version."""
 
@@ -500,7 +514,12 @@ def save_project(
     lock_wait: float = COMMIT_LOCK_WAIT_SECONDS,
 ) -> None:
     """``lock_wait=0`` gives up at once (`ProjectBusyError`) when another process is
-    saving: for opportunistic writes only. It does not bound the thread lock."""
+    saving: for opportunistic writes only. It does not bound the thread lock.
+
+    A model read from a run pin raises `PinnedProjectError` before anything is locked.
+    """
+    if getattr(project, "_sonder_run_pin", None) is not None:
+        raise PinnedProjectError()
     project_file = os.path.join(project.project_dir, "project.json")
     if expected_modified_at is None:
         # Armed by the request loader (its `If-Match`, else the version it loaded: the
@@ -691,6 +710,37 @@ def load_project(project_dir: str, *, ensure_subdirs: bool = True) -> TimelinePr
         os.makedirs(os.path.join(project_dir, subdir), exist_ok=True)
 
     logger.debug("Loaded project '%s' from %s", project.name, project_dir)
+    return project
+
+
+def load_pinned_project(project_dir: str, pin) -> TimelineProject:
+    """`load_project`'s steps against a run pin (`project_run_pins.take`) of ``project_dir``.
+
+    Raises `project_run_pins.PinError` when this process no longer holds the pin, its
+    file is gone, or its bytes changed since it was taken (``changed``: something wrote
+    the linked root in place); never reads the live root instead. The model carries
+    ``_sonder_run_pin``, so `save_project` refuses it. Creates no folders.
+    """
+    from . import project_run_pins
+    with _project_write_lock(project_dir):
+        project_run_pins.check(project_dir, pin)
+        signature = []
+        try:
+            data = _read_project_json(pin.path, signature_out=signature)
+        except FileNotFoundError:
+            raise project_run_pins.PinError("missing") from None
+        # Checked again after the read: a write in place during it changes the record.
+        project_run_pins.check(project_dir, pin)
+        project_storage.validate_storage(project_dir, data)
+
+        project = TimelineProject.from_dict(data, project_dir=project_dir)
+        project_storage.attach_job_descriptors(project, data)
+        project_storage.attach_asset_descriptors(project, data)
+        project._validated_document = signature[0]
+        project._sonder_run_pin = pin
+        from .project_storage_lifecycle import pin_project
+        pin_project(project)
+    logger.debug("Loaded run pin %s of '%s'", pin.name, project.name)
     return project
 
 

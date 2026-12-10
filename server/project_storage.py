@@ -792,13 +792,15 @@ def _descriptor_name(project_dir, name, descriptor):
 
 
 def _referenced_names(project_dir, storage):
-    """The file names the stored document, this process's loaded models and a repair still
-    need, or None when an index or the held list that names more of them cannot be read.
+    """The file names the stored document, this process's loaded models, a repair and any
+    process's run pins still need, or None when an index, the held list or a run pin that
+    names more of them cannot be read.
     """
+    from .project_run_pins import pinned_names
     from .project_storage_lifecycle import live_descriptors
     leases = live_descriptors(project_dir)
     try:
-        return set(read_held(project_dir)) | document_names(
+        return set(read_held(project_dir)) | pinned_names(project_dir) | document_names(
             project_dir, storage, [(lease.name, lease.descriptor) for lease in leases])
     except ProjectStorageError:
         if project_dir not in _KEPT_ALL_WARNED:
@@ -938,7 +940,13 @@ def collect_unreferenced_components(project_dir, *, retention_seconds=COMPONENT_
     revisited when a delay expires.
     """
     from .project_manager import _project_commit_lock, _project_write_lock
+    from .project_run_pins import pinned_names
     root_path = os.path.join(project_dir, "project.json")
+    try:
+        # Parses new run pins before the lock, so the two passes below read the cache.
+        pinned_names(project_dir)
+    except ProjectStorageError:
+        pass  # the passes below find the same and keep everything
     with _project_write_lock(project_dir):
         root = _read_bytes(root_path)
         data = json.loads(root)

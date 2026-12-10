@@ -273,6 +273,7 @@ class StorageMaintenanceWorker:
             try:
                 if self.collect is None:
                     from .project_storage import collect_unreferenced_components
+                    _sweep_run_pins(project_dir)
                     collect_unreferenced_components(project_dir)
                 else:
                     self.collect(project_dir)
@@ -281,7 +282,22 @@ class StorageMaintenanceWorker:
                 self.request(project_dir)
 
 
+def _sweep_run_pins(project_dir):
+    """Reclaim dead processes' run pins before collecting, so their components can go.
+    Its failure never stops the collection: a pin left in place only keeps more."""
+    from .project_run_pins import sweep
+    try:
+        sweep(project_dir)
+    except Exception:
+        logger.exception("Run pin maintenance failed for %s", project_dir)
+
+
 _worker = StorageMaintenanceWorker()
+
+
+def request_maintenance(project_dir):
+    """Ask the maintenance worker to visit ``project_dir`` (a run pin was released)."""
+    _worker.request(os.path.normcase(os.path.realpath(project_dir)))
 
 
 def _stop_on_exit():

@@ -13,6 +13,11 @@ do.
 
 The file is never written and never deleted: deleting it would let two processes hold
 locks on two different files.
+
+The same primitive locks a run pin store's liveness files (``project_run_pins``), which
+are deleted: each name is used once, the owner checks after locking that its handle is
+still the file at that name, and a reclaimer opens without creating (``create=False``),
+so no one can lock a second file under a name another process locked.
 """
 import errno
 import os
@@ -62,11 +67,27 @@ class ProjectBusyError(PermissionError):
 
 
 class ProjectFileLock:
-    """Not reentrant, not thread-safe: one instance per attempt, under the thread lock."""
+    """Not reentrant, not thread-safe: one instance per attempt, under the thread lock.
 
-    def __init__(self, project_dir):
-        self._path = os.path.join(project_dir, LOCK_FILENAME)
+    ``filename`` names the file in ``directory`` (``project.lock`` by default). With
+    ``create=False`` a missing file raises `FileNotFoundError` instead of being created.
+    """
+
+    def __init__(self, directory, filename=LOCK_FILENAME, *, create=True):
+        self._name = filename
+        self._path = os.path.join(directory, filename)
+        self._create = create
         self._fd = None
+
+    def holds_path(self):
+        """Whether the held handle is still the file at its name: someone could have
+        removed or replaced that name between the open and the lock."""
+        if self._fd is None:
+            return False
+        try:
+            return os.path.samestat(os.fstat(self._fd), os.stat(self._path))
+        except OSError:
+            return False
 
     def try_acquire(self):
         """``HELD``, ``CONTENDED`` or ``UNSUPPORTED``. An open failure raises as itself:
@@ -100,14 +121,14 @@ class ProjectFileLock:
             except PermissionError as exc:
                 if delay is None:
                     # Without the path: handlers show an OSError's text.
-                    raise PermissionError(exc.errno, f"{LOCK_FILENAME} could not be opened") from exc
+                    raise PermissionError(exc.errno, f"{self._name} could not be opened") from exc
                 time.sleep(delay)
 
     def _open_once(self):
         flags = (getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_CLOEXEC", 0))
         try:
-            return os.open(self._path, flags | os.O_RDWR | os.O_CREAT, 0o666)
+            return os.open(self._path, flags | os.O_RDWR | (os.O_CREAT if self._create else 0), 0o666)
         except OSError as exc:
             # Another user's lock file in a shared folder: locking needs no write access.
             if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS) or not os.path.isfile(self._path):
@@ -122,7 +143,7 @@ class ProjectFileLock:
         # A symlink is not a regular file to lstat. Other reparse points are not links: a
         # cloud-synced folder can mark an ordinary file as one.
         if not stat.S_ISREG(info.st_mode):
-            raise OSError(errno.ELOOP, "project.lock is not a regular file")
+            raise OSError(errno.ELOOP, f"{self._name} is not a regular file")
 
 
 if os.name == "nt":

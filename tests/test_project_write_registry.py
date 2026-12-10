@@ -200,6 +200,7 @@ PROJECT_JSON_LITERALS = {
     "server.project_manager:verify_project_version": "Reads the root's version.",
     "server.project_manager:write_project_root": "The sink: publishes the root.",
     "server.project_repair:_Plan.__init__": "Reads the root for the repair check.",
+    "server.project_run_pins:take": "Links (or copies) the root into a run pin; never writes it.",
     "server.project_storage:assemble_for_save": "Reads the stored root during a save.",
     "server.project_storage:collect_unreferenced_components": "Reads the root for GC.",
     "server.project_storage:read_asset_provenance_batch": "Reads the root.",
