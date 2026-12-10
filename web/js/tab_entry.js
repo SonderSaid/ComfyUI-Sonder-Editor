@@ -796,7 +796,11 @@ async function runSdkTab() {
             runReads.stop();
             sync.close();
         },
-        drain: () => editor._drainProjectMutations?.("sdk_tab_displaced"),
+        // Edits held for a Run go first (Part 2.4), then today's drain.
+        drain: () => {
+            getRunCutoff().releaseHolds("displaced");
+            return editor._drainProjectMutations?.("sdk_tab_displaced");
+        },
         destroyEditor: () => {
             editor.destroy();
             host.destroy();
@@ -913,6 +917,8 @@ async function runSdkTab() {
         // this page's edits: no release, so its owner check passes (Part 1.4).
         const generating = host.generateInFlight > 0;
         void host.flushValues({ keepalive: true });
+        // Edits held for a Run go first (Part 2.4), then today's drain.
+        getRunCutoff().releaseHolds("pagehide");
         try {
             editor?._drainProjectMutations?.("sdk_tab_pagehide").catch(() => {});
         } catch (_err) {}
@@ -1098,8 +1104,14 @@ async function main() {
             const [controls, widgetRev] = await Promise.all([controlsHost.sentIds(), host.whenPublished()]);
             return { controls, widget_rev: widgetRev };
         },
-        // The tab's project edits, sealed as a Run seals the canvas page's.
-        seal: () => getRunCutoff().seal(),
+        // The tab's project edits, sealed as a Run seals the canvas page's. With
+        // nothing pending the canvas's submission is learned only at its join ask:
+        // the click still marks the cutoff, held until that answer (Part 2.4).
+        seal: () => {
+            const sealed = getRunCutoff().seal();
+            if (sealed && !sealed.pending) sealed.provisional = getRunCutoff().holdUntilJoin();
+            return sealed;
+        },
         release: submission => getRunCutoff().release(submission),
     });
     editor.runBranch = (target, options) => runRequests.runBranch(target, options);
@@ -1157,7 +1169,11 @@ async function main() {
             host.setPublishingEnabled(false);
             stopPageWork();
         },
-        drain: () => editor._drainProjectMutations?.("tab_displaced"),
+        // Edits held for a Run go first (Part 2.4), then today's drain.
+        drain: () => {
+            runCutoff.releaseHolds("displaced");
+            return editor._drainProjectMutations?.("tab_displaced");
+        },
         // Draining (Phase 1b.2): a run still waits for what this page sent until it
         // settles, and for a prompt save still waiting behind another; then the page
         // lets go of the host and of its Web Lock. The channel stays open.
@@ -1647,6 +1663,8 @@ async function main() {
         // A displaced page owns nothing, and already stopped; a page whose project
         // failed to load already gave its claim back.
         if (displace.isDisplaced() || projectLoadFailed) return;
+        // Edits held for a Run go first (Part 2.4), then today's drain.
+        getRunCutoff().releaseHolds("pagehide");
         try {
             editor?._drainProjectMutations?.("tab_pagehide").catch(() => {});
         } catch (_err) {}

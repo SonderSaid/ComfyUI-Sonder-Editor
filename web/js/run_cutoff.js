@@ -44,6 +44,23 @@
 // shows its project is told once by `installOutcomeTeller` (canvas Exit, a
 // project switch, displacement); an open editor's own conflict handling tells
 // the rest.
+//
+// **Holds** (Phase 2, Part 2.4). A run reads a pin of its project, taken once the
+// edits made before its click committed. An edit made after the click must not
+// commit before that pin, or the run would render it. So each seal with a server
+// id (and a tab's join answer) becomes a numbered *cutoff* once its items are
+// collected, and each item records `openedAfter`, the last cutoff before it opened.
+// Work done for earlier work inherits its parent's (`parent`: an inline write from
+// the active slot; `gesture`: every item a gesture opens takes its first item's).
+// A write is *held* while a cutoff at or before its `openedAfter` is unpinned for
+// its project; until `cutoff_bound` names the run's projects it covers all of them.
+// The queue, the gallery chain and the fetch patch ask `held()` / `whenReleased()`
+// before they send. Never held: floor writes and asset syncs (`hold: false`), and
+// Controls (session scope), whose Phase 1 barriers own them. A cutoff ends on
+// `cutoff_pinned` for the project, a failed, refused, released or abandoned
+// submission (`cutoff_failed`, `release`, `cutoff_ended`), 10 s after a post whose
+// reply was lost when nothing bound, a resume that does not list it, the 60 s
+// limit, or leaving (`releaseHolds`). A held edit shows the ordinary pending state.
 
 import { randomUuid } from "./session_ids.js";
 import { createCutoffChannel } from "./run_cutoff_channel.js";
@@ -61,6 +78,11 @@ const LABEL_RE = /[^A-Za-z0-9 -]/g;
 const ESTIMATE_SAMPLES = 8;
 // Settled items kept for lookups (a late reply, a duplicate outcome); bounded.
 const MAX_SETTLED_KEPT = 1024;
+// A cutoff stops holding the page's later edits after this long (Part 2.4,
+// maintainer decision 6). Phase 1 measured seal waits up to 46 s.
+export const HOLD_LIMIT_MS = 60000;
+// A post whose reply was lost: its cutoff holds this long for a `cutoff_bound`.
+export const UNBOUND_HOLD_MS = 10000;
 
 export const HEADER_EDIT_ID = "X-Sonder-Edit-Id";
 export const HEADER_PAGE_ID = "X-Sonder-Page-Id";
@@ -81,6 +103,7 @@ const STUB_HANDLE = Object.freeze({
     id: "", unit: false, stub: true,
     ordinal: () => 0, headers: () => ({}), markSent() {}, reply() {}, hold() {}, release() {},
     end() {}, noop() {}, fail() {}, settled: () => true, state: () => "settled",
+    held: () => false, whenReleased: () => null, openedAfter: () => 0,
 });
 
 function createStub() {
@@ -110,6 +133,15 @@ function createStub() {
         openFloor: () => null,
         unsettledCount: () => 0,
         floorCounts: () => ({ helper: 0, patch: 0 }),
+        currentCutoff: () => 0,
+        heldFor: () => false,
+        holdFor: () => null,
+        onHoldChange: () => () => {},
+        releaseHolds() {},
+        holdUntilJoin: () => ({ settle() {}, end() {} }),
+        resumeHoldsFor() {},
+        heldCount: () => 0,
+        holdStats: () => ({ cutoffs: 0, waiting: 0, longestMs: 0, limitReleases: 0 }),
     };
 }
 
@@ -144,7 +176,35 @@ export function installRunCutoff(options = {}) {
     singleton = createRunCutoff(options);
     setRunCutoffHooks(singleton);
     singleton._start?.();
+    installHoldLeaving(singleton);
     return singleton;
+}
+
+/**
+ * Leaving the page while edits are held for a Run's pin (Part 2.4, best effort):
+ * closing or reloading asks first (`beforeunload`); on `pagehide` every hold is let
+ * go, so the page's own drain (registered after this) sends them. Returns cleanup.
+ */
+export function installHoldLeaving(cutoff, target = globalThis.window) {
+    if (!cutoff || cutoff.stub || typeof target?.addEventListener !== "function") return () => {};
+    const onBeforeUnload = (event) => {
+        let held = 0;
+        try { held = cutoff.heldCount(); } catch (_error) { held = 0; }
+        if (!held) return undefined;
+        event.preventDefault?.();
+        // Older browsers show the prompt only for a return value.
+        event.returnValue = "";
+        return "";
+    };
+    const onPageHide = () => {
+        try { cutoff.releaseHolds("pagehide"); } catch (_error) { /* best effort */ }
+    };
+    target.addEventListener("beforeunload", onBeforeUnload);
+    target.addEventListener("pagehide", onPageHide);
+    return () => {
+        target.removeEventListener?.("beforeunload", onBeforeUnload);
+        target.removeEventListener?.("pagehide", onPageHide);
+    };
 }
 
 export function createRunCutoff({
@@ -160,7 +220,20 @@ export function createRunCutoff({
     // canvas Run it never sealed may still wait for it, and a tab that dies leaves
     // the server a record of what it never saved.
     reportAll = false,
+    holdLimitMs = HOLD_LIMIT_MS,
+    unboundHoldMs = UNBOUND_HOLD_MS,
 } = {}) {
+    const startTimer = typeof setTimer === "function" ? setTimer : (fn, ms) => setTimeout(fn, ms);
+    const stopTimer = typeof clearTimer === "function" ? clearTimer : (handle) => clearTimeout(handle);
+    // Holds (Part 2.4): numbered cutoffs, in ascending order; the items waiting on one.
+    let cutoffCount = 0;
+    const cutoffs = new Map();          // n -> cutoff (live ones only)
+    const waitingHolds = new Set();     // records whose `whenReleased()` is pending
+    const holdListeners = new Set();
+    // gesture object -> openedAfter of its first item. Never keyed by `gestureId`:
+    // it is "" with session diagnostics off, and a caller may reuse a marker.
+    const gestureCutoffs = new WeakMap();
+    const holdStats = { longestMs: 0, limitReleases: 0 };
     const items = new Map();       // id -> record, unsettled first; settled ones bounded
     const settledOrder = [];
     const hosts = new Set();
@@ -178,7 +251,7 @@ export function createRunCutoff({
         pageId: mintId(),
         openSent: () => [...items.values()].filter((record) => !record.settled && record.known
             && (record.state === "sent" || (record.state === "ended" && record.ended === "sent"))).map((record) => record.id),
-        onReady: (ready) => handleReady(ready),
+        onReady: (ready) => { handleReady(ready); readyHolds(ready); },
         onMessage: (message) => handleMessage(message),
         onDropped: (message) => {
             if (message?.type === "cutoff_state") {
@@ -436,6 +509,11 @@ export function createRunCutoff({
             },
             /** How many hold it now: the opener and each queue slot that adopted it. */
             holders: () => record.holds,
+            /** Whether its writes must wait for a run's pin (Part 2.4). */
+            held: () => isHeld(record),
+            /** Resolves once its writes may go; null when they may now. */
+            whenReleased: () => whenReleased(record),
+            openedAfter: () => record.openedAfter,
             settled: () => !!record.settled,
             outcome: () => record.settled || "",
             state: () => record.settled ? "settled" : record.state,
@@ -445,8 +523,17 @@ export function createRunCutoff({
         return handle;
     }
 
-    function open({ projectId = "", category = "", label = "", unit = false, owner = null, scope = "" } = {}) {
+    /**
+     * `hold: false` for a write the page did not author (a floor write, an asset
+     * sync): it is never held. `parent` (a handle) or `gesture` (the gesture object)
+     * make it inherit the cutoff of the work it continues (Part 2.4).
+     */
+    function open({ projectId = "", category = "", label = "", unit = false, owner = null, scope = "",
+        hold = true, parent = null, gesture = null } = {}) {
         const record = {
+            openedAfter: openedAfterFor(parent, gesture),
+            holdable: hold !== false && scope !== "session" && category !== "controls",
+            holdDone: false,
             id: mintId(),
             unit: !!unit,
             projectId: String(projectId || ""),
@@ -492,7 +579,7 @@ export function createRunCutoff({
         const existing = reservations.get(gesture);
         if (existing && !existing.settled() && existing.state() !== "ended") return existing;
         const handle = open({ projectId, label: label || gesture.gestureKind || "edit", unit: true,
-            owner: gesture.owner || null });
+            owner: gesture.owner || null, gesture });
         reservations.set(gesture, handle);
         const gestureId = String(gesture.gestureId || "");
         if (gestureId) {
@@ -560,9 +647,15 @@ export function createRunCutoff({
         switch (message.type) {
             case "cutoff_outcome": applyOutcome(message); break;
             case "cutoff_wait": emit("waiting", message); break;
-            case "cutoff_failed": emit("failed", message); break;
+            case "cutoff_failed":
+                emit("failed", message);
+                endSubmission(message.submission, "failed");
+                break;
             case "cutoff_join_ask": answerJoin(message); break;
             case "cutoff_join_cancel": break; // an answer already sent is refused `not_invited`
+            case "cutoff_bound": boundSubmission(message); break;
+            case "cutoff_pinned": pinnedSubmission(message); break;
+            case "cutoff_ended": endSubmission(message.submission, "ended"); break;
             default: break;
         }
     }
@@ -642,6 +735,9 @@ export function createRunCutoff({
             }
             channel.send({ type: "cutoff_join", submission, items: sealed.map(sealEntry) });
             relistPending = false;
+            // This tab's cutoff for the canvas Run is its answer (refinement 7), or
+            // the View pane click's, held since (audit 2.4 finding 2).
+            adoptProvisional(submission) || addCutoff(submission, "join");
         } catch (error) {
             log("could not list this tab's edits", error?.message || error);
             channel.send({ type: "cutoff_join", submission, items: null });
@@ -667,6 +763,7 @@ export function createRunCutoff({
             if (sealed.length > MAX_SEALED_ITEMS) throw new Error(TOO_MANY_MESSAGE);
             channel.send({ type: "cutoff_join", submission, items: sealed.map(sealEntry) });
             relistPending = false;
+            addCutoff(submission, "join");
         } finally {
             for (const handle of endAfterListing) handle.end();
         }
@@ -720,7 +817,12 @@ export function createRunCutoff({
         // Nothing pending: a Run (`withId`) still takes a pool id, when there is one,
         // so the server keeps the project for it as it is now (Part 2.3: the run
         // pin). Nothing is listed; the server knows a `p = 0` stamp has no items.
-        if (!sealed.length) return { submission: withId ? channel.takeId() || null : null, pending: false };
+        if (!sealed.length) {
+            const submission = withId ? channel.takeId() || null : null;
+            // 8. Every edit opened from here on is after this cutoff (Part 2.4).
+            if (submission) addCutoff(submission, kind || "canvas");
+            return { submission, pending: false };
+        }
         if (sealed.length > MAX_SEALED_ITEMS) throw new Error(TOO_MANY_MESSAGE);
         // 6. An unconfirmed channel: the run is stamped with an id the server never
         // issued, so it fails visibly instead of reading live (Phase 1 residual).
@@ -735,7 +837,226 @@ export function createRunCutoff({
             items: sealed.map(sealEntry),
         });
         relistPending = false;
+        addCutoff(submission, kind || "canvas");
         return { submission, pending: true };
+    }
+
+    // ── holds (Part 2.4) ───────────────────────────────────────────────────
+
+    // The cutoff an item opens after: its parent's, its gesture's first item's,
+    // or the last one now.
+    function openedAfterFor(parent, gesture) {
+        const parentRecord = parent?._record;
+        if (parentRecord && Number.isInteger(parentRecord.openedAfter)) return parentRecord.openedAfter;
+        if (gesture && typeof gesture === "object") {
+            const known = gestureCutoffs.get(gesture);
+            if (Number.isInteger(known)) return known;
+            gestureCutoffs.set(gesture, cutoffCount);
+        }
+        return cutoffCount;
+    }
+
+    function addCutoff(submission, kind, { provisional = false } = {}) {
+        submission = String(submission || "");
+        if (!provisional && (!submission || submission.startsWith("page."))) return null;
+        cutoffCount += 1;
+        const cutoff = {
+            n: cutoffCount, submission, kind, sealedAt: now(),
+            bound: null,           // Set of project names, once `cutoff_bound` said
+            pinned: new Set(),     // names pinned (or whose pin failed)
+            letGo: new Set(),      // names let go (a project switch)
+            heardBound: false, posted: false, ended: "",
+            timer: null, boundTimer: null, provisional,
+        };
+        cutoff.timer = startTimer(() => endCutoff(cutoff, "limit"), holdLimitMs);
+        cutoffs.set(cutoff.n, cutoff);
+        return cutoff;
+    }
+
+    /**
+     * A mounted tab's View pane Run with nothing pending (audit 2.4 finding 2): the
+     * click is its cutoff, but the run's submission is the canvas's, learned only at
+     * the join ask. Hold from the click; the next join answer takes this cutoff
+     * over. `settle(state)`: a run that was not queued ends it now; a queued one
+     * (or unconfirmed) whose ask never comes ends
+     * it after 10 s.
+     */
+    function holdUntilJoin() {
+        const cutoff = addCutoff("", "branch", { provisional: true });
+        return {
+            settle(state) {
+                if (!cutoff.provisional || cutoff.ended) return;
+                // `unconfirmed`: the canvas may still queue it.
+                if (state !== "queued" && state !== "unconfirmed") {
+                    endCutoff(cutoff, "not_queued");
+                    return;
+                }
+                if (cutoff.boundTimer === null) {
+                    cutoff.boundTimer = startTimer(() => {
+                        cutoff.boundTimer = null;
+                        if (cutoff.provisional) endCutoff(cutoff, "no_join");
+                    }, unboundHoldMs);
+                }
+            },
+            end() { endCutoff(cutoff, "cancelled"); },
+        };
+    }
+
+    function adoptProvisional(submission) {
+        for (const cutoff of cutoffs.values()) {
+            if (!cutoff.provisional || cutoff.ended) continue;
+            cutoff.provisional = false;
+            cutoff.submission = submission;
+            if (cutoff.boundTimer !== null) stopTimer(cutoff.boundTimer);
+            cutoff.boundTimer = null;
+            return cutoff;
+        }
+        return null;
+    }
+
+    const cutoffsOf = (submission) => {
+        const id = String(submission || "");
+        return id ? [...cutoffs.values()].filter((cutoff) => cutoff.submission === id) : [];
+    };
+
+    function endCutoff(cutoff, reason) {
+        if (!cutoff || cutoff.ended) return;
+        cutoff.ended = reason;
+        if (cutoff.timer !== null) stopTimer(cutoff.timer);
+        if (cutoff.boundTimer !== null) stopTimer(cutoff.boundTimer);
+        cutoff.timer = cutoff.boundTimer = null;
+        cutoffs.delete(cutoff.n);
+        if (reason === "limit" && [...items.values()].some((record) => !record.settled
+                && !record.holdDone && coversRecord({ ...cutoff, ended: "" }, record))) {
+            holdStats.limitReleases += 1;
+            // Its held writes now commit before the pin: the run may render them
+            // (told by Part 2.5's notice as `after_click`).
+            log(`a run's hold was released after ${Math.round(holdLimitMs / 1000)} s`, cutoff.submission);
+        }
+        recheckHolds();
+    }
+
+    function endSubmission(submission, reason) {
+        for (const cutoff of cutoffsOf(submission)) endCutoff(cutoff, reason);
+    }
+
+    function boundSubmission(message) {
+        const names = Array.isArray(message?.projects) ? message.projects.map(String) : [];
+        for (const cutoff of cutoffsOf(message?.submission)) {
+            // A restatement (resume, a Generate child that binds another project)
+            // names everything bound so far.
+            cutoff.bound = new Set(names);
+            cutoff.heardBound = true;
+            if (cutoff.boundTimer !== null) stopTimer(cutoff.boundTimer);
+            cutoff.boundTimer = null;
+        }
+        recheckHolds();
+    }
+
+    function pinnedSubmission(message) {
+        const names = Array.isArray(message?.projects) ? message.projects.map(String) : [];
+        // A failed pin ends the hold too: nothing is kept for the edit to wait for.
+        for (const cutoff of cutoffsOf(message?.submission)) for (const name of names) cutoff.pinned.add(name);
+        recheckHolds();
+    }
+
+    // A resume names the page's live submissions; an identity the server lost has
+    // none. Only a cutoff the server is known to have heard of is let go: one sealed
+    // just before the reconnect may not have reached it yet (its limit still holds).
+    function readyHolds({ identityChanged, live } = {}) {
+        if (identityChanged) {
+            for (const cutoff of [...cutoffs.values()]) endCutoff(cutoff, "identity");
+            return;
+        }
+        if (!Array.isArray(live)) return;
+        const alive = new Set(live.map(String));
+        for (const cutoff of [...cutoffs.values()]) {
+            if ((cutoff.heardBound || cutoff.posted) && !alive.has(cutoff.submission)) endCutoff(cutoff, "resume");
+        }
+    }
+
+    // Whether `cutoff` holds an item of `projectId` ("" holds while any is unpinned).
+    function cutoffHolds(cutoff, projectId) {
+        if (cutoff.ended) return false;
+        if (projectId && cutoff.letGo.has(projectId)) return false;
+        if (cutoff.bound === null) return true;
+        if (!projectId) {
+            return [...cutoff.bound].some((name) => !cutoff.pinned.has(name) && !cutoff.letGo.has(name));
+        }
+        return cutoff.bound.has(projectId) && !cutoff.pinned.has(projectId);
+    }
+
+    const coversRecord = (cutoff, record) => record.holdable && cutoff.n <= record.openedAfter
+        && cutoffHolds(cutoff, record.projectId);
+
+    // The cutoff holding `record`, among those after `after` (an asker's own cutoff:
+    // what it opened after never holds it back), or null.
+    function holdingCutoff(record, after = 0) {
+        if (!record || !record.holdable || record.holdDone || record.openedAfter <= after) return null;
+        for (const cutoff of cutoffs.values()) {
+            if (cutoff.n > record.openedAfter) break;
+            if (cutoff.n > after && cutoffHolds(cutoff, record.projectId)) return cutoff;
+        }
+        return null;
+    }
+
+    function isHeld(record) {
+        if (holdingCutoff(record)) return true;
+        // Once free, always free: a later restatement naming more projects (a
+        // Generate child) never takes back a write that went.
+        if (record && record.openedAfter > 0) record.holdDone = true;
+        return false;
+    }
+
+    function whenReleased(record) {
+        if (!isHeld(record)) return null;
+        if (!record.release) {
+            let resolve;
+            const promise = new Promise((done) => { resolve = done; });
+            record.release = { promise, resolve, since: now() };
+            waitingHolds.add(record);
+        }
+        return record.release.promise;
+    }
+
+    function recheckHolds() {
+        for (const record of [...waitingHolds]) {
+            if (holdingCutoff(record)) continue;
+            waitingHolds.delete(record);
+            record.holdDone = true;
+            const release = record.release;
+            record.release = null;
+            if (release) {
+                holdStats.longestMs = Math.max(holdStats.longestMs, now() - release.since);
+                release.resolve();
+            }
+        }
+        for (const listener of [...holdListeners]) {
+            try { listener(); } catch (error) { log("hold listener failed", error?.message || error); }
+        }
+    }
+
+    // An asker's cutoff: a number, a handle (its item's), or `{cutoffAfter}`.
+    function askerAfter(asker) {
+        if (Number.isInteger(asker)) return asker;
+        const record = asker?._record;
+        if (record && Number.isInteger(record.openedAfter)) return record.openedAfter;
+        if (Number.isInteger(asker?.cutoffAfter)) return asker.cutoffAfter;
+        return cutoffCount;
+    }
+
+    /**
+     * Leaving (decision 5, best effort): a project switch lets go of that project's
+     * holds (`projectId`); pagehide, displacement and Take over of every hold. The
+     * writes then go before the pin, as today's drain sends them.
+     */
+    function releaseHolds(reason = "leaving", projectId = "") {
+        if (projectId) {
+            for (const cutoff of cutoffs.values()) cutoff.letGo.add(String(projectId));
+            recheckHolds();
+            return;
+        }
+        for (const cutoff of [...cutoffs.values()]) endCutoff(cutoff, reason);
     }
 
     // ── the fetch patch's half (keyed by header value, never by `init`) ────
@@ -781,8 +1102,9 @@ export function createRunCutoff({
         if (headerOf(headers, "X-Sonder-Write-Path") === "shared") return null;
         if (headerOf(headers, HEADER_NOT_RUN_READ) === "1") return null;
         floorCounts.patch += 1;
+        // A floor write has no known parent: never held (Part 2.4).
         const handle = open({ projectId: projectIdOf(url), label: route.category, category: route.category,
-            scope: route.scope || "" });
+            scope: route.scope || "", hold: false });
         try {
             for (const [name, value] of Object.entries(handle.headers())) headers.set(name, value);
         } catch (_error) {
@@ -804,12 +1126,13 @@ export function createRunCutoff({
         if (token.floor) token.record.handle.end();
     }
 
-    /** A plain item for a run-reading request sent later (`openRunReadingItem`). */
+    /** A plain item for a run-reading request sent later (`openRunReadingItem`): an
+     *  asset sync, which is not an authored edit, so it is never held (Part 2.4). */
     function openFor(method, url) {
         const route = matchRunReading(method, url);
         if (!route) return null;
         return open({ projectId: projectIdOf(url), label: route.category, category: route.category,
-            scope: route.scope || "" });
+            scope: route.scope || "", hold: false });
     }
 
     /** The helper's floor: one plain item for an untagged run-reading call (R10). */
@@ -818,7 +1141,19 @@ export function createRunCutoff({
         if (!route) return null;
         floorCounts.helper += 1;
         return open({ projectId: projectIdOf(url), label: route.category, category: route.category,
-            scope: route.scope || "" });
+            scope: route.scope || "", hold: false });
+    }
+
+    /**
+     * The fetch patch's wait (Part 2.4): a tagged run-reading write outside any queue
+     * (or one whose queue let it go before its hold ended) waits here, before its
+     * version header is stamped. Null when it may go now.
+     */
+    function holdFor(method, url, headers) {
+        if (!matchRunReading(method, url)) return null;
+        const id = headerOf(headers, HEADER_EDIT_ID);
+        const record = id ? items.get(id) : null;
+        return record ? whenReleased(record) : null;
     }
 
     // ── Exit: waiting for the page's items, and telling failures once ─────
@@ -924,10 +1259,23 @@ export function createRunCutoff({
         release(submission) {
             if (!submission || String(submission).startsWith("page.")) return;
             channel.send({ type: "cutoff_release", submission });
+            // Refused before admission: nothing will be pinned for it.
+            endSubmission(submission, "refused");
         },
         posted(submission, promptId) {
             if (!submission || String(submission).startsWith("page.")) return;
             channel.send({ type: "cutoff_posted", submission, prompt_id: promptId ? String(promptId) : null });
+            for (const cutoff of cutoffsOf(submission)) {
+                cutoff.posted = true;
+                // A lost reply: the prompt may never have been queued. Without a
+                // binding within 10 s, the page stops holding for it.
+                if (!promptId && !cutoff.heardBound && cutoff.boundTimer === null) {
+                    cutoff.boundTimer = startTimer(() => {
+                        cutoff.boundTimer = null;
+                        if (!cutoff.heardBound) endCutoff(cutoff, "unbound");
+                    }, unboundHoldMs);
+                }
+            }
         },
         /** Median recent save time for a project (any project without one), in ms;
          *  informational only. */
@@ -959,6 +1307,28 @@ export function createRunCutoff({
             state: record.state, owner: record.owner })),
         floorCounts: () => ({ ...floorCounts }),
         relistPending: () => relistPending,
+        // Holds (Part 2.4).
+        /** The last cutoff's number: what an asker opened after. */
+        currentCutoff: () => cutoffCount,
+        /** Whether `handle` is held by a cutoff the asker predates: an asker made
+         *  before that cutoff must not wait for it (the run may wait for the asker). */
+        heldFor: (handle, asker) => !!(handle?._record && holdingCutoff(handle._record, askerAfter(asker))),
+        holdFor,
+        /** `listener()` after any hold may have ended; returns the unsubscribe. */
+        onHoldChange(listener) {
+            holdListeners.add(listener);
+            return () => holdListeners.delete(listener);
+        },
+        releaseHolds,
+        /** A project switched to: edits made there from now on are held again by
+         *  the cutoffs still waiting for their pins (audit 2.4 nit 8). */
+        resumeHoldsFor(projectId) {
+            for (const cutoff of cutoffs.values()) cutoff.letGo.delete(String(projectId || ""));
+        },
+        holdUntilJoin,
+        /** Unsettled edits held now (the close prompt). */
+        heldCount: () => [...items.values()].filter((record) => !record.settled && holdingCutoff(record)).length,
+        holdStats: () => ({ cutoffs: cutoffs.size, waiting: waitingHolds.size, ...holdStats }),
         channel,
         _start: () => channel.start?.(),
         _stop: () => channel.stop?.(),

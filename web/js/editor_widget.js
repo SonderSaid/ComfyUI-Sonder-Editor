@@ -77,7 +77,7 @@
 import { shouldJoinSweep } from "./render_cache_activation.js";
 import { addPromptDraftListener, addPromptSaveProgressListener, createPromptDraftMount, hasWaitingPromptSave,
     pendingPromptDraftSaves, promptDraftNeedsSend, promptEditBody, promptEditFields, promptEditPaint, promptDraftKey,
-    promptSavesSent, savePromptDraft, rebasePromptDraft, promptDraftCutoffItems,
+    promptSavesSent, promptSavesSettled, savePromptDraft, rebasePromptDraft, promptDraftCutoffItems,
     setPromptDraftCutoff } from "./prompt_edit_intent.js";
 import { isEmptySceneDelta, sceneBeforeFromDelta } from "./scene_history_delta.js";
 import { describePromptSectionChanges, mergePromptChangeKinds, promptSectionDiff,
@@ -1687,9 +1687,20 @@ export class EditorWidget {
     }
 
     /** A prompt save waiting behind a running one is sent against the scene
-     *  that is active then, so a scene change must not overtake it. */
-    _hasWaitingPromptSave() {
-        return hasWaitingPromptSave(this._promptToolDrafts);
+     *  that is active then, so a scene change must not overtake it. `asker`
+     *  (a scene action, a reservation): a row whose running save is held for a
+     *  Run the asker predates does not count (Run cutoff Part 2.4): that run may
+     *  be waiting for the asker, and the held save names its own scene. */
+    _hasWaitingPromptSave({ asker = null } = {}) {
+        return hasWaitingPromptSave(this._promptToolDrafts, { skip: this._promptSaveSkip(asker) });
+    }
+
+    /** `skip` for the prompt-save waits: rows held for a Run `asker` predates. */
+    _promptSaveSkip(asker) {
+        if (asker == null) return null;
+        const check = getRunCutoff();
+        if (check.stub) return null;
+        return (row) => !!(row?.saveItem && check.heldFor(row.saveItem, asker));
     }
 
     /** Commit an open timeline prompt bar before a scene-change guard is read:
@@ -1737,13 +1748,23 @@ export class EditorWidget {
     }
 
     /** Before a scene change that has already begun (create, duplicate) takes
-     *  the author away: send what waits, and whatever the bar still holds. */
-    async _promptSavesSentBeforeLeaving() {
+     *  the author away: send what waits, and whatever the bar still holds.
+     *  `asker`: the gesture's cutoff (its reservation); a save held for a Run it
+     *  predates is not waited for, since that Run waits for the gesture (Run
+     *  cutoff Part 2.4, audit finding 1). */
+    async _promptSavesSentBeforeLeaving(asker = null) {
+        const skip = this._promptSaveSkip(asker);
         for (;;) {
             this._commitOpenPromptBar();
-            if (!this._hasWaitingPromptSave()) return;
-            await promptSavesSent(this._promptToolDrafts);
+            if (!this._hasWaitingPromptSave({ asker })) return;
+            await promptSavesSent(this._promptToolDrafts, { skip });
         }
+    }
+
+    /** The cutoff a gesture began after: its reservation, else the last one now.
+     *  Read before its first wait (Part 2.4). */
+    _gestureCutoffAsker(reservation) {
+        return reservation || getRunCutoff().currentCutoff?.() || 0;
     }
 
     /** For a render job authored while a prompt save waits. The server composes
@@ -1751,10 +1772,12 @@ export class EditorWidget {
      *  the caller has already read its range and painted its job. Resolves with
      *  the click's diagnostics, which the wait would otherwise lose. */
     async _jobBehindPromptSaves() {
-        // It waits before its write: a Run pressed meanwhile must wait for it too.
-        this._reserveRunCutoff?.(this._activeMutationGesture, "queue edit");
+        // It waits before its write: a Run pressed meanwhile must wait for it too,
+        // so it never waits for a save held for that Run (Part 2.4).
+        const reservation = this._reserveRunCutoff?.(this._activeMutationGesture, "queue edit") || null;
         const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
-        await promptSavesSent(this._promptToolDrafts);
+        await promptSavesSent(this._promptToolDrafts,
+            { skip: this._promptSaveSkip(reservation || getRunCutoff().currentCutoff?.() || 0) });
         return diagnostics;
     }
 
@@ -1771,10 +1794,10 @@ export class EditorWidget {
      *  lifecycle, a pending history commit, or a waiting prompt save.
      *  `leavesScene: false` is for work that stays on the scene (the Prompt
      *  panel's Format and Attach), which a waiting save does not touch. */
-    _historyIsBusy({ leavesScene = true } = {}) {
+    _historyIsBusy({ leavesScene = true, asker = this._sceneActionAsker ?? null } = {}) {
         return !!(this._sceneHistoryLifecycleOwner
             || this._historyOperationInFlight || this._hasPendingHistoryCommit()
-            || (leavesScene && this._hasWaitingPromptSave?.()));
+            || (leavesScene && this._hasWaitingPromptSave?.({ asker })));
     }
 
     /** Ends a token `_awaitSceneLifecycle` granted, the only way to take one:
@@ -2559,7 +2582,7 @@ export class EditorWidget {
 
     async _createSceneWithinGesture(diagnostics) {
         // It waits for history before its write: a Run pressed meanwhile waits for it.
-        this._reserveRunCutoff(diagnostics, "scene create");
+        const cutoffAsker = this._gestureCutoffAsker(this._reserveRunCutoff(diagnostics, "scene create"));
         if (!this.projectDir) return;
         // Waits for history instead of refusing (Rollback Phase 4c); the name
         // is computed when it runs.
@@ -2590,7 +2613,7 @@ export class EditorWidget {
                 // The answer is the new scene, now in the list (write pipeline Phase 2).
                 this._adoptOwnWrite(createId);
                 // The lifecycle owns this switch, so the guard lets it through.
-                await this._promptSavesSentBeforeLeaving?.();
+                await this._promptSavesSentBeforeLeaving?.(cutoffAsker);
                 if (!this._destroyed && this._projectDirName() === dirName) {
                     this._setActiveScene(scene, { lifecycleToken });
                 }
@@ -3243,7 +3266,7 @@ export class EditorWidget {
         if (!scene || !this.projectDir) return;
         const pressedActive = scene.scene_id === this.activeSceneId;
         const pressedDir = this._projectDirName();
-        this._reserveRunCutoff(diagnostics, "scene duplicate");
+        const cutoffAsker = this._gestureCutoffAsker(this._reserveRunCutoff(diagnostics, "scene duplicate"));
         // The active scene's duplicate waits for history instead of refusing
         // (Rollback Phase 4c); its target is held by id. A non-active duplicate
         // takes no lifecycle and runs now.
@@ -3298,7 +3321,7 @@ export class EditorWidget {
             // Duplicating the active scene jumps to the copy (existing flow); duplicating a
             // non-active scene from the switcher leaves the user on their current scene.
             if (isActive) {
-                await this._promptSavesSentBeforeLeaving?.();
+                await this._promptSavesSentBeforeLeaving?.(cutoffAsker);
                 if (!this._destroyed && this.projectDir?.split(/[/\\]/).pop() === dirName) {
                     this._setActiveScene(newScene, { lifecycleToken });
                 }
@@ -6952,7 +6975,25 @@ export class EditorWidget {
      * saves waiting behind a running one, which are in no queue until their
      * turn. A drain of the queue alone closed the editor between the two.
      */
-    async _drainProjectMutations(reason = "drain") {
+    /** `asker` (Run cutoff Part 2.4): drain only up to work held for a Run the
+     *  asker predates, which waits for the asker itself (audit finding 1). The
+     *  held work then runs after the asker's write, in the order it was made. */
+    async _drainProjectMutations(reason = "drain", { asker = null } = {}) {
+        const check = getRunCutoff();
+        if (asker != null && !check.stub) {
+            const queue = this._projectMutationQueue;
+            const slotSkip = (item) => !!(item && check.heldFor(item, asker));
+            const rowSkip = this._promptSaveSkip(asker);
+            const open = () => [...(this._promptToolDrafts?.values?.() || [])]
+                .some((row) => Boolean(row?.pending && !rowSkip(row)));
+            for (;;) {
+                await queue?.drainExcept?.(slotSkip, reason);
+                if (!open() && (!queue || queue._idleExcept?.(slotSkip) !== false)) break;
+                await promptSavesSettled(this._promptToolDrafts, { skip: rowSkip });
+            }
+            this._replayDeferredProjectBackedRefresh();
+            return;
+        }
         for (;;) {
             await this._projectMutationQueue?.drain?.(reason);
             const saves = pendingPromptDraftSaves(this._promptToolDrafts);
@@ -20513,9 +20554,10 @@ export class EditorWidget {
             }
         }
 
-        // Confirmed; it drains the queue before its write (R6).
-        this._reserveRunCutoff(diagnostics, "prompt settings");
-        await this._drainProjectMutations("prompt_template_boundary");
+        // Confirmed; it drains the queue before its write (R6), up to work held for
+        // a Run pressed since, which waits for this write (Run cutoff Part 2.4).
+        const cutoffAsker = this._gestureCutoffAsker(this._reserveRunCutoff(diagnostics, "prompt settings"));
+        await this._drainProjectMutations("prompt_template_boundary", { asker: cutoffAsker });
         if (this._hasPromptToolDrafts(dirName)) {
             notifyWarning("Save or discard Prompt drafts before switching channels.", { source: "prompt-template-draft" });
             return false;
@@ -30628,6 +30670,8 @@ export class EditorWidget {
         if (!this._sceneActions) {
             this._sceneActions = new SceneActionQueue({
                 onBound: () => this._dropExpiredSceneNavigations(),
+                // Each action records the last Run cutoff before it (Part 2.4).
+                cutoffNow: () => getRunCutoff().currentCutoff?.() || 0,
             });
         }
         return this._sceneActions;
@@ -30687,7 +30731,8 @@ export class EditorWidget {
             // commit's end wake the queue again.
             if (this._sceneActionsHeld()) return;
             const leavesScene = head.kind === "lifecycle" ? head.leavesScene : true;
-            if (this._historyIsBusy({ leavesScene })) {
+            // An action pressed before a Run never waits for a save held for it.
+            if (this._historyIsBusy({ leavesScene, asker: head })) {
                 if (this._hasStalledHistoryCommit()) {
                     if (stallCheck) this._refuseSceneActionsForStalledApply();
                     else this._scheduleSceneActionWake({ stallCheck: true });
@@ -30702,7 +30747,7 @@ export class EditorWidget {
                 this._commitOpenPromptBar?.();
                 this._flushFocusBeforeLeaving();
                 if (queue.head() !== head) continue;
-                if (this._sceneActionsHeld() || this._historyIsBusy({ leavesScene })) continue;
+                if (this._sceneActionsHeld() || this._historyIsBusy({ leavesScene, asker: head })) continue;
             }
             queue.remove(head);
             if (this._runSceneActionContained(head) === "stop") return;
@@ -30714,6 +30759,10 @@ export class EditorWidget {
      *  throw would otherwise reach. The action is dropped with a notice; a
      *  lifecycle waiter is settled with null, so its gesture ends. */
     _runSceneActionContained(item) {
+        // The action's own checks ask with its cutoff (`_historyIsBusy`'s default):
+        // made before a Run, it never waits for a save held for it (audit 2.4 L5).
+        const outerAsker = this._sceneActionAsker;
+        this._sceneActionAsker = item;
         try {
             return this._runSceneAction(item);
         } catch (error) {
@@ -30727,6 +30776,8 @@ export class EditorWidget {
             notifyWarning(`${what} could not run: ${error?.message || "an error occurred"}.`,
                 { source: "scene-action-failed", transient: true });
             return "next";
+        } finally {
+            this._sceneActionAsker = outerAsker;
         }
     }
 
@@ -33029,6 +33080,11 @@ export class EditorWidget {
     // ── Public API ─────────────────────────────────────────────────────
     updateProject(projectDir) {
         if (projectDir === this.projectDir) return;
+        // Edits held for a Run on the last project go now, before the queue drains
+        // into the switch (Run cutoff Part 2.4; leaving is best effort).
+        if (this.projectDir) getRunCutoff().releaseHolds?.("project_switch", this._projectDirName());
+        // Switching back to a project a Run still waits for holds its edits again.
+        if (projectDir) getRunCutoff().resumeHoldsFor?.(String(projectDir).split(/[/\\]/).pop());
         // The last project's receipt waits end unresolved; the new project's open.
         this._closeEditorWaits("project_switch");
         this._controlsPickerSources?.contextChanged();

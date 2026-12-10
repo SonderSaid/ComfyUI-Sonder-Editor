@@ -661,3 +661,104 @@ def test_a_pin_released_under_the_read_fails_it_and_never_reads_live(tmp_path, m
     mods.pins.release(mods.project_dir, "gone")
     with pytest.raises(mods.cutoff.CutoffReadError, match=r"\(released\)"):
         mods.editor._load_read_model(mods.project_dir, pin)
+
+
+# -- what the page hears for its holds (Part 2.4) -------------------------------------------
+
+def test_a_run_whose_inputs_name_no_project_still_tells_its_page_it_is_bound(fakes):
+    """A linked or unresolvable project input: an empty `bound` lets the page go of
+    every hold it took for the run (else they wait for the 60 s limit)."""
+    page = hello()
+    pid, sub = page["page_id"], page["ids"][0]
+    seen = events()
+    runs.bind_cutoff("pr", stamped(sub, p=0, project=["1", 0]))
+    work()
+    bound = [e for e in seen if e["type"] == "bound"]
+    assert bound == [{"type": "bound", "page_id": pid, "submission": sub, "projects": []}]
+    work()
+    assert len([e for e in seen if e["type"] == "bound"]) == 1  # said once
+
+
+def test_a_pin_that_failed_is_told_as_pinned_with_failed(worker):
+    worker.fail = "unavailable"
+    page = hello()
+    pid, sub = page["page_id"], page["ids"][0]
+    seen = events()
+    runs.bind_cutoff("pr", stamped(sub, p=0))
+    deadline = real_time.monotonic() + 2
+    while not [e for e in seen if e["type"] == "pinned"] and real_time.monotonic() < deadline:
+        real_time.sleep(0.01)
+    pinned = [e for e in seen if e["type"] == "pinned"]
+    assert pinned and pinned[0]["page_id"] == pid and pinned[0]["submission"] == sub
+    assert pinned[0]["failed"] == "unavailable" and "P" in pinned[0]["projects"]
+
+
+@pytest.mark.parametrize("how", ["finished", "refused", "abandoned"])
+def test_a_submission_that_ends_tells_its_page_once(fakes, clock, how):
+    page = hello()
+    pid, sub = page["page_id"], page["ids"][0]
+    seen = events()
+    if how == "refused":
+        runs.cutoff_items(pid, sub, [item(eid())])
+        assert runs.cutoff_release_submission(pid, sub)
+    elif how == "finished":
+        runs.bind_cutoff("pr", stamped(sub, p=0))
+        runs.release_cutoff_prompts(["pr"])
+    else:
+        runs.cutoff_items(pid, sub, [item(eid())])
+        clock.advance(runs.CUTOFF_UNBOUND_TTL_SEC + 1)
+        with runs._LOCK:
+            runs._cutoff_sweep_locked(clock.time(), force=True)
+    ended = [e for e in seen if e["type"] == "ended"]
+    assert ended == [{"type": "ended", "page_id": pid, "submission": sub}]
+
+
+def test_a_resumed_page_hears_which_of_its_submissions_are_live(fakes):
+    page = hello()
+    pid, resume, (live, gone) = page["page_id"], page["resume"], page["ids"][:2]
+    runs.bind_cutoff("pr-1", stamped(live, p=0))
+    runs.bind_cutoff("pr-2", stamped(gone, p=0))
+    runs.release_cutoff_prompts(["pr-2"])
+    again = runs.cutoff_hello(pid, resume, ())
+    assert again["resumed"] is True and again["live"] == [live]
+    fresh = runs.cutoff_hello("", "", ())
+    assert fresh["live"] == []
+
+
+def test_the_channel_shapes_the_hold_events():
+    assert cutoff_channel._event_message({"type": "ended", "page_id": "p", "submission": "s"}) == {
+        "type": "cutoff_ended", "submission": "s"}
+    pinned = cutoff_channel._event_message({"type": "pinned", "page_id": "p", "submission": "s",
+                                            "projects": ["P"], "failed": "unavailable"})
+    assert pinned["type"] == "cutoff_pinned" and pinned["failed"] == "unavailable"
+    plain = cutoff_channel._event_message({"type": "pinned", "page_id": "p", "submission": "s", "projects": ["P"]})
+    assert "failed" not in plain
+
+
+def test_a_tab_invited_after_the_run_bound_hears_bound_after_its_ask(fakes):
+    """Audit 2.4 finding 3: a tab whose page binds after `put` is told what the run
+    bound (and pinned), after its ask, so its holds end at the pin."""
+    _bind_tab("", owner_unbound=True)
+    runs.bind_cutoff("pr", stamped("", p=0, host=HOST))
+    work()
+    tab = hello()["page_id"]
+    seen = events()
+    _bind_tab(tab)
+    to_tab = [e["type"] for e in seen if e.get("page_id") == tab]
+    assert to_tab[0] == "join_ask" and "bound" in to_tab
+    sub = [e for e in seen if e["type"] == "join_ask"][0]["submission"]
+    assert runs.cutoff_join(tab, sub, []) == "ok"
+    work()
+    pinned = [e for e in seen if e.get("page_id") == tab and e["type"] == "pinned"]
+    assert pinned and "P" in pinned[0]["projects"]
+
+
+def test_the_live_list_past_its_cap_keeps_the_newest(fakes, monkeypatch):
+    page = hello()
+    pid, resume = page["page_id"], page["resume"]
+    monkeypatch.setattr(runs, "CUTOFF_MAX_LIVE_RESTATED", 2)
+    ids = page["ids"][:3]
+    for index, sub in enumerate(ids):
+        runs.bind_cutoff(f"pr-{index}", stamped(sub, p=0))
+    again = runs.cutoff_hello(pid, resume, ())
+    assert again["live"] == ids[1:]

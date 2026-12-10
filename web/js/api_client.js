@@ -341,7 +341,9 @@ export const WRITE_PATH_HEADER = "X-Sonder-Write-Path";
 // * `observeSend(method, url, headers)` / `observeReply(token, response)`: the
 //   fetch patch marks a tagged run-reading write sent and records its reply, keyed
 //   by the header value; an untagged one that did not come through the helper gets
-//   an item at send (the tripwire counts those).
+//   an item at send (the tripwire counts those);
+// * `holdFor(method, url, headers)`: a promise a tagged write made after a Run
+//   waits on before it is sent, until that run's pin (Part 2.4), or null.
 // ---------------------------------------------------------------------------
 
 export const EDIT_ID_HEADER = "X-Sonder-Edit-Id";
@@ -957,6 +959,20 @@ export function installProjectVersionFetchPatch() {
     window.fetch = async (input, init = {}) => {
         const requestUrl = typeof input === "string" ? input : input?.url;
         const method = String(init?.method || input?.method || "GET").toUpperCase();
+        // Run cutoff holds (Part 2.4): a tagged write made after a Run waits for that
+        // run's pin here when no queue held it, before its version is stamped, so it
+        // carries the version the pre-click writes left.
+        if (cutoffHooks?.holdFor && methodIsMutating(method)) {
+            let held = null;
+            try {
+                const headers = new Headers(input instanceof Request ? input.headers : undefined);
+                new Headers(init?.headers || {}).forEach((value, key) => headers.set(key, value));
+                held = cutoffHooks.holdFor(method, requestUrl, headers) || null;
+            } catch (error) {
+                console.warn("[Sonder] run cutoff could not check a write's hold:", error);
+            }
+            if (held) await held;
+        }
         let { init: nextInit, projectId } = withProjectVersionHeader(input, init);
         // An owned write attempt learns its reply here, whichever helper sent it.
         const requestId = methodIsMutating(method) ? requestIdOf(input, nextInit) : "";

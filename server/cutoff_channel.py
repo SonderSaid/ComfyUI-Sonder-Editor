@@ -21,7 +21,7 @@ acknowledged. Messages before a hello are refused. A second hello on one socket 
 the first identity's connection (into its grace) before it opens the new one.
 
 * ``cutoff_hello {page_id, resume?, open_sent: [ids]}`` → ``cutoff_ready {page_id,
-  resume, ids, incarnation, outcomes, seq}``. A wrong resume secret starts a new page
+  resume, ids, incarnation, outcomes, seq, live}``. A wrong resume secret starts a new page
   identity. ``seq`` is the last message acknowledged, so the page resends the rest.
 * ``cutoff_refill`` → ``cutoff_ids {ids}`` (16 at a time).
 * ``cutoff_items {submission, kind?, items: [{id, kind, label, project, state, scope?,
@@ -46,10 +46,13 @@ the first identity's connection (into its grace) before it opens the new one.
 ``cutoff_wait {submission, prompt_id, left, kinds}``; ``cutoff_failed {submission,
 prompt_id, reason}``; ``cutoff_join_ask {submission, project_id, host_id}`` and
 ``cutoff_join_cancel {submission}`` (Phase 1b.2); ``cutoff_bound {submission,
-projects}`` once a run's projects resolved and ``cutoff_pinned {submission, projects}``
-once one of them is pinned (Phase 2, Part 2.3; ``projects`` are the names the page may
-know the project by: folder name and ids), sent to the run's page and its invited tabs.
-Outcomes, asks, bound and pinned are restated on resume, not acknowledged.
+projects}`` once a run's projects resolved (also when that is none) and
+``cutoff_pinned {submission, projects, failed?}`` once one of them is pinned, or could not
+be (Phase 2, Parts 2.3 and 2.4; ``projects`` are the names the page may know the project
+by: folder name and ids); ``cutoff_ended {submission}`` once it is released or
+abandoned (Part 2.4). All go to the run's page and its invited tabs, which hold their
+later edits until then. Outcomes, asks, bound and pinned are restated on resume, not
+acknowledged; ``cutoff_ready.live`` lists the resumed page's live submissions.
 """
 
 from __future__ import annotations
@@ -74,7 +77,7 @@ MAX_MESSAGE_BYTES = 512 * 1024
 
 _EVENT_TYPES = {"outcome": "cutoff_outcome", "wait": "cutoff_wait", "failed": "cutoff_failed",
                 "join_ask": "cutoff_join_ask", "join_cancel": "cutoff_join_cancel",
-                "bound": "cutoff_bound", "pinned": "cutoff_pinned"}
+                "bound": "cutoff_bound", "pinned": "cutoff_pinned", "ended": "cutoff_ended"}
 
 
 def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -84,11 +87,14 @@ def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
     if message_type == "cutoff_outcome":
         return {"type": message_type, "id": event.get("id", ""), "outcome": event.get("outcome", ""),
                 "code": event.get("code", "")}
-    if message_type == "cutoff_join_cancel":
+    if message_type in ("cutoff_join_cancel", "cutoff_ended"):
         return {"type": message_type, "submission": event.get("submission", "")}
     if message_type in ("cutoff_bound", "cutoff_pinned"):
-        return {"type": message_type, "submission": event.get("submission", ""),
-                "projects": [str(name) for name in event.get("projects") or ()]}
+        message = {"type": message_type, "submission": event.get("submission", ""),
+                   "projects": [str(name) for name in event.get("projects") or ()]}
+        if message_type == "cutoff_pinned" and event.get("failed"):
+            message["failed"] = str(event.get("failed"))
+        return message
     if message_type == "cutoff_join_ask":
         return {"type": message_type, "submission": event.get("submission", ""),
                 "project_id": event.get("project_id", ""), "host_id": event.get("host_id", "")}
@@ -221,7 +227,8 @@ async def _handle(data: dict[str, Any], state: dict[str, Any],
         state["page_id"], state["conn"] = answer["page_id"], answer["conn"]
         ready = [{"type": "cutoff_ready", "page_id": answer["page_id"], "resume": answer["resume"],
                   "ids": answer["ids"], "incarnation": answer["incarnation"], "outcomes": answer["outcomes"],
-                  "seq": answer["seq"], "resumed": answer["resumed"]}]
+                  "seq": answer["seq"], "resumed": answer["resumed"],
+                  "live": list(answer.get("live") or ())}]
         # Asks the page has not answered (Phase 1b.2), then its runs' bound projects
         # and pins (Part 2.3), after its ready.
         restated = list(answer.get("asks") or ()) + list(answer.get("pins") or ())

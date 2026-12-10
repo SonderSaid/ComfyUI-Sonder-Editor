@@ -247,6 +247,9 @@ export function createRunRequestClient({
             };
             const finish = (outcome) => {
                 if (submission && !["queued", "unconfirmed"].includes(outcome.state)) release(submission);
+                // A click with nothing pending holds the tab's later edits until its
+                // join answer (Part 2.4): a run that was not queued ends that hold.
+                try { sealed?.provisional?.settle?.(outcome.state); } catch (_error) { /* best effort */ }
                 return outcome;
             };
             let answer = await post(body);

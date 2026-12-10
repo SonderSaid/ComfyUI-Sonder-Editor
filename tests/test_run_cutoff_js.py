@@ -516,18 +516,25 @@ const reserved = check.reserveFor(gesture, {});
 const second = queue.enqueue({ key: "k", intent: { y: 1 }, merge, cutoff: { label: "lane" },
     diagnostics: { cutoffReservation: reserved }, run });
 const withReservation = queue.cutoffItems().length;
-check.seal();
+const { submission } = check.seal();
 const third = queue.enqueue({ key: "k", intent: { z: 1 }, merge, cutoff: { label: "lane" }, run });
 const afterSeal = queue.cutoffItems().length;
 reserved.end();
 await tick();
 release();
-await Promise.all([blocker, first, merged, second, third]);
-out.push({ afterMerge, withReservation, afterSeal, ran, reservedSlot: queue.cutoffItems().length });
+await Promise.all([blocker, first, merged, second]);
+await tick();
+// Part 2.4: the write made after the seal waits for the run's pin.
+const beforePin = [...ran];
+deliver({ type: "cutoff_bound", submission, projects: ["Proj"] });
+deliver({ type: "cutoff_pinned", submission, projects: ["Proj"] });
+await third;
+out.push({ afterMerge, withReservation, afterSeal, ran, beforePin, reservedSlot: queue.cutoffItems().length });
 """)
     assert result["afterMerge"] == 1  # two writes, one slot, one item
     assert result["withReservation"] == 2  # the reserved write did not merge
     assert result["afterSeal"] == 3  # a new slot after the seal, not a merge
+    assert result["beforePin"] == ["wx", "y"]
     assert result["ran"] == ["wx", "y", "z"]
 
 
@@ -614,36 +621,103 @@ out.push({ unit: item.outcome(), noop: other.outcome(), unsettled: check.unsettl
 
 # -- drafts --------------------------------------------------------------------------------------------
 
-def test_a_draft_save_carries_one_item_and_a_row_typed_after_it_gets_a_row_item():
-    (result,) = _run("""
+DRAFT_RIG = """
 ready();
 drafts.setPromptDraftCutoff(() => check);
 const map = new Map();
-const key = "k";
-drafts.touchPromptDraft(map, key, { documents: { a: { shown: null, value: { t: 1 } } } });
+const key = "Proj::scene";
 const queue = new ProjectMutationQueue({ cutoff: () => check });
-let release;
-const carried = [];
+check.registerQueue(queue);
+check.registerHost({ rowItems: (after) => drafts.promptDraftCutoffItems(map, after) });
+const releases = [];
+const sent = [];
 const save = (edit, row) => queue.enqueue({ key: "save", coalesce: false, cutoffItem: row.cutoffAdopt,
-    run: (_i, diagnostics) => { carried.push(diagnostics.cutoffItem?.id || ""); return new Promise((r) => { release = r; }); } });
-const saving = drafts.savePromptDraft(map, key, (edit, row) => save(edit, row).then(() => ({ status: "acknowledged" })));
-const row = map.get(key);
-const coveredByHeld = drafts.promptDraftCutoffItems(map, []).length;
-const heldRow = !!row.cutoffRowItem;
-drafts.touchPromptDraft(map, key, { documents: { a: { shown: null, value: { t: 2 } } } });
-drafts.promptDraftCutoffItems(map, []);
-const rowItem = row.cutoffRowItem?.handle;
-drafts.savePromptDraft(map, key, () => ({ status: "acknowledged" }));
-await tick();
-release();
-await tick(); await tick();
-release();
+    run: (_i, diagnostics) => {
+        sent.push({ t: edit.documents.a.value.t, item: diagnostics.cutoffItem?.id || "" });
+        return new Promise((r) => { releases.push(r); });
+    } }).then(() => ({ status: "acknowledged" }));
+const type = (t) => drafts.touchPromptDraft(map, key, { documents: { a: { shown: null, value: { t } } } });
+const saveNow = () => drafts.savePromptDraft(map, key, save);
+const settle = async () => { for (let i = 0; i < 6; i += 1) await tick(); };
+const releaseNext = async () => { releases.shift()?.(); await settle(); };
+"""
+
+
+def test_text_typed_after_run_waits_for_the_pin_and_the_runs_save_carries_only_what_was_before():
+    """Type A (its save in flight), Run, type B: the save the run waits for carries A
+    only; B's save waits until the run's pin (Part 2.4), never riding on A's."""
+    (result,) = _run(DRAFT_RIG + """
+type(1);
+const saving = saveNow();
+await settle();
+const { submission } = check.seal();
+const listed = sentOf("cutoff_items")[0]?.items?.length || 0;
+type(2);
+saveNow();
+await releaseNext();           // A acknowledged
+const afterA = sent.map((entry) => entry.t);
+const heldNow = queue.heldCount();
+deliver({ type: "cutoff_bound", submission, projects: ["Proj"] });
+await settle();
+const afterBound = sent.map((entry) => entry.t);
+deliver({ type: "cutoff_pinned", submission, projects: ["Proj"] });
+await settle();
+const afterPin = sent.map((entry) => entry.t);
+await releaseNext();
 await saving;
-out.push({ coveredByHeld, heldRow, rowItem: !!rowItem, carried, adopted: carried.includes(rowItem?.id) });
+out.push({ listed, afterA, heldNow, afterBound, afterPin });
 """)
-    assert result["coveredByHeld"] == 0 and result["heldRow"] is False
-    assert result["rowItem"] is True
-    assert result["adopted"] is True
+    assert result["listed"] == 1          # A's save item
+    assert result["afterA"] == [1]        # B did not go before the pin
+    assert result["heldNow"] == 1
+    assert result["afterBound"] == [1]    # bound but not pinned: still held
+    assert result["afterPin"] == [1, 2]
+
+
+def test_text_typed_before_run_behind_a_running_save_is_frozen_and_sent_as_it_was():
+    """Type A (in flight), type B (waiting), Run, type C: the run waits for A and for
+    B exactly as it was at the click; C's save waits for the pin. A second Run before
+    the pin freezes C on its own."""
+    (result,) = _run(DRAFT_RIG + """
+type(1);
+const saving = saveNow();
+await settle();
+type(2);
+saveNow();
+const first = check.seal();
+const listedFirst = sentOf("cutoff_items")[0].items.length;
+type(3);
+saveNow();
+const second = check.seal();
+const listedSecond = sentOf("cutoff_items")[1]?.items?.length || 0;
+type(4);
+saveNow();
+await releaseNext();          // A
+await releaseNext();          // B (frozen for Run 1)
+const beforePins = sent.map((entry) => entry.t);
+for (const { submission } of [first, second]) {
+    deliver({ type: "cutoff_bound", submission, projects: ["Proj"] });
+}
+deliver({ type: "cutoff_pinned", submission: first.submission, projects: ["Proj"] });
+await settle();
+await releaseNext();          // C (frozen for Run 2)
+const afterFirstPin = sent.map((entry) => entry.t);
+deliver({ type: "cutoff_pinned", submission: second.submission, projects: ["Proj"] });
+await settle();
+await releaseNext();
+await saving;
+const items = sent.map((entry) => entry.item);
+out.push({ listedFirst, listedSecond, beforePins, afterFirstPin, all: sent.map((entry) => entry.t),
+    distinctItems: new Set(items).size, rowFrozen: (map.get(key)?.frozen || []).length });
+""")
+    assert result["listedFirst"] == 2     # A's save and B frozen
+    assert result["listedSecond"] == 3    # A and B still unsettled, and C frozen for Run 2
+    # C was typed after Run 1: it waits for Run 1's pin; Run 2 waits for it.
+    assert result["beforePins"] == [1, 2]
+    assert result["afterFirstPin"] == [1, 2, 3]
+    assert result["all"] == [1, 2, 3, 4]  # D waited for Run 2's pin
+    assert result["distinctItems"] == 4
+    assert result["rowFrozen"] == 0
 
 
 def test_a_refused_row_on_screen_is_listed_once_per_seal_as_never_sent():

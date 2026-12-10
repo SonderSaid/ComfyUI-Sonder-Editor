@@ -19,6 +19,10 @@
 // the active scene, history) and drains the queue (`_runWaitingSceneActions`);
 // this module owns order, the merge table, the navigation bound's timer and the
 // waiting notice's wording.
+//
+// Every item records `cutoffAfter`, the last Run cutoff when it was made (Run
+// cutoff Part 2.4): an action made before a Run never waits for a save held for
+// that Run's pin. A merge keeps the item's own (the earliest) value.
 
 /** Widget fields that only mean something for the scene they were set in. One
  *  list for both rules that drop them with a superseded `scene_id`. */
@@ -64,8 +68,10 @@ export class SceneActionQueue {
         clock = now,
         setTimer = (fn, ms) => setTimeout(fn, ms),
         clearTimer = (id) => clearTimeout(id),
+        cutoffNow = () => 0,
     } = {}) {
         this._items = [];
+        this._cutoffNow = typeof cutoffNow === "function" ? cutoffNow : () => 0;
         this._seq = 0;
         this._boundMs = boundMs;
         this._onBound = typeof onBound === "function" ? onBound : null;
@@ -86,7 +92,13 @@ export class SceneActionQueue {
 
     _item(kind, fields) {
         this._seq += 1;
-        return { id: this._seq, kind, ...fields };
+        let cutoffAfter = 0;
+        try {
+            cutoffAfter = Number(this._cutoffNow()) || 0;
+        } catch (_error) {
+            cutoffAfter = 0;
+        }
+        return { id: this._seq, kind, cutoffAfter, ...fields };
     }
 
     /** Remove one item, wherever it is. */

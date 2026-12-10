@@ -168,6 +168,11 @@ import assert from 'node:assert/strict';
 const {{ shouldJoinSweep }} = await import({json.dumps(activation_url)});
 const api = {{ apiURL: (path) => path }};
 const cancelThumbnailRepairOwner = () => {{}};
+const runCutoffCalls = [];
+const getRunCutoff = () => ({{
+  releaseHolds: (...args) => runCutoffCalls.push(['release', ...args]),
+  resumeHoldsFor: (...args) => runCutoffCalls.push(['resume', ...args]),
+}});
 const DEFAULT_REFERENCE_FIT_MODE = 'cover', DEFAULT_REFERENCE_CROP_POSITION = 'center';
 class Host {{
   constructor() {{
@@ -265,6 +270,7 @@ host.updateProject('B');
 assert.equal(host._renderCacheSweepPending, false);
 assert.equal(requests.length, 10);
 assert.ok(requests[9].url.includes('/project/B/'));
+assert.deepEqual(runCutoffCalls, [['release', 'project_switch', 'A'], ['resume', 'B']]);
 reply(9, {{pending: false, marker: 'B'}});
 await tick();
 reply(8, {{pending: true, marker: 'A'}});

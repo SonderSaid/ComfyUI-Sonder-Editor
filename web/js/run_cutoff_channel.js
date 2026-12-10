@@ -229,6 +229,9 @@ export function createCutoffChannel({
         onReady({
             pageId, incarnation, identityChanged, resumed: !!message.resumed,
             outcomes: Array.isArray(message.outcomes) ? message.outcomes : [],
+            // A resume names the page's live submissions (Part 2.4): a hold for one
+            // the server no longer has ends.
+            live: Array.isArray(message.live) ? message.live.filter((id) => typeof id === "string") : null,
         });
         resendAll();
         maybeRefill();

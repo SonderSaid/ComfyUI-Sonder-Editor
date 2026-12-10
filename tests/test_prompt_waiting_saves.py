@@ -389,7 +389,7 @@ console.log(JSON.stringify({ held, after, sentOn, owner: host._sceneHistoryLifec
 def test_duplicate_scene_waits_the_same_way():
     duplicate = _method(_source("web/js/editor_widget.js"), "_duplicateSceneWithinGesture", "_allProjectAssetsForGallery")
     jump = duplicate.index("this._setActiveScene(newScene, { lifecycleToken });")
-    assert "await this._promptSavesSentBeforeLeaving?.();" in duplicate[:jump]
+    assert "await this._promptSavesSentBeforeLeaving?.(cutoffAsker);" in duplicate[:jump]
 
 
 def test_leaving_does_not_resend_a_refused_draft_that_has_not_changed():

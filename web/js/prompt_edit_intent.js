@@ -118,10 +118,14 @@ export function promptRecordsEquivalent(kind, a, b) {
     return equal(documentShape(a), documentShape(b));
 }
 
-// ── Run cutoff (Run Marks the Cutoff, Part 1.2) ─────────────────────────────
+// ── Run cutoff (Run Marks the Cutoff, Parts 1.2 and 2.4) ────────────────────
 // A save carries one plain cutoff item into its queue slot (`row.cutoffAdopt`, read
-// by the host's `save(edit, row)`): the row's item when a seal made one for text at
-// or below the revision it sends, else one of its own. The host installs the check
+// by the host's `save(edit, row)`). A seal that finds text no in-flight save holds
+// *freezes* it (`row.frozen`: the row's records as they are at the click, with an
+// item of their own); the send loop sends the frozen edits in order before the
+// current text, so text typed after Run never rides on what the run waits for, and
+// a second Run freezes its own. The current text's save opens an item of its own,
+// which is held until the run's pin. The host installs the check
 // (`setPromptDraftCutoff`); without it (tests, the stub) drafts carry no items.
 
 let cutoffProvider = null;
@@ -136,15 +140,16 @@ function draftCutoff() {
     return check && !check.stub && typeof check.open === "function" ? check : null;
 }
 
-// The item a save at `row.submittedRevision` carries: the row's, when it targets
-// a revision this save sends, else a fresh one. Null without a check.
+// The item the current text's save carries: a fresh one, after every cutoff so far.
+// Null without a check.
 function takeSaveItem(row, key) {
-    const rowItem = row.cutoffRowItem;
-    if (rowItem && rowItem.target <= row.submittedRevision) {
-        row.cutoffRowItem = null;
-        return rowItem.handle;
-    }
     return draftCutoff()?.open({ projectId: projectOfDraftKey(key), label: "prompt edit" }) || null;
+}
+
+// The newest revision a frozen edit or the save in flight already carries.
+function coveredRevision(row) {
+    const frozen = row.frozen?.length ? row.frozen[row.frozen.length - 1].revision : -1;
+    return Math.max(row.heldRevision ?? -1, frozen);
 }
 
 // The project a draft row belongs to, from its key (`promptDraftKey`), so its item
@@ -159,12 +164,14 @@ function projectOfDraftKey(key) {
 }
 
 /**
- * The seal's draft step (seal step 3): a row with text no in-flight save holds
- * gets a row item, adopted by its next save at or above the revision sealed now.
- * A row refused or failed and still on screen (nothing will send it) is listed
- * once per seal as never sent; a draft never sent and never refused is not listed
- * (the Run reads the last committed text): the handle goes into `after`, which the seal ends once it has
- * listed it, so the run fails naming the prompt edit.
+ * The seal's draft step (seal step 3): a row whose save is running, with text that
+ * neither that save nor an earlier seal's frozen edit carries, freezes that text
+ * with an item of its own (listed by this seal); the send loop sends it next, as it
+ * is now, whatever is typed after. A row refused or failed and still on screen
+ * (nothing will send it) is listed once per seal as never sent; a draft never sent
+ * and never refused is not listed (the Run reads the last committed text): the
+ * handle goes into `after`, which the seal ends once it has listed it, so the run
+ * fails naming the prompt edit.
  */
 export function promptDraftCutoffItems(drafts, after = []) {
     const check = draftCutoff();
@@ -173,12 +180,9 @@ export function promptDraftCutoffItems(drafts, after = []) {
         if (!touchedCount(row)) continue;
         const projectId = projectOfDraftKey(key);
         if (row.pending) {
-            if (row.revision <= (row.heldRevision ?? -1)) continue;
-            if (row.cutoffRowItem && !row.cutoffRowItem.handle.settled()) {
-                row.cutoffRowItem.target = row.revision;
-                continue;
-            }
-            row.cutoffRowItem = { handle: check.open({ projectId, label: "prompt edit" }), target: row.revision };
+            if (row.revision <= coveredRevision(row)) continue;
+            (row.frozen ||= []).push({ handle: check.open({ projectId, label: "prompt edit" }),
+                revision: row.revision, value: clone(row.value) });
             continue;
         }
         // Only a row that failed to save is a pre-click edit the Run must not render
@@ -253,7 +257,10 @@ export function touchPromptDraft(drafts, key, changes = {}, { global = false } =
                 continue;
             }
             if (equal(row.value[kind][recordKey], value)) continue;
-            const inFlight = row.submitted && Object.hasOwn(row.submitted[kind] || {}, recordKey);
+            // A record a frozen edit will still send is in flight too: reverting it
+            // must be sent after that edit, not dropped (Part 2.4).
+            const inFlight = (row.submitted && Object.hasOwn(row.submitted[kind] || {}, recordKey))
+                || (row.frozen || []).some((frozen) => Object.hasOwn(frozen.value[kind] || {}, recordKey));
             if (change && Object.hasOwn(change, "from")
                     && !promptRecordsEquivalent(kind, change.from ?? null, row.value[kind][recordKey])) {
                 row.base[kind][recordKey] = clone(change.shown ?? null);
@@ -266,7 +273,7 @@ export function touchPromptDraft(drafts, key, changes = {}, { global = false } =
         }
     }
     if (changed) row.revision += 1;
-    if (!touchedCount(row) && !row.pending && !row.error) {
+    if (!touchedCount(row) && !row.pending && !row.error && !row.frozen?.length) {
         if (!created) drafts.delete(key);
         return null;
     }
@@ -275,11 +282,11 @@ export function touchPromptDraft(drafts, key, changes = {}, { global = false } =
     return row;
 }
 
-/** The `prompt_edit` body for every touched record. */
-export function promptDraftEdit(row) {
+/** The `prompt_edit` body for every touched record (`value`: a frozen edit's). */
+export function promptDraftEdit(row, records = row?.value) {
     const edit = { documents: {}, attachments: {} };
     for (const kind of ["documents", "attachments"]) {
-        for (const [recordKey, value] of Object.entries(row?.value?.[kind] || {})) {
+        for (const [recordKey, value] of Object.entries(records?.[kind] || {})) {
             edit[kind][recordKey] = { expected: clone(row.base[kind][recordKey] ?? null), value: clone(value) };
         }
     }
@@ -594,13 +601,16 @@ export function pendingPromptDraftSaves(drafts) {
 }
 
 /**
- * Whether a save is WAITING behind a running one. It is in no mutation queue
- * yet, and it is sent against the host's scene at that time, so the scene may
- * not change first (`EditorWidget._historyIsBusy`). A save already sent carries
- * its own scene and holds nothing.
+ * Whether a save is WAITING behind a running one (or a frozen edit is). It is in
+ * no mutation queue yet, and it is sent against the host's scene at that time, so
+ * the scene may not change first (`EditorWidget._historyIsBusy`). A save already
+ * sent carries its own scene and holds nothing. `skip(row)`: a row whose running
+ * save is held for a Run that the asker predates does not count (Part 2.4); its
+ * item is `row.saveItem`.
  */
-export function hasWaitingPromptSave(drafts) {
-    return [...(drafts?.values?.() || [])].some((row) => Boolean(row?.pending && row.saveAgain));
+export function hasWaitingPromptSave(drafts, { skip = null } = {}) {
+    return [...(drafts?.values?.() || [])].some((row) => Boolean(row?.pending
+        && (row.saveAgain || row.frozen?.length) && !(skip && skip(row))));
 }
 
 /** Whether a commit that is not an explicit Save or Retry should send this row:
@@ -625,12 +635,30 @@ function announceSaveProgress(drafts) {
     }
 }
 
-/** Resolves once no save is waiting behind a running one (at once when none is). */
-export function promptSavesSent(drafts) {
-    if (!hasWaitingPromptSave(drafts)) return Promise.resolve();
+/**
+ * Resolves once every row's drain has ended or is held for a Run (Part 2.4):
+ * `skip(row)` as `hasWaitingPromptSave`'s. Awaiting `row.pending` instead would
+ * wait for a held tail, which waits for the asker (audit 2.4 finding 1).
+ */
+export function promptSavesSettled(drafts, { skip = null } = {}) {
+    const open = () => [...(drafts?.values?.() || [])].some((row) => Boolean(row?.pending && !(skip && skip(row))));
+    if (!open()) return Promise.resolve();
     return new Promise((resolve) => {
         const stop = addPromptSaveProgressListener(drafts, () => {
-            if (hasWaitingPromptSave(drafts)) return;
+            if (open()) return;
+            stop();
+            resolve();
+        });
+    });
+}
+
+/** Resolves once no save is waiting behind a running one (at once when none is).
+ *  `skip` as `hasWaitingPromptSave`'s. */
+export function promptSavesSent(drafts, { skip = null } = {}) {
+    if (!hasWaitingPromptSave(drafts, { skip })) return Promise.resolve();
+    return new Promise((resolve) => {
+        const stop = addPromptSaveProgressListener(drafts, () => {
+            if (hasWaitingPromptSave(drafts, { skip })) return;
             stop();
             resolve();
         });
@@ -670,8 +698,11 @@ export async function savePromptDraft(drafts, key, save) {
     row.pending = (async () => {
         let ok = true;
         do {
-            row.saveAgain = false;
-            if (!touchedCount(row)) {
+            // A frozen edit (the text at a Run's click) goes first, as it was then;
+            // the current text's request stays asked for behind it (Part 2.4).
+            const frozen = row.frozen?.length ? row.frozen.shift() : null;
+            if (!frozen) row.saveAgain = false;
+            if (!frozen && !touchedCount(row)) {
                 // Nothing left to send (the author reverted every refused
                 // record): the refusal no longer describes the draft.
                 row.error = "";
@@ -679,11 +710,13 @@ export async function savePromptDraft(drafts, key, save) {
                 ok = true;
                 break;
             }
-            const edit = promptDraftEdit(row);
-            row.submitted = clone(row.value);
-            row.submittedRevision = row.revision;
+            const value = frozen ? frozen.value : row.value;
+            const edit = promptDraftEdit(row, value);
+            row.submitted = clone(value);
+            row.submittedRevision = frozen ? frozen.revision : row.revision;
             const submitted = row.submitted;
-            const saveItem = takeSaveItem(row, key);
+            const saveItem = frozen ? frozen.handle : takeSaveItem(row, key);
+            row.saveItem = saveItem;
             let outcome = null;
             try {
                 row.cutoffAdopt = saveItem;
@@ -717,7 +750,13 @@ export async function savePromptDraft(drafts, key, save) {
                     for (const kind of ["documents", "attachments"]) {
                         for (const [recordKey, stored] of Object.entries(records[kind])) {
                             if (!Object.hasOwn(row.value[kind], recordKey)) continue;
-                            if (equal(row.value[kind][recordKey], submitted[kind][recordKey])) {
+                            // A frozen edit still to send carries this record: it needs the
+                            // stored value as its expected one (audit 2.4 finding 4).
+                            const frozenCarries = (row.frozen || [])
+                                .some((frozen) => Object.hasOwn(frozen.value[kind] || {}, recordKey));
+                            if (frozenCarries) {
+                                row.base[kind][recordKey] = clone(stored);
+                            } else if (equal(row.value[kind][recordKey], submitted[kind][recordKey])) {
                                 forgetRecord(row, kind, recordKey);
                                 settled[kind].push(recordKey);
                             } else if (row.detached?.[kind]?.[recordKey]) {
@@ -743,6 +782,7 @@ export async function savePromptDraft(drafts, key, save) {
                 // under; the next save sends the detached value itself.
                 row.detached = { documents: {}, attachments: {} };
                 row.heldRevision = -1;
+                row.saveItem = null;
                 if (saveItem) {
                     // A save that found nothing to change wrote nothing: R5.
                     if (outcome?.status === "no-op") saveItem.noop?.();
@@ -750,13 +790,11 @@ export async function savePromptDraft(drafts, key, save) {
                 }
             }
             // A save requested behind this one drains after success OR refusal
-            // (durable rule); its callers await the whole drain.
-        } while (row.saveAgain && drafts.get(key) === row);
-        // A row item no save adopted: what it covered was never sent.
-        if (row.cutoffRowItem) {
-            row.cutoffRowItem.handle.end();
-            row.cutoffRowItem = null;
-        }
+            // (durable rule); its callers await the whole drain. So do frozen edits.
+        } while ((row.saveAgain || row.frozen?.length) && drafts.get(key) === row);
+        // Frozen edits no save sent (the row was discarded): never sent, so the run
+        // that waits for them fails naming the prompt edit.
+        for (const frozen of (row.frozen || []).splice(0)) frozen.handle.end();
         if (!touchedCount(row) && !row.error && drafts.get(key) === row) drafts.delete(key);
         return ok;
     })();

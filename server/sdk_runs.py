@@ -1803,7 +1803,10 @@ def cutoff_hello(page_id: Any, resume: Any = "", open_sent=()) -> dict[str, Any]
                   # the channel sends them after `cutoff_ready`.
                   "asks": _open_asks_locked(page_id) if resumed else [],
                   # Its runs' bound projects and pins (Part 2.3), restated the same way.
-                  "pins": _pin_restate_locked(page_id) if resumed else []}
+                  "pins": _pin_restate_locked(page_id) if resumed else [],
+                  # The live submissions it belongs to (Part 2.4): the page lets go of
+                  # holds on any other it heard of before.
+                  "live": _live_submissions_locked(page_id) if resumed else []}
     _emit(events)
     return answer
 
@@ -1903,9 +1906,10 @@ def _new_submission_locked(sub_id: str, page_id: str, kind: str, state: str, now
         # ``pin_dirs``: canonical directory -> the directory to pin. ``pins``,
         # ``pin_failed`` (a `PinError` code) and ``pin_taking`` (a take in flight)
         # are keyed by canonical directory. ``told_bound``: directories named in a
-        # ``cutoff_bound`` already.
+        # ``cutoff_bound`` already; ``bound_said``: a ``cutoff_bound`` was sent, even
+        # one naming nothing (Part 2.4: the pages hold their later edits until then).
         "projects": {}, "pin_dirs": {}, "pins": {}, "pin_failed": {}, "pin_taking": set(),
-        "told_bound": set(),
+        "told_bound": set(), "bound_said": False,
     }
     _CUTOFF_SUBMISSIONS[sub_id] = sub
     return sub
@@ -2294,8 +2298,16 @@ def _queue_pin_releases_locked(sub: dict[str, Any]) -> None:
     _PIN_SIGNAL.set()
 
 
+def _ended_events_locked(sub: dict[str, Any]) -> None:
+    """A submission ended (released or abandoned): its pages let go of the edits they
+    held for it (Part 2.4). Sent once; an ended submission is gone from the store."""
+    _emit([{"type": "ended", "page_id": page_id, "submission": sub["id"]}
+           for page_id in _pin_pages_locked(sub)])
+
+
 def _release_submission_locked(sub: dict[str, Any]) -> None:
     _cancel_asks_locked(sub)
+    _ended_events_locked(sub)
     _drop_item_refs_locked(sub)
     _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
     _queue_pin_releases_locked(sub)
@@ -2305,6 +2317,7 @@ def _release_submission_locked(sub: dict[str, Any]) -> None:
 
 def _abandon_submission_locked(sub: dict[str, Any]) -> None:
     _cancel_asks_locked(sub)
+    _ended_events_locked(sub)
     _drop_item_refs_locked(sub)
     _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
     _queue_pin_releases_locked(sub)
@@ -2561,6 +2574,10 @@ def _invite_bound_waits_locked(host_id: str, project_key: str, now: float) -> li
         for page_id in fresh:
             invite = sub["invites"][page_id] = _new_invite(page_id, host_id, project_key, entry, now)
             events.append(_ask_event(sub, invite))
+            # Invited after the run said what it binds and pins: the page hears it
+            # after its ask, or it holds its later edits for the 60 s limit
+            # (Part 2.4, audit finding 3).
+            events.extend(_sub_restate_locked(sub, page_id))
     return events
 
 
@@ -3046,6 +3063,17 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
             for key, binding in _CUTOFF_BINDINGS.items():
                 if key[0] == prompt_id:
                     binding["verdict"] = VERDICT_DUPLICATE
+        else:
+            # A run with nothing for the worker to resolve (linked or empty project
+            # inputs) tells its pages now that it pins nothing they hold for (Part 2.4).
+            told: set[str] = set()
+            for _editor, (sub_id, _p, _child), _project, _host in stamps:
+                binding = _CUTOFF_BINDINGS.get((prompt_id, _editor)) or {}
+                sub = _CUTOFF_SUBMISSIONS.get(binding.get("submission") or "")
+                if sub is None or sub["id"] in told or binding.get("verdict") != VERDICT_OK:
+                    continue
+                told.add(sub["id"])
+                events.extend(_bound_if_resolved_locked(sub))
         _notify_changed_locked()
         count = sum(1 for key in _CUTOFF_BINDINGS if key[0] == prompt_id)
     _emit(events)
@@ -3231,11 +3259,16 @@ def wait_for_cutoff_change(timeout: float) -> None:
 #
 # Published as ``sub["pins"][dir]``, then ``cutoff_pinned {submission, projects}`` to
 # the submission's pages (its origin and every invited tab); ``cutoff_bound`` names
-# what will be pinned once the projects resolved. Both are restated on resume. The
-# pages hold their later edits on them (Part 2.4).
+# what will be pinned once the projects resolved, and is sent even when that is nothing.
+# A pin that failed is ``cutoff_pinned`` with ``failed``. Both are restated on resume,
+# with the page's live submissions (``cutoff_ready.live``); ``cutoff_ended`` says a
+# submission was released or abandoned. The pages hold their later edits on these
+# (Part 2.4).
 
 PIN_WAIT, PIN_READY, PIN_FAILED = "wait", "pin", "fail"
 CUTOFF_MAX_ALIASES = 16
+# Live submissions restated to a resumed page (``cutoff_ready.live``, Part 2.4).
+CUTOFF_MAX_LIVE_RESTATED = 256
 
 
 def wait_pin_signal(timeout: float) -> bool:
@@ -3311,16 +3344,35 @@ def _aliases_locked(sub: dict[str, Any], directory: str) -> list[str]:
 
 
 def _bound_events_locked(sub: dict[str, Any]) -> list[dict[str, Any]]:
+    sub["bound_said"] = True
     directories = sorted(sub["told_bound"])
     projects = list(dict.fromkeys(name for directory in directories for name in _aliases_locked(sub, directory)))
     return [{"type": "bound", "page_id": page_id, "submission": sub["id"], "projects": projects}
             for page_id in _pin_pages_locked(sub)]
 
 
+def _bound_if_resolved_locked(sub: dict[str, Any]) -> list[dict[str, Any]]:
+    """``cutoff_bound`` for a submission whose project inputs are all resolved and
+    that has not said one yet: an empty one lets its pages go of every hold."""
+    if sub["bound_said"] or any(directory is None for directory in sub["projects"].values()):
+        return []
+    return _bound_events_locked(sub)
+
+
 def _pinned_events_locked(sub: dict[str, Any], directory: str) -> list[dict[str, Any]]:
     projects = _aliases_locked(sub, directory)
-    return [{"type": "pinned", "page_id": page_id, "submission": sub["id"], "projects": projects}
+    failed = sub["pin_failed"].get(directory, "") if directory not in sub["pins"] else ""
+    return [{"type": "pinned", "page_id": page_id, "submission": sub["id"], "projects": projects,
+             **({"failed": failed} if failed else {})}
             for page_id in _pin_pages_locked(sub)]
+
+
+def _live_submissions_locked(page_id: str) -> list[str]:
+    """The live submissions a resumed page belongs to (origin or invited), bounded."""
+    live = [sub["id"] for sub in _CUTOFF_SUBMISSIONS.values() if page_id in _pin_pages_locked(sub)]
+    # The newest: an older one past the cap ends its page's hold early, which its
+    # 60 s limit would do anyway (audit 2.4 nit 7).
+    return live[-CUTOFF_MAX_LIVE_RESTATED:]
 
 
 def cutoff_pin_resolved(sub_id: Any, resolved: dict[str, tuple[str, str] | None]) -> None:
@@ -3344,6 +3396,10 @@ def cutoff_pin_resolved(sub_id: Any, resolved: dict[str, tuple[str, str] | None]
                     grew = True
         if grew:
             events = _bound_events_locked(sub)
+        else:
+            # Nothing it can pin (Create New, unresolved names): its pages still
+            # hear that the run named no project they hold for (Part 2.4).
+            events = _bound_if_resolved_locked(sub)
         _PIN_OPEN.add(sub["id"])
         _notify_changed_locked()
     _emit(events)
@@ -3367,14 +3423,19 @@ def cutoff_pin_taken(sub_id: Any, directory: str, pin: Any) -> bool:
 
 
 def cutoff_pin_failed(sub_id: Any, directory: str, code: str) -> None:
-    """The worker could not take ``directory``'s pin: the read of it fails, naming ``code``."""
+    """The worker could not take ``directory``'s pin: the read of it fails, naming ``code``.
+    The pages hear it as ``cutoff_pinned`` with ``failed``: nothing is kept for them to
+    hold their later edits for (Part 2.4)."""
+    events: list[dict[str, Any]] = []
     with _LOCK:
         sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
         if sub is None:
             return
         sub["pin_taking"].discard(directory)
         sub["pin_failed"][directory] = _code_text(code) or "error"
+        events = _pinned_events_locked(sub, directory)
         _notify_changed_locked()
+    _emit(events)
 
 
 def cutoff_read_pin(prompt_id: Any, editor_key: Any, directory: str, target: str = "") -> dict[str, Any]:
@@ -3409,12 +3470,18 @@ def _pin_restate_locked(page_id: str) -> list[dict[str, Any]]:
     belongs to, after its ``cutoff_ready``."""
     events: list[dict[str, Any]] = []
     for sub in _CUTOFF_SUBMISSIONS.values():
-        if page_id not in _pin_pages_locked(sub):
-            continue
-        if sub["told_bound"]:
-            events.extend(event for event in _bound_events_locked(sub) if event["page_id"] == page_id)
-        for directory in sub["pins"]:
-            events.extend(event for event in _pinned_events_locked(sub, directory) if event["page_id"] == page_id)
+        if page_id in _pin_pages_locked(sub):
+            events.extend(_sub_restate_locked(sub, page_id))
+    return events
+
+
+def _sub_restate_locked(sub: dict[str, Any], page_id: str) -> list[dict[str, Any]]:
+    """What ``sub`` has told its pages so far about its binding and pins, for one page."""
+    events: list[dict[str, Any]] = []
+    if sub["bound_said"]:
+        events.extend(event for event in _bound_events_locked(sub) if event["page_id"] == page_id)
+    for directory in [*sub["pins"], *(d for d in sub["pin_failed"] if d not in sub["pins"])]:
+        events.extend(event for event in _pinned_events_locked(sub, directory) if event["page_id"] == page_id)
     return events
 
 

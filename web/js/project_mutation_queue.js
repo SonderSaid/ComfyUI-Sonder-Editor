@@ -10,6 +10,18 @@ import { getRunCutoff, writeFor } from "./run_cutoff.js";
 // owner-token write sees the active slot's unit with a write slot of its own (H3),
 // or, when the slot's item is plain, an item of its own (audit M1).
 // When the slot settles it ends the items it opened and releases the ones it adopted.
+//
+// Holds (Part 2.4): `_pump` runs the first slot whose item is not held for a run's
+// pin, so a held slot never delays one made before the click; with every pending
+// slot held it waits for the check's `onHoldChange`. `isBusy` and `drain` still
+// count held slots (Exit waits for them). An item a slot opens inherits the cutoff
+// of the gesture behind it, an inline write's that of the active slot's item.
+// The gesture a slot's diagnostics belong to (Part 2.4): a snapshot names it
+// (`cutoffGesture`); otherwise the object passed is the live gesture itself (the
+// editor hands its gesture on as diagnostics). Keyed by object, never by id.
+const gestureOf = (diagnostics) => diagnostics?.cutoffGesture
+    || (diagnostics && typeof diagnostics === "object" ? diagnostics : null);
+
 export class ProjectMutationQueue {
     constructor({ onIdle = null, cutoff = null } = {}) {
         this._pending = [];
@@ -21,6 +33,8 @@ export class ProjectMutationQueue {
         this._pumpScheduled = false;
         this._onIdle = typeof onIdle === "function" ? onIdle : null;
         this._cutoffProvider = typeof cutoff === "function" ? cutoff : null;
+        this._holdWait = null;
+        this._partialDrains = [];
     }
 
     _cutoff() {
@@ -48,7 +62,7 @@ export class ProjectMutationQueue {
         if (reservation && reservation.hold()) return { item: reservation, opened: false };
         if (!cutoff) return { item: null, opened: false };
         const item = check.open({ projectId, label: cutoff.label || label, unit: !!cutoff.unit,
-            owner: diagnostics?.owner || null });
+            owner: diagnostics?.owner || null, gesture: gestureOf(diagnostics) });
         return { item: item?.stub ? null : item, opened: true };
     }
 
@@ -133,8 +147,9 @@ export class ProjectMutationQueue {
             let item = active.cutoffItem;
             let own = null;
             if (!item.unit) {
+                // Part of the active slot's work: it is never held when that is not.
                 own = this._cutoff().open({ projectId, label: cutoff?.label || label,
-                    unit: false, owner: diagnostics?.owner || null });
+                    unit: false, owner: diagnostics?.owner || null, parent: item });
                 item = own && !own.stub ? own : null;
             }
             const write = writeFor(item);
@@ -300,6 +315,39 @@ export class ProjectMutationQueue {
         });
     }
 
+    /**
+     * Resolves once nothing runs and every pending slot is one `skip(item)` leaves
+     * out (Part 2.4: work held for a Run the asker predates; waiting for it would
+     * wait for the asker itself). Without `skip`, `drain()`.
+     */
+    drainExcept(skip, reason = "drain") {
+        if (typeof skip !== "function") return this.drain(reason);
+        if (this._idleExcept(skip)) return Promise.resolve();
+        return new Promise((resolve) => {
+            this._partialDrains.push({ skip, resolve });
+            this._schedulePump();
+        });
+    }
+
+    _idleExcept(skip) {
+        if (this._active) return false;
+        return this._pending.every((slot) => {
+            try { return !!skip(slot.cutoffItem || null); } catch (_error) { return false; }
+        });
+    }
+
+    _flushPartialDrains() {
+        if (!this._partialDrains.length) return;
+        // As `_flushDrainWaiters`: a continuation may enqueue dependent work first.
+        queueMicrotask(() => {
+            this._partialDrains = this._partialDrains.filter(({ skip, resolve }) => {
+                if (!this._idleExcept(skip)) return true;
+                resolve();
+                return false;
+            });
+        });
+    }
+
     _schedulePump() {
         if (this._pumpScheduled) return;
         this._pumpScheduled = true;
@@ -309,10 +357,45 @@ export class ProjectMutationQueue {
         });
     }
 
+    // A slot whose item waits for a run's pin (Part 2.4).
+    _slotHeld(slot) {
+        try {
+            return !!slot?.cutoffItem?.held?.();
+        } catch (_error) {
+            return false;
+        }
+    }
+
+    // Every pending slot is held: pump again once a hold may have ended.
+    _waitForHolds() {
+        if (this._holdWait) return;
+        const check = this._cutoff();
+        if (typeof check?.onHoldChange !== "function") return;
+        const stop = check.onHoldChange(() => {
+            if (this._pending.some((slot) => !this._slotHeld(slot))) {
+                this._holdWait = null;
+                stop();
+                this._schedulePump();
+            }
+        });
+        this._holdWait = stop;
+    }
+
+    /** How many pending slots wait for a run's pin (diagnostics, tests). */
+    heldCount() {
+        return this._pending.filter((slot) => this._slotHeld(slot)).length;
+    }
+
     async _pump() {
         if (this._active) return;
         while (this._pending.length > 0) {
-            const mutation = this._pending.shift();
+            const index = this._pending.findIndex((slot) => !this._slotHeld(slot));
+            if (index < 0) {
+                this._waitForHolds();
+                this._flushPartialDrains();
+                return;
+            }
+            const [mutation] = this._pending.splice(index, 1);
             this._active = mutation;
             const ownerToken = {};
             this._activeOwnerToken = ownerToken;
@@ -336,6 +419,7 @@ export class ProjectMutationQueue {
             }
         }
         this._flushDrainWaiters();
+        this._flushPartialDrains();
     }
 
     _flushDrainWaiters() {

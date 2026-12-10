@@ -3010,19 +3010,32 @@ export function mountSharedAssetGallery(container, options = {}) {
     // 1.2): its plain cutoff item opens now, at enqueue, so a Run pressed while it
     // waits in this chain waits for it; `task(item)` hands it to the host's write.
     // A write skipped or refused before it was sent ends it unsent.
+    // A write made after a Run waits for that run's pin outside the chain (Part
+    // 2.4), so it never holds back one made before the click; it joins the chain's
+    // tail once its hold ends, in the order it was made.
     function enqueueAssetWrite(task, { cutoffLabel = "" } = {}) {
         const projectDir = currentProjectDir();
         const item = cutoffLabel ? options.openCutoffItem?.(cutoffLabel) || null : null;
-        const run = assetWriteChain.then(() => {
-            // Queued behind a write that outlived its project: never send it to
-            // whichever project the host holds now. A gallery torn down mid-chain
-            // still sends -- the author's paint was their intent.
-            if (currentProjectDir() !== projectDir) {
-                throw skippedAssetWrite("The project changed before the change was saved.");
-            }
-            return task(item);
-        });
-        assetWriteChain = run.catch(() => {});
+        const chained = () => {
+            const step = assetWriteChain.then(() => {
+                // Queued behind a write that outlived its project: never send it to
+                // whichever project the host holds now. A gallery torn down mid-chain
+                // still sends -- the author's paint was their intent.
+                if (currentProjectDir() !== projectDir) {
+                    throw skippedAssetWrite("The project changed before the change was saved.");
+                }
+                return task(item);
+            });
+            assetWriteChain = step.catch(() => {});
+            return step;
+        };
+        let held = null;
+        try {
+            held = item?.whenReleased?.() || null;
+        } catch (_error) {
+            held = null;
+        }
+        const run = held ? held.then(chained) : chained();
         if (item) run.then(() => item.end?.(), () => item.end?.());
         return run;
     }
