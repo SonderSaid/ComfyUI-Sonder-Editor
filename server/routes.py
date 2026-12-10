@@ -866,6 +866,9 @@ def _bind_cutoff_edit(request: web.Request, method: str, path: str):
             request.headers.get(write_request.LAST_HEADER))
         if edit is None or not project_write_registry.run_reads(_cutoff_route_key(request, method)):
             return None
+        before = write_request.parse_before(request.headers.get(write_request.BEFORE_HEADER))
+        if before:
+            edit["before"] = before
         # The slot is claimed before the attempt begins, so an attempt is never
         # marked active without a place its end is recorded from.
         request[_CUTOFF_ATTEMPT_KEY] = None
@@ -874,6 +877,20 @@ def _bind_cutoff_edit(request: web.Request, method: str, path: str):
     except Exception:
         logger.exception("Could not bind a run-reading write's logical edit")
         return None
+
+
+def _bind_run_write(request: web.Request, method: str, path: str):
+    """Mark a run-reading route's authored write for the commit journal (Part 2.5), with or
+    without an edit id; returns the contextvar reset token, or None."""
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return None
+    sonder_path = _sonder_route_path(path)
+    if not (sonder_path == "/sonder-editor/project"
+            or sonder_path.startswith("/sonder-editor/project/")):
+        return None
+    if not project_write_registry.authored_run_write(_cutoff_route_key(request, method)):
+        return None
+    return write_request.bind_run_write()
 
 
 @web.middleware
@@ -912,12 +929,14 @@ async def _route_timing_middleware(request: web.Request, handler):
         request_id_token = write_request.bind_request_id(
             _diagnostic_header(request, write_request.HEADER))
     edit_token = _bind_cutoff_edit(request, method, path)
+    run_write_token = _bind_run_write(request, method, path)
     started = time.monotonic()
     response = None
     try:
         response = await handler(request)
         return response
     finally:
+        write_request.reset_run_write(run_write_token)
         write_request.reset_edit(edit_token)
         write_request.reset_request_id(request_id_token)
         elapsed = time.monotonic() - started

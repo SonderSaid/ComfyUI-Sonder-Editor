@@ -135,6 +135,10 @@ source of the next render over that range.
   extension continue from the take before them.
 - **Either:** at full denoise the source picture is regenerated anyway.
 
+A run waiting in the queue uses the project as it was when you pressed **Run**,
+plus the takes that land before it starts. If the **Sonder Editor**'s `project`
+comes from a link, it uses the project as it is when the run starts.
+
 For sound, keep **place_audio_on_timeline** on **Sonder Save Video** when you
 generate new sound and want later takes to continue from it. When the sound is
 frozen (**Sonder Masks Bridge** **edit_audio** on **Freeze**), turn it off, so

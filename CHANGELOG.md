@@ -14,6 +14,7 @@ a fresh `[Unreleased]` block.
 ### Added
 - A notice when another editor changes the prompts of the scene you have open, naming the sections and what changed (text, chips, mute, exceptions, timing).
 - Writing **Apply**, and applying a prompt template or history entry, now names the changes made in another window that it replaced, so you can find them and Undo. Apply still replaces the sections as before.
+- A notice when a run includes, or may include, changes saved after you pressed **Run** (or **Generate**). It says whether they came from another window, the Sonder App, another program, a project repair or your own later edit. Only the page you pressed it on shows the notice.
 
 ### Fixed
 - A run waiting in ComfyUI's queue now keeps its own copy of your project, taken as soon as the edits made before you pressed Run have saved, and renders that copy plus the takes that landed since. Before, edits made while it waited (a prompt changed, a clip moved) ended up in its render. This covers the canvas and the Sonder App when the Sonder Editor's project is chosen in its menu; a project that comes from a link is copied when the run starts. If Sonder can't keep the run's copy, the run stops with an error saying so instead of rendering the project as it is now.

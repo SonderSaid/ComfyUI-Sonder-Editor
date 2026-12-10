@@ -378,6 +378,17 @@ WRITERS: dict[str, Writer] = {
 }
 
 
+# Run-reading routes a run says nothing about (Part 2.5): the media sync commits what it
+# found on disk, on its own schedule, and `queue/mutations` only removes jobs. A job
+# another window stages (`queue`, `queue/batch`) is its edit, and is told (contract 6).
+UNAUTHORED_RUN_READING = frozenset({f"POST {P}/assets/sync", f"POST {P}/queue/mutations"})
+
+
+def authored_run_write(route_key: str) -> bool:
+    """Whether a commit of ``route_key`` is someone's edit that a run reads (Part 2.5)."""
+    return run_reads(route_key) and route_key not in UNAUTHORED_RUN_READING
+
+
 def route_record(route_key: str) -> WriteRoute:
     """The registered record for ``route_key``; a KeyError is a programming error."""
     return ROUTES[route_key]
@@ -386,8 +397,9 @@ def route_record(route_key: str) -> WriteRoute:
 def run_reads(route_key: str) -> bool:
     """Whether a run reads what the route ``"METHOD /template"`` writes; False when unregistered.
 
-    The one runtime consumer of the flag: the route middleware binds a write's logical
-    edit id only on a run-reading route (Run Marks the Cutoff, Part 1.1).
+    The route middleware binds a write's logical edit id only on a run-reading route
+    (Run Marks the Cutoff, Part 1.1), and marks the request as one (`authored_run_write`,
+    Part 2.5).
     """
     record = ROUTES.get(route_key) or SDK_ROUTES.get(route_key)
     return bool(record is not None and record.run_reads)

@@ -43,6 +43,14 @@ for that page's edit. A forged one needs the page's UUID, it can only mark that 
 item, and only from a write that really committed or answered a verified no-op; it can
 never mark an item committed that did not, nor touch another page's items.
 
+**Who wrote a root (Part 2.5).** The middleware also marks every run-reading request
+that carries an authored edit (`bind_run_write`), with or without an edit id, and
+`current_writer` names the writer of a root for the commit journal
+(`project_commit_journal`). A write may name the runs its edit was made before
+(``X-Sonder-Edit-Before``: submission ids): work continued from before a Run, which that
+run's overlap notice must not call later. It only silences a notice about the sending
+page's own edits (`sdk_runs.cutoff_note_overlap`).
+
 **What is never tagged.** A save nobody armed carries ``""``: node, generated, export
 and other-process saves, `assets/sync`'s phases, loader repairs, `repair_storage`,
 `POST /project`. Absence means "someone else", so those refresh every open editor.
@@ -74,10 +82,17 @@ _request_id: contextvars.ContextVar[str] = contextvars.ContextVar(
 _edit: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "sonder_write_request_edit", default=None)
 
+# Whether the current request is a run-reading route's authored write (Part 2.5).
+_run_write: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sonder_write_request_run_write", default=False)
+
 EDIT_HEADER = "X-Sonder-Edit-Id"
 PAGE_HEADER = "X-Sonder-Page-Id"
 WRITE_HEADER = "X-Sonder-Edit-Write"
 LAST_HEADER = "X-Sonder-Edit-Last"
+BEFORE_HEADER = "X-Sonder-Edit-Before"
+MAX_BEFORE = 8
+_SUBMISSION_RE = re.compile(r"^[0-9a-z.]{1,64}$")
 # A unit's writes are numbered from 1; anything larger is not a gesture's.
 MAX_WRITE_ORDINAL = 1024
 
@@ -163,6 +178,14 @@ def request_id_for_saved(project) -> str:
     return _request_id.get()
 
 
+def parse_before(value) -> tuple[str, ...]:
+    """The submission ids of ``X-Sonder-Edit-Before``; anything malformed names nothing."""
+    ids = [part.strip() for part in str(value or "")[:1024].split(",") if part.strip()]
+    if len(ids) > MAX_BEFORE or not all(_SUBMISSION_RE.fullmatch(part) for part in ids):
+        return ()
+    return tuple(ids)
+
+
 def parse_edit(edit_id, page_id, write=None, last=None) -> dict | None:
     """The logical edit a request's headers name, or None when they name none.
 
@@ -201,6 +224,30 @@ def current_edit() -> dict | None:
     """A copy of the logical edit the current request carries, or None."""
     edit = _edit.get()
     return dict(edit) if edit else None
+
+
+def bind_run_write():
+    """Mark the request as a run-reading route's authored write; returns the reset token."""
+    return _run_write.set(True)
+
+
+def reset_run_write(token) -> None:
+    if token is not None:
+        _run_write.reset(token)
+
+
+def current_writer() -> dict:
+    """Who is writing a project now, for the commit journal: ``{"kind", "page_id",
+    "edit_id", "before"}``. ``edit``: a page's tagged edit. ``client``: a run-reading
+    write that names no page. ``""``: anything a run's notice never tells (a node, a
+    generated commit, a write no run reads, an asset sync)."""
+    if not _run_write.get():
+        return {"kind": "", "page_id": "", "edit_id": "", "before": ()}
+    edit = _edit.get()
+    if not edit:
+        return {"kind": "client", "page_id": "", "edit_id": "", "before": ()}
+    return {"kind": "edit", "page_id": edit["page_id"], "edit_id": edit["edit_id"],
+            "before": tuple(edit.get("before") or ())}
 
 
 def edit_for_saved(project) -> dict | None:

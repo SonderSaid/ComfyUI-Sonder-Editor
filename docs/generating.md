@@ -421,11 +421,11 @@ edits affect a queued job and which don't.
 | **Take placement mode** | trimmed/untrimmed, per job |
 | **Keep take padding** | on/off, per job |
 
-### Still live at execution time
+### Still live after queueing
 
 | Live | Consequence |
 |---|---|
-| **Render clips & audio tracks** | trims, moves, mutes, and lane hides apply as they are when the job runs — the timeline state at execution is what renders |
+| **Render clips & audio tracks** | trims, moves, mutes, and lane hides apply as they are when you press **Run** |
 | **Newly placed takes** | with context, later batch chunks read earlier chunks' takes through the normal compositor |
 | **Guides Bridge per-guide settings** | read when the job runs, not when it was queued |
 | **Take link/mute settings** | resolved from live Settings when the take is placed |
@@ -435,9 +435,11 @@ Rules of thumb:
 
 - Edit **conditioning** (guides, prompts, References, Drivers, geometry, template)
   *before* queueing — those are locked per job.
-- Clips and audio are read when the job runs. Muting, moving or trimming
-  content inside a pending job's window changes what it receives. Leave that
-  content in place until the job finishes.
+- Clips and audio are read when you press **Run**, not when you queue the job.
+  Until then, muting, moving or trimming content inside its window changes what
+  it receives. See
+  [Which takes should start muted](assets-and-gallery.md#which-takes-should-start-muted)
+  for what a run that is already waiting uses.
 - The queue row always shows the frozen range/context/mask.
 
 ## Output Views

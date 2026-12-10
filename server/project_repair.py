@@ -87,7 +87,7 @@ def repair_storage(project_dir, digest):
         referenced = ps.document_names(project_dir, repaired["storage"])
         ps.restart_retention(project_dir, repaired["storage"])
         repaired["modified_at"] = _next_modified_at(str(plan.data.get("modified_at", "") or ""))
-        write_project_root(project_dir, repaired)
+        write_project_root(project_dir, repaired, bumped=True, repair=True)
         left_in_place = _set_corrupt_files_aside(project_dir, plan, referenced)
     try:
         notify_project_saved(load_project(project_dir))

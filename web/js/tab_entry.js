@@ -517,9 +517,8 @@ async function runSdkTab() {
     // The page's run cutoff check (Run cutoff Part 1.4): a Generate seals the edits
     // made before its click, and the server waits for them. One teller says a
     // refusal no open editor shows (after Exit, a project switch or displacement).
-    installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)) });
-    installOutcomeTeller(getRunCutoff(), (title, detail) =>
-        notifyWarning(title, { detail, source: "run-cutoff-told" }));
+    installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)), surface: "app" });
+    installOutcomeTeller(getRunCutoff(), (title, detail, source) => notifyWarning(title, { detail, source }));
 
     const stateResp = await fetchJson(`/sonder-editor/sdk/session/${encodeURIComponent(sdkSessionId)}/state`, {
         headers: { [sdk.SDK_SECRET_HEADER]: secret },
@@ -1022,9 +1021,9 @@ async function main() {
     // the cutoff headers. A canvas Run on this tab's host waits for the edits made
     // here before it: the server asks this page for its list. Every item is
     // reported when it opens, so a tab that dies leaves a record of what it lost.
-    const runCutoff = installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)), reportAll: true });
-    installOutcomeTeller(runCutoff, (title, detail) =>
-        notifyWarning(title, { detail, source: "run-cutoff-told" }));
+    const runCutoff = installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)), reportAll: true,
+        surface: "tab" });
+    installOutcomeTeller(runCutoff, (title, detail, source) => notifyWarning(title, { detail, source }));
     runCutoff.bindTab({ projectId, hostId, sessionId });
     const releaseCutoffPageLock = holdCutoffPageLock(runCutoff.pageId());
 

@@ -7,16 +7,18 @@ to fail. Call ``stop()`` in teardown.
 """
 import threading
 
-from server import project_run_pins, run_cutoff
+from server import project_commit_journal, project_run_pins, run_cutoff
 from server import sdk_runs as runs
 
 
 class FakePin:
     """Stands in for `project_run_pins.RunPin` (copying a model keeps the same object)."""
 
-    __slots__ = ("path", "owner", "name")
+    __slots__ = ("path", "owner", "name", "root")
 
     def __init__(self, path, owner):
+        # A root written long ago: the overlap check (Part 2.5) finds nothing to tell.
+        self.root = project_commit_journal.Identity(1, 1, 0)
         self.path, self.owner, self.name = path, owner, f"p-fake-{owner}"
 
     def __deepcopy__(self, memo):

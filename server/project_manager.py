@@ -15,6 +15,7 @@ from typing import Callable
 
 from .atomic_io import atomic_replace_root as atomic_replace
 from . import external_links
+from . import project_commit_journal
 from . import project_storage
 from . import server_settings
 from .pack_version import pack_version
@@ -458,9 +459,13 @@ def verify_project_version(project: TimelineProject,
         _require_stored_version(project, project_file, expected_modified_at)
 
 
-def write_project_root(project_dir: str, data: dict) -> str:
+def write_project_root(project_dir: str, data: dict, *, bumped: bool, repair: bool = False) -> str:
     """Encode and atomically publish ``project.json``; returns the text written. The caller
-    holds `_project_commit_lock` and has published every component ``data`` names."""
+    holds `_project_commit_lock` and has published every component ``data`` names.
+
+    ``bumped`` (the version moved) and ``repair`` (Check and repair) go to the commit
+    journal (`project_commit_journal`), which records every root written; it never fails
+    the write."""
     project_file = os.path.join(project_dir, "project.json")
     # The Sonder version that wrote these bytes (every save, repair saves
     # included). Older versions keep the key as an unknown field, so after an
@@ -477,6 +482,7 @@ def write_project_root(project_dir: str, data: dict) -> str:
     # Save nodes scrub what they record (Hardening Phase 10).
     serialized = json.dumps(data, indent=2, ensure_ascii=False)
     tmp_file = f"{project_file}.{uuid.uuid4().hex}.tmp"
+    journal_ticket = None
     try:
         # `newline=""` is load-bearing on Windows: default text-mode
         # translation would persist CRLF bytes that are not the serialized
@@ -486,10 +492,13 @@ def write_project_root(project_dir: str, data: dict) -> str:
             if "storage" in data:
                 f.flush()
                 os.fsync(f.fileno())
+        journal_ticket = project_commit_journal.begin(project_dir, project_file)
         atomic_replace(tmp_file, project_file)
+        project_commit_journal.record(journal_ticket, bumped=bumped, repair=repair)
         if "storage" in data:
             project_storage.sync_directory(project_dir)
     finally:
+        project_commit_journal.end(journal_ticket)
         # atomic_replace removes its temp after exhausted PermissionError,
         # but a partial write or unrelated OSError used to leak a full-size
         # UUID file. Cleanup is best effort and never hides the first error.
@@ -570,7 +579,7 @@ def save_project(
             data = project_storage.assemble_for_save(
                 project, data, current_data, bump_modified_at=bump_modified_at,
                 new_project=expected_absent)
-        serialized = write_project_root(project.project_dir, data)
+        serialized = write_project_root(project.project_dir, data, bumped=bump_modified_at)
         # Advance the compatibility shadow only after the atomic replace. A
         # failed CAS/write must not make unsaved state look durable in memory.
         if hasattr(project, "_raw_data"):

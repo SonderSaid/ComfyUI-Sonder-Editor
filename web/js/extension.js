@@ -1123,10 +1123,11 @@ function noteRegisteredRunPrompt(promptId) {
 // (run_registration.js); it wraps the shared api once, before any Run.
 // The page's run cutoff check (Run Marks the Cutoff, Part 1.2): its channel opens
 // now, so a Run has submission ids ready, and it is never torn down with an Editor.
-installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)) });
+installRunCutoff({ url: () => pageChannelUrl(path => api.apiURL(path)), surface: "canvas" });
 // A refused or unknown edit no open editor shows (it closed with Exit, or moved to
-// another project) is told once (Part 1.4, R7).
-installOutcomeTeller(getRunCutoff(), (title, detail) => notifyWarning(title, { detail, source: "run-cutoff-told" }));
+// another project) is told once (Part 1.4, R7); so is what others saved after a Run
+// that is in its render (Part 2.5).
+installOutcomeTeller(getRunCutoff(), (title, detail, source) => notifyWarning(title, { detail, source }));
 installRunRegistration({ api, app, onRegistered: noteRegisteredRunPrompt });
 // A Run waits for the Controls changes made before it (Part 1.3): wraps
 // app.queuePrompt once, in front of ComfyUI's own queue, which it calls unchanged.

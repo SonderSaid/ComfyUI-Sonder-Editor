@@ -20,7 +20,8 @@ answered ``error`` and its number given back, so the page resends from the last
 acknowledged. Messages before a hello are refused. A second hello on one socket closes
 the first identity's connection (into its grace) before it opens the new one.
 
-* ``cutoff_hello {page_id, resume?, open_sent: [ids]}`` → ``cutoff_ready {page_id,
+* ``cutoff_hello {page_id, resume?, open_sent: [ids], surface?}`` (``canvas``, ``tab``
+  or ``app``, for the overlap notice's words; Part 2.5) → ``cutoff_ready {page_id,
   resume, ids, incarnation, outcomes, seq, live}``. A wrong resume secret starts a new page
   identity. ``seq`` is the last message acknowledged, so the page resends the rest.
 * ``cutoff_refill`` → ``cutoff_ids {ids}`` (16 at a time).
@@ -51,8 +52,10 @@ projects}`` once a run's projects resolved (also when that is none) and
 be (Phase 2, Parts 2.3 and 2.4; ``projects`` are the names the page may know the project
 by: folder name and ids); ``cutoff_ended {submission}`` once it is released or
 abandoned (Part 2.4). All go to the run's page and its invited tabs, which hold their
-later edits until then. Outcomes, asks, bound and pinned are restated on resume, not
-acknowledged; ``cutoff_ready.live`` lists the resumed page's live submissions.
+later edits until then. ``cutoff_overlap {submission, prompt_id, kinds}``, to the run's
+page only: what others saved after Run that is in its pin (Part 2.5;
+`sdk_runs.cutoff_note_overlap`). Outcomes, asks, bound, pinned and overlap are restated
+on resume, not acknowledged; ``cutoff_ready.live`` lists the resumed page's live submissions.
 """
 
 from __future__ import annotations
@@ -64,7 +67,7 @@ from typing import Any, Awaitable, Callable
 
 from aiohttp import web
 
-from . import sdk_runs
+from . import project_commit_journal, sdk_runs
 from .run_cutoff import canonical_dir
 
 logger = logging.getLogger(__name__)
@@ -77,7 +80,8 @@ MAX_MESSAGE_BYTES = 512 * 1024
 
 _EVENT_TYPES = {"outcome": "cutoff_outcome", "wait": "cutoff_wait", "failed": "cutoff_failed",
                 "join_ask": "cutoff_join_ask", "join_cancel": "cutoff_join_cancel",
-                "bound": "cutoff_bound", "pinned": "cutoff_pinned", "ended": "cutoff_ended"}
+                "bound": "cutoff_bound", "pinned": "cutoff_pinned", "ended": "cutoff_ended",
+                "overlap": "cutoff_overlap"}
 
 
 def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -95,6 +99,10 @@ def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
         if message_type == "cutoff_pinned" and event.get("failed"):
             message["failed"] = str(event.get("failed"))
         return message
+    if message_type == "cutoff_overlap":
+        return {"type": message_type, "submission": event.get("submission", ""),
+                "prompt_id": event.get("prompt_id", ""),
+                "kinds": [str(kind) for kind in event.get("kinds") or ()]}
     if message_type == "cutoff_join_ask":
         return {"type": message_type, "submission": event.get("submission", ""),
                 "project_id": event.get("project_id", ""), "host_id": event.get("host_id", "")}
@@ -223,7 +231,8 @@ async def _handle(data: dict[str, Any], state: dict[str, Any],
             # One socket, one identity at a time: the previous one enters its grace, as
             # if its socket had closed, so it can still end (audit M-3).
             sdk_runs.cutoff_channel_closed(state["page_id"], None, state["conn"])
-        answer = sdk_runs.cutoff_hello(data.get("page_id"), data.get("resume"), data.get("open_sent") or ())
+        answer = sdk_runs.cutoff_hello(data.get("page_id"), data.get("resume"), data.get("open_sent") or (),
+                                       surface=data.get("surface"))
         state["page_id"], state["conn"] = answer["page_id"], answer["conn"]
         ready = [{"type": "cutoff_ready", "page_id": answer["page_id"], "resume": answer["resume"],
                   "ids": answer["ids"], "incarnation": answer["incarnation"], "outcomes": answer["outcomes"],
@@ -241,7 +250,11 @@ async def _handle(data: dict[str, Any], state: dict[str, Any],
         return [{"type": "cutoff_ack", "seq": seq, "result": "invalid_seq"}]
     items = None
     project_dir = ""
+    baseline = None
     if message_type in ("cutoff_items", "cutoff_join"):
+        # The run's overlap baseline (Part 2.5): before the resolve below awaits, so an
+        # edit another writer saves meanwhile is seen.
+        baseline = project_commit_journal.baseline()
         # Resolved before the sequence number is taken: the resolve awaits, and a
         # message is accepted only once it can be applied whole.
         items = await resolve_items(data.get("items"), resolve)
@@ -255,7 +268,7 @@ async def _handle(data: dict[str, Any], state: dict[str, Any],
         if message_type in ("cutoff_bind", "cutoff_unbind"):
             result = await _bind(message_type, data, page_id, project_dir, tabs)
             return [{"type": "cutoff_ack", "seq": seq, "result": result}]
-        return _apply(message_type, data, page_id, seq, items)
+        return _apply(message_type, data, page_id, seq, items, baseline)
     except Exception:
         # Not applied: give the number back so the resend is taken (audit L-2).
         sdk_runs.cutoff_rewind_seq(page_id, seq)
@@ -275,18 +288,20 @@ async def _bind(message_type: str, data: dict[str, Any], page_id: str, project_d
     return await tabs.unbind_tab_page(project_id, host_id, session_id, page_id)
 
 
-def _apply(message_type: str, data: dict[str, Any], page_id: str, seq: int, items: Any) -> list[dict[str, Any]]:
+def _apply(message_type: str, data: dict[str, Any], page_id: str, seq: int, items: Any,
+           baseline: Any = None) -> list[dict[str, Any]]:
     if message_type == "cutoff_refill":
         ack = {"type": "cutoff_ack", "seq": seq, "result": "ok"}
         return [ack, {"type": "cutoff_ids", "ids": sdk_runs.cutoff_refill(page_id)}]
     if message_type == "cutoff_items":
         result = sdk_runs.cutoff_items(page_id, data.get("submission"), items,
-                                       kind="sdk" if data.get("kind") == "sdk" else "canvas")
+                                       kind="sdk" if data.get("kind") == "sdk" else "canvas",
+                                       baseline=baseline)
     elif message_type == "cutoff_state":
         result = "ok" if sdk_runs.cutoff_item_state(page_id, data.get("id"), data.get("state"),
                                                     data.get("writes"), data.get("label")) else "ignored"
     elif message_type == "cutoff_join":
-        result = sdk_runs.cutoff_join(page_id, data.get("submission"), items)
+        result = sdk_runs.cutoff_join(page_id, data.get("submission"), items, baseline=baseline)
     elif message_type == "cutoff_release":
         result = "ok" if sdk_runs.cutoff_release_submission(page_id, data.get("submission")) else "ignored"
     elif message_type == "cutoff_posted":

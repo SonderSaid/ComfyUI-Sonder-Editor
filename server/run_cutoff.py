@@ -38,7 +38,9 @@ the prompt worker or under ``sdk_runs._LOCK``: taking and releasing a pin block 
 file I/O (`project_run_pins`). It wakes on every cutoff change and bind, and at least
 once a second, and does what `sdk_runs.cutoff_pin_work` hands it: resolve bound
 Editors' project inputs with the Editor's own resolver (`set_project_resolver`, set by
-`nodes/editor_node.py`), take pins, and release the pins of ended submissions.
+`nodes/editor_node.py`), take pins, and release the pins of ended submissions. As it
+takes one it asks the commit journal what others saved after Run that the pin holds
+(`_note_overlap`, Part 2.5); that never fails or changes the pin.
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from . import sdk_runs
+from . import project_commit_journal, sdk_runs
 from .path_security import project_root
 
 logger = logging.getLogger(__name__)
@@ -277,6 +279,7 @@ def pin_work_once(max_rounds: int = 8) -> int:
                 logger.exception("Run cutoff: could not keep a run's copy of its project")
                 sdk_runs.cutoff_pin_failed(sub_id, directory, "error")
                 continue
+            _note_overlap(sub_id, target, pin)
             if not sdk_runs.cutoff_pin_taken(sub_id, directory, pin):
                 # The run ended while its pin was being taken: let it go at once.
                 try:
@@ -284,6 +287,19 @@ def pin_work_once(max_rounds: int = 8) -> int:
                 except Exception:
                     logger.exception("Could not release a run pin")
     return done
+
+
+def _note_overlap(sub_id: str, target: str, pin: Any) -> None:
+    """Tell the run's page what was saved after Run and is in its pin (Part 2.5). Said
+    before the pin is published, so a run too short to outlive it is still told."""
+    try:
+        measured, since = sdk_runs.cutoff_overlap_baseline(sub_id)
+        if not measured:
+            return
+        entries, certain = project_commit_journal.changes(target, since, getattr(pin, "root", None))
+        sdk_runs.cutoff_note_overlap(sub_id, entries, certain)
+    except Exception:
+        logger.exception("Run cutoff: could not check what was saved after a run")
 
 
 def _pin_worker_loop() -> None:

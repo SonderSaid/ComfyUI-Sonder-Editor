@@ -333,3 +333,45 @@ def test_the_canvas_claims_one_request_at_a_time():
 
     claims = run(scenario())
     assert [[r["target"] for r in requests] for requests in claims] == [["0"], ["1"], ["2"], []]
+
+
+def test_a_tabs_run_remembers_the_page_and_moment_it_was_pressed():
+    """Part 2.5: with nothing pending the canvas posts the run as its own submission, so
+    the tab's click travels on the request, its claim and its receipt."""
+    from server import project_commit_journal as journal
+    tab_page = "dddddddd-1111-4111-8111-000000000001"
+    others = [f"aaaaaaaa-1111-4111-8111-00000000000{n}" for n in (2, 3)]
+
+    async def scenario():
+        await lane_hosts()
+        sdk_runs.cutoff_hello(tab_page, "", (), "tab")
+        # No page of the tab's is bound yet: the canvas's page is told, as before.
+        await sr.post_run_request(PID, HID, TAB, others[0], "4")
+        await claim()
+        assert await sr.bind_tab_page(PID, HID, TAB, tab_page, "") == "ok"
+        clicked = journal.baseline()
+        await sr.post_run_request(PID, HID, TAB, REQUEST, "4")
+        journal._POSITION[0] += 5
+        await sr.post_run_request(PID, HID, TAB, REQUEST, "4", follow=True)  # a follow-up is no click
+        await claim()
+        return clicked
+
+    clicked = run(scenario())
+    assert sdk_runs.receipt_state(others[0])["pressed"] is None
+    page, since = sdk_runs.receipt_state(REQUEST)["pressed"]
+    assert page == tab_page and since.position == clicked.position
+    journal.reset_for_tests()
+
+
+def test_a_tabs_run_with_edits_pending_is_its_own_submission():
+    tab_page = "dddddddd-1111-4111-8111-000000000001"
+
+    async def scenario():
+        await lane_hosts()
+        hello = sdk_runs.cutoff_hello(tab_page, "", (), "tab")
+        await sr.bind_tab_page(PID, HID, TAB, hello["page_id"], "")
+        await sr.post_run_request(PID, HID, TAB, REQUEST, "4", cutoff={"submission": hello["ids"][0]})
+        return await claim()
+
+    assert run(scenario())["requests"][0]["cutoff"]
+    assert sdk_runs.receipt_state(REQUEST)["pressed"] is None

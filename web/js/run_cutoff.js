@@ -61,6 +61,12 @@
 // submission (`cutoff_failed`, `release`, `cutoff_ended`), 10 s after a post whose
 // reply was lost when nothing bound, a resume that does not list it, the 60 s
 // limit, or leaving (`releaseHolds`). A held edit shows the ordinary pending state.
+//
+// **The overlap notice** (Phase 2, Part 2.5). An edit saved elsewhere between the click
+// and the pin is in the render. The server says so once the pin is taken
+// (`cutoff_overlap`, to the page it was pressed on), and `installOutcomeTeller` tells it
+// once per run, again only when a later pin of the run finds another kind. A write names the live runs its edit was made before
+// (`X-Sonder-Edit-Before`), so work continued from before a Run is never told as later.
 
 import { randomUuid } from "./session_ids.js";
 import { createCutoffChannel } from "./run_cutoff_channel.js";
@@ -88,6 +94,12 @@ export const HEADER_EDIT_ID = "X-Sonder-Edit-Id";
 export const HEADER_PAGE_ID = "X-Sonder-Page-Id";
 export const HEADER_EDIT_WRITE = "X-Sonder-Edit-Write";
 export const HEADER_EDIT_LAST = "X-Sonder-Edit-Last";
+// The live runs this write's edit was made before (Part 2.5).
+export const HEADER_EDIT_BEFORE = "X-Sonder-Edit-Before";
+const MAX_BEFORE = 8;
+// Runs whose overlap was told, and the kinds, so a restatement on resume is not told
+// again; bounded.
+const MAX_OVERLAPS_KEPT = 256;
 // A write to a run-reading route that changes nothing a run reads (a Controls label,
 // note, arrangement or View: Part 1.4). The fetch patch opens no floor item for it.
 export const HEADER_NOT_RUN_READ = "X-Sonder-Not-Run-Read";
@@ -122,6 +134,8 @@ function createStub() {
         onWaiting: () => () => {},
         onFailed: () => () => {},
         onOutcome: () => () => {},
+        onOverlap: () => () => {},
+        surface: "",
         whenSettled: () => ({ promise: Promise.resolve([]), abandon: () => [], pending: () => [] }),
         takeUntold: () => [],
         markTold() {},
@@ -220,6 +234,8 @@ export function createRunCutoff({
     // canvas Run it never sealed may still wait for it, and a tab that dies leaves
     // the server a record of what it never saved.
     reportAll = false,
+    // "canvas", "tab" or "app" (Part 2.5).
+    surface = "",
     holdLimitMs = HOLD_LIMIT_MS,
     unboundHoldMs = UNBOUND_HOLD_MS,
 } = {}) {
@@ -238,7 +254,12 @@ export function createRunCutoff({
     const settledOrder = [];
     const hosts = new Set();
     const queues = new Set();
-    const listeners = { waiting: new Set(), failed: new Set(), outcome: new Set(), change: new Set() };
+    const listeners = { waiting: new Set(), failed: new Set(), outcome: new Set(), change: new Set(),
+        overlap: new Set() };
+    const overlapsTold = new Map(); // submission -> Set of kinds
+    // Runs whose holds ended at the limit: still live, so an edit made before one still
+    // names it (`runsAfter`). [{n, submission}], bounded.
+    let pastLimit = [];
     const estimates = new Map();   // projectId -> [ms]
     const reservations = new WeakMap(); // gesture -> handle
     const reservationsById = new Map(); // gestureId -> handle, while it is live
@@ -249,6 +270,7 @@ export function createRunCutoff({
     const channel = injectedChannel || createCutoffChannel({
         url, WebSocketImpl: socketFactory, now, setTimer, clearTimer,
         pageId: mintId(),
+        surface,
         openSent: () => [...items.values()].filter((record) => !record.settled && record.known
             && (record.state === "sent" || (record.state === "ended" && record.ended === "sent"))).map((record) => record.id),
         onReady: (ready) => { handleReady(ready); readyHolds(ready); },
@@ -439,6 +461,8 @@ export function createRunCutoff({
                     if (value) headers[HEADER_EDIT_WRITE] = String(value);
                     if (isLast) headers[HEADER_EDIT_LAST] = "1";
                 }
+                const before = runsAfter(record);
+                if (before.length) headers[HEADER_EDIT_BEFORE] = before.join(",");
                 return headers;
             },
             markSent(ordinal = 1) {
@@ -656,6 +680,7 @@ export function createRunCutoff({
             case "cutoff_bound": boundSubmission(message); break;
             case "cutoff_pinned": pinnedSubmission(message); break;
             case "cutoff_ended": endSubmission(message.submission, "ended"); break;
+            case "cutoff_overlap": overlapOf(message); break;
             default: break;
         }
     }
@@ -926,6 +951,9 @@ export function createRunCutoff({
         if (cutoff.boundTimer !== null) stopTimer(cutoff.boundTimer);
         cutoff.timer = cutoff.boundTimer = null;
         cutoffs.delete(cutoff.n);
+        if (reason === "limit" && cutoff.submission) {
+            pastLimit = [...pastLimit, { n: cutoff.n, submission: cutoff.submission }].slice(-MAX_BEFORE);
+        }
         if (reason === "limit" && [...items.values()].some((record) => !record.settled
                 && !record.holdDone && coversRecord({ ...cutoff, ended: "" }, record))) {
             holdStats.limitReleases += 1;
@@ -938,6 +966,7 @@ export function createRunCutoff({
 
     function endSubmission(submission, reason) {
         for (const cutoff of cutoffsOf(submission)) endCutoff(cutoff, reason);
+        pastLimit = pastLimit.filter((cutoff) => cutoff.submission !== String(submission || ""));
     }
 
     function boundSubmission(message) {
@@ -973,6 +1002,26 @@ export function createRunCutoff({
         for (const cutoff of [...cutoffs.values()]) {
             if ((cutoff.heardBound || cutoff.posted) && !alive.has(cutoff.submission)) endCutoff(cutoff, "resume");
         }
+    }
+
+    // What others saved after a run's click that is in its render (Part 2.5), once.
+    function overlapOf(message) {
+        const submission = String(message?.submission || "");
+        const kinds = Array.isArray(message?.kinds) ? message.kinds.map(String) : [];
+        const told = overlapsTold.get(submission);
+        if (!submission || kinds.every((kind) => told?.has(kind))) return;
+        overlapsTold.set(submission, new Set(kinds));
+        while (overlapsTold.size > MAX_OVERLAPS_KEPT) overlapsTold.delete(overlapsTold.keys().next().value);
+        emit("overlap", { submission, promptId: String(message.prompt_id || ""), kinds });
+    }
+
+    // The live runs `record`'s edit was made before: its own cutoff precedes theirs.
+    function runsAfter(record) {
+        const runs = [];
+        for (const cutoff of [...pastLimit, ...cutoffs.values()]) {
+            if (cutoff.n > record.openedAfter && cutoff.submission) runs.push(cutoff.submission);
+        }
+        return runs.slice(-MAX_BEFORE);
     }
 
     // Whether `cutoff` holds an item of `projectId` ("" holds while any is unpinned).
@@ -1288,6 +1337,8 @@ export function createRunCutoff({
         onWaiting: (listener) => { listeners.waiting.add(listener); return () => listeners.waiting.delete(listener); },
         onFailed: (listener) => { listeners.failed.add(listener); return () => listeners.failed.delete(listener); },
         onOutcome: (listener) => { listeners.outcome.add(listener); return () => listeners.outcome.delete(listener); },
+        onOverlap: (listener) => { listeners.overlap.add(listener); return () => listeners.overlap.delete(listener); },
+        surface,
         whenSettled,
         takeUntold,
         markTold(id) {
@@ -1380,15 +1431,52 @@ export function toldText(entry) {
     return entry?.outcome === "refused" ? `${what} was not saved` : `${what} could not be confirmed`;
 }
 
+const OVERLAP_PLACES = { window: "in another window", app: "in the Sonder App", client: "by another program" };
+
 /**
- * The page's one teller (Part 1.4): an item made while an editor showed its project
+ * The overlap notice's words (Part 2.5), `{title, detail}`, for what the server found in
+ * a run's render that was saved after its click. `surface` picks the button's name.
+ * The title is short because a toast shows it on one line; the sentences wrap below it.
+ */
+export function overlapText(kinds, surface = "") {
+    const found = new Set(kinds || []);
+    const pressed = surface === "app" ? "Generate" : "Run";
+    const lines = [];
+    const places = Object.keys(OVERLAP_PLACES).filter((kind) => found.has(kind)).map((kind) => OVERLAP_PLACES[kind]);
+    if (places.length) {
+        const where = places.length > 1 ? `${places.slice(0, -1).join(", ")} and ${places.at(-1)}` : places[0];
+        lines.push(`Changes saved ${where} after you pressed ${pressed} are in this run.`);
+    }
+    if (found.has("repair")) {
+        lines.push(`The project was repaired after you pressed ${pressed}; this run uses the repaired project.`);
+    }
+    if (found.has("after_click")) lines.push(`An edit you made after pressing ${pressed} is in this run.`);
+    if (found.has("unknown")) {
+        lines.push(lines.length ? "Changes saved elsewhere may be in it too."
+            : `This run may include changes saved elsewhere after you pressed ${pressed}.`);
+    }
+    if (!lines.length) return { title: "", detail: "" };
+    const sure = lines.length > 1 || !found.has("unknown");
+    return { title: sure ? "Later changes are in this run" : "Later changes may be in this run",
+        detail: lines.join(" ") };
+}
+
+/**
+ * The page's one teller (Part 1.4, and the overlap notice of Part 2.5): an item made while an editor showed its project
  * that settles refused or unknown once no open editor shows it (it closed with Exit,
  * switched project, or was displaced) is told once. Otherwise the open editor's own conflict handling tells
- * it. `notify(title, detail)` draws it. Returns the unsubscribe.
+ * it. `notify(title, detail, source)` draws it. Returns the unsubscribe.
  */
 export function installOutcomeTeller(cutoff, notify) {
     if (!cutoff?.onOutcome || cutoff.stub) return () => {};
-    return cutoff.onOutcome((event) => {
+    const stopOverlap = cutoff.onOverlap((event) => {
+        const { title, detail } = overlapText(event.kinds, cutoff.surface);
+        if (!title) return;
+        try {
+            notify(title, detail, OVERLAP_SOURCE);
+        } catch (_error) { /* the notice is best-effort */ }
+    });
+    const stopOutcome = cutoff.onOutcome((event) => {
         if (event.outcome !== "refused" && event.outcome !== "unknown") return;
         // Microtask: an editor closing in the same task as the reply counts as closed.
         queueMicrotask(() => {
@@ -1396,11 +1484,20 @@ export function installOutcomeTeller(cutoff, notify) {
             const told = cutoff.takeUntold((record) => record.id === event.id && record.openedInEditor);
             if (!told.length) return;
             try {
-                notify(toldText(told[0]), "It was made before the editor closed or moved to another project.");
+                notify(toldText(told[0]), "It was made before the editor closed or moved to another project.",
+                    TOLD_SOURCE);
             } catch (_error) { /* the notice is best-effort */ }
         });
     });
+    return () => {
+        stopOverlap();
+        stopOutcome();
+    };
 }
+
+// Notification sources: one toast each, so repeated runs do not stack.
+const TOLD_SOURCE = "run-cutoff-told";
+const OVERLAP_SOURCE = "run-cutoff-overlap";
 
 function projectIdOf(url) {
     const match = String(url || "").match(/\/sonder-editor\/project\/([^/?#]+)/);

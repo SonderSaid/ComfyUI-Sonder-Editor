@@ -41,6 +41,7 @@ import stat
 import threading
 import time
 
+from . import project_commit_journal
 from .path_security import project_state_root
 from .project_file_lock import CONTENDED, HELD, ProjectFileLock
 
@@ -92,15 +93,18 @@ class PinError(Exception):
 class RunPin:
     """One pin file. Immutable; copying a model that carries it keeps the same object."""
 
-    __slots__ = ("project_key", "name", "path", "linked", "size", "mtime_ns", "_stat")
+    __slots__ = ("project_key", "name", "path", "linked", "size", "mtime_ns", "root", "_stat")
 
-    def __init__(self, project_key, name, path, linked, info):
+    def __init__(self, project_key, name, path, linked, info, root=None):
         self.project_key = project_key
         self.name = name
         self.path = path
         self.linked = linked
         self.size = info.st_size
         self.mtime_ns = info.st_mtime_ns
+        # The root it holds (`project_commit_journal.Identity`): its own file for a link,
+        # the file it was read from for a copy, None when that changed under the read.
+        self.root = root
         self._stat = info
 
     def __deepcopy__(self, memo):
@@ -362,14 +366,16 @@ def _create(state, root):
     except OSError:
         # FAT and exFAT have no links; NTFS allows 1023 per file. Copy instead.
         linked = False
+    source = None
     if not linked:
-        _copy(state, root, base + ".part", path)
+        source = _copy(state, root, base + ".part", path)
     try:
         info = os.lstat(path)
     except OSError:
         state.doomed.add(base + ".json")
         raise PinError("missing") from None
-    return RunPin(state.key, base + ".json", path, linked, info)
+    return RunPin(state.key, base + ".json", path, linked, info,
+                  project_commit_journal.identity_of(info) if linked else source)
 
 
 def _copy(state, root, part_name, path):
@@ -377,7 +383,8 @@ def _copy(state, root, part_name, path):
     root is read, and any ``.part`` stops collection, so what the copy holds is protected
     from the moment it is read. A ``.part`` that cannot be removed after a failure is
     kept doomed, so the liveness lock stays and the delete is retried (a reclaimer
-    removes it if this process dies)."""
+    removes it if this process dies). Returns the identity of the root it read, or None
+    when the root changed meanwhile."""
     part = os.path.join(state.pins_dir, part_name)
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
              | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
@@ -387,7 +394,9 @@ def _copy(state, root, part_name, path):
         raise PinError("copy_failed") from None
     try:
         with os.fdopen(fd, "wb") as handle:
+            before = _identity(root)
             payload = _read_bytes(root)
+            source = before if before is not None and before == _identity(root) else None
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
@@ -400,6 +409,14 @@ def _copy(state, root, part_name, path):
         if isinstance(exc, OSError):
             raise PinError("copy_failed") from None
         raise
+    return source
+
+
+def _identity(path):
+    try:
+        return project_commit_journal.identity_of(os.stat(path))
+    except OSError:
+        return None
 
 
 def _rename(source, target):

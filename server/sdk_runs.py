@@ -41,8 +41,9 @@ stand in for it.
   scope they imply is computed once per prompt and shared by its release record
   and its bound run.
 
-Stdlib only and thread-safe: the hook runs on ComfyUI's prompt-worker thread and
-routes run on the event loop. Everything here is ephemeral by design; ComfyUI's
+No project layer (the standard library, and the commit journal's baseline) and
+thread-safe: the hook runs on ComfyUI's prompt-worker thread and routes run on the
+event loop. Everything here is ephemeral by design; ComfyUI's
 queue does not survive a restart either.
 """
 
@@ -57,6 +58,8 @@ import threading
 import time
 import uuid
 from typing import Any, Callable
+
+from . import project_commit_journal
 
 logger = logging.getLogger(__name__)
 
@@ -822,8 +825,12 @@ def _adopt_locked(bound: dict[str, Any], owner: tuple, editors=(), purpose: str 
         bound["purpose"] = "branch"
 
 
-def register_receipt(receipt: str, owner: tuple, editors=(), purpose: str = "run") -> tuple[str, str]:
+def register_receipt(receipt: str, owner: tuple, editors=(), purpose: str = "run",
+                     pressed: Any = None) -> tuple[str, str]:
     """Register a canvas run's receipt. Returns ``(code, prompt_id)``.
+
+    ``pressed``: ``(page id, journal baseline)`` of the page the run was pressed on, when
+    another page posts it (a mounted tab's View pane Run, Part 2.5).
 
     ``prompt_id`` is set when ComfyUI already queued the prompt (``put`` came
     first): its bound run was observed unowned until now and takes this owner.
@@ -847,7 +854,7 @@ def register_receipt(receipt: str, owner: tuple, editors=(), purpose: str = "run
                 return "too_many", ""
         _RECEIPTS[receipt] = {
             "owner": owner, "editors": editors, "purpose": purpose, "project_ids": project_ids,
-            "registered_at": now,
+            "registered_at": now, "pressed": pressed,
             # A prompt queued before its registration keeps the order it was queued in.
             "seq": parked["seq"] if parked else next(_SEQ),
             "prompt_id": parked["prompt_id"] if parked else "",
@@ -1262,6 +1269,10 @@ _CUTOFF_WAKERS: list[Callable[[], None]] = []
 # A held submission is never released, abandoned or aged out, so a child put after
 # an earlier child finished still binds to it.
 _CUTOFF_HOLDS: dict[str, int] = {}
+# The overlap notice's baseline of a Generate whose submission does not exist yet (Part
+# 2.5): submission id -> the commit journal's `Baseline` at its click. Bounded.
+_CUTOFF_CLICKED: "collections.OrderedDict[str, Any]" = collections.OrderedDict()
+CUTOFF_MAX_CLICKED = 256
 # Run pins (Phase 2, Part 2.3). Set on every cutoff change and bind: the pin worker
 # (`run_cutoff`, its own thread) wakes and asks `cutoff_pin_work` what to do. Pins a
 # released submission held, ``(project directory, owner)``, for the worker to let go:
@@ -1317,6 +1328,8 @@ VERDICT_DUPLICATE, VERDICT_NEVER_ISSUED, VERDICT_EXPIRED = "duplicate", "never_i
 VERDICT_ABANDONED, VERDICT_CAPPED = "abandoned", "capped"
 # A replay of a released id, or `p = 0`: reads live (the plan's *Replays read live*).
 VERDICT_LEGACY = "legacy"
+# What a page says it is (``cutoff_hello.surface``, Part 2.5).
+SURFACES = frozenset({"canvas", "tab", "app"})
 # Channel states.
 CHANNEL_NONE, CHANNEL_OPEN, CHANNEL_GOING_AWAY, CHANNEL_GRACE = "none", "open", "going_away", "grace"
 GOING_AWAY_CLOSE_CODE = 1001
@@ -1360,7 +1373,7 @@ def _new_page_locked(page_id: str, now: float) -> dict[str, Any]:
         "acked_seq": 0, "issued": collections.OrderedDict(), "released": collections.deque(),
         "tombstones": collections.deque(), "facts": collections.OrderedDict(),
         "evicted": collections.OrderedDict(), "submissions": set(), "sent_ids": set(),
-        "seen_at": now, "gone_at": 0.0, "conn": 0,
+        "seen_at": now, "gone_at": 0.0, "conn": 0, "surface": "",
     }
     _CUTOFF_PAGES[page_id] = page
     _trim_pages_locked(now)
@@ -1743,14 +1756,15 @@ def _issue_locked(page: dict[str, Any], count: int) -> list[str]:
     return ids
 
 
-def cutoff_hello(page_id: Any, resume: Any = "", open_sent=()) -> dict[str, Any]:
+def cutoff_hello(page_id: Any, resume: Any = "", open_sent=(), surface: Any = "") -> dict[str, Any]:
     """A page opened (or reopened) its channel.
 
     Same page id and its resume secret: the page resumes, and the outcomes of the
     open, sent items it names are restated. A page id held under another secret
     starts a new page identity (``page_id`` in the answer). Returns
     ``{page_id, resume, ids, incarnation, outcomes, seq, resumed, conn}``; ``conn``
-    names this connection for `cutoff_channel_closed`.
+    names this connection for `cutoff_channel_closed`. ``surface`` (``canvas``, ``tab``,
+    ``app``) is for the overlap notice's words only.
     """
     now = time.time()
     page_id = _uuid(page_id)
@@ -1771,6 +1785,8 @@ def cutoff_hello(page_id: Any, resume: Any = "", open_sent=()) -> dict[str, Any]
             resume = secrets.token_urlsafe(24)
             page["secret_hash"] = _secret_hash(resume)
             page["acked_seq"] = 0
+        if isinstance(surface, str) and surface in SURFACES:
+            page["surface"] = surface
         page["channel"] = CHANNEL_OPEN
         page["closed_at"] = 0.0
         page["gone_at"] = 0.0
@@ -1910,6 +1926,12 @@ def _new_submission_locked(sub_id: str, page_id: str, kind: str, state: str, now
         # one naming nothing (Part 2.4: the pages hold their later edits until then).
         "projects": {}, "pin_dirs": {}, "pins": {}, "pin_failed": {}, "pin_taking": set(),
         "told_bound": set(), "bound_said": False,
+        # The overlap notice (Part 2.5): the commit journal's position when this run
+        # first reached the server (its Generate, its list or its put), and the kinds
+        # told so far. ``pressed``: the page to tell and its own baseline, when the run
+        # was pressed on another page than the one that posted it (`bind_cutoff`).
+        "baseline": _CUTOFF_CLICKED.pop(sub_id, None) or project_commit_journal.baseline(),
+        "overlap": [], "pressed": None,
     }
     _CUTOFF_SUBMISSIONS[sub_id] = sub
     return sub
@@ -1923,18 +1945,21 @@ def _malformed_items(items: Any) -> bool:
     return any(not isinstance(raw, dict) or not _uuid(raw.get("id")) for raw in items)
 
 
-def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas") -> str:
+def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas",
+                 baseline: Any = None) -> str:
     """The page's item list for a cutoff it sealed. Items are resolved already:
     ``[{"id", "kind", "label", "project_dir", "project", "state"}]``.
 
     Accepted only from the page the id was issued to, for that submission. Returns
     ``"ok"`` or why not (``not_issued``, ``other_page``, ``duplicate_list``), or
     ``malformed`` for a list that cannot be taken whole (`_malformed_items`), which
-    settles the submission failed.
+    settles the submission failed. ``baseline``: the commit journal's as the message
+    arrived (default: now), for the overlap notice (Part 2.5).
     """
     page_id = _uuid(page_id)
     sub_id = sub_id if is_cutoff_id(sub_id) else ""
     now = time.time()
+    baseline = baseline or project_commit_journal.baseline()
     with _LOCK:
         page = _CUTOFF_PAGES.get(page_id)
         if page is None or not sub_id:
@@ -1952,6 +1977,7 @@ def cutoff_items(page_id: Any, sub_id: Any, items: Any, *, kind: str = "canvas")
             over = _over_cap_locked(page_id)
             sub = _new_submission_locked(sub_id, page_id, kind, "sealed", now)
             sub["capped"] = over
+            sub["baseline"] = min(sub["baseline"], baseline)
         elif sub["page_id"] != page_id:
             return "other_page"
         elif sub["items_known"]:
@@ -2074,6 +2100,20 @@ def cutoff_posted(page_id: Any, sub_id: Any, prompt_id: Any) -> bool:
 
 
 # -- the Sonder App's Generate (Part 1.4) -----------------------------------------------
+
+def cutoff_clicked(sub_id: Any) -> None:
+    """A Generate arrived: what is saved from now until its pin is later than its click
+    (Part 2.5). It may reach its first put much later (another Generate's turn, the
+    proxy starting), so its baseline is taken here."""
+    if not is_cutoff_id(sub_id):
+        return
+    with _LOCK:
+        if sub_id not in _CUTOFF_ISSUED or sub_id in _CUTOFF_CLICKED:
+            return
+        _CUTOFF_CLICKED[sub_id] = project_commit_journal.baseline()
+        while len(_CUTOFF_CLICKED) > CUTOFF_MAX_CLICKED:
+            _CUTOFF_CLICKED.popitem(last=False)
+
 
 def cutoff_hold(sub_id: Any, count: int = 1) -> bool:
     """A Generate holds its submission until each of its children is put or definitely
@@ -2267,6 +2307,7 @@ def _drop_item_refs_locked(sub: dict[str, Any]) -> None:
 
 def _release_id_locked(sub_id: str, page_id: str) -> None:
     _CUTOFF_ISSUED.pop(sub_id, None)
+    _CUTOFF_CLICKED.pop(sub_id, None)
     page = _CUTOFF_PAGES.get(page_id)
     if page is not None:
         page["issued"].pop(sub_id, None)
@@ -2581,14 +2622,17 @@ def _invite_bound_waits_locked(host_id: str, project_key: str, now: float) -> li
     return events
 
 
-def cutoff_join(page_id: Any, sub_id: Any, items: Any) -> str:
+def cutoff_join(page_id: Any, sub_id: Any, items: Any, *, baseline: Any = None) -> str:
     """An invited page's list for a run (``cutoff_join``): accepted once, only from a
     page the server invited into that submission; anything else is ``not_invited``
     (a stale answer after a takeover, a page that was never asked). A list that cannot
-    be taken whole fails that tab's part of the run (``malformed``)."""
+    be taken whole fails that tab's part of the run (``malformed``). ``baseline``: the
+    commit journal's as the answer arrived; what that page saved before it is not later
+    than the run (Part 2.5)."""
     page_id = _uuid(page_id)
     sub_id = sub_id if is_cutoff_id(sub_id) else ""
     now = time.time()
+    baseline = baseline or project_commit_journal.baseline()
     with _LOCK:
         sub = _CUTOFF_SUBMISSIONS.get(sub_id) if sub_id else None
         invite = sub["invites"].get(page_id) if sub is not None and page_id else None
@@ -2622,6 +2666,7 @@ def cutoff_join(page_id: Any, sub_id: Any, items: Any) -> str:
             invite["items"][item_id] = (str(raw.get("project_dir") or ""), str(raw.get("project") or "")[:256])
             touched.append(item_id)
         invite["listed"] = True
+        invite["baseline"] = baseline
         events = _changed_locked(page, touched, now)
         _settle_check_locked(sub, now)
         _notify_changed_locked()
@@ -2970,6 +3015,18 @@ def _freshness_locked(sub_id: str, p: int, prompt_id: str, child: int | None, no
     return VERDICT_NEVER_ISSUED, None
 
 
+def _pressed_locked(prompt: dict[str, Any]) -> tuple[str, Any] | None:
+    """``(page id, baseline)`` of the page this prompt's run was pressed on, from its
+    registration (`register_receipt`), or None: the page that posts it."""
+    for node in prompt.values():
+        meta = node.get("_meta") if isinstance(node, dict) else None
+        receipt = meta.get("sonder_receipt") if isinstance(meta, dict) else None
+        entry = _RECEIPTS.get(receipt) if isinstance(receipt, str) else None
+        if entry is not None and entry.get("pressed") and not entry["prompt_id"]:
+            return entry["pressed"]
+    return None
+
+
 def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
     """Bind every Editor's cutoff stamp in a queued prompt to its submission.
 
@@ -3067,12 +3124,15 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
             # A run with nothing for the worker to resolve (linked or empty project
             # inputs) tells its pages now that it pins nothing they hold for (Part 2.4).
             told: set[str] = set()
+            pressed = _pressed_locked(prompt)
             for _editor, (sub_id, _p, _child), _project, _host in stamps:
                 binding = _CUTOFF_BINDINGS.get((prompt_id, _editor)) or {}
                 sub = _CUTOFF_SUBMISSIONS.get(binding.get("submission") or "")
                 if sub is None or sub["id"] in told or binding.get("verdict") != VERDICT_OK:
                     continue
                 told.add(sub["id"])
+                if pressed is not None and sub["pressed"] is None and pressed[0] != sub["page_id"]:
+                    sub["pressed"] = pressed
                 events.extend(_bound_if_resolved_locked(sub))
         _notify_changed_locked()
         count = sum(1 for key in _CUTOFF_BINDINGS if key[0] == prompt_id)
@@ -3470,7 +3530,7 @@ def _pin_restate_locked(page_id: str) -> list[dict[str, Any]]:
     belongs to, after its ``cutoff_ready``."""
     events: list[dict[str, Any]] = []
     for sub in _CUTOFF_SUBMISSIONS.values():
-        if page_id in _pin_pages_locked(sub):
+        if page_id in _pin_pages_locked(sub) or page_id == _told_page_locked(sub):
             events.extend(_sub_restate_locked(sub, page_id))
     return events
 
@@ -3482,7 +3542,105 @@ def _sub_restate_locked(sub: dict[str, Any], page_id: str) -> list[dict[str, Any
         events.extend(event for event in _bound_events_locked(sub) if event["page_id"] == page_id)
     for directory in [*sub["pins"], *(d for d in sub["pin_failed"] if d not in sub["pins"])]:
         events.extend(event for event in _pinned_events_locked(sub, directory) if event["page_id"] == page_id)
+    if sub["overlap"] and page_id == _told_page_locked(sub):
+        events.append(_overlap_event_locked(sub))
     return events
+
+
+# -- the overlap notice (Phase 2, Part 2.5) ---------------------------------------------
+#
+# The pin holds whatever was committed before it, so an edit another writer commits
+# between the cutoff and the pin is in the render (guarantee 3), and the page the run
+# was pressed on is told, once per kind. The commit journal (`project_commit_journal`)
+# says what was committed since the baseline; here each commit is judged against the
+# submission.
+#
+# Not told: the run's own items; takes and a job's status or removal (a job another
+# window stages is told, contract 6); saves that do not bump the version; asset syncs;
+# writes no run reads. Told, by kind:
+OVERLAP_WINDOW, OVERLAP_APP, OVERLAP_REPAIR, OVERLAP_CLIENT, OVERLAP_AFTER_CLICK, OVERLAP_UNKNOWN = (
+    "window",       # another page's edit
+    "app",          # a Sonder App page's, when the run is not one's
+    "repair",       # Check and repair
+    "client",       # a run-reading write that names no page (an API client)
+    "after_click",  # this run's own pages', made after its cutoff: a floor write, a hold
+                    # that ended at its limit, a pin taken at the read
+    "unknown",      # something else may have been saved: the journal cannot say
+)
+
+
+def _told_page_locked(sub: dict[str, Any]) -> str:
+    """The page an overlap is told to: the one the run was pressed on."""
+    return sub["pressed"][0] if sub["pressed"] else sub["page_id"]
+
+
+def cutoff_overlap_baseline(sub_id: Any) -> tuple[bool, Any]:
+    """``(measured, baseline)``: whether this submission has a page to tell, and the
+    journal's baseline."""
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is None or not _told_page_locked(sub):
+            return False, None
+        return True, sub["pressed"][1] if sub["pressed"] else sub["baseline"]
+
+
+def _overlap_kind_locked(sub: dict[str, Any], entry: Any) -> str:
+    """What one journal entry is to this run: a kind, or "" for nothing to tell."""
+    writer = entry.writer
+    if not entry.bumped or not writer["kind"]:
+        return ""
+    page_id, edit_id = writer["page_id"], writer["edit_id"]
+    told_page = _told_page_locked(sub)
+    invite = sub["invites"].get(page_id) if page_id else None
+    own = bool(page_id) and (page_id in (sub["page_id"], told_page) or invite is not None)
+    if own:
+        if page_id == sub["page_id"]:
+            # A canvas page running a tab's request sealed its own cutoff after the
+            # tab's click: what it saved before that is not later than its part.
+            listed = edit_id in sub["item_kinds"] or entry.position <= sub["baseline"].position
+        elif invite is not None:
+            # An invited page's cutoff is its answer: what it saved before that is not
+            # later than the run, listed or not (refinement 7).
+            answered = invite.get("baseline")
+            listed = (edit_id in invite["items"]
+                      or (answered is not None and entry.position <= answered.position))
+        else:
+            listed = False
+        if listed or sub["id"] in writer["before"]:
+            return ""
+    if writer["kind"] == "repair":
+        return OVERLAP_REPAIR
+    if own:
+        return OVERLAP_AFTER_CLICK
+    if not page_id:
+        return OVERLAP_CLIENT
+    surface = (_CUTOFF_PAGES.get(page_id) or {}).get("surface", "")
+    origin = (_CUTOFF_PAGES.get(told_page) or {}).get("surface", "")
+    return OVERLAP_APP if surface == "app" and origin != "app" else OVERLAP_WINDOW
+
+
+def _overlap_event_locked(sub: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "overlap", "page_id": _told_page_locked(sub), "submission": sub["id"],
+            "prompt_id": min(sub["prompt_ids"], default=""), "kinds": list(sub["overlap"])}
+
+
+def cutoff_note_overlap(sub_id: Any, entries: Any, certain: bool) -> list[str]:
+    """What the commit journal found between a run's baseline and one of its pins: tell
+    its page (``cutoff_overlap``) when it adds a kind. Returns the kinds so far."""
+    events: list[dict[str, Any]] = []
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is None or not _told_page_locked(sub):
+            return []
+        found = {_overlap_kind_locked(sub, entry) for entry in entries or ()} - {""}
+        if not certain:
+            found.add(OVERLAP_UNKNOWN)
+        if found - set(sub["overlap"]):
+            sub["overlap"] = sorted(found | set(sub["overlap"]))
+            events = [_overlap_event_locked(sub)]
+        kinds = list(sub["overlap"])
+    _emit(events)
+    return kinds
 
 
 def cutoff_pin_state() -> dict[str, Any]:
@@ -3604,6 +3762,7 @@ def reset_for_tests() -> None:
         _CUTOFF_TOMBSTONES.clear()
         _CUTOFF_WAKERS.clear()
         _CUTOFF_HOLDS.clear()
+        _CUTOFF_CLICKED.clear()
         _TAB_HOSTS.clear()
         _TAB_PAGE_INDEX.clear()
         _CUTOFF_LOST.clear()

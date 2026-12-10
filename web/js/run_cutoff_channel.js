@@ -48,6 +48,7 @@ export function createCutoffChannel({
     setTimer = (callback, ms) => setTimeout(callback, ms),
     clearTimer = (handle) => clearTimeout(handle),
     pageId: initialPageId = "",
+    surface = "",
     openSent = () => [],
     onReady = () => {},
     onMessage = () => {},
@@ -132,6 +133,8 @@ export function createCutoffChannel({
     const sayHello = () => {
         if (!ws || ws.readyState !== 1) return;
         const hello = { type: "cutoff_hello", page_id: pageId };
+        // What this page is, for the overlap notice's words (Part 2.5).
+        if (surface) hello.surface = surface;
         if (resume) {
             hello.resume = resume;
             // Only a page that can resume names its open sent items: a new identity

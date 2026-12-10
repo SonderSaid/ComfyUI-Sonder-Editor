@@ -939,6 +939,8 @@ class SdkRunner:
         # Gate and count with no await between them: an uninstall reserved
         # before this point is seen, and one reserved after waits for it.
         self._check_not_uninstalling()
+        cutoff = _Cutoff.of(cutoff, wait_epoch)
+        sdk_runs.cutoff_clicked(cutoff.submission)  # before any wait (Part 2.5)
         self._generating += 1
         # Until its last submit, this Generate may still add runs to the session:
         # no other session absorbs it meanwhile.
@@ -946,7 +948,7 @@ class SdkRunner:
         try:
             return await self._generate(session, template_id, expected_template_id, count, editor_values,
                                         render_cache_max_bytes, tab_session_id, editor_values_seq, epoch,
-                                        _Cutoff.of(cutoff, wait_epoch))
+                                        cutoff)
         finally:
             session.generating -= 1
             self._generating -= 1
@@ -1303,6 +1305,8 @@ class SdkRunner:
         target = str(target or "").strip() if isinstance(target, (str, int)) and not isinstance(target, bool) else ""
         if not target:
             raise SdkError("Choose an output to run.", "invalid_target")
+        cutoff = _Cutoff.of(cutoff, wait_epoch)
+        sdk_runs.cutoff_clicked(cutoff.submission)  # before any wait (Part 2.5)
         capability = await asyncio.to_thread(run_control.branch_capability)
         if not capability["ok"]:
             raise SdkError("This ComfyUI can't run one output on its own.", "unsupported", 409,
@@ -1313,7 +1317,7 @@ class SdkRunner:
         try:
             return await self._run_branch(session, template_id, expected_template_id, target, editor_values,
                                           render_cache_max_bytes, tab_session_id, editor_values_seq, epoch,
-                                          _Cutoff.of(cutoff, wait_epoch))
+                                          cutoff)
         finally:
             session.generating -= 1
             self._generating -= 1

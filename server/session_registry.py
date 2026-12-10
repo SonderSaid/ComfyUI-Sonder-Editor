@@ -12,7 +12,8 @@ from typing import Any, Callable
 
 from aiohttp import web
 
-from . import control_descriptors, control_rows, control_views, sdk_runs, validation_refusal
+from . import (
+    control_descriptors, control_rows, control_views, project_commit_journal, sdk_runs, validation_refusal)
 
 logger = logging.getLogger("sonder_editor")
 
@@ -1736,6 +1737,7 @@ async def post_run_request(project_id: str, host_id: str, session_id: str, reque
             return {"ok": False, "code": "cutoff_not_issued"}
     key, events = _host_key(project_id, host_id), []
     now = time.time()
+    clicked = project_commit_journal.baseline()
     async with _lock:
         requests = _prune_run_requests_locked(key, now)
         existing = requests.get(request_id)
@@ -1760,10 +1762,16 @@ async def post_run_request(project_id: str, host_id: str, session_id: str, reque
             else:
                 cleaned_needs["widget_rev"] = min(cleaned_needs["widget_rev"], _widget_revs.get(key, 0))
                 held = bool(submission) and sdk_runs.cutoff_hold(submission)
+                # With nothing pending the run's submission is the canvas's: what it
+                # includes that was saved since this click is still told here (Part 2.5).
+                page = "" if submission else next(
+                    (page_id for page_id, info in _tab_pages.get(key, {}).items()
+                     if info.get("session_id") == session_id), "")
                 request = {"request_id": request_id, "target": target, "state": "pending", "outcome": None,
                            "created": now, "ended": 0.0, "claimed_at": 0.0, "session_id": session_id,
                            "lineage": str(owner.get("lineage") or ""), "cutoff": submission, "held": held,
-                           "needs": cleaned_needs, "claimer": None}
+                           "needs": cleaned_needs, "claimer": None,
+                           "pressed": (page, clicked) if page else None}
                 requests[request_id] = request
                 _run_requests[key] = requests
                 result = _run_request_answer(key, request, now, session_id, events)
@@ -1815,7 +1823,7 @@ async def claim_run_requests(project_id: str, host_id: str, session_id: str, pag
                         _end_run_request_locked(key, request, {"state": "refused", "code": "cutoff_lost"}, events)
                         continue
                 registered, _prompt = runs.register_receipt(request["request_id"], ("host", key[0], key[1]),
-                                                            purpose="branch")
+                                                            purpose="branch", pressed=request["pressed"])
                 if registered != runs.REGISTER_OK:
                     _end_run_request_locked(key, request, {"state": "refused", "code": registered}, events)
                     continue
