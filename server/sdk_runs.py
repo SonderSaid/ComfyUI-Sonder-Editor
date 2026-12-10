@@ -50,6 +50,7 @@ import collections
 import hashlib
 import itertools
 import logging
+import os
 import re
 import secrets
 import threading
@@ -1261,6 +1262,14 @@ _CUTOFF_WAKERS: list[Callable[[], None]] = []
 # A held submission is never released, abandoned or aged out, so a child put after
 # an earlier child finished still binds to it.
 _CUTOFF_HOLDS: dict[str, int] = {}
+# Run pins (Phase 2, Part 2.3). Set on every cutoff change and bind: the pin worker
+# (`run_cutoff`, its own thread) wakes and asks `cutoff_pin_work` what to do. Pins a
+# released submission held, ``(project directory, owner)``, for the worker to let go:
+# a release blocks on file I/O, so it never runs under ``_LOCK``.
+_PIN_SIGNAL = threading.Event()
+_PIN_RELEASES: list[tuple[str, str]] = []
+# Submissions with a project still to resolve or a directory not yet pinned or failed.
+_PIN_OPEN: set[str] = set()
 
 CUTOFF_ID_PREFIX = "c1"
 CUTOFF_ID_BATCH = 16
@@ -1585,6 +1594,7 @@ def add_cutoff_waker(waker: Callable[[], None]) -> Callable[[], None]:
 
 def _notify_changed_locked() -> None:
     _CUTOFF_CHANGED.notify_all()
+    _PIN_SIGNAL.set()
     for waker in list(_CUTOFF_WAKERS):
         try:
             waker()
@@ -1791,7 +1801,9 @@ def cutoff_hello(page_id: Any, resume: Any = "", open_sent=()) -> dict[str, Any]
                   "conn": page["conn"],
                   # Asks this page has not answered (Phase 1b.2), restated as outcomes are;
                   # the channel sends them after `cutoff_ready`.
-                  "asks": _open_asks_locked(page_id) if resumed else []}
+                  "asks": _open_asks_locked(page_id) if resumed else [],
+                  # Its runs' bound projects and pins (Part 2.3), restated the same way.
+                  "pins": _pin_restate_locked(page_id) if resumed else []}
     _emit(events)
     return answer
 
@@ -1882,6 +1894,18 @@ def _new_submission_locked(sub_id: str, page_id: str, kind: str, state: str, now
         "invites": {},
         # Lost-edits records of tabs that died with unsaved edits, read once.
         "lost": [],
+        # Every child ordinal a put admitted, kept until the submission is released:
+        # a repeat of a child that already finished is a duplicate (Part 2.3).
+        "admitted": set(),
+        # Run pins (Part 2.3). ``projects``: each bound Editor's project input ->
+        # its canonical directory, None until the pin worker resolved it, "" when it
+        # does not resolve (that Editor's read asks for its pin itself).
+        # ``pin_dirs``: canonical directory -> the directory to pin. ``pins``,
+        # ``pin_failed`` (a `PinError` code) and ``pin_taking`` (a take in flight)
+        # are keyed by canonical directory. ``told_bound``: directories named in a
+        # ``cutoff_bound`` already.
+        "projects": {}, "pin_dirs": {}, "pins": {}, "pin_failed": {}, "pin_taking": set(),
+        "told_bound": set(),
     }
     _CUTOFF_SUBMISSIONS[sub_id] = sub
     return sub
@@ -2260,10 +2284,21 @@ def _cancel_asks_locked(sub: dict[str, Any]) -> None:
     _emit(events)  # the listeners only hand events to their sockets' loops
 
 
+def _queue_pin_releases_locked(sub: dict[str, Any]) -> None:
+    """A submission ended: its pins go to the pin worker to let go (Part 2.3). A take
+    still in flight is let go by the worker when it finds the submission gone."""
+    for directory in sub["pins"]:
+        _PIN_RELEASES.append((sub["pin_dirs"].get(directory) or directory, sub["id"]))
+    sub["pins"].clear()
+    _PIN_OPEN.discard(sub["id"])
+    _PIN_SIGNAL.set()
+
+
 def _release_submission_locked(sub: dict[str, Any]) -> None:
     _cancel_asks_locked(sub)
     _drop_item_refs_locked(sub)
     _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
+    _queue_pin_releases_locked(sub)
     if sub["page_id"]:
         _release_id_locked(sub["id"], sub["page_id"])
 
@@ -2272,6 +2307,7 @@ def _abandon_submission_locked(sub: dict[str, Any]) -> None:
     _cancel_asks_locked(sub)
     _drop_item_refs_locked(sub)
     _CUTOFF_SUBMISSIONS.pop(sub["id"], None)
+    _queue_pin_releases_locked(sub)
     page = _CUTOFF_PAGES.get(sub["page_id"])
     if page is not None:
         page["submissions"].discard(sub["id"])
@@ -2689,7 +2725,7 @@ def _invites_read_locked(sub: dict[str, Any], directory: str,
 
 
 def _lost_read_locked(sub: dict[str, Any], directory: str, now: float,
-                      base: dict[str, Any]) -> dict[str, Any] | None:
+                      base: dict[str, Any], *, consume: bool = True) -> dict[str, Any] | None:
     """The lost-edits records this read tells: a wait while one of their edits still
     has a request in flight, a failure (once) when any did not commit, None otherwise.
     A record a read decided is done: later runs read the live project."""
@@ -2712,11 +2748,16 @@ def _lost_read_locked(sub: dict[str, Any], directory: str, now: float,
             lost += bad
     if waiting:
         return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
-    for record in deciding:
-        _end_lost_record_locked(record)
+    if consume:
+        for record in deciding:
+            _end_lost_record_locked(record)
     if lost:
         failures = [(str(lost), OUTCOME_UNKNOWN, CODE_LOST_EDITS)]
-        return {**base, "state": READ_FAIL, "verdict": OUTCOME_UNKNOWN, "message": _failure_message(failures)}
+        # `lost_only`: everything else is ready, and one read tells the record and
+        # fails. The pin worker pins on it, since which run's read tells it does not
+        # change what the pin holds (audit 2.3 #2).
+        return {**base, "state": READ_FAIL, "verdict": OUTCOME_UNKNOWN, "message": _failure_message(failures),
+                "lost_only": True}
     return None
 
 
@@ -2844,25 +2885,11 @@ def cutoff_stamp(node: Any) -> tuple[str, int, int | None] | None:
     return sub_id[:96], p, child
 
 
-_CUTOFF_BIND_FAILED: "collections.OrderedDict[str, float]" = collections.OrderedDict()
-CUTOFF_MAX_BIND_FAILED = 256
-
-
-def cutoff_bind_failed(prompt_id: Any) -> None:
-    """``put``'s guard: binding this prompt's stamps raised. A ``p: 0`` stamp naming a
-    host must then not read live (H4): nothing says whether its tab was invited."""
-    prompt_id = str(prompt_id or "")[:256]
-    if not prompt_id:
-        return
-    with _LOCK:
-        _CUTOFF_BIND_FAILED[prompt_id] = time.time()
-        while len(_CUTOFF_BIND_FAILED) > CUTOFF_MAX_BIND_FAILED:
-            _CUTOFF_BIND_FAILED.popitem(last=False)
-
-
-def cutoff_bind_did_fail(prompt_id: Any) -> bool:
-    with _LOCK:
-        return str(prompt_id or "")[:256] in _CUTOFF_BIND_FAILED
+def _pool_id_unknown_locked(sub_id: str) -> bool:
+    """A ``p: 0`` stamp's id this process cannot place: none, or not a live, issued or
+    released id. Only a released id is a replay, which reads live (Part 2.3)."""
+    return not sub_id or (sub_id not in _CUTOFF_SUBMISSIONS and sub_id not in _CUTOFF_ISSUED
+                          and sub_id not in _CUTOFF_RELEASED)
 
 
 def cutoff_stamp_host(node: Any) -> str:
@@ -2887,20 +2914,19 @@ def _freshness_locked(sub_id: str, p: int, prompt_id: str, child: int | None, no
     """The freshness verdict for a stamp at ``put``, and the submission it binds (or None)."""
     sub = _CUTOFF_SUBMISSIONS.get(sub_id) if sub_id else None
     if sub is not None:
+        # A child a put already admitted is a repeat, even after it finished (Part
+        # 2.3): the submission remembers every ordinal until it is released.
+        repeat = child is not None and child in sub["admitted"]
         others = sub["prompt_ids"] - {prompt_id}
         if others:
-            if sub["kind"] == "sdk" and child is not None and child not in sub["children"].values():
+            if sub["kind"] == "sdk" and child is not None and not repeat:
                 return VERDICT_OK, sub
             return VERDICT_DUPLICATE, sub
-        if p == 0 and not sub["prompt_ids"]:
-            _release_submission_locked(sub)
-            return VERDICT_LEGACY, None
+        if repeat:
+            return VERDICT_DUPLICATE, sub
         return VERDICT_OK, sub
     owner = _CUTOFF_ISSUED.get(sub_id) if sub_id else None
     if owner is not None:
-        if p == 0:
-            _release_id_locked(sub_id, owner)  # p = 0 creates no submission
-            return VERDICT_LEGACY, None
         # A child index is a Sonder App submission's, whichever of its list and its
         # first put arrives first (audit M-5).
         kind = "sdk" if child is not None else "canvas"
@@ -2908,10 +2934,14 @@ def _freshness_locked(sub_id: str, p: int, prompt_id: str, child: int | None, no
             sub = _new_submission_locked(sub_id, owner, kind, "bound", now)
             sub["capped"] = True
             return VERDICT_CAPPED, sub
-        return VERDICT_OK, _new_submission_locked(sub_id, owner, kind, "bound", now)
+        sub = _new_submission_locked(sub_id, owner, kind, "bound", now)
+        if p == 0:
+            # Nothing was pending (Part 2.3, refinement 1): no list will come. Like a
+            # server-made submission, it has no items, and it is not settled early,
+            # so a tab that binds late is still asked.
+            sub["items_known"] = True
+        return VERDICT_OK, sub
     if sub_id in _CUTOFF_RELEASED:
-        return VERDICT_LEGACY, None
-    if p == 0:
         return VERDICT_LEGACY, None
     if sub_id in _CUTOFF_TOMBSTONES:
         return VERDICT_ABANDONED, None
@@ -2929,9 +2959,12 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
     Called from the queue's ``put`` hook with the receipts pass, before ComfyUI can
     start the prompt, and never skipped by that pass's early returns (H4). Creates one
     binding per stamped Editor with its freshness verdict; a binding over a cap is still
-    created, as ``capped``, so the queue item fails visibly; a legacy ``p = 1`` stamp
-    binds as ``legacy``, which reads live. A prompt id already bound makes every binding of that
-    prompt id ``duplicate``. Returns the number of bindings.
+    created, as ``capped``, so the queue item fails visibly; a legacy stamp (a replay
+    of a released id) binds as ``legacy``, which reads live. Since Part 2.3 every other
+    stamp gets a submission, so its run gets a pin: ``{id, p: 0}`` one with no items,
+    ``{p: 0}`` without an id one the server makes for the prompt. A prompt id already
+    bound makes every binding of that prompt id ``duplicate``. Returns the number of
+    bindings.
     """
     prompt_id = _key(prompt_id)
     if not prompt_id or not isinstance(prompt, dict):
@@ -2954,11 +2987,18 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
         _cutoff_sweep_locked(now)
         already = any(key[0] == prompt_id for key in _CUTOFF_BINDINGS)
         # One server-made submission per prompt, for its Editors whose page had
-        # nothing pending (or a replay) but whose host has tabs (Phase 1b.2).
+        # nothing pending and no pool id (Part 2.3: the run still gets its pin), or
+        # a replay whose host has tabs (Phase 1b.2).
         made = None
         for editor_key, (sub_id, p, child), project, host in stamps:
             if already:
                 verdict, sub = VERDICT_DUPLICATE, None
+            elif p == 0 and _pool_id_unknown_locked(sub_id):
+                # No id, or one this process does not know (evicted, another
+                # incarnation, never issued; audit 2.3 #1): nothing was pending, so
+                # the run gets a server-made submission and its pin, never a live read.
+                made = made if made is not None else _server_submission_locked(now)
+                verdict, sub, sub_id = VERDICT_OK, made, made["id"]
             else:
                 verdict, sub = _freshness_locked(sub_id, p, prompt_id, child, now)
             if host and not already and (host in _TAB_HOSTS or host in _CUTOFF_LOST):
@@ -2974,11 +3014,17 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
                         sub, sub_id, verdict = target, target["id"], VERDICT_OK
                     else:
                         _CUTOFF_SUBMISSIONS.pop(target["id"], None)  # nothing to wait for
-            # A legacy `p = 1` stamp still binds, as `legacy`, which the gate reads live:
-            # a replay of a released id must not fail as unrecorded (audit H-1). A
-            # `p = 0` one needs none: the gate never looks.
-            if verdict == VERDICT_LEGACY and p == 0:
-                continue
+            # A legacy stamp still binds, as `legacy`, which the gate reads live: a
+            # replay of a released id must not fail as unrecorded (audit H-1). Since
+            # Part 2.3 the gate looks up every stamp, `p = 0` too.
+            if sub is not None and verdict == VERDICT_OK:
+                if child is not None:
+                    sub["admitted"].add(child)
+                if project:
+                    # The pin worker resolves it with the Editor's own resolver and
+                    # pins it once the read would go ahead (Part 2.3).
+                    sub["projects"].setdefault(project[:256], None)
+                    _PIN_OPEN.add(sub["id"])
             if sub is not None and verdict in (VERDICT_OK, VERDICT_CAPPED):
                 sub["prompt_ids"].add(prompt_id)
                 sub["state"] = "bound"
@@ -3103,61 +3149,283 @@ def cutoff_read_state(prompt_id: Any, editor_key: Any, directory: str) -> dict[s
         if sub is None:
             return {**base, "state": READ_FAIL, "verdict": "released",
                     "message": _failure_message([("", OUTCOME_UNKNOWN, "released")])}
-        if sub["capped"]:
-            return {**base, "state": READ_FAIL, "verdict": VERDICT_CAPPED, "message": _verdict_message(VERDICT_CAPPED)}
-        if sub["settled"] is not None:
-            failures = [(label, outcome, code) for item_dir, item_project, label, outcome, code in sub["settled"]
-                        if item_dir == "*" or _matches(directory, item_dir)]
-            # Invites added after it settled: their lists and items (Phase 1b.3).
-            late = {key: invite for key, invite in sub["invites"].items() if invite.get("late")}
-            late_waiting, late_failures, tab_waiting = (_invites_read_locked({"invites": late}, directory, now)
-                                                        if late else ([], [], None))
-            failures.extend(late_failures)
-            if failures:
-                return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
-            if tab_waiting is not None:
-                return {**base, "state": READ_WAIT, "left": None, "kinds": [], "tab": tab_waiting}
-            if late_waiting:
-                return {**base, "state": READ_WAIT, "left": len(late_waiting),
-                        "kinds": sorted(set(filter(None, late_waiting)))}
-            return _lost_read_locked(sub, directory, now, base) or {**base, "state": READ_READY}
-        page = _CUTOFF_PAGES.get(sub["page_id"])
-        if not sub["items_known"]:
-            if page is None or _page_gone_locked(page, now):
-                return {**base, "state": READ_FAIL, "verdict": OUTCOME_UNKNOWN,
-                        "message": _failure_message([("", OUTCOME_UNKNOWN, "page_gone_before_list")])}
-            return {**base, "state": READ_WAIT, "left": None, "kinds": []}
-        waiting, failures = [], []
-        for item_id, (item_dir, item_project) in sub["item_kinds"].items():
-            if not _matches(directory, item_dir):
-                continue
-            outcome, code = _outcome_locked(page, item_id, now)
-            if outcome == OUTCOME_COMMITTED:
-                continue
-            label = sub["labels"].get(item_id, "")
-            if outcome == OUTCOME_WAIT:
-                waiting.append(label)
-            else:
-                failures.append((label, outcome, code))
-        # The tabs the server invited (Phase 1b.2): their lists and items.
-        invite_waiting, invite_failures, tab_waiting = _invites_read_locked(sub, directory, now)
-        failures.extend(invite_failures)
+        return _submission_read_locked(sub, directory, now, base, consume=True)
+
+
+def _submission_read_locked(sub: dict[str, Any], directory: str, now: float, base: dict[str, Any],
+                            *, consume: bool) -> dict[str, Any]:
+    """Whether a read of ``directory`` under ``sub`` may go ahead: the read's own
+    calculation, which the pin worker also uses (Part 2.3), so the two cannot
+    disagree. ``consume=False`` decides a lost-edits record without ending it."""
+    if sub["capped"]:
+        return {**base, "state": READ_FAIL, "verdict": VERDICT_CAPPED, "message": _verdict_message(VERDICT_CAPPED)}
+    if sub["settled"] is not None:
+        failures = [(label, outcome, code) for item_dir, item_project, label, outcome, code in sub["settled"]
+                    if item_dir == "*" or _matches(directory, item_dir)]
+        # Invites added after it settled: their lists and items (Phase 1b.3).
+        late = {key: invite for key, invite in sub["invites"].items() if invite.get("late")}
+        late_waiting, late_failures, tab_waiting = (_invites_read_locked({"invites": late}, directory, now)
+                                                    if late else ([], [], None))
+        failures.extend(late_failures)
         if failures:
             return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
         if tab_waiting is not None:
-            # A tab has not listed yet: how many edits it holds is not known.
-            return {**base, "state": READ_WAIT, "left": None, "kinds": sorted(set(filter(None, waiting))),
-                    "tab": tab_waiting}
-        waiting.extend(invite_waiting)
-        if waiting:
-            return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
-        return _lost_read_locked(sub, directory, now, base) or {**base, "state": READ_READY}
+            return {**base, "state": READ_WAIT, "left": None, "kinds": [], "tab": tab_waiting}
+        if late_waiting:
+            return {**base, "state": READ_WAIT, "left": len(late_waiting),
+                    "kinds": sorted(set(filter(None, late_waiting)))}
+        return _lost_read_locked(sub, directory, now, base, consume=consume) or {**base, "state": READ_READY}
+    page = _CUTOFF_PAGES.get(sub["page_id"])
+    if not sub["items_known"]:
+        if page is None or _page_gone_locked(page, now):
+            return {**base, "state": READ_FAIL, "verdict": OUTCOME_UNKNOWN,
+                    "message": _failure_message([("", OUTCOME_UNKNOWN, "page_gone_before_list")])}
+        return {**base, "state": READ_WAIT, "left": None, "kinds": []}
+    waiting, failures = [], []
+    for item_id, (item_dir, item_project) in sub["item_kinds"].items():
+        if not _matches(directory, item_dir):
+            continue
+        outcome, code = _outcome_locked(page, item_id, now)
+        if outcome == OUTCOME_COMMITTED:
+            continue
+        label = sub["labels"].get(item_id, "")
+        if outcome == OUTCOME_WAIT:
+            waiting.append(label)
+        else:
+            failures.append((label, outcome, code))
+    # The tabs the server invited (Phase 1b.2): their lists and items.
+    invite_waiting, invite_failures, tab_waiting = _invites_read_locked(sub, directory, now)
+    failures.extend(invite_failures)
+    if failures:
+        return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
+    if tab_waiting is not None:
+        # A tab has not listed yet: how many edits it holds is not known.
+        return {**base, "state": READ_WAIT, "left": None, "kinds": sorted(set(filter(None, waiting))),
+                "tab": tab_waiting}
+    waiting.extend(invite_waiting)
+    if waiting:
+        return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
+    return _lost_read_locked(sub, directory, now, base, consume=consume) or {**base, "state": READ_READY}
 
 
 def wait_for_cutoff_change(timeout: float) -> None:
     """Block the calling (prompt-worker) thread until a cutoff change or the timeout."""
     with _LOCK:
         _CUTOFF_CHANGED.wait(max(0.0, float(timeout)))
+
+
+# -- run pins (Phase 2, Part 2.3) -------------------------------------------------------
+#
+# A run reads its project from a pin: the exact ``project.json`` once its pre-cutoff
+# edits committed (`project_run_pins`). The state lives here, on the submission; the
+# file work runs on the pin worker (`run_cutoff`), one thread, never the event loop,
+# the prompt worker or under ``_LOCK``. The worker asks `cutoff_pin_work` what to do:
+#
+# - **Resolve** each bound Editor's project input with the Editor's own resolver.
+#   ``+ Create New`` and an input that does not resolve get no pin here; a linked
+#   input binds no project at all. Such an Editor asks for its pin at its read.
+# - **Take** a directory's pin once the read of it would go ahead
+#   (`_submission_read_locked`, without ending a lost-edits record). Owner: the
+#   submission id, so a Generate count's children share one pin.
+# - **Release** the pins of a submission that ended (`_queue_pin_releases_locked`).
+#
+# Published as ``sub["pins"][dir]``, then ``cutoff_pinned {submission, projects}`` to
+# the submission's pages (its origin and every invited tab); ``cutoff_bound`` names
+# what will be pinned once the projects resolved. Both are restated on resume. The
+# pages hold their later edits on them (Part 2.4).
+
+PIN_WAIT, PIN_READY, PIN_FAILED = "wait", "pin", "fail"
+CUTOFF_MAX_ALIASES = 16
+
+
+def wait_pin_signal(timeout: float) -> bool:
+    """The pin worker's wait: True when something changed (the signal is cleared)."""
+    if _PIN_SIGNAL.wait(max(0.0, float(timeout))):
+        _PIN_SIGNAL.clear()
+        return True
+    return False
+
+
+def cutoff_pin_work() -> dict[str, list]:
+    """What the pin worker should do now: ``{"release": [(dir, owner)], "resolve":
+    [(submission, [project inputs])], "take": [(submission, canonical dir, dir)]}``.
+    A take handed out is marked in flight, so it is handed out once."""
+    now = time.time()
+    with _LOCK:
+        _cutoff_sweep_locked(now)
+        releases = list(_PIN_RELEASES)
+        _PIN_RELEASES.clear()
+        resolve: list[tuple[str, list[str]]] = []
+        take: list[tuple[str, str, str]] = []
+        for sub_id in list(_PIN_OPEN):
+            sub = _CUTOFF_SUBMISSIONS.get(sub_id)
+            if sub is None or sub["capped"]:
+                _PIN_OPEN.discard(sub_id)
+                continue
+            unresolved = [project for project, directory in sub["projects"].items() if directory is None]
+            if unresolved:
+                resolve.append((sub_id, unresolved))
+            settled = True
+            for directory, target in sub["pin_dirs"].items():
+                if directory in sub["pins"] or directory in sub["pin_failed"]:
+                    continue
+                settled = False
+                if directory in sub["pin_taking"]:
+                    continue
+                read = _submission_read_locked(sub, directory, now, {}, consume=False)
+                if read["state"] == READ_READY or read.get("lost_only"):
+                    sub["pin_taking"].add(directory)
+                    take.append((sub_id, directory, target))
+            if settled and not unresolved:
+                _PIN_OPEN.discard(sub_id)
+        return {"release": releases, "resolve": resolve, "take": take}
+
+
+def _pin_pages_locked(sub: dict[str, Any]) -> list[str]:
+    pages = [sub["page_id"]] if sub["page_id"] else []
+    pages.extend(invite["page_id"] for invite in sub["invites"].values()
+                 if invite["page_id"] and invite["page_id"] not in pages)
+    return pages
+
+
+def _aliases_locked(sub: dict[str, Any], directory: str) -> list[str]:
+    """The names a page may know ``directory`` by: its folder name, and every project
+    id the submission's Editors and items named it with."""
+    names = []
+    target = sub["pin_dirs"].get(directory) or directory
+    folder = os.path.basename(os.path.normpath(target)) if target else ""
+    if folder:
+        names.append(folder)
+    for project, resolved in sub["projects"].items():
+        if resolved == directory:
+            names.append(project)
+    for item_dir, item_project in sub["item_kinds"].values():
+        if item_dir == directory and item_project:
+            names.append(item_project)
+    for invite in sub["invites"].values():
+        for item_dir, item_project in invite["items"].values():
+            if item_dir == directory and item_project:
+                names.append(item_project)
+    unique = list(dict.fromkeys(name for name in names if name))
+    return unique[:CUTOFF_MAX_ALIASES]
+
+
+def _bound_events_locked(sub: dict[str, Any]) -> list[dict[str, Any]]:
+    directories = sorted(sub["told_bound"])
+    projects = list(dict.fromkeys(name for directory in directories for name in _aliases_locked(sub, directory)))
+    return [{"type": "bound", "page_id": page_id, "submission": sub["id"], "projects": projects}
+            for page_id in _pin_pages_locked(sub)]
+
+
+def _pinned_events_locked(sub: dict[str, Any], directory: str) -> list[dict[str, Any]]:
+    projects = _aliases_locked(sub, directory)
+    return [{"type": "pinned", "page_id": page_id, "submission": sub["id"], "projects": projects}
+            for page_id in _pin_pages_locked(sub)]
+
+
+def cutoff_pin_resolved(sub_id: Any, resolved: dict[str, tuple[str, str] | None]) -> None:
+    """The pin worker resolved project inputs: ``{input: (canonical dir, dir) or None}``.
+    Tells the submission's pages what will be pinned (``cutoff_bound``) when that grew."""
+    events: list[dict[str, Any]] = []
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is None:
+            return
+        grew = False
+        for project, found in (resolved or {}).items():
+            if project not in sub["projects"] or sub["projects"][project] is not None:
+                continue
+            canonical, target = found if found else ("", "")
+            sub["projects"][project] = canonical
+            if canonical:
+                sub["pin_dirs"].setdefault(canonical, target or canonical)
+                if canonical not in sub["told_bound"]:
+                    sub["told_bound"].add(canonical)
+                    grew = True
+        if grew:
+            events = _bound_events_locked(sub)
+        _PIN_OPEN.add(sub["id"])
+        _notify_changed_locked()
+    _emit(events)
+
+
+def cutoff_pin_taken(sub_id: Any, directory: str, pin: Any) -> bool:
+    """The worker took ``directory``'s pin. False when the submission has ended (or
+    no longer wants it): the worker lets the pin go at once."""
+    events: list[dict[str, Any]] = []
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is None or directory not in sub["pin_dirs"]:
+            return False
+        sub["pin_taking"].discard(directory)
+        sub["pins"][directory] = pin
+        sub["pin_failed"].pop(directory, None)
+        events = _pinned_events_locked(sub, directory)
+        _notify_changed_locked()
+    _emit(events)
+    return True
+
+
+def cutoff_pin_failed(sub_id: Any, directory: str, code: str) -> None:
+    """The worker could not take ``directory``'s pin: the read of it fails, naming ``code``."""
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        if sub is None:
+            return
+        sub["pin_taking"].discard(directory)
+        sub["pin_failed"][directory] = _code_text(code) or "error"
+        _notify_changed_locked()
+
+
+def cutoff_read_pin(prompt_id: Any, editor_key: Any, directory: str, target: str = "") -> dict[str, Any]:
+    """The pin one Editor reads, once its read state is ready: ``{"state": "pin",
+    "pin"}``, ``{"state": "fail", "code"}``, or ``{"state": "wait"}``. A directory the
+    worker has not been asked for (a linked or unresolved project input) is asked for
+    now; ``target`` is the directory to pin."""
+    with _LOCK:
+        binding = _CUTOFF_BINDINGS.get((_key(prompt_id), _key(editor_key)))
+        sub = _CUTOFF_SUBMISSIONS.get(binding["submission"]) if binding is not None else None
+        base = {"submission": binding["submission"] if binding else "",
+                "page_id": binding["page_id"] if binding else "",
+                "client_id": binding["client_id"] if binding else ""}
+        if sub is None:
+            return {**base, "state": PIN_FAILED, "code": "released"}
+        pin = sub["pins"].get(directory)
+        if pin is not None:
+            return {**base, "state": PIN_READY, "pin": pin}
+        code = sub["pin_failed"].get(directory)
+        if code:
+            return {**base, "state": PIN_FAILED, "code": code}
+        if directory not in sub["pin_dirs"]:
+            sub["pin_dirs"][directory] = str(target or directory)
+        if sub["id"] not in _PIN_OPEN:
+            _PIN_OPEN.add(sub["id"])
+        _PIN_SIGNAL.set()
+        return {**base, "state": PIN_WAIT}
+
+
+def _pin_restate_locked(page_id: str) -> list[dict[str, Any]]:
+    """``cutoff_bound`` and ``cutoff_pinned`` of the live submissions a resumed page
+    belongs to, after its ``cutoff_ready``."""
+    events: list[dict[str, Any]] = []
+    for sub in _CUTOFF_SUBMISSIONS.values():
+        if page_id not in _pin_pages_locked(sub):
+            continue
+        if sub["told_bound"]:
+            events.extend(event for event in _bound_events_locked(sub) if event["page_id"] == page_id)
+        for directory in sub["pins"]:
+            events.extend(event for event in _pinned_events_locked(sub, directory) if event["page_id"] == page_id)
+    return events
+
+
+def cutoff_pin_state() -> dict[str, Any]:
+    """Diagnostics and tests: live submissions' pins and failures by canonical dir."""
+    with _LOCK:
+        return {sub_id: {"pins": {d: getattr(p, "name", "") for d, p in sub["pins"].items()},
+                         "failed": dict(sub["pin_failed"]), "taking": sorted(sub["pin_taking"]),
+                         "projects": dict(sub["projects"])}
+                for sub_id, sub in _CUTOFF_SUBMISSIONS.items()
+                if sub["pins"] or sub["pin_failed"] or sub["projects"] or sub["pin_taking"]}
 
 
 _OUTCOME_WORDS = {
@@ -3272,6 +3540,8 @@ def reset_for_tests() -> None:
         _TAB_HOSTS.clear()
         _TAB_PAGE_INDEX.clear()
         _CUTOFF_LOST.clear()
-        _CUTOFF_BIND_FAILED.clear()
+        _PIN_RELEASES.clear()
+        _PIN_OPEN.clear()
+        _PIN_SIGNAL.clear()
         _CUTOFF_ISSUED_COUNT[0] = 0
         _CUTOFF_LAST_SWEEP[0] = 0.0

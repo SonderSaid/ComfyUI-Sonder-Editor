@@ -39,6 +39,11 @@ before the click committed. It then builds from the stored Controls (R1) and
 stamps each child's Editor ``_meta.sonder_cutoff {id, p: 1, child}``, so each
 child's read waits for the project edits. With nothing pending nothing of this
 happens.
+
+**The run pin** (Part 2.3). Every child is stamped, so each reads the project as it
+was once its pre-click edits committed. With nothing pending the page's pool id is
+kept and held while the children are put (``{id, p: 0, child}``), so a Generate count
+shares one pin; with no id each child gets a submission the server makes.
 """
 
 from __future__ import annotations
@@ -407,14 +412,25 @@ class _Cutoff:
     @classmethod
     def of(cls, raw: Any, wait_epoch: int) -> "_Cutoff":
         """The request body's ``cutoff: {submission, pending}``. Only ``pending: true``
-        waits; its submission is checked by the wait (a ``page.`` id fails there)."""
+        waits; its submission is checked by the wait (a ``page.`` id fails there).
+        With nothing pending the page's pool id is kept (Part 2.3): the children share
+        it, and its one run pin."""
+        submission = raw.get("submission") if isinstance(raw, dict) else None
+        submission = submission[:96] if isinstance(submission, str) else ""
         if isinstance(raw, dict) and raw.get("pending") is True:
-            submission = raw.get("submission")
-            return cls(submission[:96] if isinstance(submission, str) else "", True, wait_epoch)
-        return cls("", False, wait_epoch)
+            return cls(submission, True, wait_epoch)
+        return cls(submission if sdk_runs.is_cutoff_id(submission) else "", False, wait_epoch)
 
-    def stamp(self, index: int) -> dict | None:
-        return {"id": self.submission, "p": 1, "child": index} if self.pending else None
+    def stamp(self, index: int) -> dict:
+        """Child ``index``'s Editor stamp. Every child is stamped (Part 2.3), so each
+        reads a run pin: with pending edits ``{id, p: 1, child}``; with nothing pending
+        the page's id, ``{id, p: 0, child}``; with no id ``{p: 0}``, for which the
+        server makes a submission per child."""
+        if self.pending:
+            return {"id": self.submission, "p": 1, "child": index}
+        if self.submission:
+            return {"id": self.submission, "p": 0, "child": index}
+        return {"p": 0}
 
 
 class SdkRunner:
@@ -1073,6 +1089,11 @@ class SdkRunner:
                 self._check_workflow(session, template_id)
                 self._check_waiting_canceled(session, epoch, cutoff)
                 parent.waiting = None
+            elif cutoff.submission and sdk_runs.cutoff_hold(cutoff.submission, count):
+                # Nothing pending, but the page's id (Part 2.3): held while the
+                # children are put, so one that finishes early does not release the
+                # submission (and its pin) before the next binds.
+                cutoff.holds = count
             yield
         finally:
             if locked:
@@ -1381,9 +1402,7 @@ class SdkRunner:
             )
         editor_meta = graph[build["editor_key"]].setdefault("_meta", {})
         editor_meta["sonder_run"] = token
-        stamp = cutoff.stamp(1) if cutoff is not None else None
-        if stamp is not None:
-            editor_meta["sonder_cutoff"] = stamp
+        editor_meta["sonder_cutoff"] = (cutoff or _Cutoff.of(None, 0)).stamp(1)
         # Registered before the submit, as Generate's: the run can finish (or fail)
         # before ComfyUI's reply, and run_finished must find it.
         sdk_runs.register_token(token, session.aliases, session_id=session.session_id, run_id=run.run_id,
@@ -1499,10 +1518,9 @@ class SdkRunner:
                     )
                 editor_meta = graph[build["editor_key"]].setdefault("_meta", {})
                 editor_meta["sonder_run"] = token
-                stamp = cutoff.stamp(index) if cutoff is not None else None
-                if stamp is not None:
-                    # This child's Editor waits for the project edits made before the click.
-                    editor_meta["sonder_cutoff"] = stamp
+                # This child's Editor waits for the project edits made before the
+                # click, then reads the run's pin (Part 2.3).
+                editor_meta["sonder_cutoff"] = (cutoff or _Cutoff.of(None, 0)).stamp(index)
                 # The run exists before the submit: ComfyUI can finish (or fail) a
                 # prompt before the proxy's reply comes back, and run_finished must
                 # find it.

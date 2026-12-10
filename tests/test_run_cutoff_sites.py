@@ -283,7 +283,9 @@ def test_the_app_generate_seals_in_the_click_task():
     post = body.index("this._fetch(this._sessionPath(")
     before = body[:post]
     assert "await" not in before.replace("async _generate", ""), "nothing is awaited before the POST"
-    assert before.index("if (!committed)") < before.index('seal({ kind: "sdk" })') < before.index("this._takeDirty()")
+    # `withId` (Part 2.3): with nothing pending the children still share a pool id.
+    assert before.index("if (!committed)") < before.index('seal({ kind: "sdk", withId: true })') \
+        < before.index("this._takeDirty()")
     # The click's Controls commit runs before any repaint the click causes (audit):
     # generate() and runBranch() take it before `_setGenerating(1)`, and the toolbar's
     # holdWorkflow() commits before its own `_setGenerating(1)`.

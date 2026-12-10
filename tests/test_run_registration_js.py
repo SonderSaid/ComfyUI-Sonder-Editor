@@ -405,36 +405,45 @@ console.log("RESULT=" + JSON.stringify({{ unsaved, queued, ids: [...ids], order,
 
 FAKE_CUTOFF = """
 const calls = [];
+const sealOptions = [];
 const fakeCutoff = (sealed) => ({
-    seal: () => { calls.push("seal"); if (sealed instanceof Error) throw sealed; return sealed; },
+    seal: (options) => { calls.push("seal"); sealOptions.push(options); if (sealed instanceof Error) throw sealed; return sealed; },
     release: (id) => calls.push(`release:${id}`),
     posted: (id, pid) => calls.push(`posted:${id}:${pid}`),
 });
 """
 
 
-def test_the_stamp_marks_every_editor_with_p_1_and_nothing_pending_stamps_nothing():
+def test_the_stamp_marks_every_editor_and_says_whether_edits_are_pending():
     (result,) = _run(FAKE_CUTOFF + """
 const data = { output: { "1": { class_type: "SonderEditor", inputs: {}, _meta: { title: "E" } },
     "2": { class_type: "SonderEditor", inputs: {} }, "3": { class_type: "KSampler", inputs: {} } } };
 const frozen = JSON.stringify(data);
 const pending = mod.sealRun(data, fakeCutoff({ submission: "s1", pending: true }));
+const pooled = mod.sealRun(data, fakeCutoff({ submission: "s3", pending: false }));
 const nothing = mod.sealRun(data, fakeCutoff({ submission: null, pending: false }));
 const noEditor = { output: { "3": { class_type: "KSampler", inputs: {} } } };
 const skipped = mod.sealRun(noEditor, fakeCutoff({ submission: "s2", pending: true }));
 out.push({ untouched: JSON.stringify(data) === frozen, sent: pending.data.output, submission: pending.submission,
-    nothingSame: nothing.data === data, nothingSubmission: nothing.submission,
-    noEditorSame: skipped.data === noEditor, calls });
+    pooled: pooled.data.output, pooledSubmission: pooled.submission,
+    nothing: nothing.data.output, nothingSubmission: nothing.submission,
+    noEditorSame: skipped.data === noEditor, calls, sealOptions });
 """)
     assert result["untouched"] is True
     assert result["sent"]["1"]["_meta"] == {"title": "E", "sonder_cutoff": {"id": "s1", "p": 1}}
     assert result["sent"]["2"]["_meta"] == {"sonder_cutoff": {"id": "s1", "p": 1}}
     assert "_meta" not in result["sent"]["3"]
     assert result["submission"] == "s1"
-    assert result["nothingSame"] is True and result["nothingSubmission"] is None
+    # Part 2.3: nothing pending still stamps every Editor, so each run reads a pin:
+    # with the pool's id `{id, p: 0}` (reported after the post), without one `{p: 0}`.
+    assert result["pooled"]["2"]["_meta"] == {"sonder_cutoff": {"id": "s3", "p": 0}}
+    assert result["pooledSubmission"] == "s3"
+    assert result["nothing"]["2"]["_meta"] == {"sonder_cutoff": {"p": 0}}
+    assert result["nothingSubmission"] is None
     # R9: a prompt without an Editor never seals.
     assert result["noEditorSame"] is True
-    assert result["calls"] == ["seal", "seal"]
+    assert result["calls"] == ["seal", "seal", "seal"]
+    assert result["sealOptions"] == [{"withId": True}] * 3
 
 
 def test_a_seal_that_fails_refuses_the_run_before_the_post():
@@ -564,13 +573,14 @@ out.push(stamps(a), [stamps(b), b.submission]);
     assert nothing == [{"1": {"p": 0, "h": "page:1"}, "5:7": {"p": 0, "h": "page:7"}, "9": None}, None]
 
 
-def test_an_editor_with_no_host_and_nothing_pending_stays_unstamped():
+def test_an_editor_with_no_host_and_nothing_pending_is_stamped_p_0():
+    """Part 2.3: no Editor of a Sonder page's run is left unstamped (it reads a pin)."""
     (result,) = _run(FAKE_CUTOFF + """
 const data = { output: { "1": { class_type: "SonderEditor", inputs: {} } } };
 const r = mod.sealRun(data, fakeCutoff({ submission: null, pending: false }));
-out.push(r.data === data);
+out.push({ same: r.data === data, meta: r.data.output["1"]._meta, untouched: !("_meta" in data.output["1"]) });
 """)
-    assert result is True
+    assert result == {"same": False, "meta": {"sonder_cutoff": {"p": 0}}, "untouched": True}
 
 
 def test_the_host_needs_no_session_on_the_canvas():

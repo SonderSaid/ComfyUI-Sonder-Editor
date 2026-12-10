@@ -16,7 +16,9 @@ import torch
 import folder_paths
 
 from ..server.project_file_lock import ProjectBusyError
-from ..server.project_manager import ProjectVersionConflict, load_project, create_project, save_project
+from ..server.project_manager import (
+    ProjectVersionConflict, load_pinned_project, load_project, create_project, save_project)
+from ..server.project_run_pins import PinError
 from ..server.project_storage import PROJECT_STORAGE_UNREADABLE_MESSAGE, ProjectStorageError
 from ..server import external_links
 from ..server import prompt_channel_templates
@@ -228,6 +230,33 @@ def _resolve_project_choice_dir(base_dir: str, project: str) -> str:
     if not path_within(base_real, project_dir):
         raise ValueError("Project path escapes configured base directory")
     return project_dir
+
+
+def _pin_project_dir(project) -> str:
+    """The directory a bound Editor's ``project`` input reads, for the run pin worker
+    (Run cutoff Part 2.3): the Editor's own resolver, or "" for ``+ Create New`` and an
+    input that does not resolve (that Editor asks for its pin at its read)."""
+    if not isinstance(project, str) or not project or project == CREATE_NEW:
+        return ""
+    try:
+        return _resolve_project_choice_dir(_get_projects_base_dir(), project)
+    except ValueError:
+        return ""
+
+
+run_cutoff.set_project_resolver(_pin_project_dir)
+
+
+def _load_read_model(project_dir: str, pin):
+    """The model this run reads: its pin (Run cutoff Part 2.3), or live when the read
+    gate returned none (no stamp, a legacy replay). A pin that is gone or changed fails
+    the read; it never falls back to live."""
+    if pin is None:
+        return load_project(project_dir)
+    try:
+        return load_pinned_project(project_dir, pin)
+    except PinError as exc:
+        raise run_cutoff.CutoffReadError(run_cutoff.pin_failed_message(exc.code)) from None
 
 
 def _list_project_choices():
@@ -1000,13 +1029,14 @@ class SonderEditor:
                 )
             else:
                 project_dir = _resolve_project_choice_dir(base_dir, project)
-                # The read gate (Run Marks the Cutoff): a run stamped with pending
-                # edits waits here until this project's pre-cutoff edits committed,
-                # and fails if one did not. It holds nothing; no stamp costs a lookup.
-                run_cutoff.await_read(
+                # The read gate (Run Marks the Cutoff): a stamped run waits here until
+                # this project's pre-cutoff edits committed, and fails if one did not.
+                # It then reads the run's pin, the project as it was then (Part 2.3).
+                # It holds nothing; no stamp costs a lookup and reads live.
+                pin = run_cutoff.await_read(
                     prompt, lambda: _executing_prompt_id(prompt), unique_id, project_dir, interrupt,
                     stage=lambda left: _note_run_feedback("note_waiting", prompt, unique_id, left))
-                proj = load_project(project_dir)
+                proj = _load_read_model(project_dir, pin)
 
             proj_fps = proj.fps
             proj_w, proj_h = proj.resolution

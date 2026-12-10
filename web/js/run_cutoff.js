@@ -32,7 +32,8 @@
 // **The seal** (`seal()`, synchronous, fails closed): commit focused fields, seal
 // the queues' coalescing, take draft row items, collect every unsettled item on the
 // page whatever its project, and send them with a pool id in the same task. With
-// nothing unsettled it answers `{pending: false}` and the run is not stamped.
+// nothing unsettled it answers `{pending: false}`; with `withId` (a Run, Part 2.3)
+// it still takes a pool id, so the run reads a pin of the project as it is then.
 // `seal({kind: "sdk"})` is a Sonder App Generate's (Part 1.4): its children bind
 // to the submission by index. An item opened with `scope: "session"` (an App
 // Controls write or workflow switch) is listed so; the App's Generate waits for
@@ -673,11 +674,11 @@ export function createRunCutoff({
 
     // ── the seal ───────────────────────────────────────────────────────────
 
-    function seal({ kind = "" } = {}) {
+    function seal({ kind = "", withId = false } = {}) {
         // Items listed once and ended at once: a refused draft row still on screen.
         const endAfterListing = [];
         try {
-            return sealItems(endAfterListing, kind === "sdk" ? "sdk" : "");
+            return sealItems(endAfterListing, kind === "sdk" ? "sdk" : "", withId);
         } finally {
             for (const handle of endAfterListing) handle.end();
         }
@@ -714,9 +715,12 @@ export function createRunCutoff({
         return entry;
     }
 
-    function sealItems(endAfterListing, kind) {
+    function sealItems(endAfterListing, kind, withId = false) {
         const sealed = collectSealItems(endAfterListing, kind);
-        if (!sealed.length) return { submission: null, pending: false };
+        // Nothing pending: a Run (`withId`) still takes a pool id, when there is one,
+        // so the server keeps the project for it as it is now (Part 2.3: the run
+        // pin). Nothing is listed; the server knows a `p = 0` stamp has no items.
+        if (!sealed.length) return { submission: withId ? channel.takeId() || null : null, pending: false };
         if (sealed.length > MAX_SEALED_ITEMS) throw new Error(TOO_MANY_MESSAGE);
         // 6. An unconfirmed channel: the run is stamped with an id the server never
         // issued, so it fails visibly instead of reading live (Phase 1 residual).

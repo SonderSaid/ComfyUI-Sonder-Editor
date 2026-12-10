@@ -21,6 +21,8 @@ from server import cutoff_channel, run_cutoff, write_request
 from server import sdk_runs as runs
 from server import session_registry as sr
 
+import run_pin_fakes
+
 EDITOR = "5"
 DIR = "d:\\projects\\p"
 PROJECT = "P"
@@ -37,6 +39,14 @@ class Clock:
 
     def advance(self, seconds):
         self.now += seconds
+
+
+@pytest.fixture(autouse=True)
+def pins(monkeypatch):
+    """Since Part 2.3 a ready read waits for its run pin: a fake store and worker."""
+    fakes = run_pin_fakes.install(monkeypatch)
+    yield fakes
+    fakes.stop()
 
 
 @pytest.fixture
@@ -110,17 +120,22 @@ def asks(seen, page_id=None):
 
 # -- nothing mounted: Phase 1's path ---------------------------------------------------
 
-def test_a_host_with_no_tab_binds_nothing_and_reads_at_once(clock):
-    assert runs.bind_cutoff("p1", stamp()) == 0
-    assert read("p1")["state"] == runs.READ_UNBOUND
-    # The gate reads at once: a `p = 0` stamp with no binding is Phase 1's no-stamp read.
-    run_cutoff.await_read(stamp(), "p1", EDITOR, DIR)
+def test_a_host_with_no_tab_invites_nothing_and_reads_at_once(clock, pins):
+    # Part 2.3: the stamp still binds (a server-made submission), for the run's pin.
+    assert runs.bind_cutoff("p1", stamp()) == 1
+    sub = runs._CUTOFF_SUBMISSIONS[runs.cutoff_binding("p1", EDITOR)["submission"]]
+    assert sub["invites"] == {} and sub["page_id"] == ""
+    assert read("p1")["state"] == runs.READ_READY
+    pin = run_cutoff.await_read(stamp(), "p1", EDITOR, DIR)
+    assert isinstance(pin, run_pin_fakes.FakePin)
 
 
 def test_a_stamp_without_a_host_never_looks_for_tabs(clock):
     tab = page()
     bind_tab(tab)
-    assert runs.bind_cutoff("p1", stamp(host="")) == 0
+    assert runs.bind_cutoff("p1", stamp(host="")) == 1
+    sub = runs._CUTOFF_SUBMISSIONS[runs.cutoff_binding("p1", EDITOR)["submission"]]
+    assert sub["invites"] == {}
 
 
 # -- a bound tab is asked and its list joined ------------------------------------------
@@ -359,8 +374,9 @@ def test_the_next_run_after_a_tab_died_with_unsaved_edits_fails_once(clock):
     assert runs.bind_cutoff("p1", stamp()) == 1
     state = read("p1")
     assert state["state"] == runs.READ_FAIL and "2 edits that were never saved" in state["message"]
-    # Told once: the next run reads the live project.
-    assert runs.bind_cutoff("p2", stamp()) == 0
+    # Told once: the next run reads the project as it is (Part 2.3: from its pin).
+    assert runs.bind_cutoff("p2", stamp()) == 1
+    assert read("p2")["state"] == runs.READ_READY
     assert runs.cutoff_tab_state()["lost"] == {}
 
 
@@ -743,13 +759,12 @@ def test_an_ended_item_the_tab_was_told_leaves_no_record(clock):
 
 
 def test_a_failed_bind_never_reads_live_for_a_host_stamp(clock):
-    """Audit finding 7 (H4 kept): `put`'s guard recorded that binding raised; a `p: 0`
-    stamp naming a host then fails rather than reading as if no tab were mounted."""
-    runs.cutoff_bind_failed("p1")
-    with pytest.raises(run_cutoff.CutoffReadError):
-        run_cutoff.await_read(stamp(), "p1", EDITOR, DIR)
-    # Without a host the stamp is Phase 1's no-stamp read, as before.
-    run_cutoff.await_read(stamp(host=""), "p1", EDITOR, DIR)
+    """Audit finding 7 (H4 kept): a `p: 0` stamp naming a host that `put` did not bind
+    fails rather than reading as if no tab were mounted. Since Part 2.3 every unbound
+    stamp fails, with or without a host, saying the run was not recorded."""
+    for host in (HOST, ""):
+        with pytest.raises(run_cutoff.CutoffReadError, match="did not record this run when it was queued"):
+            run_cutoff.await_read(stamp(host=host), "p1", EDITOR, DIR)
 
 
 def test_a_tab_bound_to_another_project_does_not_hold_the_read(clock):

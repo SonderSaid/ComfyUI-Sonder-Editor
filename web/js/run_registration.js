@@ -11,8 +11,10 @@
 //    Editor seals nothing (R9). A seal that fails throws, so the Run is refused
 //    with a message instead of reading a project without its edits.
 // 2. Stamps shallow copies of those Editor nodes: `_meta.sonder_cutoff = {id, p: 1}`
-//    when something is pending (`p` is the pending flag, never the page id), and a
-//    fresh receipt (`_meta.sonder_receipt`).
+//    when something is pending (`p` is the pending flag, never the page id), `{id,
+//    p: 0}` with a pool id when nothing is (`{p: 0}` without one), so every run
+//    reads a pin of the project once its edits committed (Part 2.3), and a fresh
+//    receipt (`_meta.sonder_receipt`).
 // 3. Calls the original at once: project edits never delay the POST. Each Editor
 //    waits at its project read, server side, for the listed edits. (A Controls
 //    change still in flight delays the Run earlier, in front of app.queuePrompt:
@@ -156,25 +158,23 @@ export function hasEditor(output) {
 }
 
 /**
- * Pure: `data` with every Editor in `output` stamped `_meta.sonder_cutoff = {id,
- * p: 1}`, on shallow copies. Without a submission, `data` comes back unchanged.
+ * Pure: `data` with every Editor in `output` stamped `_meta.sonder_cutoff`, on
+ * shallow copies: `{id, p: 1}` when `pending`, `{id, p: 0}` with a submission and
+ * nothing pending, `{p: 0}` without one (the server makes a submission for it).
  */
-export function stampCutoff(data, submission, hostFor = () => "") {
+export function stampCutoff(data, submission, hostFor = () => "", pending = true) {
     const output = data?.output;
     if (!output || typeof output !== "object") return data;
     let stamped = null;
     for (const [key, node] of Object.entries(output)) {
         if (node?.class_type !== EDITOR_CLASS) continue;
         // `h`: the canvas host this Editor runs on (Phase 1b.2). The server finds that
-        // host's mounted tab from it and decides whether the run waits for it; with
-        // nothing pending here the stamp is `{p: 0, h}`, and an Editor with no host
-        // and nothing pending is left unstamped (Phase 1's path).
+        // host's mounted tab from it and decides whether the run waits for it. Every
+        // Editor is stamped (Part 2.3): each run reads a pin.
         let host = "";
         try { host = String(hostFor(key) || ""); } catch (_error) { host = ""; }
-        let stamp;
-        if (submission) stamp = { id: String(submission), p: 1, ...(host ? { h: host } : {}) };
-        else if (host) stamp = { p: 0, h: host };
-        else continue;
+        const hostPart = host ? { h: host } : {};
+        const stamp = submission ? { id: String(submission), p: pending ? 1 : 0, ...hostPart } : { p: 0, ...hostPart };
         stamped = stamped || { ...output };
         stamped[key] = { ...node, _meta: { ...(node._meta || {}), sonder_cutoff: stamp } };
     }
@@ -193,22 +193,24 @@ export function editorHostFor(rootGraph) {
 
 /**
  * Seals the run's cutoff. Returns `{data, submission}`: the stamped request and the
- * submission to report after the post (null when nothing is pending, or when the
- * prompt holds no Editor). Throws the Run's refusal when the seal fails.
+ * submission to report after the post (null when the prompt holds no Editor, or
+ * when nothing is pending and the pool had no id). Throws the Run's refusal when
+ * the seal fails.
  */
 export function sealRun(data, cutoff = getRunCutoff(), hostFor = () => "") {
     if (!hasEditor(data?.output)) return { data, submission: null };
     let sealed;
     try {
-        sealed = cutoff.seal();
+        sealed = cutoff.seal({ withId: true });
     } catch (error) {
         const message = error?.message === TOO_MANY_MESSAGE ? TOO_MANY_MESSAGE : SEAL_FAILED_MESSAGE;
         const failure = new Error(message);
         failure.cause = error;
         throw failure;
     }
-    if (!sealed?.pending || !sealed.submission) return { data: stampCutoff(data, null, hostFor), submission: null };
-    return { data: stampCutoff(data, sealed.submission, hostFor), submission: String(sealed.submission) };
+    if (!sealed?.submission) return { data: stampCutoff(data, null, hostFor), submission: null };
+    const pending = !!sealed.pending;
+    return { data: stampCutoff(data, sealed.submission, hostFor, pending), submission: String(sealed.submission) };
 }
 
 /**

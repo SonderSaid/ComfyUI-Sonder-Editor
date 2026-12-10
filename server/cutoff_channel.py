@@ -45,8 +45,11 @@ the first identity's connection (into its grace) before it opens the new one.
 **Server to page.** ``cutoff_ping``; ``cutoff_outcome {id, outcome, code}``;
 ``cutoff_wait {submission, prompt_id, left, kinds}``; ``cutoff_failed {submission,
 prompt_id, reason}``; ``cutoff_join_ask {submission, project_id, host_id}`` and
-``cutoff_join_cancel {submission}`` (Phase 1b.2).
-Outcomes and asks are restated on resume, not acknowledged.
+``cutoff_join_cancel {submission}`` (Phase 1b.2); ``cutoff_bound {submission,
+projects}`` once a run's projects resolved and ``cutoff_pinned {submission, projects}``
+once one of them is pinned (Phase 2, Part 2.3; ``projects`` are the names the page may
+know the project by: folder name and ids), sent to the run's page and its invited tabs.
+Outcomes, asks, bound and pinned are restated on resume, not acknowledged.
 """
 
 from __future__ import annotations
@@ -70,7 +73,8 @@ MAX_PROJECTS_PER_LIST = 32
 MAX_MESSAGE_BYTES = 512 * 1024
 
 _EVENT_TYPES = {"outcome": "cutoff_outcome", "wait": "cutoff_wait", "failed": "cutoff_failed",
-                "join_ask": "cutoff_join_ask", "join_cancel": "cutoff_join_cancel"}
+                "join_ask": "cutoff_join_ask", "join_cancel": "cutoff_join_cancel",
+                "bound": "cutoff_bound", "pinned": "cutoff_pinned"}
 
 
 def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -82,6 +86,9 @@ def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
                 "code": event.get("code", "")}
     if message_type == "cutoff_join_cancel":
         return {"type": message_type, "submission": event.get("submission", "")}
+    if message_type in ("cutoff_bound", "cutoff_pinned"):
+        return {"type": message_type, "submission": event.get("submission", ""),
+                "projects": [str(name) for name in event.get("projects") or ()]}
     if message_type == "cutoff_join_ask":
         return {"type": message_type, "submission": event.get("submission", ""),
                 "project_id": event.get("project_id", ""), "host_id": event.get("host_id", "")}
@@ -215,8 +222,10 @@ async def _handle(data: dict[str, Any], state: dict[str, Any],
         ready = [{"type": "cutoff_ready", "page_id": answer["page_id"], "resume": answer["resume"],
                   "ids": answer["ids"], "incarnation": answer["incarnation"], "outcomes": answer["outcomes"],
                   "seq": answer["seq"], "resumed": answer["resumed"]}]
-        # Asks the page has not answered, after its ready (Phase 1b.2).
-        return ready + [message for message in map(_event_message, answer.get("asks") or ()) if message]
+        # Asks the page has not answered (Phase 1b.2), then its runs' bound projects
+        # and pins (Part 2.3), after its ready.
+        restated = list(answer.get("asks") or ()) + list(answer.get("pins") or ())
+        return ready + [message for message in map(_event_message, restated) if message]
     page_id = state["page_id"]
     if not page_id:
         return [{"type": "cutoff_error", "code": "no_hello"}]

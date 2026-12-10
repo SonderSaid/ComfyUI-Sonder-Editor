@@ -7,11 +7,9 @@ ComfyUI job at once. The page stamps each Editor node with ``_meta.sonder_cutoff
 the Editor's ``load_project``, the run waits until every item of that submission for
 this Editor's project has committed, and fails visibly if one did not.
 
-* **No stamp, or ``p = 0``:** returns at once; the cost is one dict lookup. A ``p = 0``
-  stamp that names its canvas host (``h``, Phase 1b.2) also looks up its binding: the
-  server binds one only when it invited that host's mounted tab into the run.
-* **A stamp with ``p = 1`` and no binding:** raises. A ``put`` that failed to bind
-  never reads live (H4).
+* **No stamp:** returns at once (reads live); the cost is one dict lookup.
+* **A stamp and no binding:** raises. A ``put`` that failed to bind never reads live
+  (H4). A legacy binding (a replay of a released id) reads live.
 * **A binding whose verdict is not ``ok``,** or a refused, unknown or skipped item of
   this project: raises an ordinary exception, which ComfyUI reports as an
   ``execution_error`` at the Editor. The message names the edit kind, never a value.
@@ -24,12 +22,30 @@ this Editor's project has committed, and fails visibly if one did not.
 
 It holds nothing: no claim, no lease, no project lock, and it keeps no state of its
 own; everything it reads lives in `sdk_runs`.
+
+**The pin** (Phase 2, Part 2.3). Every stamp is looked up, ``p = 0`` too: since Part
+2.3 every stamp binds a submission (one the server makes when the page had no id), so
+a run reads its project from a run pin, the exact ``project.json`` once its pre-cutoff
+edits committed, however long it then waits in the queue. Once the read state is
+ready, `await_read` returns the pin (``None`` only for a legacy replay, which reads
+live). The pin worker below takes it as soon as the read would go ahead, usually
+before the prompt worker reaches the Editor; a read that finds none asks for it and
+waits, saying "Keeping this run's project state" after a second. A pin that cannot be
+taken fails the read, naming its code; a stamped run never reads live.
+
+**The pin worker** is one daemon thread (`ensure_pin_worker`), never the event loop,
+the prompt worker or under ``sdk_runs._LOCK``: taking and releasing a pin block on
+file I/O (`project_run_pins`). It wakes on every cutoff change and bind, and at least
+once a second, and does what `sdk_runs.cutoff_pin_work` hands it: resolve bound
+Editors' project inputs with the Editor's own resolver (`set_project_resolver`, set by
+`nodes/editor_node.py`), take pins, and release the pins of ended submissions.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import Any, Callable
 
@@ -44,10 +60,25 @@ WAIT_EVENT_MIN_SEC = 0.25
 
 NOT_RECORDED_MESSAGE = (
     "This run's pending edits were not recorded; the Editor did not read the project. Run it again.")
+# A stamp with nothing pending that `put` did not bind (Part 2.3, audit #6).
+NOT_BOUND_MESSAGE = (
+    "Sonder did not record this run when it was queued; the Editor did not read the project. Run it again.")
+# After this long waiting only for its pin, the read says so (Part 2.3).
+PIN_TEXT_AFTER_SEC = 1.0
+PIN_WAIT_TEXT = "Keeping this run's project state"
+# The pin worker's backstop wake: a missed signal costs at most this long.
+PIN_WORKER_WAKE_SEC = 1.0
 
 
 class CutoffReadError(RuntimeError):
     """The run's pre-cutoff edits did not all save, so the Editor did not read the project."""
+
+
+def pin_failed_message(code: Any) -> str:
+    """The node error of a run whose pin could not be taken or read; never a path."""
+    code = sdk_runs._code_text(code) or "error"
+    return (f"Sonder could not keep this run's copy of the project ({code}); "
+            "the Editor did not read the project. Run it again.")
 
 
 def canonical_dir(project_dir: Any) -> str:
@@ -90,8 +121,9 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
                interrupt: Any = None,
                progress: Callable[[str, str, str], None] | None = None,
                stage: Callable[[int | None], None] | None = None,
-               *, clock: Callable[[], float] = time.monotonic) -> None:
-    """Return when this Editor may read ``project_dir``; raise when it must not.
+               *, clock: Callable[[], float] = time.monotonic) -> Any:
+    """Wait until this Editor may read ``project_dir``; return its run pin, or None to
+    read live (no stamp, or a legacy replay); raise when it must not read.
 
     ``interrupt`` has ``raise_if_set()`` (the Editor's `_ComfyInterruptSignal`).
     ``progress(text, node_id, client_id)`` sends progress text (default: ComfyUI's
@@ -102,17 +134,14 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
     node = prompt.get(editor_key) if isinstance(prompt, dict) else None
     stamp = sdk_runs.cutoff_stamp(node)
     if stamp is None:
-        return
-    # Nothing pending on the page: it reads at once, unless the stamp names a canvas
-    # host, whose mounted tab the server may have invited into the run (Phase 1b.2);
-    # then a binding says so, and no binding reads at once.
-    nothing_pending = stamp[1] == 0
-    if nothing_pending and not sdk_runs.cutoff_stamp_host(node):
-        return
+        return None
+    # Every stamp binds (Part 2.3): one with nothing pending gets a submission too,
+    # so its run reads a pin. No binding means `put` did not bind it: never live (H4).
     # The id may be given lazily: a run with no stamp never pays for resolving it.
     prompt_id = str((prompt_id() if callable(prompt_id) else prompt_id) or "")
     directory = canonical_dir(project_dir)
     send = progress or _send_progress_text
+    ensure_pin_worker()
     started = clock()
     last_progress = None
     last_event_at = None
@@ -122,11 +151,11 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
         state = sdk_runs.cutoff_read_state(prompt_id, editor_key, directory)
         kind = state.get("state")
         if kind == sdk_runs.READ_READY:
-            return
+            if state.get("verdict") == sdk_runs.VERDICT_LEGACY:
+                return None  # a replay of a released id reads live (not promised)
+            return _await_pin(prompt_id, editor_key, directory, str(project_dir or ""), interrupt, send, clock)
         if kind == sdk_runs.READ_UNBOUND:
-            if nothing_pending and not sdk_runs.cutoff_bind_did_fail(prompt_id):
-                return  # no tab was invited: Phase 1's no-stamp read
-            raise CutoffReadError(NOT_RECORDED_MESSAGE)
+            raise CutoffReadError(NOT_RECORDED_MESSAGE if stamp[1] else NOT_BOUND_MESSAGE)
         if kind == sdk_runs.READ_FAIL:
             message = str(state.get("message") or NOT_RECORDED_MESSAGE)
             if state.get("page_id"):
@@ -161,3 +190,122 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
                     logger.debug("Could not note the waiting stage", exc_info=True)
             last_signature, pending_signature, last_event_at = pending_signature, None, now
         sdk_runs.wait_for_cutoff_change(WAKE_SEC)
+
+
+def _await_pin(prompt_id: str, editor_key: str, directory: str, target: str, interrupt: Any,
+               send: Callable[[str, str, str], None], clock: Callable[[], float]) -> Any:
+    """The read state is ready: wait for this directory's pin and return it."""
+    started = clock()
+    last_progress = None
+    while True:
+        answer = sdk_runs.cutoff_read_pin(prompt_id, editor_key, directory, target)
+        kind = answer.get("state")
+        if kind == sdk_runs.PIN_READY:
+            return answer["pin"]
+        if kind == sdk_runs.PIN_FAILED:
+            message = pin_failed_message(answer.get("code"))
+            if answer.get("page_id"):
+                sdk_runs.emit_cutoff_event({
+                    "type": "failed", "page_id": answer["page_id"], "submission": answer.get("submission", ""),
+                    "prompt_id": prompt_id, "reason": message, "verdict": "pin"})
+            raise CutoffReadError(message)
+        if interrupt is not None:
+            interrupt.raise_if_set()
+        now = clock()
+        waited = now - started
+        if waited >= PIN_TEXT_AFTER_SEC and (last_progress is None or now - last_progress >= PROGRESS_EVERY_SEC):
+            last_progress = now
+            send(f"{PIN_WAIT_TEXT} ({int(waited)} s)", editor_key, str(answer.get("client_id") or ""))
+        sdk_runs.wait_for_cutoff_change(WAKE_SEC)
+
+
+# -- the pin worker (Part 2.3) ------------------------------------------------------------
+
+_RESOLVER: list[Callable[[str], str] | None] = [None]
+_WORKER: dict[str, Any] = {"thread": None}
+_WORKER_GUARD = threading.Lock()
+
+
+def set_project_resolver(resolver: Callable[[str], str] | None) -> None:
+    """The Editor's own resolver of its ``project`` input: the directory it reads, or
+    ``""`` for ``+ Create New`` and an input that does not resolve."""
+    _RESOLVER[0] = resolver
+
+
+def _resolve(project: str) -> tuple[str, str] | None:
+    resolver = _RESOLVER[0]
+    if resolver is None:
+        return None
+    try:
+        target = str(resolver(project) or "")
+    except Exception:
+        logger.debug("Could not resolve a run's project for its pin", exc_info=True)
+        return None
+    if not target:
+        return None
+    canonical = canonical_dir(target)
+    return (canonical, target) if canonical else None
+
+
+def pin_work_once(max_rounds: int = 8) -> int:
+    """Do what the pin store asks until nothing is left (or ``max_rounds``); returns
+    how many things were done. The worker's step, and the tests' (no thread)."""
+    from . import project_run_pins  # file work: never imported by the read path's callers
+    done = 0
+    for _round in range(max_rounds):
+        work = sdk_runs.cutoff_pin_work()
+        if not (work["release"] or work["resolve"] or work["take"]):
+            break
+        for target, owner in work["release"]:
+            try:
+                project_run_pins.release(target, owner)
+            except Exception:
+                logger.exception("Could not release a run pin")
+            done += 1
+        for sub_id, projects in work["resolve"]:
+            sdk_runs.cutoff_pin_resolved(sub_id, {project: _resolve(project) for project in projects})
+            done += 1
+        for sub_id, directory, target in work["take"]:
+            done += 1
+            try:
+                pin = project_run_pins.take(target, sub_id)
+            except project_run_pins.PinError as exc:
+                logger.warning("Run cutoff: could not keep a run's copy of its project (%s)", exc.code)
+                sdk_runs.cutoff_pin_failed(sub_id, directory, exc.code)
+                continue
+            except Exception:
+                logger.exception("Run cutoff: could not keep a run's copy of its project")
+                sdk_runs.cutoff_pin_failed(sub_id, directory, "error")
+                continue
+            if not sdk_runs.cutoff_pin_taken(sub_id, directory, pin):
+                # The run ended while its pin was being taken: let it go at once.
+                try:
+                    project_run_pins.release(target, sub_id)
+                except Exception:
+                    logger.exception("Could not release a run pin")
+    return done
+
+
+def _pin_worker_loop() -> None:
+    while True:
+        sdk_runs.wait_pin_signal(PIN_WORKER_WAKE_SEC)
+        try:
+            pin_work_once()
+        except Exception:
+            logger.exception("Run cutoff: the pin worker failed a step")
+
+
+def ensure_pin_worker() -> None:
+    """Start the pin worker once per process. Cheap after the first call: `put` calls it."""
+    thread = _WORKER["thread"]
+    if thread is not None and thread.is_alive():
+        return
+    if os.environ.get("SONDER_RUN_PIN_WORKER") == "off":
+        return  # the test suite drives the worker's step itself (tests/conftest.py)
+    with _WORKER_GUARD:
+        thread = _WORKER["thread"]
+        if thread is not None and thread.is_alive():
+            return
+        thread = threading.Thread(target=_pin_worker_loop, name="sonder-run-pins", daemon=True)
+        _WORKER["thread"] = thread
+        thread.start()

@@ -545,7 +545,9 @@ export class SdkWidgetHost {
         // Generate's submission id. A throw sends nothing.
         let sealed;
         try {
-            sealed = getRunCutoff().seal({ kind: "sdk" });
+            // `withId`: with nothing pending the children still share a pool id,
+            // and so one run pin (Part 2.3).
+            sealed = getRunCutoff().seal({ kind: "sdk", withId: true });
         } catch (err) {
             console.warn("[Sonder] Generate could not list its pending edits:", err);
             return { ok: false, status: 409, payload: { code: "edits_not_sealed",

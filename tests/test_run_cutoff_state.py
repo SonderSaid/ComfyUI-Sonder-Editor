@@ -17,6 +17,8 @@ import pytest
 from server import cutoff_channel, run_cutoff, run_scope, write_request
 from server import sdk_runs as runs
 
+import run_pin_fakes
+
 ROOT = Path(__file__).resolve().parents[1]
 EDITOR = "5"
 DIR = "d:\\projects\\p"
@@ -31,6 +33,14 @@ class Clock:
 
     def advance(self, seconds):
         self.now += seconds
+
+
+@pytest.fixture(autouse=True)
+def pins(monkeypatch):
+    """Since Part 2.3 a ready read waits for its run pin: a fake store and worker."""
+    fakes = run_pin_fakes.install(monkeypatch)
+    yield fakes
+    fakes.stop()
 
 
 @pytest.fixture
@@ -377,8 +387,10 @@ def test_a_lost_reply_then_fifteen_minutes_then_a_run_does_not_fail(clock):
     runs.cutoff_item_state(page, lost, "sent")  # the page asks
     assert seen[-1]["outcome"] == "committed"
     clock.advance(15 * 60)
-    assert runs.bind_cutoff("pr-late", stamped(ids[0], p=0), "") == 0  # nothing pending: legacy
-    run_cutoff.await_read(stamped(ids[0], p=0), "pr-late", EDITOR, DIR)  # returns at once
+    # Nothing pending: since Part 2.3 the id binds a submission with no items, and the
+    # read goes ahead at once (to its pin).
+    assert runs.bind_cutoff("pr-late", stamped(ids[0], p=0), "") == 1
+    assert read("pr-late")["state"] == runs.READ_READY
 
     held = eid()
     runs.bind_cutoff("pr-held", stamped(ids[1]), "")
@@ -399,13 +411,17 @@ def test_freshness_issued_ids(clock):
     page, ids = answer["page_id"], answer["ids"]
     assert runs.bind_cutoff("pr-ok", stamped(ids[0]), "") == 1
     assert runs.cutoff_binding("pr-ok", EDITOR)["verdict"] == "ok"
-    # issued, unused, p = 0: no submission; the id is released, and a replay reads live.
-    assert runs.bind_cutoff("pr-zero", stamped(ids[1], p=0), "") == 0
+    # issued, unused, p = 0 (Part 2.3): a submission with no items, ready at once.
+    assert runs.bind_cutoff("pr-zero", stamped(ids[1], p=0), "") == 1
+    assert runs.cutoff_binding("pr-zero", EDITOR)["verdict"] == "ok"
+    assert runs._CUTOFF_SUBMISSIONS[ids[1]]["items_known"] is True
+    assert read("pr-zero")["state"] == runs.READ_READY
+    # Released with its run; replayed with p = 1, it binds as legacy and reads live (audit H-1).
+    runs.release_cutoff_prompts(["pr-zero"])
     assert ids[1] in runs._CUTOFF_RELEASED and ids[1] not in runs._CUTOFF_SUBMISSIONS
-    # Replayed with p = 1, it binds as legacy and reads live (audit H-1).
     assert runs.bind_cutoff("pr-zero-again", stamped(ids[1], p=1), "") == 1
     assert runs.cutoff_binding("pr-zero-again", EDITOR)["verdict"] == "legacy"
-    run_cutoff.await_read(stamped(ids[1], p=1), "pr-zero-again", EDITOR, DIR)  # no raise
+    assert run_cutoff.await_read(stamped(ids[1], p=1), "pr-zero-again", EDITOR, DIR) is None  # live
 
 
 def test_freshness_a_live_id_is_a_duplicate_except_an_app_child(clock):
@@ -434,9 +450,10 @@ def test_freshness_released_and_abandoned_ids(clock):
     page, ids = answer["page_id"], answer["ids"]
     runs.bind_cutoff("pr-1", stamped(ids[0]), "")
     runs.release_cutoff_prompts(["pr-1"])
-    for p in (0, 1):  # released: legacy, whatever p says; p = 1 binds as legacy (audit H-1)
-        assert runs.bind_cutoff(f"replay-{p}", stamped(ids[0], p=p), "") == p
-        run_cutoff.await_read(stamped(ids[0], p=p), f"replay-{p}", EDITOR, DIR)  # reads live
+    for p in (0, 1):  # released: legacy, whatever p says; both bind as legacy (audit H-1, Part 2.3)
+        assert runs.bind_cutoff(f"replay-{p}", stamped(ids[0], p=p), "") == 1
+        assert runs.cutoff_binding(f"replay-{p}", EDITOR)["verdict"] == "legacy"
+        assert run_cutoff.await_read(stamped(ids[0], p=p), f"replay-{p}", EDITOR, DIR) is None  # reads live
     assert runs.cutoff_items(page, ids[1], [item(eid())]) == "ok"  # sealed, never bound
     runs.cutoff_channel_closed(page, 1006, answer["conn"])
     clock.advance(runs.CUTOFF_GRACE_SEC + 1)
@@ -446,13 +463,17 @@ def test_freshness_released_and_abandoned_ids(clock):
     assert ids[1] in runs._CUTOFF_TOMBSTONES
     runs.bind_cutoff("late", stamped(ids[1]), "")
     assert runs.cutoff_binding("late", EDITOR)["verdict"] == "abandoned"
-    assert runs.bind_cutoff("late-0", stamped(ids[1], p=0), "") == 0
+    assert runs.bind_cutoff("late-0", stamped(ids[1], p=0), "") == 1
+    assert runs.cutoff_binding("late-0", EDITOR)["verdict"] == "ok"  # Part 2.3, audit #1: a server-made
+    assert runs.cutoff_binding("late-0", EDITOR)["submission"] != ids[1]  # submission, so it gets a pin
 
 
 def test_freshness_other_processes_and_unknown_ids(clock):
     ids = hello()["ids"]
     foreign = "c1.0123456789ab.7.deadbeef"
-    assert runs.bind_cutoff("foreign-0", stamped(foreign, p=0), "") == 0
+    assert runs.bind_cutoff("foreign-0", stamped(foreign, p=0), "") == 1
+    assert runs.cutoff_binding("foreign-0", EDITOR)["verdict"] == "ok"  # Part 2.3, audit #1: a server-made
+    assert runs.cutoff_binding("foreign-0", EDITOR)["submission"] != foreign  # submission, so it gets a pin
     runs.bind_cutoff("foreign-1", stamped(foreign, p=1), "")
     assert runs.cutoff_binding("foreign-1", EDITOR)["verdict"] == "expired"
     beyond = f"c1.{runs.CUTOFF_INCARNATION}.999999.deadbeef"
@@ -461,7 +482,9 @@ def test_freshness_other_processes_and_unknown_ids(clock):
     garbage = "not-an-id"
     runs.bind_cutoff("garbage", stamped(garbage), "")
     assert runs.cutoff_binding("garbage", EDITOR)["verdict"] == "never_issued"
-    assert runs.bind_cutoff("garbage-0", stamped(garbage, p=0), "") == 0
+    assert runs.bind_cutoff("garbage-0", stamped(garbage, p=0), "") == 1
+    assert runs.cutoff_binding("garbage-0", EDITOR)["verdict"] == "ok"  # Part 2.3, audit #1: a server-made
+    assert runs.cutoff_binding("garbage-0", EDITOR)["submission"] != garbage  # submission, so it gets a pin
     # Issued here, then pushed out of the page's pool unused: expired.
     page = hello()
     first = page["ids"][0]
@@ -595,17 +618,23 @@ class FakeInterrupt:
             raise KeyboardInterrupt("interrupted")  # stands in for ComfyUI's interrupt
 
 
-def test_no_stamp_or_nothing_pending_returns_at_once_and_costs_a_lookup():
+def test_no_stamp_returns_at_once_and_costs_a_lookup():
     runs.reset_for_tests()
     plain = {EDITOR: {"class_type": "SonderEditor", "inputs": {}}}
     resolved = []
     started = real_time.perf_counter()
-    for _ in range(2000):
-        run_cutoff.await_read(plain, lambda: resolved.append(1), EDITOR, DIR)
-        run_cutoff.await_read(stamped("c1.x", p=0), lambda: resolved.append(1), EDITOR, DIR)
+    for _ in range(4000):
+        assert run_cutoff.await_read(plain, lambda: resolved.append(1), EDITOR, DIR) is None
     per_call = (real_time.perf_counter() - started) / 4000
     assert resolved == []  # the prompt id is never even resolved
     assert per_call < 0.0005
+
+
+def test_a_stamp_with_nothing_pending_and_no_binding_raises():
+    """Part 2.3: every stamp binds at put, so an unbound one never reads live (H4)."""
+    runs.reset_for_tests()
+    with pytest.raises(run_cutoff.CutoffReadError, match="did not record this run when it was queued"):
+        run_cutoff.await_read(stamped("c1.x", p=0), "pr-none", EDITOR, DIR)
 
 
 def test_a_stamp_with_pending_edits_and_no_binding_raises():
@@ -815,7 +844,7 @@ def _calls_named(path, name):
 
 # The one render read is the Editor's; every other read is a write-side reload.
 LOAD_PROJECT_SITES = {
-    ("editor_node.py", "SonderEditor._execute_once"): "the render read, behind the read gate",
+    ("editor_node.py", "_load_read_model"): "the render read, behind the read gate: the pin, or live",
     ("io_nodes.py", "_return_leased_job_to_pending"): "write-side reload: returns a leased job",
     ("io_nodes.py", "_finalize_bridge_entry"): "write-side reload: commits a bridge's take",
     ("io_nodes.py", "_finalize_bridge_group"): "write-side reload: commits a bridge group",
@@ -829,6 +858,11 @@ def test_the_only_render_read_in_nodes_is_behind_the_gate():
     assert found == set(LOAD_PROJECT_SITES)
     gate = _calls_named(ROOT / "nodes" / "editor_node.py", "await_read")
     assert gate == ["SonderEditor._execute_once"]
+    # The render read takes what the gate returned, right after it (Part 2.3).
+    assert _calls_named(ROOT / "nodes" / "editor_node.py", "_load_read_model") == ["SonderEditor._execute_once"]
+    source = (ROOT / "nodes" / "editor_node.py").read_text(encoding="utf-8")
+    gate_at = source.index("pin = run_cutoff.await_read(")
+    assert 0 < source.index("proj = _load_read_model(project_dir, pin)", gate_at) - gate_at < 400
 
 
 # The live reads the Editor makes through server helpers (Run cutoff Phase 2, Part
@@ -866,7 +900,8 @@ def test_no_save_route_reaches_the_prompt_worker_wait():
             for site in _calls_named(path, name):
                 waits.setdefault(name, set()).add((path.name, site))
     assert waits == {"await_read": {("editor_node.py", "SonderEditor._execute_once")},
-                     "wait_for_cutoff_change": {("run_cutoff.py", "await_read")}}
+                     "wait_for_cutoff_change": {("run_cutoff.py", "await_read"),
+                                                ("run_cutoff.py", "_await_pin")}}
 
 
 def test_the_execution_scope_ignores_the_cutoff_stamp():

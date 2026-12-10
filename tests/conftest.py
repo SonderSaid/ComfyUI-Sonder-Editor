@@ -10,6 +10,10 @@ import pytest
 # (`project_manager._assert_lock_off_loop`). Set before any test module imports.
 _LOCK_OFF_LOOP_ENV = "SONDER_ASSERT_LOCK_OFF_LOOP"
 os.environ[_LOCK_OFF_LOOP_ENV] = "1"
+# Run cutoff Part 2.3: the run pin worker is a process-wide thread. Tests drive it
+# themselves (`run_pin_fakes.py`, or `run_cutoff.pin_work_once`), so none outlives its
+# test or takes a real pin behind another test's fakes.
+os.environ["SONDER_RUN_PIN_WORKER"] = "off"
 
 
 def pytest_sessionfinish(session, exitstatus):

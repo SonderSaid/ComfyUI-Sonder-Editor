@@ -1392,7 +1392,39 @@ def test_a_generate_with_nothing_pending_does_not_wait_or_make_a_parent(world):
 
     result = asyncio.run(go())
     assert len(result["run_ids"]) == 1
-    assert "sonder_cutoff" not in world.client.submitted[0]["1"].get("_meta", {})
+    # Part 2.3: still stamped, so the run reads a pin; with no id the server makes
+    # its submission at put.
+    assert world.client.submitted[0]["1"]["_meta"]["sonder_cutoff"] == {"p": 0}
+
+
+def test_a_generate_count_with_nothing_pending_keeps_the_pages_id_for_one_pin(world):
+    """Part 2.3: with nothing pending the page's pool id stamps every child `{id, p: 0,
+    child}`, and the Generate holds the submission while it submits, so the count
+    shares one run pin even when child 1 ends before child 2 is put."""
+    sub = sdk_runs.cutoff_hello("", "", ())["ids"][0]
+    held = []
+    real_hold = sdk_runs.cutoff_hold
+
+    def hold(sub_id, count=1):
+        held.append((sub_id, count))
+        return real_hold(sub_id, count)
+
+    async def go():
+        session = await world.open()
+        sdk_runner.sdk_runs.cutoff_hold = hold
+        try:
+            return await world.runner.generate(session, tab_session_id="tab-1", count=3,
+                                               cutoff={"submission": sub, "pending": False})
+        finally:
+            sdk_runner.sdk_runs.cutoff_hold = real_hold
+
+    result = asyncio.run(go())
+    assert len(result["run_ids"]) == 3
+    stamps = [prompt["1"]["_meta"]["sonder_cutoff"] for prompt in world.client.submitted]
+    assert stamps == [{"id": sub, "p": 0, "child": n} for n in (1, 2, 3)]
+    assert held == [(sub, 3)]
+    # A page-made id the server never issued is not kept: those children get `{p: 0}`.
+    assert sdk_runner._Cutoff.of({"submission": "page.0f0f", "pending": False}, 0).stamp(1) == {"p": 0}
 
 
 def test_an_unconfirmed_channel_id_fails_at_once(world, quick_poll):

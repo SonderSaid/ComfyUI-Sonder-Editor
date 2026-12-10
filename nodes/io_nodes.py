@@ -1343,14 +1343,20 @@ def _bind_queued_item(item) -> None:
     # The cutoff binding first, in its own guard: no early return of the receipts
     # pass, nor a failure in it, may skip it (Run Marks the Cutoff, H4). A stamp
     # left unbound fails the Editor's read rather than reading live.
+    bound_cutoff = 0
     try:
-        sdk_runs.bind_cutoff(prompt_id, prompt, str(extra_data.get("client_id") or ""))
+        bound_cutoff = sdk_runs.bind_cutoff(prompt_id, prompt, str(extra_data.get("client_id") or ""))
     except Exception:
         logger.exception("Binding a queued prompt's cutoff stamp failed")
+    if bound_cutoff:
+        # The run pin worker (Part 2.3) takes the run's pin off this thread; it starts
+        # once per process. Its own guard: a start failure is not a failed binding
+        # (the read gate starts it again).
         try:
-            sdk_runs.cutoff_bind_failed(prompt_id)
+            from ..server import run_cutoff
+            run_cutoff.ensure_pin_worker()
         except Exception:
-            logger.exception("Recording a failed cutoff binding failed")
+            logger.exception("Starting the run pin worker failed")
     bound = sdk_runs.bind_queued(prompt_id, prompt, roots,
                                  workflow_id=str(workflow_id or ""), client_id=str(extra_data.get("client_id") or ""))
     if bound is not None:

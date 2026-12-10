@@ -87,6 +87,20 @@ out.push(ws.sent[0]);
     assert hello["type"] == "cutoff_hello" and hello["open_sent"] == []
 
 
+def test_with_id_a_seal_with_nothing_pending_takes_a_pool_id_and_lists_nothing():
+    """Part 2.3: the canvas and the App seal `withId`, so their runs share one
+    submission (and its pin) even with nothing pending; a plain seal takes no id."""
+    (plain, pooled, items) = _run("""
+ready();
+out.push(check.seal());
+out.push(check.seal({ withId: true }));
+out.push(sentOf("cutoff_items").length);
+""")
+    assert plain == {"submission": None, "pending": False}
+    assert pooled == {"submission": "s1", "pending": False}
+    assert items == 0
+
+
 def test_settled_items_are_left_out_and_items_of_every_project_are_listed():
     (listed,) = _run("""
 ready();
