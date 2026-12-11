@@ -102,7 +102,9 @@ EXPECTED_LITERAL_COUNTS = {
 # 57 -> 58 on 2026-10-22: the project-wide proxy settings writer.
 # 58 -> 59 on 2026-11-28: a prompt identity edit is one queued turn (write
 # pipeline Phase 3); it used to PUT outside the queue.
-EXPECTED_ENQUEUE_SITES = 59
+# 59 -> 57 on 2026-12-10: + Queue, + Batch and Queue prompt sections stage
+# through one enqueue in `_stageRenderJobs` (Run cutoff Phase 3).
+EXPECTED_ENQUEUE_SITES = 57
 
 # Geometry the client computed from what it could see. Matched with a trailing
 # `[:,}]` so ES6 shorthand counts — `split_clip` passes its frame that way, and a
@@ -3646,7 +3648,9 @@ EXPECTED_STABLE_KEY_OPT_OUTS = 21
 # 29 -> 30 on 2026-09-29: the Reference panel's field writer on the host.
 # 30 -> 28 on 2026-09-30: the panel's `writeItem` and the append's own enqueue
 # went into that writer.
-EXPECTED_UNIQUIFIED_KEY_OPT_OUTS = 28
+# 28 -> 26 on 2026-12-10: the three Render Queue opt-outs became the one in
+# `_stageRenderJobs` (Run cutoff Phase 3).
+EXPECTED_UNIQUIFIED_KEY_OPT_OUTS = 26
 EXPECTED_CALLER_SUPPLIED_OPT_OUTS = 1
 
 STABLE = "stable"
@@ -3891,10 +3895,9 @@ KEY_INTERPOLATIONS = {
     "dropSeq": (UNIQUIFYING,
                 "`${Date.now().toString(36)}-${Math.random()...}` minted per drop "
                 "in `_handleAssetDrop`"),
-    "tempId": (UNIQUIFYING,
-               "`temp-queue-${Date.now()...}-${Math.random()...}` minted per "
-               "queue addition"),
-    "batchId": (UNIQUIFYING, "`crypto.randomUUID()` minted per batch"),
+    "stage.tempIds[0]": (UNIQUIFYING,
+                         "the first row's `temp-queue-${Date.now()...}-${Math.random()...}` "
+                         "id, minted per click in `_stageRenderJobs`"),
     "writeStamp": (UNIQUIFYING,
                    "`${Date.now()}-${counter}` minted per staged Reference item write "
                    "in `_writeReferenceItemFromPanelWithinGesture`"),
@@ -4082,18 +4085,11 @@ COALESCE_OPT_OUT_REVIEWED = {
         "the project-level Reference dispatcher. The counter gives every "
         "mutation its own slot so an entity create and a later member write "
         "are never merged. Sibling surface, out of umbrella Phase C's scope."),
-    "editor_widget.js:_queueSelectedPromptSectionsWithinGesture:project:queue:prompt-sections:${}": (
+    "editor_widget.js:_stageRenderJobs:project:queue:stage:${}": (
         UNREACHABLE,
-        "the render-queue dispatcher. Each batch is a distinct set of jobs; "
-        "merging two would enqueue one. Sibling surface."),
-    "editor_widget.js:_addToRenderQueueWithinGesture:project:queue:add:${}": (
-        UNREACHABLE,
-        "the render-queue dispatcher; each addition is its own job. Sibling "
-        "surface."),
-    "editor_widget.js:_addBatchToRenderQueueWithinGesture:project:queue:batch:${}": (
-        UNREACHABLE,
-        "the render-queue dispatcher; each batch is its own set of jobs. "
-        "Sibling surface."),
+        "the render-queue stage for + Queue, + Batch and Queue prompt sections. "
+        "Each click is its own set of jobs, gated on its own cutoff; merging two "
+        "would enqueue one. Sibling surface."),
 
     "editor_widget.js:_commitReferenceStageWithinGesture:scene:${}:reference-stage:${}": (
         UNREACHABLE,

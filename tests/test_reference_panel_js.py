@@ -2542,7 +2542,9 @@ def test_reference_threshold_is_project_durable_and_frozen_at_enqueue():
     assert '(getattr(project, "metadata", {}) or {}).get("reference_frame_threshold"' in core
     assert 'frame_threshold_pct=source["frame_threshold_pct"]' in core
     # Authored in Settings as a project-wide value, not a browser preference.
-    assert 'metadata: { reference_frame_threshold: pct }' in widget
+    # Queued with every other edit (Run cutoff Phase 3), so a job staged after it
+    # freezes the new value.
+    assert 'this._queueProjectSetting("reference_frame_threshold", pct' in widget
     assert "Reference Threshold % (project-wide)" in panel
     # A mid-batch has_reference flip is announced rather than silent. Both
     # causes are announced, under separate sources: a threshold drop is a

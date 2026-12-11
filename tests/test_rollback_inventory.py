@@ -191,25 +191,23 @@ ROLLBACK_SITES = {
         "(bug tracker: wrong after a lost reply; RESTORE_FLAG_REVIEWED)"),
     "editor_widget.js::_setPromptFrameThresholdWithinGesture::_queuePromptProjectWrite::1": SETTING,
     "editor_widget.js::_setPromptSectionDelimiterWithinGesture::_queuePromptProjectWrite::1": SETTING,
-    "editor_widget.js::_setReferenceFrameThresholdWithinGesture::_runVersionedProjectMutation::1": SETTING,
     "editor_widget.js::_setReferenceFraming::_runVersionedProjectMutation::1": SETTING,
     "editor_widget.js::_setReferenceFraming::_queueProjectMutation::1": SETTING,
     "editor_widget.js::_setReferenceProsePolicy::_queuePromptProjectWrite::1": SETTING,
     "editor_widget.js::_setProxySetting::_runVersionedProjectMutation::1": SETTING,
     "editor_widget.js::_setProxySetting::_queueProjectMutation::1": SETTING,
-    "editor_widget.js::_toggleGuideCollisionAutoOffsetWithinGesture::_runVersionedProjectMutation::1": SETTING,
+    # Run cutoff Phase 3: the Reference threshold and the guide collision setting, queued.
+    "editor_widget.js::_queueProjectSetting::_queuePromptProjectWrite::1": SETTING,
     "editor_widget.js::_updateProjectTemplateIdWithinGesture::_runVersionedProjectMutation::1": SETTING,
     "editor_widget.js::_maybeHealFrameConstraint::_runVersionedProjectMutation::1": BACKGROUND,
     "editor_widget.js::_maybeHealDimensionConstraint::_runVersionedProjectMutation::1": BACKGROUND,
     "editor_widget.js::_maybeHealAudioConstraint::_runVersionedProjectMutation::1": BACKGROUND,
 
     # -- Render Queue: the queue list is applied from the reply --------------------
-    "editor_widget.js::_addToRenderQueueWithinGesture::_queueProjectMutation::1": RENDER_QUEUE_ROWS,
-    "editor_widget.js::_addToRenderQueueWithinGesture::_runVersionedProjectMutation::1": HELPER_ITSELF,
-    "editor_widget.js::_addBatchToRenderQueueWithinGesture::_queueProjectMutation::1": RENDER_QUEUE_ROWS,
-    "editor_widget.js::_addBatchToRenderQueueWithinGesture::_runVersionedProjectMutation::1": HELPER_ITSELF,
-    "editor_widget.js::_queueSelectedPromptSectionsWithinGesture::_queueProjectMutation::1": RENDER_QUEUE_ROWS,
-    "editor_widget.js::_queueSelectedPromptSectionsWithinGesture::_runVersionedProjectMutation::1": HELPER_ITSELF,
+    # One staging path for + Queue, + Batch and prompt sections (Run cutoff Phase 3).
+    "editor_widget.js::_stageRenderJobs::_queueProjectMutation::1": RENDER_QUEUE_ROWS,
+    "editor_widget.js::_stageRenderJobs::_runVersionedProjectMutation::1": HELPER_ITSELF,
+    "editor_widget.js::_deleteWithdrawnJob::_runQueueMutation::1": NO_PAINT,
     "editor_widget.js::_deleteRenderQueueJobWithinGesture::_runQueueMutation::1": NO_PAINT,
     "editor_widget.js::_clearCompletedRenderQueueWithinGesture::_runQueueMutation::1": NO_PAINT,
 

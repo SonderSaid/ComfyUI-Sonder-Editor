@@ -28,6 +28,9 @@ EXEMPT = {
     "_runSceneMutation": "Serializes already-attributed intent.",
     "_postSceneMutation": "Posts an already-attributed scene write and resolves a lost reply.",
     "_runQueueMutation": "Serializes already-attributed intent.",
+    "_stageRenderJobs": "Stages a job for its three gesture callers (+ Queue, + Batch, prompt sections).",
+    "_queueProjectSetting": "Queues a project setting for its two gesture callers (Reference threshold, guide collision).",
+    "_deleteWithdrawnJob": "Deletes a job withdrawn by the Delete gesture once its enqueue reply names it.",
     "_handleAssetDropWithinGesture": "Existing threaded asset-drop composite.",
     "_commitReferenceStageWithinGesture": (
         "Shared Reference stage tail; called only from inside the placeReferencePayload "

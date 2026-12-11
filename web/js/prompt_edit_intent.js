@@ -171,26 +171,44 @@ function projectOfDraftKey(key) {
  * (nothing will send it) is listed once per seal as never sent; a draft never sent
  * and never refused is not listed (the Run reads the last committed text): the
  * handle goes into `after`, which the seal ends once it has listed it, so the run
- * fails naming the prompt edit.
+ * fails naming the prompt edit. A staging seal (Phase 3) passes `projectId`, so only
+ * that project's rows are touched, and `labelFor(sceneId)`, so its refusal names the
+ * scene.
  */
-export function promptDraftCutoffItems(drafts, after = []) {
+export function promptDraftCutoffItems(drafts, after = [], { projectId: only = null, labelFor = null } = {}) {
     const check = draftCutoff();
     if (!check) return after;
     for (const [key, row] of drafts?.entries?.() || []) {
         if (!touchedCount(row)) continue;
         const projectId = projectOfDraftKey(key);
+        // A staged job reads only its own project (Run cutoff Phase 3, audit L3).
+        if (only != null && projectId !== String(only)) continue;
+        let label = "prompt edit";
+        if (typeof labelFor === "function") {
+            try { label = labelFor(sceneOfDraftKey(key)) || label; } catch (_error) { /* keep */ }
+        }
         if (row.pending) {
             if (row.revision <= coveredRevision(row)) continue;
-            (row.frozen ||= []).push({ handle: check.open({ projectId, label: "prompt edit" }),
+            (row.frozen ||= []).push({ handle: check.open({ projectId, label }),
                 revision: row.revision, value: clone(row.value) });
             continue;
         }
         // Only a row that failed to save is a pre-click edit the Run must not render
         // without. A draft never sent (an IME composition left alone, text in a box
         // whose blur did not commit, a locked lane) is not part of the Run (audit M2).
-        if (row.error) after.push(check.open({ projectId, label: "prompt edit" }));
+        if (row.error) after.push(check.open({ projectId, label }));
     }
     return after;
+}
+
+// The scene a draft row belongs to, from its key (`promptDraftKey`).
+function sceneOfDraftKey(key) {
+    try {
+        const parts = JSON.parse(String(key || ""));
+        return Array.isArray(parts) ? String(parts[1] || "") : "";
+    } catch (_error) {
+        return "";
+    }
 }
 
 function newRow(global) {

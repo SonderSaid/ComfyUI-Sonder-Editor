@@ -461,92 +461,26 @@ console.log(JSON.stringify({ refused, active: host.activeSceneId, calls, notices
 
 
 # ── Work authored after a waiting save ───────────────────────────────────────
+# Since Run cutoff Phase 3 a job waits for every edit of its project made before the
+# click, prompt text included, through one staging path; its behaviour is tested in
+# `test_render_queue_stage_js.py` (the click's range, the dirty bar, a refused row).
 
 
-def _queue_class():
-    """The real single add; what it needs around it is stubbed at the edges."""
-    widget = _source("web/js/editor_widget.js")
-    return _drain_class(
-        _method(widget, "_addToRenderQueue", "_addBatchToRenderQueue")
-        + _method(widget, "_historyIsBusy", "_endSceneHistoryLifecycle") + """
-  _withMutationGesture(kind, run) { this._gesture = kind; try { return run(); } finally { this._gesture = null; } }
-  _snapshotMutationDiagnostics() { return { gestureKind: this._gesture }; }
-  _hasPendingHistoryCommit() { return false; }
-  _resolveQueueSelectionRange() { return { selStart: this.selectionStart, selEnd: this.selectionEnd }; }
-  _buildQueueSnapshot(start, end) { return { scene_id: this.activeSceneId, range: [start, end] }; }
-  _applyStoredQueueBatchCollapseState() {} _renderQueuePanel() { this.painted = (this._renderQueue || []).map((job) => job.range.join("-")); }
-  _warnForGuideCollisionPredictions() {} _warnForRemovedReferenceSources() {} _flashQueueButton() {}
-  _projectDirName() { return "p"; } _mutationDiagnosticHeaders() { return {}; }
-  _queueProjectMutation({ key, intent, diagnostics }) {
-    return this._projectMutationQueue.enqueue({ key, coalesce: false, run: async () => {
-      order.push(`job ${intent.snapshot.scene_id} ${intent.snapshot.range.join("-")} by ${diagnostics?.gestureKind ?? this._gesture ?? "click"}`);
-      return { payload: { job_id: key, ...intent.snapshot } }; } }); }
-""").replace("const host = new Host();", """const order = [];
-const host = new Host();
-const send = async (edit) => { const text = edit.documents.visual.value.text; const n = calls.push(text) - 1;
-    const result = await host._projectMutationQueue.enqueue({ key: "s" + n, coalesce: false, run: async () => { order.push("text " + text); return await gates[n].held; } });
-    for (let i = 0; i < 6; i += 1) await null; return result; };
-host.selectionStart = 0; host.selectionEnd = 10;
-""")
-
-
-def test_a_job_queued_behind_a_waiting_save_keeps_the_click_s_range():
-    """The wait once came before the range was read, so a second click, or a
-    remote selection, changed the first job (implementation audit 1, 6)."""
-    result = _run_node(_ROW + _HOST + _queue_class() + """
-set("A"); void savePromptDraft(drafts, key, send);
-set("B"); void savePromptDraft(drafts, key, send);              // waits
-const one = host._addToRenderQueue();
-const painted = [...host.painted];                              // at the click
-host.selectionStart = 50; host.selectionEnd = 60;
-const two = host._addToRenderQueue();
-host.selectionStart = 7; host.activeSceneId = "B";              // a remote change lands meanwhile
-gates[0].open(true); await tick(); gates[1].open(true);
-await Promise.all([one, two]);
-console.log(JSON.stringify({ painted, order }));
-""")
-    assert result["painted"] == ["0-10"]
-    assert result["order"] == ["text A", "text B", "job A 0-10 by addToRenderQueue",
-                               "job A 50-60 by addToRenderQueue"]
-
-
-def test_a_job_with_nothing_waiting_is_queued_at_once():
-    result = _run_node(_ROW + _HOST + _queue_class() + """
-set("A"); void savePromptDraft(drafts, key, send);
-const job = host._addToRenderQueue();
-const slots = host._projectMutationQueue.slots().length;        // both already in the queue
-gates[0].open(true); await job;
-console.log(JSON.stringify({ slots, order }));
-""")
-    assert result["slots"] == 2
-    assert result["order"] == ["text A", "job A 0-10 by click"]
-
-
-def test_an_open_dirty_bar_is_sent_ahead_of_the_job():
-    result = _run_node(_ROW + _HOST + _queue_class() + """
-set("A"); void savePromptDraft(drafts, key, send);
-host._promptEditorCommit = () => { set("B"); void savePromptDraft(drafts, key, send); };
-const job = host._addToRenderQueue();
-gates[0].open(true); await tick(); gates[1].open(true); await job;
-console.log(JSON.stringify(order));
-""")
-    assert result == ["text A", "text B", "job A 0-10 by addToRenderQueue"]
-
-
-def test_every_place_that_queues_jobs_waits_for_the_prompt_text():
+def test_every_place_that_queues_jobs_stages_through_one_path():
     import re
     widget = _source("web/js/editor_widget.js")
-    posts = [m.start() for m in re.finditer(r"/queue(?:/batch)?`", widget)
-             if 'method: "POST"' in widget[m.start():m.start() + 220]]
-    assert len(posts) == 3, "a new queue post must wait for prompt saves too"
-    for at in posts:
-        call = widget.rindex("await this._queueProjectMutation({", 0, at)
-        assert "this._jobBehindPromptSaves()" in widget[call - 160:call]
-        assert "diagnostics: jobDiagnostics," in widget[call:at]
+    posts = [m.start() for m in re.finditer(r"/queue(?:/batch)?`", widget)]
+    stage = _method(widget, "_stageRenderJobs", "_settleStagedJobs")
+    assert len(posts) == 1 and "${route}`" in stage, "a new queue post must stage through _stageRenderJobs"
+    assert "this._jobBehindPromptSaves" not in widget
     for name, following in (("_addToRenderQueue", "_addToRenderQueueWithinGesture"),
                             ("_addBatchToRenderQueue", "_addBatchToRenderQueueWithinGesture"),
                             ("_queueSelectedPromptSections", "_queueSelectedPromptSectionsWithinGesture")):
         assert "this._commitOpenPromptBar?.();" in _method(widget, name, following)
+    for name, following in (("_addToRenderQueueWithinGesture", "_addBatchToRenderQueue"),
+                            ("_addBatchToRenderQueueWithinGesture", "_stageRenderJobs"),
+                            ("_queueSelectedPromptSectionsWithinGesture", "_addPromptSectionAfter")):
+        assert "await this._stageRenderJobs({" in _method(widget, name, following)
 
 
 # ── No silent or false outcome ───────────────────────────────────────────────

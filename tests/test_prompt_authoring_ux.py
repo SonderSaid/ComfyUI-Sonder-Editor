@@ -203,11 +203,14 @@ def _method(source: str, name: str, next_name: str) -> str:
 
 def test_queue_refusals_surface_the_server_detail_for_single_and_batch_jobs():
     widget = _source("web/js/editor_widget.js")
-    single = _method(widget, "_addToRenderQueue", "_addBatchToRenderQueue")
-    batch = _method(widget, "_addBatchToRenderQueue", "_fetchRenderQueue")
-    for method in (single, batch):
-        assert "failureDetail: (error) => [error?.payload?.code || error?.code, error?.message]" in method
-        assert '.filter(Boolean).join(": ")' in method
+    # One staging path since Run cutoff Phase 3: a server refusal keeps its detail; a
+    # stage refusal ("Not queued: ...") is its own message and carries none.
+    stage = _method(widget, "_stageRenderJobs", "_settleStagedJobs")
+    assert "failureDetail: (error) => (error?.stageMessage !== undefined ? null" in stage
+    assert ': [error?.payload?.code || error?.code, error?.message].filter(Boolean).join(": "))' in stage
+    for name, following in (("_addToRenderQueueWithinGesture", "_addBatchToRenderQueue"),
+                            ("_addBatchToRenderQueueWithinGesture", "_stageRenderJobs")):
+        assert "await this._stageRenderJobs({" in _method(widget, name, following)
 
 
 def test_inline_attachment_transactions_keep_every_prompt_bar_open():

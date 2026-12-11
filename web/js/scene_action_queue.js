@@ -217,9 +217,11 @@ export class SceneActionQueue {
         return { item, droppedNavigations: [] };
     }
 
-    /** A pending lifecycle grant. `resolve` is the waiter's. */
+    /** A pending lifecycle grant. `resolve` is the waiter's. `reservation`: the
+     *  gesture's Run cutoff item, which a staged Render Queue job does not wait for
+     *  while the action has not started (Run cutoff Phase 3, audit M1). */
     pushLifecycle({ label = "scene change", noticeLabel = "", leavesScene = false,
-        sceneId = null, dropNotice = true, resolve } = {}) {
+        sceneId = null, dropNotice = true, resolve, reservation = null } = {}) {
         const item = this._item("lifecycle", {
             label: String(label || "scene change"),
             noticeLabel: String(noticeLabel || ""),
@@ -228,6 +230,7 @@ export class SceneActionQueue {
             dropNotice: dropNotice !== false,
             resolve: typeof resolve === "function" ? resolve : () => {},
             settled: false,
+            reservation: reservation || null,
         });
         this._items.push(item);
         return item;

@@ -202,6 +202,7 @@ class Host {{
   _clearVideoCache() {{}}
   _fetchProjectSettings() {{}}
   _renderQueuePanel() {{}}
+  _withWaitingStageRows(queue) {{ return queue; }}
   _fetchRenderQueue() {{}}
   _fetchAssets() {{ return Promise.resolve(); }}
   _fetchScenes() {{}}

@@ -651,7 +651,7 @@ import {
     restoreTakeGeometry, takeAudioCovers, takeRestorationSource, TAKE_RESTORATION_REASONS,
 } from "./take_restoration.js";
 import { ProjectMutationQueue } from "./project_mutation_queue.js";
-import { cutoffHeadersFor, getRunCutoff } from "./run_cutoff.js";
+import { cutoffHeadersFor, getRunCutoff, toldText } from "./run_cutoff.js";
 import { SceneActionQueue, SCENE_RELATIVE_FIELDS, mergeRemoteValues, sceneActionNotice } from "./scene_action_queue.js";
 import { createPromptCompileCoordinator } from "./prompt_compile_coordinator.js";
 import {
@@ -750,6 +750,14 @@ export function buildProjectAssetViewURL(projectDir, sourcePath) {
 }
 
 // A cutoff item's label from a mutation label: a short gesture kind, never text.
+// A staged Render Queue job that was not staged (Run cutoff Phase 3): its message is
+// the one notice; null says nothing (every row withdrawn).
+function stageRefusal(message) {
+    const error = new Error(message || "Not queued");
+    error.stageMessage = message;
+    return error;
+}
+
 function runCutoffLabel(label, fallback = "edit") {
     const text = String(label || "").replace(/[^A-Za-z0-9 -]/g, " ").replace(/\s+/g, " ").trim().slice(0, 48);
     return text || fallback;
@@ -1321,6 +1329,8 @@ export class EditorWidget {
         this._sceneFetchSeq = 0;
         this._sceneMutationInvalidationSeq = 0;
         this._queueFetchSeq = 0;
+        // Render Queue jobs staged and not yet answered (Run cutoff Phase 3).
+        this._pendingStages = new Set();
         this._staleReplayGovernors = new Map();
         this._staleReplayTimers = new Map();
         this._projectMutationQueue = new ProjectMutationQueue({
@@ -1349,8 +1359,13 @@ export class EditorWidget {
         setPromptDraftCutoff(getRunCutoff);
         this._unregisterRunCutoffHost = getRunCutoff().registerHost({
             commitFocused: () => this._commitFocusedForRun(),
-            rowItems: (after) => {
-                if (this._promptToolDrafts) promptDraftCutoffItems(this._promptToolDrafts, after);
+            // A staging seal (Phase 3) touches this project's rows only, and names
+            // their scene in what it lists.
+            rowItems: (after, options = null) => {
+                if (!this._promptToolDrafts) return;
+                promptDraftCutoffItems(this._promptToolDrafts, after, options?.stage
+                    ? { projectId: options.projectId, labelFor: (sceneId) => this._stageSceneLabel(sceneId) }
+                    : undefined);
             },
             // Whether this editor shows the project an item was for (Part 1.4): a
             // refusal it shows is not told again by the page's teller.
@@ -1483,6 +1498,11 @@ export class EditorWidget {
         this._referenceFramingIntentSeq = 0;
         // Counts acknowledged framing saves; a project read started before one is stale.
         this._referenceFramingAckSeq = 0;
+        // The Reference threshold and the guide collision setting (Run cutoff Phase 3):
+        // the latest choice per field while its queued save waits, and acknowledged saves.
+        this._projectSettingIntents = new Map();
+        this._projectSettingIntentSeq = 0;
+        this._projectSettingAckSeq = 0;
         this._serverSettings = null;
         this._serverSettingsLoaded = false;
         this._serverSettingsEpoch = 0;
@@ -1765,20 +1785,6 @@ export class EditorWidget {
      *  Read before its first wait (Part 2.4). */
     _gestureCutoffAsker(reservation) {
         return reservation || getRunCutoff().currentCutoff?.() || 0;
-    }
-
-    /** For a render job authored while a prompt save waits. The server composes
-     *  a job from the stored scene in queue order, so only the enqueue waits:
-     *  the caller has already read its range and painted its job. Resolves with
-     *  the click's diagnostics, which the wait would otherwise lose. */
-    async _jobBehindPromptSaves() {
-        // It waits before its write: a Run pressed meanwhile must wait for it too,
-        // so it never waits for a save held for that Run (Part 2.4).
-        const reservation = this._reserveRunCutoff?.(this._activeMutationGesture, "queue edit") || null;
-        const diagnostics = this._snapshotMutationDiagnostics?.() ?? null;
-        await promptSavesSent(this._promptToolDrafts,
-            { skip: this._promptSaveSkip(reservation || getRunCutoff().currentCutoff?.() || 0) });
-        return diagnostics;
     }
 
     _hasPendingHistoryCommit() {
@@ -3586,15 +3592,18 @@ export class EditorWidget {
 
     _queuePromptProjectWrite(body, { projectId = this._projectDirName(),
         label = "prompt settings", beforeRun = null, retryOnConflict = true, diagnostics = null,
-        cutoffItem = null } = {}) {
+        cutoffItem = null, failureMessage = null, anyProject = false } = {}) {
         const snapshot = structuredClone(body);
         return this._queueProjectMutation({ key: `prompt-project:${projectId}`, label,
             diagnostics, coalesce: false, refreshScenes: false, refreshKeysOnError: ["project"],
+            failureMessage,
             intent: { projectId, body: snapshot },
             // Run cutoff: PUT {P} is run-reading; a draft row's item is adopted.
             cutoff: { label: runCutoffLabel(label, "prompt settings") }, cutoffItem, projectId,
             run: async (intent, queuedDiagnostics) => {
-                if (this._destroyed || this._projectDirName() !== intent.projectId)
+                // `anyProject`: a metadata-only write that goes to the project it was
+                // made on even after a switch (Run cutoff Phase 3, audit M-1).
+                if (this._destroyed || (!anyProject && this._projectDirName() !== intent.projectId))
                     throw new Error("The active project changed before the prompt save.");
                 await beforeRun?.();
                 return this._runVersionedProjectMutation(
@@ -3605,6 +3614,38 @@ export class EditorWidget {
                     { projectId: intent.projectId, retryOnConflict, maxAttempts: retryOnConflict ? 2 : 1 });
             },
         });
+    }
+
+    /**
+     * One project metadata field, through the mutation queue (Run cutoff Phase 3):
+     * the Reference threshold and the guide collision setting, which once wrote
+     * directly and so were never held. The choice shows while its save waits or is
+     * held (`_displayedProjectSetting`); the caller keeps the acknowledged value and
+     * says a failure in its own words (nit N2). Resolves to the reply, or null when
+     * the editor left the project meanwhile: the write still lands on the project it
+     * was made on, so a + Queue waiting for it there is staged (audit M-1).
+     */
+    async _queueProjectSetting(field, value, { projectId, label, diagnostics = null } = {}) {
+        const projectDir = this.projectDir;
+        const token = ++this._projectSettingIntentSeq;
+        this._projectSettingIntents.set(field, { value, token });
+        this._syncSettingsPanelControls();
+        try {
+            const written = await this._queuePromptProjectWrite({ metadata: { [field]: value } },
+                { projectId, label, diagnostics, failureMessage: () => null, anyProject: true });
+            if (this._destroyed || this.projectDir !== projectDir) return null;
+            this._projectSettingAckSeq += 1;
+            return written;
+        } finally {
+            if (this._projectSettingIntents.get(field)?.token === token) this._projectSettingIntents.delete(field);
+            if (!this._destroyed && this.projectDir === projectDir) this._syncSettingsPanelControls();
+        }
+    }
+
+    /** What the Settings panel shows for a queued project setting: the choice while it waits. */
+    _displayedProjectSetting(field, stored) {
+        const intent = this._projectSettingIntents?.get(field);
+        return intent ? intent.value : stored;
     }
 
     // Scene delete/duplicate and saved-selection delete each own their own gesture
@@ -6982,7 +7023,12 @@ export class EditorWidget {
         const check = getRunCutoff();
         if (asker != null && !check.stub) {
             const queue = this._projectMutationQueue;
-            const slotSkip = (item) => !!(item && check.heldFor(item, asker));
+            // A staged job still waiting for the edits made before its click: an
+            // asker that predates the stage never waits for it (Phase 3, audit M2).
+            const after = check.askerCutoff?.(asker);
+            const stagedAfter = (item) => Number.isInteger(after) && [...(this._pendingStages || [])]
+                .some((stage) => stage.item === item && !stage.gateOpen && stage.seal.n > after);
+            const slotSkip = (item) => !!(item && (check.heldFor(item, asker) || stagedAfter(item)));
             const rowSkip = this._promptSaveSkip(asker);
             const open = () => [...(this._promptToolDrafts?.values?.() || [])]
                 .some((row) => Boolean(row?.pending && !rowSkip(row)));
@@ -7762,6 +7808,8 @@ export class EditorWidget {
         cutoff = null,
         cutoffItem = null,
         projectId = "",
+        // Run cutoff Phase 3: the slot waits for this promise before it runs.
+        gate = null,
     }) {
         // Invalidate any in-flight scenes GET when a mutation is enqueued.
         // Mutation invalidation is deliberately separate from fetch dispatch
@@ -7908,6 +7956,7 @@ export class EditorWidget {
             projectId: projectId || intent?.projectId || this._projectDirName?.() || "",
             cutoff,
             cutoffItem,
+            gate,
             run: async (queuedValue, queuedDiagnostics, queuedOwnerToken) => {
                 const queuedHistoryEntry = queuedValue?.historyEntry;
                 const orderedSceneId = String(
@@ -8409,13 +8458,16 @@ export class EditorWidget {
         return { ...nextIntent, operations: merged };
     }
 
+    // `projectId` and `cutoffItem` (Run cutoff Phase 3): a staged job withdrawn in
+    // flight is deleted on its own project, under the Delete click's item.
     _runQueueMutation(operations, {
         key = "project:queue",
         label = "render queue",
         coalesce = true,
         merge = (oldIntent, nextIntent) => this._mergeQueueMutationIntents(oldIntent, nextIntent),
+        projectId = this._projectDirName(),
+        cutoffItem = null,
     } = {}) {
-        const projectId = this._projectDirName();
         if (!projectId) return Promise.resolve(null);
         const intent = {
             projectId,
@@ -8432,6 +8484,7 @@ export class EditorWidget {
             failureMessage: "Render queue change failed — queue restored.",
             invalidateQueueFetch: true,
             cutoff: { label: "queue edit" },
+            cutoffItem,
             run: async (queuedIntent, diagnostics) => {
                 const result = await this._runVersionedProjectMutation(
                     `/sonder-editor/project/${encodeURIComponent(queuedIntent.projectId)}/queue/mutations`,
@@ -8444,12 +8497,14 @@ export class EditorWidget {
                     { projectId: queuedIntent.projectId }
                 );
                 const queue = Array.isArray(result?.payload?.queue) ? result.payload.queue : [];
-                this._renderQueue = queue;
+                if (this._projectDirName() !== queuedIntent.projectId) return result;
+                // Jobs still being staged stay shown (Phase 3, audit L1).
+                this._renderQueue = this._withWaitingStageRows(queue);
                 this._renderQueueKnown = true;
                 this._applyStoredQueueBatchCollapseState();
                 this._renderQueuePanel();
                 // The reply's queue is shown (write pipeline Phase 2).
-                if (this._projectDirName() === queuedIntent.projectId) this._adoptOwnWrite(result);
+                this._adoptOwnWrite(result);
                 return result;
             },
         });
@@ -13344,11 +13399,15 @@ export class EditorWidget {
             get _promptSectionDelimiter() { return editor._promptSectionDelimiter; },
             get _promptFrameThreshold() { return editor._promptFrameThreshold; },
             get _referenceProsePolicy() { return editor._referenceProsePolicy; },
-            get _referenceFrameThreshold() { return editor._referenceFrameThreshold; },
+            get _referenceFrameThreshold() {
+                return editor._displayedProjectSetting("reference_frame_threshold", editor._referenceFrameThreshold);
+            },
             get _referenceFitMode() { return editor._referenceFitMode; },
             get _referenceCropPosition() { return editor._referenceCropPosition; },
             get _referenceFramingDisplay() { return editor._displayedReferenceFraming(); },
-            get _guideCollisionAutoOffset() { return editor._guideCollisionAutoOffset; },
+            get _guideCollisionAutoOffset() {
+                return editor._displayedProjectSetting("guide_collision_auto_offset", editor._guideCollisionAutoOffset);
+            },
             get _serverSettings() { return editor._serverSettings; },
             get _serverSettingsLoaded() { return editor._serverSettingsLoaded; },
             _loadServerSettings: () => editor._loadServerSettings(),
@@ -20791,7 +20850,9 @@ export class EditorWidget {
             laneCount,
             sceneDuration: duration,
             laneConfigs: scene.reference_lane_configs || [],
-            frameThresholdPct: this._referenceFrameThreshold || 0,
+            // What the Settings panel shows, a pending change included (Phase 3).
+            frameThresholdPct: this._displayedProjectSetting("reference_frame_threshold",
+                this._referenceFrameThreshold) || 0,
         };
         const total = chunks.length;
         const lanes = classifyReferenceChunks(chunks, shared).filter((lane) => lane.staged);
@@ -20964,18 +21025,13 @@ export class EditorWidget {
         if (!Number.isFinite(pct)) pct = 0;
         pct = Math.max(0, Math.min(100, pct));
         try {
-            const written = await this._runVersionedProjectMutation(
-                `/sonder-editor/project/${encodeURIComponent(dirName)}`,
-                {
-                    method: "PUT",
-                    headers: { "Content-Type": "application/json",
-                        ...this._mutationDiagnosticHeaders(diagnostics) },
-                    body: JSON.stringify({ metadata: { reference_frame_threshold: pct } }),
-                },
-                { projectId: dirName }
-            );
-            this._referenceFrameThreshold = pct;
-            if (this._projectDirName() === dirName) this._adoptOwnWrite(written);
+            // Queued (Run cutoff Phase 3): a Run or + Queue pressed after it waits for it.
+            const written = await this._queueProjectSetting("reference_frame_threshold", pct, {
+                projectId: dirName, label: "reference threshold", diagnostics });
+            if (!written) return;
+            const stored = Number(written.payload?.metadata?.reference_frame_threshold);
+            this._referenceFrameThreshold = Number.isFinite(stored) ? stored : pct;
+            this._adoptOwnWrite(written);
             // Changes which staged item wins the live window, and whether a lane
             // resolves at all — both are visible in the lane panel.
             this._referencePanelHandle?.refresh?.();
@@ -22029,10 +22085,7 @@ export class EditorWidget {
         const batchId = globalThis.crypto?.randomUUID?.()
             || `${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`;
 
-        let snapshots = [];
-        let tempJobs = [];
-        let tempIds = new Set();
-
+        let snapshots;
         try {
             snapshots = queueItems.map(({ section }, index) => {
                 const start = Math.round(Number(section.start_frame) || 0);
@@ -22048,72 +22101,19 @@ export class EditorWidget {
                     batch_index: index,
                 };
             });
-            tempJobs = snapshots.map((snapshot, index) => ({
-                ...snapshot,
-                job_id: `temp-prompt-batch-${Date.now().toString(36)}-${index}-${Math.random().toString(16).slice(2, 8)}`,
-                status: "pending",
-                progress: 0,
-                error: "",
-                created_at: new Date().toISOString(),
-                completed_at: "",
-                result_asset_id: "",
-            }));
-            tempIds = new Set(tempJobs.map((job) => job.job_id));
-            this._renderQueue = [...(this._renderQueue || []), ...tempJobs];
-            this._applyStoredQueueBatchCollapseState();
-            this._renderQueuePanel();
-
-            const jobDiagnostics = this._hasWaitingPromptSave?.() ? await this._jobBehindPromptSaves() : null;
-            const result = await this._queueProjectMutation({
-                key: `project:queue:prompt-sections:${batchId}`,
-                label: "add prompt section batch",
-                coalesce: false,
-                diagnostics: jobDiagnostics,
-                cutoff: { label: "queue edit" },
-                intent: {
-                    projectId,
-                    snapshots: JSON.parse(JSON.stringify(snapshots)),
-                },
-                refreshScenes: false,
-                refreshKeysOnError: ["queue"],
-                failureMessage: "Add prompt section batch failed - queue restored.",
-                invalidateQueueFetch: true,
-                run: async (queuedIntent, diagnostics) => {
-                    return await this._runVersionedProjectMutation(
-                        `/sonder-editor/project/${encodeURIComponent(queuedIntent.projectId)}/queue/batch`,
-                        {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json",
-                                ...this._mutationDiagnosticHeaders(diagnostics) },
-                            body: JSON.stringify({ jobs: queuedIntent.snapshots }),
-                        },
-                        { projectId: queuedIntent.projectId }
-                    );
-                },
-            });
-            const payload = result?.payload || {};
-            const createdJobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
-            this._warnForRemovedReferenceSources(createdJobs);
-            this._renderQueue = (this._renderQueue || []).map((job) => {
-                if (!tempIds.has(job.job_id)) return job;
-                const tempIndex = tempJobs.findIndex((temp) => temp.job_id === job.job_id);
-                return createdJobs[tempIndex] || job;
-            });
-            // The created jobs from the reply are shown (write pipeline Phase 2).
-            if (this._projectDirName() === projectId) this._adoptOwnWrite(result);
-            this._flashQueueButton(this._batchQueueBtn || this._queueBtn);
-            this._applyStoredQueueBatchCollapseState();
-            this._renderQueuePanel();
         } catch (e) {
             console.error("Add prompt section batch failed:", e);
-            this._renderQueue = (this._renderQueue || []).filter((job) => !tempIds.has(job.job_id));
-            this._renderQueuePanel();
-            if (!tempIds.size) {
-                notifyError(e?.message || "Add prompt section batch failed.", {
-                    onRetry: () => { this._queueSelectedPromptSections(items).catch(() => {}); },
-                });
-            }
+            notifyError(e?.message || "Add prompt section batch failed.", {
+                onRetry: () => { this._queueSelectedPromptSections(items).catch(() => {}); },
+            });
+            return;
         }
+        await this._stageRenderJobs({
+            snapshots, route: "queue/batch", rowKind: "prompt-batch", label: "add prompt section batch",
+            failureMessage: "Add prompt section batch failed - queue restored.",
+            onCreated: (jobs) => this._warnForRemovedReferenceSources(jobs),
+            button: this._batchQueueBtn || this._queueBtn,
+        });
     }
 
     /** Insert an empty section directly after the given one, filling the gap
@@ -26892,17 +26892,12 @@ export class EditorWidget {
         const dirName = this._projectDirName();
         if (!dirName) return;
         try {
-            await this._runVersionedProjectMutation(
-                `/sonder-editor/project/${encodeURIComponent(dirName)}`,
-                {
-                    method: "PUT",
-                    headers: { "Content-Type": "application/json",
-                        ...this._mutationDiagnosticHeaders(diagnostics) },
-                    body: JSON.stringify({ metadata: { guide_collision_auto_offset: !!on } }),
-                },
-                { projectId: dirName }
-            );
-            this._guideCollisionAutoOffset = !!on;
+            // Queued (Run cutoff Phase 3): a Run or + Queue pressed after it waits for it.
+            const written = await this._queueProjectSetting("guide_collision_auto_offset", !!on, {
+                projectId: dirName, label: "guide collision setting", diagnostics });
+            if (!written) return;
+            const stored = written.payload?.metadata?.guide_collision_auto_offset;
+            this._guideCollisionAutoOffset = typeof stored === "boolean" ? stored : !!on;
             this._syncSettingsPanelControls();
         } catch (e) {
             this._syncSettingsPanelControls();
@@ -27680,17 +27675,22 @@ export class EditorWidget {
             this._closeEditorWaits("fullscreen_exit");
             this._stopPlayback();
             // Said only when the wait is long enough to look like nothing
-            // happened, and only while prompt text is what it waits for.
+            // happened, and only while prompt text, or a Render Queue job waiting
+            // for its earlier edits (Run cutoff Phase 3, audit L-3), is what it waits for.
             let notice = null;
+            let noticeText = "";
             const noticeTimer = setInterval(() => {
-                const saving = !this._destroyed && pendingPromptDraftSaves(this._promptToolDrafts).length > 0;
-                if (saving) {
-                    notice ||= notifyProgress({ verb: "Waiting", message: "Saving prompt text before closing…",
-                        progress: null, source: "fullscreen-exit-prompt-saves" });
-                } else {
-                    notice?.dismiss?.();
-                    notice = null;
+                let text = "";
+                if (!this._destroyed && pendingPromptDraftSaves(this._promptToolDrafts).length > 0) {
+                    text = "Saving prompt text before closing…";
+                } else if (!this._destroyed && [...(this._pendingStages || [])].some((stage) => !stage.gateOpen)) {
+                    text = "Waiting for earlier edits to save before queuing the job…";
                 }
+                if (text && text === noticeText) return;
+                notice?.dismiss?.();
+                notice = text ? notifyProgress({ verb: "Waiting", message: text,
+                    progress: null, source: "fullscreen-exit-prompt-saves" }) : null;
+                noticeText = text;
             }, 600);
             try {
                 for (;;) {
@@ -29211,73 +29211,15 @@ export class EditorWidget {
 
         const snapshot = this._buildQueueSnapshot(range.selStart, range.selEnd);
         if (!snapshot) return;
-
-        const tempId = `temp-queue-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
-        const optimisticJob = {
-            ...snapshot,
-            job_id: tempId,
-            status: "pending",
-            progress: 0,
-            error: "",
-            created_at: new Date().toISOString(),
-            completed_at: "",
-            result_asset_id: "",
-        };
-        this._renderQueue = [...(this._renderQueue || []), optimisticJob];
-        this._applyStoredQueueBatchCollapseState();
-        this._renderQueuePanel();
-
-        try {
-            const projectId = this._projectDirName();
-            const jobDiagnostics = this._hasWaitingPromptSave?.() ? await this._jobBehindPromptSaves() : null;
-            const result = await this._queueProjectMutation({
-                key: `project:queue:add:${tempId}`,
-                label: "add render queue job",
-                coalesce: false,
-                diagnostics: jobDiagnostics,
-                cutoff: { label: "queue edit" },
-                intent: {
-                    projectId,
-                    snapshot: JSON.parse(JSON.stringify(snapshot)),
-                },
-                refreshScenes: false,
-                refreshKeysOnError: ["queue"],
-                failureMessage: "Add to render queue failed — queue restored.",
-                failureDetail: (error) => [error?.payload?.code || error?.code, error?.message]
-                    .filter(Boolean).join(": "),
-                invalidateQueueFetch: true,
-                run: async (queuedIntent, diagnostics) => {
-                    return await this._runVersionedProjectMutation(
-                        `/sonder-editor/project/${encodeURIComponent(queuedIntent.projectId)}/queue`,
-                        {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json",
-                                ...this._mutationDiagnosticHeaders(diagnostics) },
-                            body: JSON.stringify(queuedIntent.snapshot),
-                        },
-                        { projectId: queuedIntent.projectId }
-                    );
-                },
-            });
-            const createdJob = result?.payload;
-            if (createdJob?.job_id) {
-                this._warnForGuideCollisionPredictions(createdJob);
-                this._warnForRemovedReferenceSources(createdJob);
-                this._renderQueue = (this._renderQueue || []).map((job) => job.job_id === tempId ? createdJob : job);
-                if (this._projectDirName() === projectId) this._adoptOwnWrite(result);
-                this._flashQueueButton(this._queueBtn);
-                this._applyStoredQueueBatchCollapseState();
-                this._renderQueuePanel();
-            } else {
-                this._renderQueue = (this._renderQueue || []).filter((job) => job.job_id !== tempId);
-                this._renderQueuePanel();
-                this._deferProjectBackedRefresh(["queue"], "queue_add_missing_payload");
-            }
-        } catch (e) {
-            this._renderQueue = (this._renderQueue || []).filter((job) => job.job_id !== tempId);
-            this._renderQueuePanel();
-            console.error("Add to queue failed:", e);
-        }
+        await this._stageRenderJobs({
+            snapshots: [snapshot], route: "queue", rowKind: "queue", label: "add render queue job",
+            failureMessage: "Add to render queue failed — queue restored.",
+            onCreated: (jobs) => {
+                this._warnForGuideCollisionPredictions(jobs);
+                this._warnForRemovedReferenceSources(jobs);
+            },
+            button: this._queueBtn,
+        });
     }
 
     async _addBatchToRenderQueue(...args) {
@@ -29313,10 +29255,7 @@ export class EditorWidget {
         const batchId = globalThis.crypto?.randomUUID?.()
             || `${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`;
 
-        let snapshots = [];
-        let tempJobs = [];
-        let tempIds = new Set();
-
+        let snapshots;
         try {
             snapshots = chunks.map((chunk, index) => {
                 const snapshot = this._buildQueueSnapshot(chunk.start, chunk.end);
@@ -29331,76 +29270,271 @@ export class EditorWidget {
                 };
             });
             this._warnOnReferenceFlipAcrossBatch(chunks);
-            tempJobs = snapshots.map((snapshot, index) => ({
-                ...snapshot,
-                job_id: `temp-batch-${Date.now().toString(36)}-${index}-${Math.random().toString(16).slice(2, 8)}`,
-                status: "pending",
-                progress: 0,
-                error: "",
-                created_at: new Date().toISOString(),
-                completed_at: "",
-                result_asset_id: "",
-            }));
-            tempIds = new Set(tempJobs.map((job) => job.job_id));
-            this._renderQueue = [...(this._renderQueue || []), ...tempJobs];
-            this._applyStoredQueueBatchCollapseState();
-            this._renderQueuePanel();
-
-            const projectId = this._projectDirName();
-            const jobDiagnostics = this._hasWaitingPromptSave?.() ? await this._jobBehindPromptSaves() : null;
-            const result = await this._queueProjectMutation({
-                key: `project:queue:batch:${batchId}`,
-                label: "add render queue batch",
-                coalesce: false,
-                diagnostics: jobDiagnostics,
-                cutoff: { label: "queue edit" },
-                intent: {
-                    projectId,
-                    snapshots: JSON.parse(JSON.stringify(snapshots)),
-                },
-                refreshScenes: false,
-                refreshKeysOnError: ["queue"],
-                failureMessage: "Add render batch failed — queue restored.",
-                failureDetail: (error) => [error?.payload?.code || error?.code, error?.message]
-                    .filter(Boolean).join(": "),
-                invalidateQueueFetch: true,
-                run: async (queuedIntent, diagnostics) => {
-                    return await this._runVersionedProjectMutation(
-                        `/sonder-editor/project/${encodeURIComponent(queuedIntent.projectId)}/queue/batch`,
-                        {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json",
-                                ...this._mutationDiagnosticHeaders(diagnostics) },
-                            body: JSON.stringify({ jobs: queuedIntent.snapshots }),
-                        },
-                        { projectId: queuedIntent.projectId }
-                    );
-                },
-            });
-            const payload = result?.payload || {};
-            const createdJobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
-            this._warnForGuideCollisionPredictions(createdJobs);
-            this._warnForRemovedReferenceSources(createdJobs);
-            this._renderQueue = (this._renderQueue || []).map((job) => {
-                if (!tempIds.has(job.job_id)) return job;
-                const tempIndex = tempJobs.findIndex((temp) => temp.job_id === job.job_id);
-                return createdJobs[tempIndex] || job;
-            });
-            // The created jobs from the reply are shown (write pipeline Phase 2).
-            if (this._projectDirName() === projectId) this._adoptOwnWrite(result);
-            this._flashQueueButton(this._batchQueueBtn);
-            this._applyStoredQueueBatchCollapseState();
-            this._renderQueuePanel();
         } catch (e) {
             console.error("Add batch to queue failed:", e);
-            this._renderQueue = (this._renderQueue || []).filter((job) => !tempIds.has(job.job_id));
-            this._renderQueuePanel();
-            if (!tempIds.size) {
-                notifyError(e?.message || "Add batch to queue failed.", {
-                    onRetry: () => { this._addBatchToRenderQueue().catch(() => {}); },
-                });
-            }
+            notifyError(e?.message || "Add batch to queue failed.", {
+                onRetry: () => { this._addBatchToRenderQueue().catch(() => {}); },
+            });
+            return;
         }
+        await this._stageRenderJobs({
+            snapshots, route: "queue/batch", rowKind: "batch", label: "add render queue batch",
+            failureMessage: "Add render batch failed — queue restored.",
+            onCreated: (jobs) => {
+                this._warnForGuideCollisionPredictions(jobs);
+                this._warnForRemovedReferenceSources(jobs);
+            },
+            button: this._batchQueueBtn,
+        });
+    }
+
+    // ── Staging a Render Queue job (Run cutoff Phase 3) ──────────────────────
+    // + Queue, + Batch and Queue selected prompt sections stage here. In the
+    // click's task: the job's item opens (the gesture's reservation, else one of
+    // its own, before the cutoff, so it is never held by it), `stageSeal` takes a
+    // local cutoff of the project, the rows are painted, and the enqueue slot is
+    // queued at once, gated on every edit of the project made before the click.
+    // Once they have all settled the slot sends the rows still there; if one was
+    // refused or could not be confirmed nothing is staged and the notice names it.
+    // The edits held since the click go once the slot ends. A waiting row looks
+    // committed (no waiting notice); Delete withdraws it.
+
+    _stageRenderJobs({ snapshots, route = "queue/batch", rowKind = "batch", label = "add render queue job",
+        failureMessage = "Add to render queue failed — queue restored.", onCreated = null, button = null } = {}) {
+        const projectId = this._projectDirName();
+        if (!projectId || !Array.isArray(snapshots) || !snapshots.length) return Promise.resolve(null);
+        const check = getRunCutoff();
+        // The job's item opens before the cutoff: never held by it (audit L4).
+        const reservation = this._reserveRunCutoff(this._activeMutationGesture, "queue edit");
+        const opened = reservation ? null : check.open({ projectId, label: "queue edit", unit: true });
+        const item = reservation || (opened && !opened.stub ? opened : null);
+        let seal;
+        try {
+            seal = check.stageSeal({ projectId, label: "queue edit", own: item,
+                exclude: this._waitingSceneActionReservations() });
+        } catch (error) {
+            opened?.end?.();
+            throw error;
+        }
+        const stamp = Date.now().toString(36);
+        const createdAt = new Date().toISOString();
+        // Frozen at the click: what is sent is what was painted.
+        const entries = snapshots.map((snapshot, index) => ({
+            snapshot: JSON.parse(JSON.stringify(snapshot)),
+            tempId: `temp-${rowKind}-${stamp}-${index}-${Math.random().toString(16).slice(2, 8)}`,
+        }));
+        const stage = {
+            projectId, seal, item,
+            tempIds: entries.map((entry) => entry.tempId),
+            tempJobs: entries.map(({ snapshot, tempId }) => ({
+                ...snapshot, job_id: tempId, status: "pending", progress: 0, error: "",
+                created_at: createdAt, completed_at: "", result_asset_id: "",
+            })),
+            cancelled: new Set(),
+            // The rows the enqueue sent, in order: its reply maps to these (audit H1).
+            sentTempIds: null,
+            gateOpen: false,
+            // Rows withdrawn while the enqueue was in flight: the Delete click's item.
+            deleteItems: new Map(),
+        };
+        this._pendingStages.add(stage);
+        this._renderQueue = [...(this._renderQueue || []), ...stage.tempJobs];
+        this._applyStoredQueueBatchCollapseState();
+        this._renderQueuePanel();
+        const gate = seal.settled();
+        const opens = () => { stage.gateOpen = true; };
+        gate.then(opens, opens);
+        let promise;
+        try {
+            promise = this._queueProjectMutation({
+                key: `project:queue:stage:${stage.tempIds[0]}`,
+                label,
+                coalesce: false,
+                cutoffItem: item,
+                gate,
+                intent: { projectId },
+                refreshScenes: false,
+                refreshKeysOnError: ["queue"],
+                failureMessage: (error) => (error?.stageMessage !== undefined ? error.stageMessage : failureMessage),
+                failureDetail: (error) => (error?.stageMessage !== undefined ? null
+                    : [error?.payload?.code || error?.code, error?.message].filter(Boolean).join(": ")),
+                invalidateQueueFetch: true,
+                run: async (queuedIntent, diagnostics) => {
+                    try {
+                        const { failed, gone } = await gate;
+                        if (gone === "cancelled") return null;
+                        if (gone) throw stageRefusal("Not queued: the editor was closed or taken over.");
+                        if (failed.length) {
+                            throw stageRefusal(`Not queued: ${toldText(failed[0])}`
+                                + (failed.length > 1 ? ` (and ${failed.length - 1} more)` : ""));
+                        }
+                        const sent = entries.filter((entry) => !stage.cancelled.has(entry.tempId));
+                        if (!sent.length) return null;
+                        stage.sentTempIds = sent.map((entry) => entry.tempId);
+                        return await this._runVersionedProjectMutation(
+                            `/sonder-editor/project/${encodeURIComponent(queuedIntent.projectId)}/${route}`,
+                            {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json",
+                                    ...this._mutationDiagnosticHeaders(diagnostics) },
+                                body: JSON.stringify(route === "queue" ? sent[0].snapshot
+                                    : { jobs: sent.map((entry) => entry.snapshot) }),
+                            },
+                            { projectId: queuedIntent.projectId }
+                        );
+                    } finally {
+                        // The edits held since the click go only after the job's commit.
+                        seal.end();
+                    }
+                },
+            });
+        } catch (error) {
+            seal.end();
+            this._pendingStages.delete(stage);
+            this._dropStageRows(stage);
+            throw error;
+        } finally {
+            // The slot holds the job's item now; a reservation ends with its gesture.
+            opened?.end?.();
+        }
+        return this._settleStagedJobs(stage, promise, { route, onCreated, button });
+    }
+
+    /** The reply of a staged enqueue: each sent row becomes its job, by position. */
+    async _settleStagedJobs(stage, promise, { route, onCreated = null, button = null } = {}) {
+        try {
+            const result = await promise;
+            if (!result) {
+                this._dropStageRows(stage);
+                return null;
+            }
+            const sentIds = stage.sentTempIds || [];
+            const payload = result?.payload || {};
+            const created = route === "queue" ? (payload?.job_id ? [payload] : [])
+                : (Array.isArray(payload?.jobs) ? payload.jobs : []);
+            const byTemp = new Map(sentIds.map((tempId, index) => [tempId, created[index] || null]));
+            // A row withdrawn while the enqueue was in flight: delete its job by its
+            // server id, not awaited here (audit M6).
+            for (const [tempId, job] of byTemp) {
+                if (!stage.cancelled.has(tempId)) continue;
+                const deleteItem = stage.deleteItems.get(tempId) || null;
+                stage.deleteItems.delete(tempId);
+                if (job?.job_id) this._deleteWithdrawnJob(stage, job.job_id, deleteItem);
+                else deleteItem?.end?.();
+            }
+            const kept = sentIds.map((tempId) => (stage.cancelled.has(tempId) ? null : byTemp.get(tempId)))
+                .filter((job) => job?.job_id);
+            const sameProject = this._projectDirName() === stage.projectId;
+            // Warnings and the "added" flash are about this project's kept jobs (audit N-3).
+            if (sameProject && kept.length) onCreated?.(kept);
+            const tempIds = new Set(stage.tempIds);
+            const shown = new Set((this._renderQueue || []).filter((job) => !tempIds.has(job.job_id))
+                .map((job) => job.job_id));
+            let missing = false;
+            this._renderQueue = (this._renderQueue || []).flatMap((job) => {
+                if (!tempIds.has(job.job_id)) return [job];
+                const createdJob = byTemp.get(job.job_id);
+                if (stage.cancelled.has(job.job_id)) return [];
+                if (!createdJob?.job_id) {
+                    missing = true;
+                    return [];
+                }
+                // A refresh that already shows the job keeps its own row.
+                return shown.has(createdJob.job_id) ? [] : [createdJob];
+            });
+            if (sameProject) {
+                // The created jobs from the reply are shown (write pipeline Phase 2).
+                this._adoptOwnWrite(result);
+                if (missing) this._deferProjectBackedRefresh(["queue"], "queue_add_missing_payload");
+                if (kept.length) this._flashQueueButton(button);
+            }
+            this._applyStoredQueueBatchCollapseState();
+            this._renderQueuePanel();
+            if (stage.seal.laterMayBeIn()) {
+                notifyWarning("An edit you made after pressing + Queue may be in this job.",
+                    { source: "queue-stage-later-edit" });
+            }
+            return result;
+        } catch (error) {
+            this._dropStageRows(stage);
+            console.error("Add to render queue failed:", error);
+            return null;
+        } finally {
+            this._pendingStages.delete(stage);
+            for (const deleteItem of stage.deleteItems.values()) deleteItem?.end?.();
+            stage.deleteItems.clear();
+        }
+    }
+
+    _dropStageRows(stage) {
+        const tempIds = new Set(stage.tempIds);
+        this._renderQueue = (this._renderQueue || []).filter((job) => !tempIds.has(job.job_id));
+        this._renderQueuePanel();
+    }
+
+    /** A queue list from the server, with the rows still being staged on its project after it. */
+    _withWaitingStageRows(queue, projectId = this._projectDirName()) {
+        const waiting = [];
+        for (const stage of this._pendingStages || []) {
+            if (stage.projectId !== projectId) continue;
+            for (const job of stage.tempJobs) if (!stage.cancelled.has(job.job_id)) waiting.push(job);
+        }
+        if (!waiting.length) return queue;
+        const known = new Set(queue.map((job) => job.job_id));
+        return [...queue, ...waiting.filter((job) => !known.has(job.job_id))];
+    }
+
+    _stageOfRow(jobId) {
+        for (const stage of this._pendingStages || []) {
+            if (stage.tempIds.includes(jobId)) return stage;
+        }
+        return null;
+    }
+
+    /**
+     * Delete on a row still being staged. Before its enqueue is sent the row is left
+     * out, and with every row gone nothing is sent. Once sent, the job is deleted by
+     * its server id when the reply names it; until then the click's item keeps a Run
+     * pressed meanwhile waiting for that delete (audit L2).
+     */
+    _withdrawStagedRow(stage, tempId) {
+        if (stage.cancelled.has(tempId)) return;
+        stage.cancelled.add(tempId);
+        this._renderQueue = (this._renderQueue || []).filter((job) => job.job_id !== tempId);
+        this._renderQueuePanel();
+        if (stage.sentTempIds === null) {
+            if (stage.tempIds.every((id) => stage.cancelled.has(id))) stage.seal.cancel();
+            return;
+        }
+        if (!stage.sentTempIds.includes(tempId)) return;
+        // A unit: if the job is never created it ends skipped, which fails no Run.
+        const item = getRunCutoff().open({ projectId: stage.projectId, label: "queue edit", unit: true });
+        if (item && !item.stub) stage.deleteItems.set(tempId, item);
+    }
+
+    _deleteWithdrawnJob(stage, jobId, item) {
+        this._runQueueMutation([{ type: "delete_job", job_id: jobId }],
+            { projectId: stage.projectId, cutoffItem: item })
+            .catch((error) => console.error("Delete queue job failed:", error));
+        // The slot holds it now.
+        item?.end?.();
+    }
+
+    /** Reservations of scene actions still waiting for history (audit M1). */
+    _waitingSceneActionReservations() {
+        return (this._sceneActions?.items?.() || [])
+            .filter((entry) => entry?.kind === "lifecycle" && entry.reservation)
+            .map((entry) => entry.reservation);
+    }
+
+    /** A staging refusal names a prompt row by its scene: "prompt edit in Scene 2". */
+    _stageSceneLabel(sceneId) {
+        const scene = (this.scenes || []).find((candidate) => candidate?.scene_id === sceneId);
+        const name = String(scene?.name || "").trim();
+        // Labels keep only ASCII letters, digits, spaces and hyphens, 48 at most: a
+        // name that would not survive whole is left out (audit N-1).
+        const label = `prompt edit in ${name}`;
+        return name && /^[A-Za-z0-9 -]+$/.test(name) && label.length <= 48 ? label : "prompt edit";
     }
 
     async _fetchRenderQueue({ ignoreMutationGate = false, reason = "queue_refresh" } = {}) {
@@ -29457,7 +29591,8 @@ export class EditorWidget {
                     return;
                 }
                 this._markStaleReplayApplied("queue", projectId);
-                this._renderQueue = Array.isArray(data) ? data : [];
+                // Jobs still being staged stay shown (Run cutoff Phase 3, audit L1).
+                this._renderQueue = this._withWaitingStageRows(Array.isArray(data) ? data : []);
                 this._renderQueueKnown = true;
                 this._applyStoredQueueBatchCollapseState();
                 this._renderQueuePanel();
@@ -29544,6 +29679,12 @@ export class EditorWidget {
 
     async _deleteRenderQueueJobWithinGesture(job) {
         if (!this._projectDirName() || !job?.job_id) return;
+        // A row still being staged is withdrawn on the page: its id is not the server's.
+        const stage = this._stageOfRow(job.job_id);
+        if (stage) {
+            this._withdrawStagedRow(stage, job.job_id);
+            return;
+        }
         this._renderQueue = (this._renderQueue || []).filter((candidate) => candidate.job_id !== job.job_id);
         this._renderQueuePanel();
         try {
@@ -31060,6 +31201,9 @@ export class EditorWidget {
                 label, noticeLabel: what, leavesScene: allowSceneSwitch,
                 sceneId: boundScene,
                 dropNotice, resolve,
+                // A + Queue pressed while it waits does not wait for it (Run
+                // cutoff Phase 3, audit M1): it cannot change the job's fields.
+                reservation: this._activeMutationGesture?.cutoffReservation || null,
             });
             sessionDiagRecord("scene_action_queued", { kind: "lifecycle", label });
             this._refreshSceneActionNotice();
@@ -33101,6 +33245,7 @@ export class EditorWidget {
         this._referenceFitMode = DEFAULT_REFERENCE_FIT_MODE;
         this._referenceCropPosition = DEFAULT_REFERENCE_CROP_POSITION;
         this._referenceFramingIntents.clear();
+        this._projectSettingIntents?.clear();
         this._syncSettingsPanelControls();
         this._renderCacheSweepGeneration += 1;
         this._renderCacheUsage = null;
@@ -33159,7 +33304,8 @@ export class EditorWidget {
         this._fetchProjectSettings();
         this._openEditorWaits();
 
-        this._renderQueue = [];
+        // A job of this project still being staged keeps its row (audit L-2).
+        this._renderQueue = this._withWaitingStageRows([]);
         this._renderQueueKnown = false;
         this._renderQueuePanel();
 
@@ -33292,6 +33438,7 @@ export class EditorWidget {
         }
         const dirName = this.projectDir.split(/[/\\]/).pop();
         const framingAckSeq = this._referenceFramingAckSeq;
+        const settingAckSeq = this._projectSettingAckSeq;
         try {
             const resp = await fetch(api.apiURL(`/sonder-editor/project/${dirName}`));
             // Settled when the answer is good, before its body is parsed (seconds on
@@ -33313,13 +33460,15 @@ export class EditorWidget {
                 // preference). May be a preset id or a project-owned fork dict.
                 this._promptChannelTemplateRaw = data.metadata?.[PROJECT_TEMPLATE_KEY]
                     ?? DEFAULT_CHANNEL_TEMPLATE_ID;
-                this._guideCollisionAutoOffset = data.metadata?.guide_collision_auto_offset !== false;
+                // A read started before a queued setting was acknowledged keeps it (Phase 3).
+                const settingsCurrent = this._projectSettingAckSeq === settingAckSeq;
+                if (settingsCurrent) this._guideCollisionAutoOffset = data.metadata?.guide_collision_auto_offset !== false;
                 // Project-durable section-seam delimiter (render-affecting; default ".")
                 this._promptSectionDelimiter = String(data.metadata?.prompt_section_delimiter ?? ".");
                 // Project-durable boundary-spill threshold % (render-affecting; default 10)
                 this._promptFrameThreshold = Number(data.metadata?.prompt_frame_threshold ?? 10) || 0;
                 this._referenceProsePolicy = data.metadata?.reference_prose_policy === "keep" ? "keep" : "drop";
-                this._referenceFrameThreshold = Number(data.metadata?.reference_frame_threshold ?? 0) || 0;
+                if (settingsCurrent) this._referenceFrameThreshold = Number(data.metadata?.reference_frame_threshold ?? 0) || 0;
                 // A read started before a framing save was acknowledged must not
                 // replace it. Only framing saves count: an unrelated save landing
                 // during the read leaves this read's framing current.

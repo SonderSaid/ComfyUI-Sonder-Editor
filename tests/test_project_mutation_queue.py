@@ -4725,3 +4725,47 @@ def test_a_refused_stage_drops_the_undo_entry_it_created():
         assert.deepEqual(discarded, [w.undos[0]],
             'the entry this gesture pushed, by identity');
     """)
+
+
+def test_a_gated_slot_waits_for_its_gate_while_the_slots_behind_it_run():
+    """Run cutoff Phase 3: a staged Render Queue job waits in the queue for the edits
+    made before its click. Its slot is skipped until its gate settles, the slots behind
+    it run, settling the gate pumps, and the slot counts as pending work throughout
+    (the refresh gate and Exit see it). `drainExcept` can leave it out by its item."""
+    _run_node("""
+        import assert from 'node:assert/strict';
+        const { ProjectMutationQueue } = await import(%r);
+        const q = new ProjectMutationQueue();
+        const ran = [];
+        let open; const gate = new Promise((r) => { open = r; });
+        const item = { id: 'job', hold: () => true, release() {}, end() {} };
+        const job = q.enqueue({ key: 'job', coalesce: false, gate, cutoffItem: item,
+            run: async () => { ran.push('job'); return 'staged'; } });
+        const after = q.enqueue({ key: 'after', coalesce: false, run: async () => { ran.push('after'); } });
+        await after;
+        assert.deepEqual(ran, ['after'], 'the slot behind the gated one ran');
+        assert.equal(q.gatedCount(), 1);
+        assert.equal(q.isBusy(), true, 'a gated slot is pending work');
+        assert.equal(q.hasPending(), true);
+        let drained = false;
+        const drain = q.drain().then(() => { drained = true; });
+        let partial = false;
+        await q.drainExcept((candidate) => candidate === item).then(() => { partial = true; });
+        assert.equal(partial, true, 'an asker can leave the gated slot out');
+        await new Promise((r) => setTimeout(r, 5));
+        assert.equal(drained, false, 'a plain drain waits for it');
+        // A same-key write never merges into a gated slot.
+        assert.equal(q.coalesceTarget('job'), null);
+        open({ failed: [], gone: '' });
+        assert.equal(await job, 'staged');
+        await drain;
+        assert.deepEqual(ran, ['after', 'job']);
+        assert.equal(q.gatedCount(), 0);
+        assert.equal(q.isBusy(), false);
+        // A gate already settled runs at once; a rejected one opens too.
+        const quick = await q.enqueue({ key: 'q', coalesce: false, gate: Promise.resolve(1), run: async () => 'now' });
+        assert.equal(quick, 'now');
+        const rejected = Promise.reject(new Error('x'));
+        rejected.catch(() => {});
+        assert.equal(await q.enqueue({ key: 'r', coalesce: false, gate: rejected, run: async () => 'opened' }), 'opened');
+    """ % ((ROOT / "web/js/project_mutation_queue.js").as_uri(),))

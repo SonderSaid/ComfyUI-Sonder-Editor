@@ -461,3 +461,205 @@ out.push({ bodies: bodies.map((b) => b.documents.main) });
     bodies = result["bodies"]
     assert bodies[0] == {"expected": {"t": 0}, "value": {"t": 1}}
     assert bodies[1] == {"expected": {"t": 1}, "value": {"t": 2}}
+
+
+# -- Staging (Phase 3): a local cutoff for + Queue --------------------------------------------
+
+STAGE = RIG + """
+const project = (projectId, label = "edit", extra = {}) => check.open({ projectId, label, ...extra });
+const ok = (handle) => { const { token } = send("POST", `${P}/scenes/S/mutations`, handle.headers()); reply(token, 200); handle.end(); };
+const watch = (stage) => { const box = { value: null }; stage.settled().then((r) => { box.value = r; }); return box; };
+"""
+
+
+def test_a_stage_waits_only_for_its_project_s_earlier_edits_and_holds_its_later_ones():
+    (result,) = _run(STAGE + """
+const other = project("Other", "other edit");
+const own = project("Proj", "queue edit", { unit: true });
+const scene = project("Proj", "scene create", { unit: true });
+const sync = check.openFor("POST", `${P}/assets/sync`);
+const replace = project("Proj", "asset replace", { unit: true });
+const earlier = project("Proj", "clip move");
+const stage = check.stageSeal({ projectId: "Proj", own, exclude: [scene] });
+const box = watch(stage);
+await settle();
+const waiting = box.value;
+const later = project("Proj", "later");
+const otherLater = project("Other", "other later");
+ok(earlier);
+await settle();
+const settled = box.value;
+const heldBeforeEnd = { later: later.held(), otherLater: otherLater.held() };
+stage.end();
+out.push({ waiting, settled, heldBeforeEnd, laterAfterEnd: later.held(), syncHeld: sync.held(),
+    sentItems: sentOf("cutoff_items").length, n: stage.n === check.currentCutoff() });
+""")
+    assert result["waiting"] is None               # it waits for the clip move only
+    assert result["settled"] == {"failed": [], "gone": ""}
+    assert result["heldBeforeEnd"] == {"later": True, "otherLater": False}
+    assert result["laterAfterEnd"] is False
+    assert result["syncHeld"] is False
+    assert result["sentItems"] == 0                # the server is never told
+    assert result["n"] is True
+
+
+def test_a_stage_reports_refused_and_unconfirmed_edits_and_ignores_later_ones():
+    (result,) = _run(STAGE + """
+const resolution = project("Proj", "scene resolution");
+const reference = project("Proj", "reference edit");
+const stage = check.stageSeal({ projectId: "Proj" });
+project("Proj", "later");                                  // never settles: not waited for
+const a = send("POST", `${P}/scenes/S/mutations`, resolution.headers()); reply(a.token, 409); resolution.end();
+const b = send("POST", `${P}/scenes/S/mutations`, reference.headers()); reply(b.token, 0); reference.end();
+deliver({ type: "cutoff_outcome", id: reference.id, outcome: "unknown", code: "lost" });
+const result = await stage.settled();
+out.push({ result, text: result.failed.map(cut.toldText) });
+""")
+    assert [entry["label"] for entry in result["result"]["failed"]] == ["scene resolution", "reference edit"]
+    assert [entry["outcome"] for entry in result["result"]["failed"]] == ["refused", "unknown"]
+    assert result["text"] == ["Scene resolution was not saved", "Reference edit could not be confirmed"]
+
+
+def test_a_relisted_item_whose_request_ended_counts_as_unknown():
+    """Audit M5: after a server restart nothing can confirm an item that was sent and
+    whose request has ended; the stage does not wait for it forever."""
+    (result,) = _run(STAGE + """
+const sent = project("Proj", "clip move");
+const s = send("POST", `${P}/scenes/S/mutations`, sent.headers()); reply(s.token, 0); sent.end();
+const stage = check.stageSeal({ projectId: "Proj" });
+const box = watch(stage);
+await settle();
+const before = box.value;
+deliver({ type: "cutoff_ready", page_id: "page-B", resume: "s2", incarnation: "inc-2", ids,
+    seq: 0, resumed: false, outcomes: [] });
+await settle();
+out.push({ before, after: box.value });
+""")
+    assert result["before"] is None
+    assert result["after"]["gone"] == ""
+    assert [(f["label"], f["outcome"]) for f in result["after"]["failed"]] == [("clip move", "unknown")]
+
+
+def test_a_stage_ends_on_cancel_and_on_leaving_but_not_at_the_limit():
+    (result,) = _run(STAGE + """
+const pending = project("Proj", "clip move");
+const first = check.stageSeal({ projectId: "Proj" });
+const box = watch(first);
+const later = project("Proj", "later");
+const heldAtFirst = later.held();
+fire(60000);                                              // the hold limit
+await settle();
+const afterLimit = { settled: box.value, laterHeld: later.held(), stats: check.holdStats() };
+first.cancel();
+await settle();
+const cancelled = box.value;
+const second = check.stageSeal({ projectId: "Proj" });
+const box2 = watch(second);
+check.releaseHolds("pagehide");
+await settle();
+out.push({ heldAtFirst, afterLimit, cancelled, left: box2.value });
+""")
+    assert result["heldAtFirst"] is True
+    assert result["afterLimit"]["settled"] is None          # no time limit on the earlier edits
+    assert result["afterLimit"]["laterHeld"] is False        # the later ones go
+    assert result["afterLimit"]["stats"]["stageLimitReleases"] == 1
+    assert result["afterLimit"]["stats"]["limitReleases"] == 0   # not the Run's stat (nit N3)
+    assert result["cancelled"] == {"failed": [], "gone": "cancelled"}
+    assert result["left"] == {"failed": [], "gone": "pagehide"}
+
+
+def test_a_later_edit_sent_after_the_limit_may_be_in_the_job():
+    (result,) = _run(STAGE + """
+const pending = project("Proj", "clip move");
+const stage = check.stageSeal({ projectId: "Proj" });
+const quiet = stage.laterMayBeIn();
+const later = project("Proj", "later");
+fire(60000);
+const unsent = stage.laterMayBeIn();                      // released but not sent yet
+send("POST", `${P}/scenes/S/mutations`, later.headers());
+out.push({ quiet, unsent, sent: stage.laterMayBeIn() });
+""")
+    assert result == {"quiet": False, "unsent": False, "sent": True}
+
+
+def test_a_local_cutoff_survives_a_project_switch_an_identity_change_and_a_join():
+    """Audit M3: a project switch's let-go and a new identity end a Run's holds, never a
+    stage's; a tab's join answer never adopts it."""
+    (result,) = _run(STAGE + """
+const pending = project("Proj", "clip move");
+const stage = check.stageSeal({ projectId: "Proj" });
+const later = project("Proj", "later");
+check.releaseHolds("project_switch", "Proj");
+const afterSwitch = later.held();
+deliver({ type: "cutoff_ready", page_id: "page-B", resume: "s2", incarnation: "inc-2", ids,
+    seq: 0, resumed: false, outcomes: [] });
+const afterIdentity = later.held();
+deliver({ type: "cutoff_join_ask", submission: "s9" });
+const afterJoin = later.held();
+stage.end();
+out.push({ afterSwitch, afterIdentity, afterJoin, afterEnd: later.held(),
+    before: later.headers()["X-Sonder-Edit-Before"] ?? null });
+""")
+    assert result == {"afterSwitch": True, "afterIdentity": True, "afterJoin": True,
+                      "afterEnd": False, "before": "s9"}
+
+
+def test_a_stage_freezes_this_project_s_rows_only_and_names_a_refused_row_s_scene():
+    """Audit L3, and miss 1: a running row's newer text is frozen at the click; another
+    project's row is untouched; a refused row on screen settles refused, named by scene."""
+    (result,) = _run(STAGE + """
+drafts.setPromptDraftCutoff(() => check);
+check.registerHost({ rowItems: (after, options) => drafts.promptDraftCutoffItems(rows, after,
+    options?.stage ? { projectId: options.projectId, labelFor: (scene) => `prompt edit in ${scene}` } : undefined) });
+const rows = new Map();
+const doc = (text) => ({ text });
+const set = (key, text) => drafts.touchPromptDraft(rows, key,
+    { documents: { visual: { shown: doc("base"), value: doc(text) } } });
+const mine = drafts.promptDraftKey("Proj", "Scene 2", "p1");
+const theirs = drafts.promptDraftKey("Other", "S", "p1");
+const refused = drafts.promptDraftKey("Proj", "Scene 3", "p2");
+let release;
+const held = new Promise((r) => { release = r; });
+// As the host's save: its slot sends under the row's item.
+const save = (_edit, row) => { const item = row.cutoffAdopt;
+    return held.then((value) => { if (item) { const t = send("POST", `${P}/scenes/S/mutations`, item.headers());
+        reply(t.token, 200); } return value; }); };
+set(mine, "AA"); void drafts.savePromptDraft(rows, mine, save);
+set(mine, "EE FF"); void drafts.savePromptDraft(rows, mine, save);
+set(theirs, "X"); void drafts.savePromptDraft(rows, theirs, save);
+set(theirs, "Y"); void drafts.savePromptDraft(rows, theirs, save);
+set(refused, "R"); rows.get(refused).error = "refused";
+const stage = check.stageSeal({ projectId: "Proj" });
+const box = watch(stage);
+const mineFrozen = (rows.get(mine).frozen || []).map((f) => JSON.stringify(f.value).includes("EE FF"));
+const theirsFrozen = (rows.get(theirs).frozen || []).length;
+await settle();
+const waiting = box.value;
+release(true);
+await settle();
+out.push({ mineFrozen, theirsFrozen, waiting, failed: box.value?.failed.map(cut.toldText) });
+""")
+    assert result["mineFrozen"] == [True]
+    assert result["theirsFrozen"] == 0
+    assert result["waiting"] is None                  # the frozen text is still saving
+    assert result["failed"] == ["Prompt edit in Scene 3 was not saved"]
+
+
+def test_leaving_the_page_asks_while_a_staged_job_waits():
+    """Audit L-1: `beforeunload` counts waiting stages as well as held edits."""
+    (result,) = _run(STAGE + """
+const listeners = {};
+const target = { addEventListener: (type, fn) => { listeners[type] = fn; }, removeEventListener() {} };
+cut.installHoldLeaving(check, target);
+const ask = () => { let asked = false; listeners.beforeunload({ preventDefault() { asked = true; } }); return asked; };
+const quiet = ask();
+const pending = project("Proj", "clip move");
+const stage = check.stageSeal({ projectId: "Proj" });
+const waiting = ask();
+ok(pending);
+await settle();
+const settled = ask();
+stage.end();
+out.push({ quiet, waiting, settled });
+""")
+    assert result == {"quiet": False, "waiting": True, "settled": False}

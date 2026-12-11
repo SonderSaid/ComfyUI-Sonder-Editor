@@ -95,7 +95,7 @@ def test_the_load_reads_the_queue_even_while_collapsed():
     source = WIDGET.read_text(encoding="utf-8")
     load = source.split('this._fetchRenderQueue({ reason: "load_project" });', 1)[0].rsplit("\n", 4)
     assert "_queueExpanded" not in "\n".join(load[-3:]), "the load read must not wait for the panel to expand"
-    assert re.search(r"this\._renderQueue = \[\];\s*this\._renderQueueKnown = false;", source)
+    assert re.search(r"this\._renderQueue = this\._withWaitingStageRows\(\[\]\);\s*this\._renderQueueKnown = false;", source)
 
 
 def test_a_half_set_selection_says_which_range_generate_uses():

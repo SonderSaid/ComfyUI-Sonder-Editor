@@ -16,6 +16,13 @@ import { getRunCutoff, writeFor } from "./run_cutoff.js";
 // slot held it waits for the check's `onHoldChange`. `isBusy` and `drain` still
 // count held slots (Exit waits for them). An item a slot opens inherits the cutoff
 // of the gesture behind it, an inline write's that of the active slot's item.
+//
+// Gates (Run cutoff Phase 3): a slot enqueued with `gate` (a promise) is skipped by
+// `_pump` until the gate settles, as a held slot is; its settling pumps. A staged
+// Render Queue job waits so for the edits made before its click, while the slots
+// behind it run. `isBusy`, `drain` and `hasPending` count a gated slot (the refresh
+// gate and Exit see the job); `drainExcept` passes its item to `skip`, so an asker
+// that predates the stage can leave it out. A gated slot is never merged into.
 // The gesture a slot's diagnostics belong to (Part 2.4): a snapshot names it
 // (`cutoffGesture`); otherwise the object passed is the live gesture itself (the
 // editor hands its gesture on as diagnostics). Keyed by object, never by id.
@@ -113,7 +120,7 @@ export class ProjectMutationQueue {
 
     enqueue({ key, label = "", coalesce = true, merge = null, intent = null,
         diagnostics = null, ownerToken = null, sealCoalescing = false, run,
-        projectId = "", cutoff = null, cutoffItem = null }) {
+        projectId = "", cutoff = null, cutoffItem = null, gate = null }) {
         if (!key) {
             return Promise.reject(new Error("Project mutation key is required"));
         }
@@ -182,10 +189,11 @@ export class ProjectMutationQueue {
         // only that slot's item, and its own would end unsent and fail a Run sealed
         // meanwhile (audit L5). It costs a write of its own instead.
         const bringsItem = this._bringsItem({ cutoff, cutoffItem, diagnostics });
+        const gated = !!gate && typeof gate.then === "function";
 
         return new Promise((resolve, reject) => {
             const waiter = { resolve, reject };
-            const existing = coalesce !== false && !bringsItem
+            const existing = coalesce !== false && !bringsItem && !gated
                 ? this._tailSlot(key, coalescingEpoch)
                 : null;
 
@@ -209,7 +217,7 @@ export class ProjectMutationQueue {
                     diagnostics.coalescedCount = 1;
                 }
                 const { item, opened } = this._slotItem({ projectId, cutoff, cutoffItem, diagnostics, label });
-                this._pending.push({
+                const slot = {
                     key,
                     label,
                     intent,
@@ -221,7 +229,20 @@ export class ProjectMutationQueue {
                     cutoffItem: item,
                     cutoffOpened: opened,
                     heldItems: [],
-                });
+                    // Phase 3: `gate` set for good (never merged into); `gated` until it settles.
+                    gate: gated,
+                    gated,
+                };
+                this._pending.push(slot);
+                if (gated) {
+                    // Registered before the pump below, so a gate that has already
+                    // settled opens the slot before that pump looks at it.
+                    const open = () => {
+                        slot.gated = false;
+                        this._schedulePump();
+                    };
+                    Promise.resolve(gate).then(open, open);
+                }
             }
             this._schedulePump();
         });
@@ -260,7 +281,7 @@ export class ProjectMutationQueue {
      */
     _tailSlot(key, coalescingEpoch) {
         const tail = this._pending[this._pending.length - 1];
-        return tail && tail.key === key && tail.coalescingEpoch === coalescingEpoch
+        return tail && !tail.gate && tail.key === key && tail.coalescingEpoch === coalescingEpoch
             ? tail : null;
     }
 
@@ -366,13 +387,19 @@ export class ProjectMutationQueue {
         }
     }
 
-    // Every pending slot is held: pump again once a hold may have ended.
+    // A slot `_pump` may run: neither gated (Phase 3) nor held.
+    _slotReady(slot) {
+        return !slot.gated && !this._slotHeld(slot);
+    }
+
+    // Every pending slot is held or gated: pump again once a hold may have ended (a
+    // gate pumps when it settles).
     _waitForHolds() {
         if (this._holdWait) return;
         const check = this._cutoff();
         if (typeof check?.onHoldChange !== "function") return;
         const stop = check.onHoldChange(() => {
-            if (this._pending.some((slot) => !this._slotHeld(slot))) {
+            if (this._pending.some((slot) => this._slotReady(slot))) {
                 this._holdWait = null;
                 stop();
                 this._schedulePump();
@@ -386,10 +413,15 @@ export class ProjectMutationQueue {
         return this._pending.filter((slot) => this._slotHeld(slot)).length;
     }
 
+    /** How many pending slots wait for their gate (diagnostics, tests). */
+    gatedCount() {
+        return this._pending.filter((slot) => slot.gated).length;
+    }
+
     async _pump() {
         if (this._active) return;
         while (this._pending.length > 0) {
-            const index = this._pending.findIndex((slot) => !this._slotHeld(slot));
+            const index = this._pending.findIndex((slot) => this._slotReady(slot));
             if (index < 0) {
                 this._waitForHolds();
                 this._flushPartialDrains();

@@ -45,7 +45,8 @@ def _method_body(source: str, name: str) -> str:
 def test_every_queue_enqueue_in_the_editor_registers_a_cutoff_item():
     source = _source("editor_widget.js")
     sites = list(re.finditer(r"(this\._queueProjectMutation|queue\.enqueue|_projectMutationQueue\.enqueue)\(\{", source))
-    assert len(sites) >= 14
+    # Twelve since Run cutoff Phase 3 folded the three Render Queue enqueues into one.
+    assert len(sites) >= 12
     for match in sites:
         text = _call_text(source, match.start())
         line = source.count("\n", 0, match.start()) + 1
@@ -153,7 +154,8 @@ RESERVING = {
     "_splitItemsAtFrameWithinGesture": "timeline edit",
     "_replaceAssetWithinGesture": "asset replace",
     "_finalizeRefusedHistoryAmbiguityWithinGesture": "undo",
-    "_jobBehindPromptSaves": "queue edit",
+    # Phase 3: the job's item opens at the click, before the stage's cutoff.
+    "_stageRenderJobs": "queue edit",
 }
 
 

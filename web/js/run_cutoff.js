@@ -67,6 +67,19 @@
 // (`cutoff_overlap`, to the page it was pressed on), and `installOutcomeTeller` tells it
 // once per run, again only when a later pin of the run finds another kind. A write names the live runs its edit was made before
 // (`X-Sonder-Edit-Before`), so work continued from before a Run is never told as later.
+//
+// **Staging** (Phase 3). + Queue stages a Render Queue job from what the editor shows
+// at the click; the server reads the rest of its fields from the stored project when it
+// commits the enqueue. So the job must wait for every edit of its project made before
+// the click, and no edit made after it may commit first. `stageSeal` does this on the
+// page alone, without the server: it commits focused fields, seals coalescing, freezes
+// the project's draft rows, collects the project's unsettled items (the job's own,
+// scene actions not yet started, and media files left out) and numbers a *local*
+// cutoff, which holds the project's later edits as a Run's does. A local cutoff never
+// hears from the server; a project switch, a new identity and a resume leave it
+// alone; it ends when the job's slot ends it, on leaving (`releaseHolds` without a
+// project), or at the 60 s limit, which lets later edits go but never ends the wait
+// for earlier ones (`settled()` has no time limit; Delete cancels it).
 
 import { randomUuid } from "./session_ids.js";
 import { createCutoffChannel } from "./run_cutoff_channel.js";
@@ -103,6 +116,9 @@ const MAX_OVERLAPS_KEPT = 256;
 // A write to a run-reading route that changes nothing a run reads (a Controls label,
 // note, arrangement or View: Part 1.4). The fetch patch opens no floor item for it.
 export const HEADER_NOT_RUN_READ = "X-Sonder-Not-Run-Read";
+// A staged job never waits for these (Phase 3, audit M4): they change media files,
+// which a job reads at Run and does not freeze, so a long upload never delays staging.
+const STAGE_EXCLUDED = new Set(["media sync", "asset replace"]);
 
 export function cleanLabel(value, fallback = "edit") {
     const text = String(value || "").replace(LABEL_RE, "").replace(/\s+/g, " ").trim().slice(0, 48);
@@ -155,9 +171,20 @@ function createStub() {
         holdUntilJoin: () => ({ settle() {}, end() {} }),
         resumeHoldsFor() {},
         heldCount: () => 0,
-        holdStats: () => ({ cutoffs: 0, waiting: 0, longestMs: 0, limitReleases: 0 }),
+        waitingStages: () => 0,
+        holdStats: () => ({ cutoffs: 0, waiting: 0, longestMs: 0, limitReleases: 0, stageLimitReleases: 0 }),
+        askerCutoff: () => 0,
+        stageSeal: () => STUB_STAGE,
     };
 }
+
+// Without the check a stage waits for nothing and holds nothing.
+const STUB_STAGE = Object.freeze({
+    n: 0, stub: true,
+    settled: () => Promise.resolve({ failed: [], gone: "" }),
+    laterMayBeIn: () => false,
+    end() {}, cancel() {},
+});
 
 let singleton = null;
 const stub = createStub();
@@ -195,15 +222,17 @@ export function installRunCutoff(options = {}) {
 }
 
 /**
- * Leaving the page while edits are held for a Run's pin (Part 2.4, best effort):
- * closing or reloading asks first (`beforeunload`); on `pagehide` every hold is let
- * go, so the page's own drain (registered after this) sends them. Returns cleanup.
+ * Leaving the page while edits are held for a Run's pin (Part 2.4, best effort), or
+ * while a staged Render Queue job still waits for its earlier edits (Phase 3, audit
+ * L-1): closing or reloading asks first (`beforeunload`); on `pagehide` every hold is
+ * let go, so the page's own drain (registered after this) sends them, and a waiting
+ * job is not queued. Returns cleanup.
  */
 export function installHoldLeaving(cutoff, target = globalThis.window) {
     if (!cutoff || cutoff.stub || typeof target?.addEventListener !== "function") return () => {};
     const onBeforeUnload = (event) => {
         let held = 0;
-        try { held = cutoff.heldCount(); } catch (_error) { held = 0; }
+        try { held = cutoff.heldCount() + (cutoff.waitingStages?.() || 0); } catch (_error) { held = 0; }
         if (!held) return undefined;
         event.preventDefault?.();
         // Older browsers show the prompt only for a return value.
@@ -249,7 +278,11 @@ export function createRunCutoff({
     // gesture object -> openedAfter of its first item. Never keyed by `gestureId`:
     // it is "" with session diagnostics off, and a caller may reuse a marker.
     const gestureCutoffs = new WeakMap();
-    const holdStats = { longestMs: 0, limitReleases: 0 };
+    // `stageLimitReleases`: local cutoffs (Phase 3) whose limit let a later edit go,
+    // counted apart from a Run's.
+    const holdStats = { longestMs: 0, limitReleases: 0, stageLimitReleases: 0 };
+    // Stages waiting for their earlier edits (Phase 3).
+    const stages = new Set();
     const items = new Map();       // id -> record, unsettled first; settled ones bounded
     const settledOrder = [];
     const hosts = new Set();
@@ -656,6 +689,9 @@ export function createRunCutoff({
                     relistPending = true;
                 }
             }
+            // A stage waiting for an item whose request already ended can no longer
+            // have it confirmed (Phase 3, audit M5).
+            for (const stage of [...stages]) stage.check();
         }
     }
 
@@ -881,17 +917,21 @@ export function createRunCutoff({
         return cutoffCount;
     }
 
-    function addCutoff(submission, kind, { provisional = false } = {}) {
+    // `local` (Phase 3): a staging cutoff, with no submission, that holds only
+    // `projectId` and never hears from the server.
+    function addCutoff(submission, kind, { provisional = false, local = false, projectId = "" } = {}) {
         submission = String(submission || "");
-        if (!provisional && (!submission || submission.startsWith("page."))) return null;
+        if (!provisional && !local && (!submission || submission.startsWith("page."))) return null;
         cutoffCount += 1;
         const cutoff = {
-            n: cutoffCount, submission, kind, sealedAt: now(),
-            bound: null,           // Set of project names, once `cutoff_bound` said
+            n: cutoffCount, submission: local ? "" : submission, kind, sealedAt: now(),
+            // Set of project names, once `cutoff_bound` said; a local one's from the start.
+            bound: local ? new Set([String(projectId || "")]) : null,
             pinned: new Set(),     // names pinned (or whose pin failed)
             letGo: new Set(),      // names let go (a project switch)
             heardBound: false, posted: false, ended: "",
-            timer: null, boundTimer: null, provisional,
+            timer: null, boundTimer: null, provisional: provisional && !local, local,
+            stage: null,
         };
         cutoff.timer = startTimer(() => endCutoff(cutoff, "limit"), holdLimitMs);
         cutoffs.set(cutoff.n, cutoff);
@@ -951,10 +991,20 @@ export function createRunCutoff({
         if (cutoff.boundTimer !== null) stopTimer(cutoff.boundTimer);
         cutoff.timer = cutoff.boundTimer = null;
         cutoffs.delete(cutoff.n);
+        if (reason === "limit" && cutoff.local) {
+            // A staging cutoff's limit lets the later edits go; the job still waits
+            // for the earlier ones, and says a later edit may be in it.
+            if (cutoff.stage) cutoff.stage.limitHit = true;
+            if ([...items.values()].some((record) => !record.settled && !record.holdDone
+                    && coversRecord({ ...cutoff, ended: "" }, record))) {
+                holdStats.stageLimitReleases += 1;
+                log(`a staged job's hold was released after ${Math.round(holdLimitMs / 1000)} s`);
+            }
+        }
         if (reason === "limit" && cutoff.submission) {
             pastLimit = [...pastLimit, { n: cutoff.n, submission: cutoff.submission }].slice(-MAX_BEFORE);
         }
-        if (reason === "limit" && [...items.values()].some((record) => !record.settled
+        if (reason === "limit" && !cutoff.local && [...items.values()].some((record) => !record.settled
                 && !record.holdDone && coversRecord({ ...cutoff, ended: "" }, record))) {
             holdStats.limitReleases += 1;
             // Its held writes now commit before the pin: the run may render them
@@ -992,14 +1042,16 @@ export function createRunCutoff({
     // A resume names the page's live submissions; an identity the server lost has
     // none. Only a cutoff the server is known to have heard of is let go: one sealed
     // just before the reconnect may not have reached it yet (its limit still holds).
+    // A staging cutoff is the page's own: the server's identity says nothing of it.
     function readyHolds({ identityChanged, live } = {}) {
         if (identityChanged) {
-            for (const cutoff of [...cutoffs.values()]) endCutoff(cutoff, "identity");
+            for (const cutoff of [...cutoffs.values()]) if (!cutoff.local) endCutoff(cutoff, "identity");
             return;
         }
         if (!Array.isArray(live)) return;
         const alive = new Set(live.map(String));
         for (const cutoff of [...cutoffs.values()]) {
+            if (cutoff.local) continue;
             if ((cutoff.heardBound || cutoff.posted) && !alive.has(cutoff.submission)) endCutoff(cutoff, "resume");
         }
     }
@@ -1099,13 +1151,94 @@ export function createRunCutoff({
      * holds (`projectId`); pagehide, displacement and Take over of every hold. The
      * writes then go before the pin, as today's drain sends them.
      */
+    // A project switch leaves a staging cutoff alone (Phase 3, audit M3): its job
+    // still lands on the old project, and that project's later edits commit after
+    // it. Leaving the page ends every stage too: nothing will be staged.
     function releaseHolds(reason = "leaving", projectId = "") {
         if (projectId) {
-            for (const cutoff of cutoffs.values()) cutoff.letGo.add(String(projectId));
+            for (const cutoff of cutoffs.values()) if (!cutoff.local) cutoff.letGo.add(String(projectId));
             recheckHolds();
             return;
         }
         for (const cutoff of [...cutoffs.values()]) endCutoff(cutoff, reason);
+        for (const stage of [...stages]) stage.finish(String(reason || "leaving"));
+    }
+
+    // ── staging (Phase 3) ──────────────────────────────────────────────────
+
+    /**
+     * The click of + Queue: synchronous, no server. `own` (the job's item, opened
+     * before this) and `exclude` (reservations of scene actions still waiting for
+     * history, audit M1) are not waited for; nor are other projects' items, media
+     * syncs or asset replaces. Returns the stage handle (see the header).
+     */
+    function stageSeal({ projectId = "", label = "queue edit", own = null, exclude = [] } = {}) {
+        projectId = String(projectId || "");
+        const endAfterListing = [];
+        let collected;
+        try {
+            for (const host of hosts) host.commitFocused?.();
+            for (const queue of queues) queue.sealCoalescing?.();
+            // Draft rows of this project only, labelled with their scene (audit L3).
+            for (const host of hosts) host.rowItems?.(endAfterListing, { projectId, stage: true });
+            const skip = new Set([own, ...(exclude || [])].map((handle) => handle?._record).filter(Boolean));
+            collected = [...items.values()].filter((record) => !record.settled
+                && record.projectId === projectId && !skip.has(record)
+                && !STAGE_EXCLUDED.has(record.category) && !STAGE_EXCLUDED.has(record.label));
+        } finally {
+            // A refused row still on screen: listed, then ended unsent (refused).
+            for (const handle of endAfterListing) handle.end();
+        }
+        const cutoff = addCutoff("", "stage", { local: true, projectId });
+        let resolve;
+        const promise = new Promise((done) => { resolve = done; });
+        const stage = {
+            limitHit: false,
+            done: false,
+            check() {
+                if (stage.done) return;
+                // A re-listed item whose request has ended has no fact to wait for.
+                if (collected.every((record) => record.settled || (record.relist && record.state === "ended"))) {
+                    stage.finish("");
+                }
+            },
+            finish(gone) {
+                if (stage.done) return;
+                stage.done = true;
+                stages.delete(stage);
+                listeners.change.delete(stage.check);
+                const failed = gone ? [] : collected.filter((record) => failedOutcome(record)
+                    || (!record.settled && record.relist && record.state === "ended"));
+                // The stage's refusal names them: told once.
+                for (const record of failed) record.told = true;
+                resolve({ failed: failed.map((record) => ({ ...describeTold(record),
+                    outcome: record.settled || "unknown" })), gone: String(gone || "") });
+            },
+        };
+        cutoff.stage = stage;
+        stages.add(stage);
+        listeners.change.add(stage.check);
+        stage.check();
+        const handle = {
+            n: cutoff.n,
+            /** `{failed, gone}` once every collected item settled, or on leaving or `cancel()`. */
+            settled: () => promise,
+            /** Whether the hold limit let an edit made after the click go out before
+             *  now (ask at the job's reply): it may be in the job. */
+            laterMayBeIn: () => stage.limitHit && [...items.values()].some((record) => record.holdable
+                && record.projectId === projectId && record.openedAfter >= cutoff.n && record.firstSentAt > 0),
+            /** Ends the cutoff: the held edits go. Idempotent. */
+            end() {
+                endCutoff(cutoff, "staged");
+                stage.finish("ended");
+            },
+            /** Every row withdrawn: nothing is staged. */
+            cancel() {
+                stage.finish("cancelled");
+                handle.end();
+            },
+        };
+        return handle;
     }
 
     // ── the fetch patch's half (keyed by header value, never by `init`) ────
@@ -1371,6 +1504,10 @@ export function createRunCutoff({
             return () => holdListeners.delete(listener);
         },
         releaseHolds,
+        stageSeal,
+        /** An asker's cutoff number (`heldFor`'s rule), for a caller that compares it
+         *  with a stage's (`_drainProjectMutations`, Phase 3). */
+        askerCutoff: (asker) => askerAfter(asker),
         /** A project switched to: edits made there from now on are held again by
          *  the cutoffs still waiting for their pins (audit 2.4 nit 8). */
         resumeHoldsFor(projectId) {
@@ -1379,6 +1516,8 @@ export function createRunCutoff({
         holdUntilJoin,
         /** Unsettled edits held now (the close prompt). */
         heldCount: () => [...items.values()].filter((record) => !record.settled && holdingCutoff(record)).length,
+        // Staged Render Queue jobs still waiting for their earlier edits (audit L-1).
+        waitingStages: () => stages.size,
         holdStats: () => ({ cutoffs: cutoffs.size, waiting: waitingHolds.size, ...holdStats }),
         channel,
         _start: () => channel.start?.(),
