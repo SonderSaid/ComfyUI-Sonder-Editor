@@ -685,6 +685,8 @@ def test_every_operation_type_the_client_sends_is_classified_by_every_kind():
         const unclassified = [];
         for (const type of Object.keys(SCENE_MUTATION_COALESCING)) {
             for (const [kind, field] of [['scene', 'duration_frames'], ['clip', 'role'],
+                    ['clip', 'timeline_end_frame'], ['audio', 'timeline_start_frame'],
+                    ['reference', 'start_frame'],
                     ['prompt', 'start_frame'], ['global', 'prompt']]) {
                 if (w._rowFieldOperationMoves(kind, { type }, 'row', field) === undefined) {
                     unclassified.push(`${kind}:${type}`);
@@ -814,4 +816,413 @@ def test_a_convert_refused_as_history_lane_unresolvable_takes_back_its_lane_too(
         await a; await tick();
         assert.equal(scene.clips[0].role, 'render');
         assert.equal(scene.motion_driver_lane_count, 1, 'no phantom lane');
+    """)
+
+
+# -- trims (validation fixes Phase 3) --------------------------------------------------
+
+_TRIM_HOST = r"""
+    const TRIM_FIELDS = ['timeline_start_frame', 'timeline_end_frame', 'source_in_frame',
+        'source_out_frame', 'start_frame', 'end_frame'];
+    function trimHost(extra = {}) {
+        const scene = { scene_id: 'scene', duration_frames: 300,
+            clips: [{ clip_id: 'c1', role: 'render', track_index: 0, timeline_start_frame: 0,
+                timeline_end_frame: 100, source_in_frame: 10, source_out_frame: 110 },
+                { clip_id: 'c2', role: 'render', track_index: 0, timeline_start_frame: 150,
+                timeline_end_frame: 200, source_out_frame: 50 }],
+            audio_tracks: [{ track_id: 'a1', lane_index: 0, timeline_start_frame: 0,
+                timeline_end_frame: 100, source_in_frame: 0 }],
+            prompt_sections: [section('p1', 0, 100), section('p2', 100, 200)],
+            reference_items: [{ reference_item_id: 'r1', lane_index: 0, start_frame: 0,
+                end_frame: 100, members: [] }],
+            ...extra };
+        const host = rowHost(scene);
+        const { w } = host;
+        w._shouldApplyLinked = () => false;
+        w._isPromptTrackLocked = () => false;
+        w._discardUnstampableUndoEntry = () => true;
+        w._notifyStalePromptEntry = () => {};
+        return { scene, ...host };
+    }
+    const LISTS = { clip: ['clips', 'clip_id'], audio: ['audio_tracks', 'track_id'],
+        prompt: ['prompt_sections', 'prompt_id'], reference: ['reference_items', 'reference_item_id'] };
+    function rowOf(scene, type, id) {
+        const [list, idField] = LISTS[type];
+        return scene[list].find((row) => row[idField] === id);
+    }
+    // What the drag does: note the stored fields, paint, then commit at mouseup.
+    function trim(w, scene, type, id, patch) {
+        const data = rowOf(scene, type, id);
+        const sourceLess = type === 'prompt' || type === 'reference';
+        const origStart = sourceLess ? data.start_frame : data.timeline_start_frame;
+        const origEnd = sourceLess ? data.end_frame : data.timeline_end_frame;
+        const origFields = Object.fromEntries(TRIM_FIELDS.filter((name) => name in data)
+            .map((name) => [name, data[name]]));
+        Object.assign(data, patch);
+        return w._commitTrim({ type, id, data, edge: 'right', origStart, origEnd,
+            origStoredEnd: origEnd, origFields, historyEntry: null });
+    }
+    const queueSaid = () => notices.filter((n) => n.source === 'project-mutation-failed');
+    const PATCHES = { clip: ['c1', { timeline_end_frame: 80, source_out_frame: 90 }],
+        audio: ['a1', { timeline_start_frame: 20, source_in_frame: 20 }],
+        prompt: ['p1', { end_frame: 80 }], reference: ['r1', { end_frame: 80 }] };
+"""
+
+_TRIM_KINDS = ["clip", "audio", "prompt", "reference"]
+
+
+@pytest.mark.parametrize("kind", _TRIM_KINDS)
+def test_a_refused_trim_restores_the_stored_edge_with_one_notice(kind):
+    _run(_PROMPT_HOST + _TRIM_HOST + f"""
+        const {{ scene, w, reads, turns }} = trimHost();
+        const [id, patch] = PATCHES[{kind!r}];
+        const before = structuredClone(rowOf(scene, {kind!r}, id));
+        const done = trim(w, scene, {kind!r}, id, patch);
+        await tick();
+        assert.equal(turns.length, 1);
+        turns[0].fail(httpError(409, 'project_version_conflict'));
+        await done; await tick();
+        assert.deepEqual(rowOf(scene, {kind!r}, id), before);
+        assert.equal(said().length, 1);
+        assert.match(said()[0].message, /^Trim failed — timeline restored/);
+        assert.equal(queueSaid().length, 0, 'told once, by the chain');
+        assert.deepEqual(reads.filter((r) => r.startsWith('row_field') || r.startsWith('trim_')), ['trim_refused'],
+            'restored at once; the one gated read brings what made it refuse (audit finding 2)');
+    """)
+
+
+@pytest.mark.parametrize("kind", _TRIM_KINDS)
+def test_two_sequential_failed_trims_restore_the_acknowledged_edge(kind):
+    _run(_PROMPT_HOST + _TRIM_HOST + f"""
+        const {{ scene, w, turns }} = trimHost();
+        const [id, patch] = PATCHES[{kind!r}];
+        const before = structuredClone(rowOf(scene, {kind!r}, id));
+        const first = trim(w, scene, {kind!r}, id, patch);
+        await tick();
+        // The second trim starts from the first's paint, as the timeline shows it.
+        const further = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v - 5]));
+        const second = trim(w, scene, {kind!r}, id, further);
+        await tick();
+        turns[0].fail(httpError(409, 'project_version_conflict')); await tick();
+        assert.deepEqual(Object.fromEntries(Object.keys(further).map((k) =>
+            [k, rowOf(scene, {kind!r}, id)[k]])), further, 'the newer paint stays while it is pending');
+        turns[1].fail(httpError(409, 'project_version_conflict'));
+        await Promise.all([first, second]); await tick();
+        assert.deepEqual(rowOf(scene, {kind!r}, id), before,
+            'the stored edge, never the first trim\\'s paint');
+        assert.equal(said().length, 1);
+    """)
+
+
+@pytest.mark.parametrize("kind", _TRIM_KINDS)
+def test_a_success_then_a_failure_restores_the_edge_the_reply_stored(kind):
+    _run(_PROMPT_HOST + _TRIM_HOST + f"""
+        const {{ scene, w, turns, answer }} = trimHost();
+        const [id, patch] = PATCHES[{kind!r}];
+        const first = trim(w, scene, {kind!r}, id, patch);
+        await tick();
+        const further = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v - 5]));
+        const second = trim(w, scene, {kind!r}, id, further);
+        await tick();
+        // The server stored one frame off what was sent (it clamps), as a reply can.
+        const [list, idField] = LISTS[{kind!r}];
+        const stored = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v + 1]));
+        const reply = answer({{}});
+        const storedRow = reply.payload.scene[list].find((row) => row[idField] === id);
+        Object.assign(storedRow, stored);
+        turns[0].ok(reply); await tick();
+        turns[1].fail(httpError(409, 'project_version_conflict'));
+        await Promise.all([first, second]); await tick();
+        for (const [k, v] of Object.entries(stored)) assert.equal(rowOf(scene, {kind!r}, id)[k], v, k);
+    """)
+
+
+@pytest.mark.parametrize(("kind", "blocker"), [
+    ("clip", "{ type: 'update_clip', clip_id: 'c1', fields: { timeline_start_frame: 5 } }"),
+    ("clip", "{ type: 'update_scene_fields', fields: { fps: 30 } }"),
+    ("audio", "{ type: 'update_clip', clip_id: 'c2', apply_linked: true, fields: { timeline_start_frame: 155 } }"),
+    ("audio", "{ type: 'set_lane_count', lane_type: 'audio', count: 2 }"),
+    ("prompt", "{ type: 'delete_prompt_section', index: 1 }"),
+    ("reference", "{ type: 'update_reference_item', reference_item_id: 'r1', fields: { start_frame: 5 } }"),
+    ("reference", "{ type: 'bulk_delete_items', items: [{ type: 'reference', id: 'r1' }] }"),
+])
+def test_a_trim_behind_a_pending_write_that_can_move_its_row_defers(kind, blocker):
+    _run(_PROMPT_HOST + _TRIM_HOST + f"""
+        const {{ scene, w, reads, turns }} = trimHost();
+        const [id, patch] = PATCHES[{kind!r}];
+        const pending = [w._runSceneMutation([{blocker}], {{ key: 'other', coalesce: false,
+            refreshScenes: false, failureMessage: () => null }}).catch(() => {{}})];
+        await tick();
+        pending.push(trim(w, scene, {kind!r}, id, patch));
+        await tick();
+        turns[0].fail(httpError(409)); await tick();
+        turns[1].fail(httpError(409, 'project_version_conflict'));
+        await Promise.all(pending); await tick();
+        for (const [k, v] of Object.entries(patch)) {{
+            assert.equal(rowOf(scene, {kind!r}, id)[k], v, 'deferred to the read: ' + k);
+        }}
+        assert.ok(reads.includes('row_field_rollback_deferred'));
+        assert.match(said()[0].message, /^Trim failed — refreshing from the project/);
+    """)
+
+
+@pytest.mark.parametrize(("kind", "neutral"), [
+    ("clip", "{ type: 'update_scene_fields', fields: { duration_frames: 400 } }"),
+    ("audio", "{ type: 'update_clip', clip_id: 'c2', fields: { timeline_start_frame: 155 } }"),
+    ("reference", "{ type: 'update_lane_config', lane_type: 'reference', lane_index: 0, fields: { locked: false } }"),
+])
+def test_a_write_that_cannot_move_the_row_does_not_hold_back_the_restore(kind, neutral):
+    _run(_PROMPT_HOST + _TRIM_HOST + f"""
+        const {{ scene, w, turns }} = trimHost();
+        const [id, patch] = PATCHES[{kind!r}];
+        const before = structuredClone(rowOf(scene, {kind!r}, id));
+        const pending = [w._runSceneMutation([{neutral}], {{ key: 'other', coalesce: false,
+            refreshScenes: false, failureMessage: () => null }}).catch(() => {{}})];
+        await tick();
+        pending.push(trim(w, scene, {kind!r}, id, patch));
+        await tick();
+        turns[0].fail(httpError(409)); await tick();
+        turns[1].fail(httpError(409, 'project_version_conflict'));
+        await Promise.all(pending); await tick();
+        assert.deepEqual(rowOf(scene, {kind!r}, id), before);
+    """)
+
+
+def test_an_added_source_in_frame_is_deleted_by_the_restore():
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, turns } = trimHost();
+        const clip = rowOf(scene, 'clip', 'c2');
+        assert.ok(!('source_in_frame' in clip));
+        const done = trim(w, scene, 'clip', 'c2', { timeline_start_frame: 160, source_in_frame: 10 });
+        await tick();
+        assert.equal(turns[0].ops[0].fields.source_in_frame, 10);
+        turns[0].fail(httpError(409, 'project_version_conflict'));
+        await done; await tick();
+        assert.ok(!('source_in_frame' in clip), 'the field the drag added is deleted');
+        assert.equal(clip.timeline_start_frame, 150);
+    """)
+
+
+@pytest.mark.parametrize("exit", ["locked", "gone"])
+def test_an_early_return_restores_the_paint_and_sends_nothing(exit):
+    _run(_PROMPT_HOST + _TRIM_HOST + f"""
+        const {{ scene, w, turns }} = trimHost();
+        const row = rowOf(scene, 'prompt', 'p1');
+        if ({exit!r} === 'locked') w._isPromptTrackLocked = () => true;
+        else w._promptSectionIndexById = () => -1;
+        await trim(w, scene, 'prompt', 'p1', {{ end_frame: 80 }});
+        await tick();
+        assert.equal(turns.length, 0, 'nothing sent');
+        assert.equal(row.end_frame, 100, 'the drag\\'s paint goes back');
+        assert.equal(said().length, 0);
+    """)
+
+
+@pytest.mark.parametrize(("code", "message"), [
+    ("track_locked", "Lane is locked"),
+    ("lane_collision", "Clip would overlap another clip on the lane"),
+    ("invalid_range", "Clip range is invalid"),
+])
+def test_a_refusal_the_server_explains_is_told_once_in_its_words(code, message):
+    _run(_PROMPT_HOST + _TRIM_HOST + f"""
+        const {{ scene, w, turns }} = trimHost();
+        const clip = rowOf(scene, 'clip', 'c1');
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        turns[0].fail(Object.assign(new Error({message!r}), {{ status: 409,
+            payload: {{ code: {code!r}, error: {message!r} }} }}));
+        await done; await tick();
+        assert.equal(clip.timeline_end_frame, 100, 'restored');
+        assert.deepEqual(queueSaid().map((n) => [n.tier, n.message]), [['warning', {message!r}]]);
+        assert.equal(said().length, 0, 'the chain says nothing more');
+    """)
+
+
+def test_a_trim_that_loses_its_reply_restores_marks_and_reads_without_its_own_notice():
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, reads, turns } = trimHost();
+        const clip = rowOf(scene, 'clip', 'c1');
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        // The receipt resolver ends unresolved and has told it once.
+        turns[0].fail(Object.assign(new Error('reply lost'), { receiptUnresolved: true, replyLostTold: true }));
+        await done; await tick();
+        assert.equal(clip.timeline_end_frame, 100, 'the acknowledged edge, at once');
+        assert.ok(reads.includes('row_field_unknown_outcome'));
+        assert.equal(said().length, 0, 'the resolver\\'s warning is the one notice');
+        assert.equal(queueSaid().length, 0);
+        // Still offline: the next trim of the same edge loses its reply too and
+        // guesses again rather than staying painted until a read lands.
+        const again = trim(w, scene, 'clip', 'c1', { timeline_end_frame: 70, source_out_frame: 80 });
+        await tick();
+        turns[1].fail(Object.assign(new Error('reply lost'), { receiptUnresolved: true, replyLostTold: true }));
+        await again; await tick();
+        assert.equal(clip.timeline_end_frame, 100);
+        assert.equal(said().length, 0);
+    """)
+
+
+def test_a_definite_refusal_after_a_lost_reply_still_defers():
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, reads, turns } = trimHost();
+        const clip = rowOf(scene, 'clip', 'c1');
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        turns[0].fail(Object.assign(new Error('reply lost'), { receiptUnresolved: true, replyLostTold: true }));
+        await done; await tick();
+        const again = trim(w, scene, 'clip', 'c1', { timeline_end_frame: 70, source_out_frame: 80 });
+        await tick();
+        turns[1].fail(httpError(409, 'project_version_conflict'));
+        await again; await tick();
+        assert.equal(clip.timeline_end_frame, 70,
+            'the first trim may have landed: a definite refusal is no evidence of 100');
+        assert.ok(reads.includes('row_field_rollback_deferred'));
+    """)
+
+
+def test_a_trim_that_saves_is_reconciled_after_its_settle():
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, turns, answer } = trimHost();
+        const order = [];
+        const settle = w._settleRowFieldChains.bind(w);
+        w._settleRowFieldChains = (...args) => { order.push('settle'); return settle(...args); };
+        w._reconcileActiveSceneFromMutation = () => { order.push('reconcile'); return true; };
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        turns[0].ok(answer({}));
+        await done; await tick();
+        assert.deepEqual(order, ['settle', 'reconcile']);
+        assert.equal(said().length, 0);
+        assert.equal(w._rowFieldWriteChains.chains.size, 0, 'no chain left open');
+    """)
+
+
+def test_a_role_change_failure_is_told_when_a_trim_of_the_same_clip_saves():
+    """Audit finding 1: each site on a row is told its own failure. A role change
+    that fails while a trim of the same clip is queued is told when the row goes
+    idle, even though the trim (the row's last write) saved."""
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, turns, answer } = trimHost();
+        const clip = rowOf(scene, 'clip', 'c1');
+        const chains = w._openRowFieldChains('clip', scene, 'scene:clip:c1', 'c1', clip,
+            { strength: 0.5 }, { ownKey: 'clip:c1:role' });
+        clip.strength = 0.5;
+        let roleErr = null;
+        const role = w._runSceneMutation([{ type: 'update_clip', clip_id: 'c1', fields: { strength: 0.5 } }],
+            { key: 'clip:c1:role', coalesce: false, refreshScenes: false, failureMessage: () => null })
+            .catch((e) => { roleErr = e; });
+        await tick();
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        turns[0].fail(httpError(409, 'project_version_conflict'));
+        await role; await tick();
+        w._settleRowFieldChains(chains, { result: undefined, error: roleErr }, {
+            isLive: () => true, read: (f) => clip[f], write: (f, v) => { clip[f] = v; },
+            label: 'Clip role change' });
+        assert.equal(said().length, 0, 'the row still has the trim in flight');
+        turns[1].ok(answer({}));
+        await done; await tick();
+        assert.deepEqual(said().map((n) => n.message), ['Clip role change failed — timeline restored.']);
+    """)
+
+
+def test_a_trim_failure_is_told_when_a_text_save_of_the_same_section_saves():
+    """Audit finding 1: a refused trim of a prompt section is told when a later
+    save of the section's text (another site, other fields) succeeds."""
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, turns, answer } = trimHost();
+        const sec = rowOf(scene, 'prompt', 'p1');
+        const done = trim(w, scene, 'prompt', 'p1', { end_frame: 80 });
+        await tick();
+        const chains = w._openRowFieldChains('prompt', scene, 'scene:prompt:p1', 'p1', sec,
+            { prompt: 'new' }, { ownKey: 'prompt:scene:p1:fields' });
+        sec.prompt = 'new';
+        const save = w._runSceneMutation([{ type: 'update_scene_fields', fields: { name: 'x' } }],
+            { key: 'prompt:scene:p1:fields', coalesce: false, refreshScenes: false, failureMessage: () => null });
+        await tick();
+        turns[0].fail(httpError(409, 'project_version_conflict'));
+        await done; await tick();
+        assert.equal(sec.end_frame, 100, 'restored at once');
+        assert.equal(said().length, 0, 'told when the row is idle');
+        turns[1].ok(answer({}));
+        const reply = await save; await tick();
+        w._settleRowFieldChains(chains, { result: reply }, {
+            isLive: () => true, read: (f) => sec[f], write: (f, v) => { sec[f] = v; } });
+        assert.deepEqual(said().map((n) => n.message), ['Trim failed — timeline restored.']);
+    """)
+
+
+def test_a_trim_failure_is_not_told_when_a_later_save_of_the_same_field_saves():
+    """The server holds the author's latest value for the field the trim failed
+    on, written by the prompt panel: nothing to tell, and nothing restored."""
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, turns, answer } = trimHost();
+        const sec = rowOf(scene, 'prompt', 'p1');
+        const done = trim(w, scene, 'prompt', 'p1', { end_frame: 80 });
+        await tick();
+        const chains = w._openRowFieldChains('prompt', scene, 'scene:prompt:p1', 'p1', sec,
+            { end_frame: 90 }, { ownKey: 'prompt:scene:p1:fields' });
+        sec.end_frame = 90;
+        const save = w._runSceneMutation([{ type: 'update_prompt_section', prompt_id: 'p1', fields: { end_frame: 90 } }],
+            { key: 'prompt:scene:p1:fields', coalesce: false, refreshScenes: false, failureMessage: () => null });
+        await tick();
+        turns[0].fail(httpError(409, 'project_version_conflict'));
+        await done; await tick();
+        assert.equal(sec.end_frame, 90, 'a later write of the field is in flight');
+        turns[1].ok(answer({ prompt_sections: [section('p1', 0, 90), section('p2', 100, 200)] }));
+        const reply = await save; await tick();
+        w._settleRowFieldChains(chains, { result: reply }, {
+            isLive: () => true, read: (f) => sec[f], write: (f, v) => { sec[f] = v; },
+            acknowledged: (f) => reply?.scene?.prompt_sections?.find((s) => s.prompt_id === 'p1')?.[f] });
+        assert.equal(sec.end_frame, 90);
+        assert.equal(said().length, 0);
+    """)
+
+
+def test_a_trim_refused_because_its_clip_is_gone_restores_and_reads_the_scene():
+    """Audit finding 2: a definite refusal can mean the timeline is stale (the
+    clip was deleted on another server, which sends this page no update). The
+    edge goes back at once and one gated scenes read brings the deletion."""
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, reads, turns } = trimHost();
+        const clip = rowOf(scene, 'clip', 'c1');
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        turns[0].fail(httpError(404, 'item_not_found'));
+        await done; await tick();
+        assert.equal(clip.timeline_end_frame, 100);
+        assert.deepEqual(reads.filter((r) => r.startsWith('trim_') || r.startsWith('row_field')), ['trim_refused']);
+    """)
+
+
+def test_a_busy_project_is_a_definite_failure_not_an_unknown_one():
+    """Audit finding 4: the project-busy 503 publishes nothing (`isUnknownWriteOutcome`),
+    so a trim it refuses restores and says it failed; it does not guess, mark
+    or say it may not have saved."""
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, reads, turns } = trimHost();
+        const clip = rowOf(scene, 'clip', 'c1');
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        turns[0].fail(httpError(503, 'project_busy'));
+        await done; await tick();
+        assert.equal(clip.timeline_end_frame, 100);
+        assert.deepEqual(said().map((n) => n.message), ['Trim failed — timeline restored.']);
+        assert.equal(w._rowFieldWriteChains.unsettled.size, 0, 'nothing marked unknown');
+        assert.ok(!reads.includes('row_field_unknown_outcome'));
+    """)
+
+
+def test_a_trim_whose_reconcile_throws_reads_the_scene_instead_of_failing_silently():
+    """Audit finding 6: the drag's caller swallows a rejection, so a settle or
+    reconcile that throws arms the gated scenes read."""
+    _run(_PROMPT_HOST + _TRIM_HOST + """
+        const { scene, w, reads, turns, answer } = trimHost();
+        w._reconcileActiveSceneFromMutation = () => { throw new Error('boom'); };
+        const done = trim(w, scene, 'clip', 'c1', PATCHES.clip[1]);
+        await tick();
+        turns[0].ok(answer({}));
+        await done; await tick();
+        assert.ok(reads.includes('trim_settle_error'));
+        assert.equal(w._rowFieldWriteChains.chains.size, 0, 'the chain settled before the throw');
     """)

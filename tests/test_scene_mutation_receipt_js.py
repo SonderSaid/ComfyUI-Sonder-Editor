@@ -472,3 +472,50 @@ out.queries = server.queries.length;
 out.shown = shown.length;
 """)
     assert out == {"same": True, "marked": False, "queries": 0, "shown": 0}
+
+
+def test_an_offline_trim_restores_its_edge_after_the_wait_with_one_notice():
+    """Validation fixes Phase 3 (443): a trim whose reply and receipt are both lost
+    waits out the receipt check, then puts the edge back with the reply-lost
+    warning as its one notice; the next trim, still offline, gives up at once."""
+    out = _run("""
+const w = makeWidget();
+const clip = { clip_id: 'c1', track_index: 0, role: 'render', timeline_start_frame: 0,
+  timeline_end_frame: 100, source_in_frame: 0, source_out_frame: 100 };
+w.activeScene = { scene_id: 'scene', clips: [clip] };
+w.scenes = [w.activeScene];
+w._shouldApplyLinked = () => false;
+w._renderTimeline = () => {};
+w._renderSceneAfterLocalMutation = () => {};
+w._pushUndo = () => ({ label: 'trim' });
+function trim(end) {
+  const origFields = { timeline_start_frame: clip.timeline_start_frame,
+    timeline_end_frame: clip.timeline_end_frame, source_in_frame: clip.source_in_frame,
+    source_out_frame: clip.source_out_frame };
+  clip.timeline_end_frame = end; clip.source_out_frame = end;
+  return w._commitTrim({ type: 'clip', id: 'c1', data: clip, edge: 'right', origStart: 0,
+    origEnd: origFields.timeline_end_frame, origStoredEnd: origFields.timeline_end_frame,
+    origFields, historyEntry: pushEntry(w, 'trim') });
+}
+server.post = async () => 'network';
+server.receipt = async () => 'network';
+const t0 = now;
+await settle(trim(80));
+out.first = { waited: now - t0, end: clip.timeline_end_frame, out: clip.source_out_frame };
+out.firstShown = shown.filter((n) => n.tier !== 'progress').map((n) => [n.tier, n.source]);
+out.firstProgress = shown.filter((n) => n.tier === 'progress').map((n) => n.source);
+out.refreshes = [...w.refreshes];
+reset();
+const t1 = now;
+await settle(trim(70));
+out.second = { waited: now - t1, end: clip.timeline_end_frame, queries: server.queries.length };
+out.secondShown = shown.filter((n) => n.tier !== 'progress').map((n) => [n.tier, n.source]);
+""")
+    assert 15000 <= out["first"]["waited"] < 20000
+    assert out["first"]["end"] == 100 and out["first"]["out"] == 100
+    assert out["firstShown"] == [["warning", "scene-mutation-reply-lost"]]
+    assert out["firstProgress"] == ["scene-mutation-reply-checking"]
+    assert "row_field_unknown_outcome" in out["refreshes"]
+    assert out["second"]["waited"] < 1000 and out["second"]["queries"] == 1
+    assert out["second"]["end"] == 100, "still offline: it guesses again rather than staying painted"
+    assert out["secondShown"] == [["warning", "scene-mutation-reply-lost"]]

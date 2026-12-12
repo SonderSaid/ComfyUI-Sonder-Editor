@@ -935,7 +935,7 @@ const SCENE_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
     "replace_prompt_sections", "move_guide", "swap_guides", "swap_prompt_sections",
     "import_prompt_context_dependencies",
 ]));
-// Clip row (role, track_index, strength): an operation naming the clip, a link
+// Clip row (role, track_index, strength, and a trim's frame fields): an operation naming the clip, a link
 // operation naming it, a bulk delete listing it, any `apply_linked` edit, and any
 // lane re-indexing of a clip family.
 const CLIP_ROW_NAMING_OPERATIONS = Object.freeze(new Set([
@@ -1006,6 +1006,59 @@ const GLOBAL_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
     "split_reference_item", "replace_clip_source", "replace_audio_source",
     "replace_prompt_sections", "move_guide", "swap_guides", "swap_prompt_sections",
 ]));
+// The frame fields a trim writes on a clip, audio track or Reference item. An FPS
+// write retimes every one of them (`retime_scene_geometry`); a duration write moves
+// none (`_apply_scene_fields`).
+const ROW_FRAME_FIELDS = Object.freeze(new Set([
+    "timeline_start_frame", "timeline_end_frame", "source_in_frame", "source_out_frame",
+    "start_frame", "end_frame",
+]));
+// The lane re-indexings `_rowFieldOperationMoves` asks about a media row's family.
+const MEDIA_ROW_LANE_OPERATIONS = CLIP_ROW_LANE_OPERATIONS;
+// Audio track row (by track_id): an operation naming the track, a link operation
+// naming it, a bulk delete listing it, any `apply_linked` edit (a linked clip edit
+// moves its audio partner), an audio lane re-indexing, and an FPS write.
+const AUDIO_ROW_NAMING_OPERATIONS = Object.freeze(new Set([
+    "update_audio_track", "delete_audio_track", "split_audio_track", "replace_audio_source",
+]));
+const AUDIO_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
+    "update_clip", "update_reference_item", "update_guide", "update_lane_config",
+    "update_prompt_section", "create_clip", "create_audio_track", "create_guide",
+    "create_reference_item", "create_prompt_section", "create_prompt_semantic_unit",
+    "create_prompt_identity_with_sources", "delete_clip", "delete_guide",
+    "delete_reference_item", "delete_prompt_section",
+    "delete_prompt_semantic_unit_if_unreferenced", "split_clip", "split_prompt_section",
+    "split_reference_item", "replace_clip_source", "replace_prompt_sections", "move_guide",
+    "swap_guides", "swap_prompt_sections", "import_prompt_context_dependencies",
+]));
+// Reference item row (by reference_item_id): an operation naming the item, a bulk
+// delete listing it, a Reference lane re-indexing, and an FPS write. A Reference
+// item is never linked (`LINK_ITEM_TYPES`), so link operations cannot reach it.
+const REFERENCE_ROW_NAMING_OPERATIONS = Object.freeze(new Set([
+    "update_reference_item", "delete_reference_item", "split_reference_item",
+]));
+const REFERENCE_ROW_NEUTRAL_OPERATIONS = Object.freeze(new Set([
+    "update_clip", "update_audio_track", "update_guide", "update_lane_config",
+    "update_prompt_section", "create_clip", "create_audio_track", "create_guide",
+    "create_reference_item", "create_prompt_section", "create_prompt_semantic_unit",
+    "create_prompt_identity_with_sources", "create_link_group", "delete_clip",
+    "delete_audio_track", "delete_guide", "delete_prompt_section", "delete_link_group",
+    "delete_prompt_semantic_unit_if_unreferenced", "unlink_items", "split_clip",
+    "split_audio_track", "split_prompt_section", "replace_clip_source",
+    "replace_audio_source", "replace_prompt_sections", "move_guide", "swap_guides",
+    "swap_prompt_sections", "import_prompt_context_dependencies",
+]));
+// Where a trim's row lives in the scene, and the id that names it.
+const TRIM_ROW_KINDS = Object.freeze({
+    clip: Object.freeze({ list: "clips", idField: "clip_id",
+        fields: ["timeline_start_frame", "timeline_end_frame", "source_in_frame", "source_out_frame"] }),
+    audio: Object.freeze({ list: "audio_tracks", idField: "track_id",
+        fields: ["timeline_start_frame", "timeline_end_frame", "source_in_frame"] }),
+    prompt: Object.freeze({ list: "prompt_sections", idField: "prompt_id",
+        fields: ["start_frame", "end_frame"] }),
+    reference: Object.freeze({ list: "reference_items", idField: "reference_item_id",
+        fields: ["start_frame", "end_frame"] }),
+});
 // Lane-evidence refusals, whose server text is written for the user ("The lanes changed
 // since this was aimed …", "This editor page is older than the server …"): a write with
 // no failure message of its own shows that text, not "… failed — timeline restored."
@@ -9295,10 +9348,20 @@ export class EditorWidget {
      * acknowledged recipe is the same rule.) `chain.ownKeys` is the caller's
      * to fill with its own queue keys, so the question can exclude them.
      *
-     * Call it before painting, with the row still showing the prior values.
+     * Call it before painting, with the row still showing the prior values --
+     * or, for a gesture that painted as it went (a trim drag), pass `priors`:
+     * the row's values before this gesture's paint, by field (`undefined`: the
+     * field was absent). A new chain takes its acknowledged value from them; an
+     * open chain keeps its own, which no paint has touched.
+     *
+     * `baselineUnknown` answers `true` (unknown, because of another writer) or
+     * `"own"` (unknown only because this field's own last write ended with an
+     * unknown outcome and a guess was restored, which a last-write guess may
+     * look past, as it may past this chain's own unknown outcomes).
      * Returns the links `_settleFieldWriteChains` takes.
      */
-    _openFieldWriteChains(chains, rowKey, row, fields, { baselineUnknown = null } = {}) {
+    _openFieldWriteChains(chains, rowKey, row, fields, { baselineUnknown = null, priors = null } = {}) {
+        const prior = (field) => (priors && typeof priors === "object" ? priors[field] : row[field]);
         return Object.keys(fields).map((field) => {
             const key = `${rowKey}:${field}`;
             let chain = chains.get(key);
@@ -9308,20 +9371,21 @@ export class EditorWidget {
                 // writer's write made the baseline unknown, as opposed to this
                 // chain's own unknown outcome (`"unknown"`), which only a
                 // last-write guess (`restoreGuess`) may look past.
-                chain = { acked: row[field], ackedKnown: true, knownFromSeq: 0,
+                chain = { acked: prior(field), ackedKnown: true, knownFromSeq: 0,
                     ackedSeq: 0, seq: 0, pending: 0, painted: undefined, ownKeys: new Set(),
                     foreign: false, run: { failed: false, unknown: false, last: "" } };
                 chains.set(key, chain);
             }
             chain.seq += 1;
-            if (typeof baselineUnknown === "function" && baselineUnknown(field, chain)) {
+            const unknown = typeof baselineUnknown === "function" ? baselineUnknown(field, chain) : false;
+            if (unknown) {
                 chain.ackedKnown = false;
                 chain.knownFromSeq = chain.seq;
-                chain.foreign = true;
+                if (unknown !== "own") chain.foreign = true;
             }
             chain.pending += 1;
             chain.painted = fields[field];
-            return { key, chain, field, seq: chain.seq, value: fields[field], prior: row[field] };
+            return { key, chain, field, seq: chain.seq, value: fields[field], prior: prior(field) };
         });
     }
 
@@ -9405,13 +9469,16 @@ export class EditorWidget {
     /**
      * The acknowledged-value chains of scene rows written paint-first by a
      * gesture that settles itself (Rollback Phase 1): the scene's duration and
-     * resolution, a clip's role, a prompt section's fields and the scene's
-     * global prompt context. One map for every kind, keyed by row and field,
-     * plus `unsettled` -- `"<rowKey>:<field>"` -> the scene object -- for a
+     * resolution, a clip's role, a prompt section's fields, the scene's global
+     * prompt context, and a trim of a clip, audio track, prompt section or
+     * Reference item (validation fixes Phase 3). One map for every kind, keyed by row and field,
+     * plus `unsettled` -- `"<rowKey>:<field>"` -> `{ scene, guess }` -- for a
      * field whose last failure deferred or ended unknown: its value is not
      * known to be the server's until a read replaces that scene object or a
      * later write of the field is accepted, so the next write of it may not
-     * restore what the row shows.
+     * restore what the row shows. `guess` says the last write ended unknown and
+     * restored a guess; a later unknown last write may guess again (an offline
+     * trim, then another), while a definite failure still defers.
      *
      * Replaced wholesale on a project change and on destroy, never on a
      * scenes read. A writer captures the object when it opens and settles
@@ -9419,8 +9486,9 @@ export class EditorWidget {
      * touches nothing of this one.
      */
     _rowFieldWriteState() {
-        // `rows`: per row key, how its run of writes has gone so far, so the run
-        // is told once, when the row has no write left (`_settleRowFieldChains`).
+        // `rows`: per row key, how its run of writes has gone so far -- how each
+        // field ended and which sites (labels) failed on which fields -- so each
+        // site is told once, when the row has no write left (`_settleRowFieldChains`).
         return (this._rowFieldWriteChains ||= { chains: new Map(), unsettled: new Map(), rows: new Map() });
     }
 
@@ -9430,7 +9498,7 @@ export class EditorWidget {
 
     /**
      * Whether one scene operation can change `field` of the row `rowId` of
-     * this kind: `true`, `false`, or `undefined` for a type this kind does not
+     * this kind (scene, clip, audio, prompt, reference, global): `true`, `false`, or `undefined` for a type this kind does not
      * classify, which callers treat as `true`. Every type the client sends
      * (`SCENE_MUTATION_COALESCING`) is classified by every kind
      * (`tests/test_row_field_rollback_js.py`), so a new operation type has to
@@ -9451,7 +9519,37 @@ export class EditorWidget {
         }
         // A linked edit acts on the whole group the server holds, which can
         // include this row; the payload does not name the members.
-        if (op?.apply_linked === true && (kind === "clip" || kind === "prompt")) return true;
+        if (op?.apply_linked === true && (kind === "clip" || kind === "audio" || kind === "prompt")) {
+            return true;
+        }
+        // An FPS write retimes a media row's frames; a duration write moves none,
+        // and neither touches a clip's role, lane or strength.
+        if (type === "update_scene_fields" && (kind === "clip" || kind === "audio" || kind === "reference")) {
+            return ROW_FRAME_FIELDS.has(field) && names("fps");
+        }
+        if (kind === "audio") {
+            if (AUDIO_ROW_NAMING_OPERATIONS.has(type)) return String(op.track_id || "") === id;
+            if (MEDIA_ROW_LANE_OPERATIONS.has(type)) {
+                const family = String(op.lane_type || "");
+                return !family || family === "audio";
+            }
+            if (type === "bulk_delete_items") {
+                return (op.items || []).some((entry) => entry?.type === "audio" && String(entry.id || "") === id);
+            }
+            if (ROW_LINK_OPERATIONS.has(type)) return JSON.stringify(op).includes(JSON.stringify(id));
+            return AUDIO_ROW_NEUTRAL_OPERATIONS.has(type) ? false : undefined;
+        }
+        if (kind === "reference") {
+            if (REFERENCE_ROW_NAMING_OPERATIONS.has(type)) return String(op.reference_item_id || "") === id;
+            if (MEDIA_ROW_LANE_OPERATIONS.has(type)) {
+                const family = String(op.lane_type || "");
+                return !family || family === "reference";
+            }
+            if (type === "bulk_delete_items") {
+                return (op.items || []).some((entry) => entry?.type === "reference" && String(entry.id || "") === id);
+            }
+            return REFERENCE_ROW_NEUTRAL_OPERATIONS.has(type) ? false : undefined;
+        }
         if (kind === "clip") {
             if (CLIP_ROW_NAMING_OPERATIONS.has(type)) return String(op.clip_id || "") === id;
             if (CLIP_ROW_LANE_OPERATIONS.has(type)) {
@@ -9547,9 +9645,10 @@ export class EditorWidget {
      * them; `ownKey` is the write's queue key, which the baseline question
      * leaves out. Returns the handle `_settleRowFieldChains` takes.
      */
-    _openRowFieldChains(kind, scene, rowKey, rowId, row, values, { ownKey = "" } = {}) {
+    _openRowFieldChains(kind, scene, rowKey, rowId, row, values, { ownKey = "", priors = null } = {}) {
         const state = this._rowFieldWriteState();
         const links = this._openFieldWriteChains(state.chains, rowKey, row, values, {
+            priors,
             baselineUnknown: (field, chain) => {
                 // The chain's acknowledged value was read from the row object it
                 // opened on. A read that replaced that object (another window may
@@ -9557,25 +9656,31 @@ export class EditorWidget {
                 // this write's failure defers to a read instead of restoring it.
                 if (!chain.rowObject) chain.rowObject = row;
                 else if (chain.rowObject !== row) return true;
+                const pending = this._rowFieldWritePending(kind, scene, rowId, field,
+                    { excludeKeys: new Set([...chain.ownKeys, ownKey]), row });
+                if (pending) return true;
                 const marked = state.unsettled.get(`${rowKey}:${field}`);
                 if (marked) {
-                    if (marked === scene && this._sceneObjectCurrent(scene)) return true;
+                    if (marked.scene === scene && this._sceneObjectCurrent(scene)) {
+                        return marked.guess ? "own" : true;
+                    }
                     state.unsettled.delete(`${rowKey}:${field}`);
                 }
-                return this._rowFieldWritePending(kind, scene, rowId, field,
-                    { excludeKeys: new Set([...chain.ownKeys, ownKey]), row });
+                return false;
             },
         });
         for (const link of links) link.chain.ownKeys.add(ownKey);
         return { state, links, kind, scene, rowKey, ownKey, projectDir: this.projectDir };
     }
 
-    /** A 4xx, a write never sent, or a lane history refusal: the write did
-     *  not commit. Anything else (no answer, a 5xx) may have. */
+    /** A write never sent, a lane history refusal, or an answer the shared rule
+     *  (`isUnknownWriteOutcome`) calls definite -- a 4xx other than
+     *  `request_superseded`, or the project-busy 503, which publishes nothing:
+     *  the write did not commit. Anything else (no answer, another 5xx, a
+     *  superseded request id) may have. */
     _rowFieldErrorIsDefinite(error) {
         if (error?.notSent === true || error?.code === "history_lane_unresolvable") return true;
-        const status = error?.status;
-        return Number.isInteger(status) && status >= 400 && status < 500;
+        return Number.isInteger(error?.status) && !isUnknownWriteOutcome(error);
     }
 
     /**
@@ -9639,9 +9744,19 @@ export class EditorWidget {
                     if (link.chain.ackedKnown) state.unsettled.delete(link.key);
                 }
             }
-            const marked = new Set(settled.deferred);
-            if (unknownLast) for (const field of settled.ended) marked.add(field);
-            for (const field of marked) state.unsettled.set(`${handle.rowKey}:${field}`, handle.scene);
+            // A deferred field's value is not known; an unknown last write that
+            // restored shows a guess, which only a later unknown last write may
+            // guess past again (`_openRowFieldChains`).
+            const deferred = new Set(settled.deferred);
+            for (const field of deferred) {
+                state.unsettled.set(`${handle.rowKey}:${field}`, { scene: handle.scene, guess: false });
+            }
+            if (unknownLast) {
+                for (const field of settled.ended) {
+                    if (deferred.has(field)) continue;
+                    state.unsettled.set(`${handle.rowKey}:${field}`, { scene: handle.scene, guess: true });
+                }
+            }
             if (settled.deferred.length) {
                 this._deferProjectBackedRefresh(["scenes"], "row_field_rollback_deferred");
             } else if (unknownLast) {
@@ -9649,37 +9764,60 @@ export class EditorWidget {
             }
         }
         if (settled.restored && typeof render === "function") render();
-        // The row's run -- every write on any of its fields from the first open to
-        // the last settle -- is told once, when the row has no write left: a
-        // convert to Driver and back opens `strength` on one write only, and that
-        // chain ends first.
+        // A row's run -- every write on any of its fields from the first open to
+        // the last settle -- is told when the row has no write left: a convert
+        // to Driver and back opens `strength` on one write only, and that chain
+        // ends first. Each site (its `label`) is told its own failures: a trim
+        // and a role change, or a trim and a prompt save, on one row never
+        // decide for each other. A site's failure is not told when every field
+        // it failed on ended accepted: the server holds the author's latest
+        // value there, written by that site or another.
         const rows = state.rows || (state.rows = new Map());
-        const rowRun = rows.get(handle.rowKey) || { failed: false, deferred: false, fields: new Set() };
-        if (links.some((link) => link.chain.run?.failed)) rowRun.failed = true;
-        if (settled.deferred.length) rowRun.deferred = true;
-        for (const field of settled.ended) rowRun.fields.add(field);
+        const rowRun = rows.get(handle.rowKey) || { ends: new Map(), sites: new Map() };
+        rows.set(handle.rowKey, rowRun);
+        const deferredNow = new Set(settled.deferred);
+        for (const field of settled.ended) {
+            rowRun.ends.set(field, outcome === "ok" ? "ok" : unknownLast ? "unknown"
+                : deferredNow.has(field) ? "deferred" : "restored");
+        }
+        if (outcome === "failed" || outcome === "unknown") {
+            const site = rowRun.sites.get(label)
+                || { kind, fields: new Set(), replyLostTold: false, worded: false };
+            // The fields this write changed: a right-edge trim also sends its
+            // unchanged start, which is nothing to lose. A write that changed
+            // nothing still counts all its fields, so no failure goes untold.
+            const changed = links.filter((link) => !equals(link.value, link.prior));
+            for (const link of (changed.length ? changed : links)) site.fields.add(link.field);
+            // Recorded now, told when the row is idle: a reply-lost outcome the
+            // resolver already told is told once (Rollback 4a), and a failure
+            // told in the site's own words is not repeated.
+            site.replyLostTold = this._replyLostTold(error);
+            site.worded = !!(error && typeof worded === "function" && worded(error));
+            rowRun.sites.set(label, site);
+        }
         const prefix = `${handle.rowKey}:`;
         const idle = ![...state.chains.keys()].some((key) => key.startsWith(prefix));
-        if (idle) rows.delete(handle.rowKey);
-        else rows.set(handle.rowKey, rowRun);
-        const failedRun = idle && rowRun.failed && outcome !== "ok";
         let said = "";
-        if (failedRun) {
-            said = unknownLast ? "unknown" : (rowRun.deferred ? "deferred" : "restored");
-            // Field names only, never values (`durable_rules.md`, diagnostics).
-            sessionDiagRecord("row_field_rollback", { kind, fields: [...rowRun.fields], result: said });
-        }
-        // A reply-lost outcome the resolver already told is told once (Rollback 4a).
-        if (here && failedRun && label && !this._replyLostTold(error)
-                && !(error && typeof worded === "function" && worded(error))) {
-            if (said === "unknown") {
-                notifyWarning(`${label} may not have saved — checking the project.`,
-                    { source: "row-field-rollback" });
-            } else if (said === "deferred") {
-                notifyError(`${label} failed — refreshing from the project.`,
-                    { source: "row-field-rollback" });
-            } else {
-                notifyError(`${label} failed — timeline restored.`, { source: "row-field-rollback" });
+        if (idle) {
+            rows.delete(handle.rowKey);
+            for (const [siteLabel, site] of rowRun.sites) {
+                const ends = [...site.fields].map((field) => rowRun.ends.get(field) || "restored");
+                if (ends.every((end) => end === "ok")) continue;
+                const siteSaid = ends.includes("unknown") ? "unknown"
+                    : ends.includes("deferred") ? "deferred" : "restored";
+                if (siteLabel === label) said = siteSaid;
+                // Field names only, never values (`durable_rules.md`, diagnostics).
+                sessionDiagRecord("row_field_rollback", { kind: site.kind, fields: [...site.fields], result: siteSaid });
+                if (!here || !siteLabel || site.replyLostTold || site.worded) continue;
+                if (siteSaid === "unknown") {
+                    notifyWarning(`${siteLabel} may not have saved — checking the project.`,
+                        { source: "row-field-rollback" });
+                } else if (siteSaid === "deferred") {
+                    notifyError(`${siteLabel} failed — refreshing from the project.`,
+                        { source: "row-field-rollback" });
+                } else {
+                    notifyError(`${siteLabel} failed — timeline restored.`, { source: "row-field-rollback" });
+                }
             }
         }
         return { outcome, unknownLast, said, ...settled };
@@ -25255,100 +25393,196 @@ export class EditorWidget {
         });
     }
 
+    /**
+     * Commit a trim drag. The drag painted the anchor row as it went; this
+     * write settles that paint through the row's acknowledged-value chains
+     * (`_openRowFieldChains`, validation fixes Phase 3), so a failed trim puts
+     * the edge back to what the server last accepted, never to another trim's
+     * paint. Linked partners are painted only by the reply, so only the anchor
+     * is settled.
+     *
+     * Told once: a definite refusal with a reason of the server's own (a lane
+     * lock or collision, an identity or range refusal) in its words, by the
+     * queue; a lost reply by the receipt resolver; anything else by the chain.
+     */
     async _commitTrim(trimInfo) {
         if (!this.projectDir || !this.activeScene) return;
         const sceneId = this.activeSceneId;
         const { type, id, data, origStart, origEnd } = trimInfo;
         const applyLinked = this._shouldApplyLinked(trimInfo);
+        const rowKind = TRIM_ROW_KINDS[type];
 
         return this._withTimelineMutationCommit("trimEdge", async () => {
-            try {
-                const operations = [];
-                if (type === "clip") {
-                    operations.push({
-                        type: "update_clip",
-                        clip_id: id,
-                        fields: {
-                            timeline_start_frame: data.timeline_start_frame,
-                            timeline_end_frame: data.timeline_end_frame,
-                            source_in_frame: data.source_in_frame || 0,
-                            source_out_frame: data.source_out_frame,
-                        },
-                        apply_linked: applyLinked,
-                        validate_lane_collision: true,
-                    });
-                } else if (type === "audio") {
-                    operations.push({
-                        type: "update_audio_track",
-                        track_id: id,
-                        fields: {
-                            timeline_start_frame: data.timeline_start_frame,
-                            timeline_end_frame: data.timeline_end_frame,
-                            source_in_frame: data.source_in_frame || 0,
-                        },
-                        apply_linked: applyLinked,
-                        validate_lane_collision: true,
-                    });
-                } else if (type === "prompt") {
-                    if (this._isPromptTrackLocked()) return;
-                    // `id` is the trimmed entry's `prompt_id`; the wire index
-                    // is resolved from it now.
-                    const promptIndex = this._promptSectionIndexById(this.activeScene, id);
-                    if (promptIndex < 0) {
-                        // Nothing is sent, so the entry pushed at mousedown is
-                        // owed nothing: left, it costs an extra Undo press.
-                        this._discardUnstampableUndoEntry(trimInfo.historyEntry);
-                        this._notifyStalePromptEntry();
-                        return;
-                    }
-                    operations.push({
-                        type: "update_prompt_section",
-                        index: promptIndex,
-                        expected: {
-                            start_frame: origStart,
-                            end_frame: origEnd,
-                            prompt_id: String(id),
-                        },
-                        fields: {
-                            start_frame: data.start_frame,
-                            end_frame: data.end_frame,
-                        },
-                        apply_linked: applyLinked,
-                    });
-                } else if (type === "reference") {
-                    operations.push({
-                        type: "update_reference_item",
-                        reference_item_id: data.reference_item_id || id,
-                        expected: {
-                            start_frame: origStart,
-                            end_frame: trimInfo.origStoredEnd,
-                        },
-                        fields: {
-                            start_frame: data.start_frame,
-                            end_frame: data.end_frame,
-                        },
-                    });
+            const sceneRef = this.activeScene;
+            const rowId = String((rowKind && data?.[rowKind.idField]) || id || "");
+            const queueKey = `scene:${sceneId}:trim-commit:${Date.now()}`;
+            // Opened before anything can return, so every way out settles the
+            // paint: the drag has already moved the edge.
+            const chains = rowKind && data ? this._openRowFieldChains(type, sceneRef,
+                `${sceneId}:${type}:${rowId}`, rowId, data,
+                Object.fromEntries(rowKind.fields.map((field) => [field, data[field]])),
+                { ownKey: queueKey, priors: trimInfo.origFields || null }) : null;
+            const settle = (result, error) => {
+                if (!chains) return;
+                this._settleRowFieldChains(chains, { result, error }, {
+                    isLive: () => this._sceneObjectCurrent(sceneRef)
+                        && (sceneRef[rowKind.list] || []).includes(data),
+                    read: (field) => data[field],
+                    write: (field, value) => {
+                        if (value === undefined) delete data[field];
+                        else data[field] = value;
+                    },
+                    acknowledged: (field) => (result?.payload?.scene?.[rowKind.list] || [])
+                        .find((row) => String(row?.[rowKind.idField] || "") === rowId)?.[field],
+                    render: () => {
+                        if (type === "prompt") {
+                            (sceneRef.prompt_sections || []).sort(
+                                (a, b) => (a.start_frame || 0) - (b.start_frame || 0));
+                        }
+                        if (this.activeScene === sceneRef) this._renderSceneAfterLocalMutation();
+                    },
+                    label: "Trim",
+                    worded: (failure) => this._trimRefusalWorded(failure),
+                    uniqueOwnKey: true,
+                });
+            };
+            const operations = [];
+            if (type === "clip") {
+                operations.push({
+                    type: "update_clip",
+                    clip_id: id,
+                    fields: {
+                        timeline_start_frame: data.timeline_start_frame,
+                        timeline_end_frame: data.timeline_end_frame,
+                        source_in_frame: data.source_in_frame || 0,
+                        source_out_frame: data.source_out_frame,
+                    },
+                    apply_linked: applyLinked,
+                    validate_lane_collision: true,
+                });
+            } else if (type === "audio") {
+                operations.push({
+                    type: "update_audio_track",
+                    track_id: id,
+                    fields: {
+                        timeline_start_frame: data.timeline_start_frame,
+                        timeline_end_frame: data.timeline_end_frame,
+                        source_in_frame: data.source_in_frame || 0,
+                    },
+                    apply_linked: applyLinked,
+                    validate_lane_collision: true,
+                });
+            } else if (type === "prompt") {
+                if (this._isPromptTrackLocked()) {
+                    // Nothing is sent: the paint goes back, and so does the entry
+                    // pushed at mousedown.
+                    this._discardUnstampableUndoEntry(trimInfo.historyEntry);
+                    notifyWarning("Prompt track is locked.", { source: "timeline-trim-refused" });
+                    settle(null, null);
+                    this._renderTimeline();
+                    return;
                 }
-                if (operations.length > 0) {
-                    const result = await this._runSceneMutation(operations, {
-                        key: `scene:${sceneId}:trim-commit:${Date.now()}`,
-                        label: "trim commit",
-                        coalesce: false,
-                        refreshScenes: false,
-                        historyEntry: trimInfo.historyEntry,
-                    });
+                // `id` is the trimmed entry's `prompt_id`; the wire index
+                // is resolved from it now.
+                const promptIndex = this._promptSectionIndexById(this.activeScene, id);
+                if (promptIndex < 0) {
+                    // Nothing is sent, so the entry pushed at mousedown is
+                    // owed nothing: left, it costs an extra Undo press.
+                    this._discardUnstampableUndoEntry(trimInfo.historyEntry);
+                    this._notifyStalePromptEntry();
+                    settle(null, null);
+                    this._renderTimeline();
+                    return;
+                }
+                operations.push({
+                    type: "update_prompt_section",
+                    index: promptIndex,
+                    expected: {
+                        start_frame: origStart,
+                        end_frame: origEnd,
+                        prompt_id: String(id),
+                    },
+                    fields: {
+                        start_frame: data.start_frame,
+                        end_frame: data.end_frame,
+                    },
+                    apply_linked: applyLinked,
+                });
+            } else if (type === "reference") {
+                operations.push({
+                    type: "update_reference_item",
+                    reference_item_id: data.reference_item_id || id,
+                    expected: {
+                        start_frame: origStart,
+                        end_frame: trimInfo.origStoredEnd,
+                    },
+                    fields: {
+                        start_frame: data.start_frame,
+                        end_frame: data.end_frame,
+                    },
+                });
+            }
+            if (!operations.length) {
+                settle(null, null);
+                this._renderTimeline();
+                return;
+            }
+            let result = null;
+            let error = null;
+            try {
+                result = await this._runSceneMutation(operations, {
+                    key: queueKey,
+                    label: "trim commit",
+                    coalesce: false,
+                    refreshScenes: false,
+                    historyEntry: trimInfo.historyEntry,
+                    // A refusal with the server's own reason is said in its words,
+                    // here; anything else once, by the chain or the resolver.
+                    failureMessage: (failure) => (this._trimRefusalWorded(failure)
+                        ? (failure?.message || null) : null),
+                    failureTier: "warning",
+                });
+            } catch (e) {
+                error = e;
+                console.warn("[Sonder] Failed to commit trim:", e);
+            }
+            try {
+                // Before the reconcile, which replaces the row the chain settles on.
+                settle(error ? undefined : result, error);
+                // A definite refusal can mean the timeline is stale (the clip was
+                // deleted, the lane locked or the section changed elsewhere, maybe
+                // on another server that sends no update): the restore is at once,
+                // and the gated read brings the rest. A lost reply reads through
+                // the chain.
+                if (error && Number.isInteger(error.status) && error.status >= 400 && error.status < 500) {
+                    this._deferProjectBackedRefresh(["scenes"], "trim_refused");
+                }
+                if (!error && result) {
                     this._reconcileActiveSceneFromMutation(result, { reason: "trim_commit", ignoreTimelineGate: true });
                 }
-                this._renderTimeline();
-            } catch (e) {
-                console.warn("[Sonder] Failed to commit trim:", e);
-                if (!this._replyLostTold(e)) notifyWarning(e?.message || "Trim was refused — timeline restored.", { source: "timeline-trim-refused" });
-                // Healed through the gated owner, never an ungated read that would replace
-                // a queued write's paint; it retries a read the network refused.
-                this._deferProjectBackedRefresh(["scenes"], "trim_error");
-                this._renderTimeline();
+            } catch (settleError) {
+                // Nothing here may leave the timeline unlike the project silently:
+                // the drag's caller swallows a rejection.
+                console.error("[Sonder] Trim settle failed:", settleError);
+                this._deferProjectBackedRefresh(["scenes"], "trim_settle_error");
             }
+            this._renderTimeline();
         });
+    }
+
+    /** A trim refusal the server explained, told in its words by the queue: a
+     *  definite 4xx carrying a reason other than a version conflict (a lane lock
+     *  or collision, an identity or range refusal), and the lane history refusal
+     *  the queue always tells. */
+    _trimRefusalWorded(error) {
+        if (!error) return false;
+        if (error.code === "history_lane_unresolvable") return true;
+        const status = error.status;
+        if (!Number.isInteger(status) || status < 400 || status >= 500) return false;
+        const code = error.payload?.code || error.code || "";
+        if (code === "project_version_conflict" || code === "request_superseded") return false;
+        const reason = error.payload && typeof error.payload === "object" ? error.payload.error : "";
+        return typeof reason === "string" && !!reason.trim() && typeof error.message === "string";
     }
 
     /** Say when a split leaves a Context chip bound to only one of two halves.

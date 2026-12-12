@@ -105,7 +105,7 @@ NAMED_SITES = {
     "editor_widget.js": [
         "notifyError(message, { source: \"timeline-drop\" });",
         "\"Move was refused — timeline restored.\"",
-        "\"Trim was refused — timeline restored.\"",
+        # A trim is told by the row-field chain (validation fixes Phase 3), below.
         "\"Prompt section was refused.\"",
         "\"Prompt delete was refused.\"",
         "\"Linked Context edit conflicted with newer state.\"",
@@ -132,7 +132,10 @@ def test_each_named_site_tests_the_guard():
                 # `told` flag read within the few lines before.
                 line_end = source.find("\n", source.find("\n", position) + 1)
                 window = source[max(0, position - 400):line_end]
-                if "_replyLostTold" not in window and "if (!told)" not in window:
+                # The row-field chain records the guard at failure time and reads
+                # it beside the notice, when the row is idle (`site.replyLostTold`).
+                if ("_replyLostTold" not in window and "if (!told)" not in window
+                        and "site.replyLostTold" not in window):
                     missing.append(f"{module}:{source.count(chr(10), 0, position) + 1}")
     assert not missing, f"named reply-lost sites without the guard: {missing}"
 

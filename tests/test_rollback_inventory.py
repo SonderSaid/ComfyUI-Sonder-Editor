@@ -108,7 +108,7 @@ ROLLBACK_SITES = {
     # -- paint-first writes healed by the queue's gated read ---------------------
     "editor_widget.js::_toggleSelectedMuteWithinGesture::_runSceneMutation::1": HEAL,
     "editor_widget.js::_commitItemMove::_runSceneMutation::1": HEAL,
-    "editor_widget.js::_commitTrim::_runSceneMutation::1": HEAL,
+    "editor_widget.js::_commitTrim::_runSceneMutation::1": CHAIN,
     "editor_widget.js::_splitItemsAtFrameWithinGesture::_runSceneMutation::1": HEAL,
     "editor_widget.js::_deleteSelectedItemsWithinGesture::_runSceneMutation::1": HEAL,
     "editor_widget.js::_deleteItemsInLaneWithinGesture::_runSceneMutation::1": HEAL,
