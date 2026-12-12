@@ -199,7 +199,7 @@ for (const [name, type, id, act] of [
   ["clip_mute", "clip", "c0", (w) => byText(w, "Visible").fire("click")],
   ["fit", "clip", "c0", (w) => { const s = find(w, (c) => c.tagName === "SELECT"); s.value = "cover"; s.fire("change"); }],
   ["opacity", "clip", "c0", (w) => { const r = find(w, (c) => c.type === "range"); r.value = 30; r.fire("input"); r.fire("change"); }],
-  ["start_apply", "clip", "c0", (w) => { startInput(w).value = "50"; byText(w, "Apply").fire("click"); }],
+  ["start_apply", "clip", "c0", (w) => { startInput(w).value = "50"; startInput(w).fire("input"); byText(w, "Apply").fire("click"); }],
   ["reference_mute", "reference", "r0", (w) => byText(w, "Active").fire("click")],
   ["reference_strength", "reference", "r0", (w) => { const i = find(w, (c) => c.tagName === "INPUT" && c.step === "0.05"); i.value = "0.3"; i.fire("change"); }],
   ["audio_mute", "audio", "a0", (w) => find(w, (c) => c.tagName === "BUTTON" && /🔊|🔇/u.test(c.textContent)).fire("click")],
@@ -286,7 +286,7 @@ for (const [name, raw, timecode, how] of [
     select(w, "clip", "c0");
     calls.length = 0;
     const input = startInput(w);
-    input.value = raw;
+    input.value = raw; input.fire("input");
     if (how === "apply") byText(w, "Apply").fire("click");
     else input.fire("keydown", { key: "Enter" });
     return { calls: calls.filter((c) => c !== "paint"), field: input.value };
@@ -298,11 +298,101 @@ await scenario("guide_frame_negative", async () => {
   select(w, "guide", 20);
   calls.length = 0;
   const input = startInput(w);
-  input.value = "-3";
+  input.value = "-3"; input.fire("input");
   byText(w, "Apply").fire("click");
   return { calls: calls.filter((c) => c !== "paint"), field: input.value };
 });
 
+for (const [type,id] of [["clip","c0"],["audio","a0"],["reference","r0"]]) {
+  await scenario("flush_"+type, async () => {
+    const {w,calls} = widget();
+    select(w,type,id);
+    const input=startInput(w);
+    input.value="17"; input.fire("input");
+    w._hideItemEditor();
+    input.fire("change");
+    return {moves:calls.filter(c=>c.startsWith("move:"))};
+  });
+}
+
+await scenario("start_submit", async () => {
+  const {w,calls} = widget();
+  w.activeScene.linked_item_groups=[];
+  delete w._moveItemToFrame;
+  const hit=select(w,"clip","c0"), input=startInput(w);
+  input.value="10.0"; input.fire("input"); input.fire("change");
+  input.value="15"; input.fire("input"); input.fire("keydown",{key:"Enter"}); input.fire("change");
+  select(w,"audio","a0");
+  await new Promise(r=>setTimeout(r,0));
+  const escape=startInput(w);
+  escape.value="33"; escape.fire("input"); escape.fire("keydown",{key:"Escape"});
+  return {start:hit.data.timeline_start_frame, operations:calls.filter(c=>c.startsWith("run:")),
+    escape:escape.value};
+});
+
+await scenario("start_retry", async () => {
+  const {w,calls} = widget();
+  delete w._moveItemToFrame;
+  w.activeScene.linked_item_groups=[];
+  w._runSceneMutation=async()=>{calls.push("mutation");throw Error("refused");};
+  w._fetchScenes=async()=>false;
+  select(w,"clip","c0");
+  const input=startInput(w);
+  input.value="18"; input.fire("input");
+  input.fire("keydown",{key:"Enter"});
+  await new Promise(r=>setTimeout(r,0));
+  input.fire("change");
+  const attempts=calls.filter(c=>c==="mutation").length;
+  input.fire("keydown",{key:"Enter"});
+  await new Promise(r=>setTimeout(r,0));
+  return {attempts, retries:calls.filter(c=>c==="mutation").length};
+});
+
+await scenario("pair",async()=>{
+  const {w}=widget();
+  w.activeScene.guide_frames.push({guide_id:"g2",frame_index:30,asset_id:"other"});
+  const writes=[];
+  w._moveGuideToFrame=(row,frame,strength)=>writes.push({frame,strength});
+  select(w,"guide",20);
+  const [frame,strength]=w._itemEditorEl.children.filter(x=>x.inputMode==="decimal");
+  frame.value="30";frame.fire("input");frame.fire("focusout",{relatedTarget:strength});
+  strength.value=".64";strength.fire("input");strength.fire("focusout");
+  const implicit=writes.length;
+  frame.fire("keydown",{key:"Enter"});
+  return {implicit,writes};
+});
+
+for (const type of ["clip","guide"]) {
+  await scenario("lock_rebuild_"+type, async () => {
+    const {w,parent,calls}=widget();
+    select(w,type,type==="guide"?20:"c0");
+    const field=startInput(w);
+    field.value="27"; field.fire("input");
+    if (type==="clip") w.activeScene.video_lane_configs[0].locked=true;
+    else w.activeScene.guide_track_config.locked=true;
+    w._buildTrackLayout(); w._renderTimeline();
+    return {editors:parent.children.length, locked:startInput(w).disabled,
+      writes:calls.filter(c=>c.includes("move:"))};
+  });
+}
+await scenario("bad_strength",async()=>{
+  const {w,calls}=widget();
+  select(w,"guide",20);
+  const [frame,strength]=w._itemEditorEl.children.filter(x=>x.inputMode==="decimal");
+  strength.value=" ";strength.fire("input");strength.fire("focusout");
+  const restored=strength.value;
+  frame.value="22"; frame.fire("input");strength.value="oops";strength.fire("input");
+  strength.fire("focusout");
+  return {restored, moves:calls.filter(c=>c.includes("move:"))};
+});
+await scenario("mode_change",async()=>{
+  const {w,calls}=widget();
+  select(w,"clip","c0");
+  const field=startInput(w);
+  field.value="27";field.fire("input");
+  w._timecodeMode="timecode"; w._showItemEditor();
+  return {moves:calls.filter(c=>c.includes("move:"))};
+});
 console.log(JSON.stringify(out));
 """
 
@@ -439,3 +529,41 @@ def test_the_guides_popup_reads_the_lock_live(results):
     assert case["strength"] is None
     assert case["calls"] == [] and case["undo"] == 0
     assert case["toasts"] == ["guide-edit-locked"]
+
+
+@pytest.mark.parametrize("kind", ["clip", "audio", "reference"])
+def test_a_focused_start_flushes_once_when_removed(results, kind):
+    assert results["flush_" + kind]["moves"] == [f"move:{kind}:17"]
+
+
+def test_submit_then_change_escape_and_retry(results):
+    case = results["start_submit"]
+    assert case["start"] == 15 and case["escape"] == "10"
+    assert case["operations"] == ["run:update_clip"]
+    assert results["start_retry"]["attempts"] == 1
+    assert results["start_retry"]["retries"] == 2
+
+
+def test_guide_pair_does_not_replace_without_confirmation(results):
+    case = results["pair"]
+    assert case["implicit"] == 0
+    assert case["toasts"] == ["guide-replace-confirm"]
+    assert case["writes"] == [{"frame": 30, "strength": 0.64}]
+
+
+@pytest.mark.parametrize("kind", ["clip", "guide"])
+def test_lock_rebuild_keeps_one_read_only_editor(results, kind):
+    case = results["lock_rebuild_" + kind]
+    assert case["editors"] == 1 and case["locked"]
+    assert not case["writes"]
+
+
+def test_invalid_strength_restores_previous_value_and_keeps_valid_frame(results):
+    case = results["bad_strength"]
+    assert case["restored"] == "1.00"
+    assert case["moves"] == ["guide-move:22"]
+    assert "guide-strength-invalid" in case["toasts"]
+
+
+def test_a_flush_reads_the_units_the_field_was_drawn_in(results):
+    assert results["mode_change"]["moves"] == ["move:clip:27"]

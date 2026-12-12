@@ -2441,6 +2441,9 @@ def test_a_move_after_a_wait_closes_the_item_editor_built_on_the_old_row(tmp_pat
     editor was built on; a second Start from it would guard a stale range."""
     result = run_item_panel(_HELD_UNPAINTED_EDIT + """
     hold();  // the move's own write
+    // The panel harness stubs the editor DOM. Identify the open editor as
+    // the one built on this row, as _showItemEditor does.
+    w._itemEditorItem = { type: 'reference', id: 'item-1' };
     let hidden = 0;
     const realHide = w._hideItemEditor.bind(w);
     w._hideItemEditor = () => { hidden += 1; return realHide(); };
@@ -2455,6 +2458,21 @@ def test_a_move_after_a_wait_closes_the_item_editor_built_on_the_old_row(tmp_pat
     return { beforeAnswer, whileMoveSaves };
     """, tmp_path, project=_retention_project())
     assert result["beforeAnswer"] == 0 and result["whileMoveSaves"] >= 1
+
+
+def test_a_move_after_a_wait_leaves_another_items_editor_open(tmp_path):
+    result = run_item_panel(_HELD_UNPAINTED_EDIT + """
+    const moving = w._moveItemToFrame('reference', 'item-1', item('item-1'), 12);
+    await settle(2);
+    w.selectedItems = [{ type: 'reference', id: 'item-2', data: item('item-2') }];
+    w._itemEditorItem = { type: 'reference', id: 'item-2' };
+    let hidden = 0;
+    w._hideItemEditor = () => { hidden += 1; };
+    await release();
+    await moving;
+    return { hidden, server: item('item-1', await serverScene()).start_frame };
+    """, tmp_path, project=_retention_project())
+    assert result == {"hidden": 0, "server": 12}
 
 
 def test_a_move_abandoned_by_a_scene_switch_during_the_wait_sends_nothing(tmp_path):

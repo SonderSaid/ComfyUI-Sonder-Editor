@@ -2374,6 +2374,12 @@ def test_asset_sync_stale_version_returns_409_conflict(monkeypatch, tmp_path):
     assert payload["project"]["project_id"] == "proj"
 
 
+def _expected_conflict_from_read(route_module, project):
+    references = route_module._references_payload(project)
+    return {key: references[key] for key in (
+        "project_id", "modified_at", "prompt_semantic_units", "prompt_context_profiles")}
+
+
 def test_save_path_version_mismatch_returns_projection_and_healing_headers(
         monkeypatch, tmp_path):
     route_module = _load_route_module(monkeypatch)
@@ -2388,7 +2394,7 @@ def test_save_path_version_mismatch_returns_projection_and_healing_headers(
 
     current = route_module.load_project(str(project_dir))
     current.prompt_context_profiles = [{
-        "profile_id": "profile", "name": "Profile", "future": [1, 2]}]
+        "profile_id": "profile", "name": "Profile", "capabilities": {}, "future": [1, 2]}]
     route_module.save_project(current)
     assert current.modified_at != expected
 
@@ -2413,9 +2419,13 @@ def test_save_path_version_mismatch_returns_projection_and_healing_headers(
         "project_id", "modified_at",
         "prompt_semantic_units", "prompt_context_profiles",
     }
-    assert payload["project"]["prompt_semantic_units"][0]["future"] == {
-        "kept": True}
-    assert payload["project"]["prompt_context_profiles"][0]["future"] == [1, 2]
+    loaded = route_module.load_project(str(project_dir))
+    assert payload["project"] == _expected_conflict_from_read(route_module, loaded)
+    assert "future" not in payload["project"]["prompt_semantic_units"][0]
+    assert "future" not in payload["project"]["prompt_context_profiles"][0]
+    saved = loaded.to_dict()
+    assert saved["prompt_semantic_units"][0]["future"] == {"kept": True}
+    assert saved["prompt_context_profiles"][0]["future"] == [1, 2]
     assert response.headers["X-Sonder-Project-Id"] == "proj"
     assert response.headers["X-Sonder-Project-Modified-At"] == current.modified_at
 
@@ -3549,16 +3559,13 @@ def test_candidate_body_is_the_only_version_gate_and_conflicts_heal(
     project.prompt_context_profiles = [{
         "profile_id": "profile-1",
         "name": "Custom",
+        "capabilities": {},
         "future_profile": {"nested": {"preserved": True}},
     }]
     route_module.save_project(project)
     before = copy.deepcopy(project.to_dict())
-    expected_projection = {
-        "project_id": before["project_id"],
-        "modified_at": before["modified_at"],
-        "prompt_semantic_units": before["prompt_semantic_units"],
-        "prompt_context_profiles": before["prompt_context_profiles"],
-    }
+    expected_projection = _expected_conflict_from_read(
+        route_module, route_module.load_project(str(project_dir)))
     monkeypatch.setattr(route_module, "_get_base_dir", lambda: str(tmp_path))
     monkeypatch.setattr(route_module, "load_project", lambda _directory: project)
     saves = []
@@ -3580,10 +3587,8 @@ def test_candidate_body_is_the_only_version_gate_and_conflicts_heal(
             "prompt_semantic_units", "prompt_context_profiles",
         }
         assert payload["project"] == expected_projection
-        assert payload["project"]["prompt_semantic_units"][0]["future_unit"] == {
-            "nested": ["preserved"]}
-        assert payload["project"]["prompt_context_profiles"][0]["future_profile"] == {
-            "nested": {"preserved": True}}
+        assert "future_unit" not in payload["project"]["prompt_semantic_units"][0]
+        assert "future_profile" not in payload["project"]["prompt_context_profiles"][0]
         assert "assets" not in payload["project"]
         assert "scenes" not in payload["project"]
         assert response.headers["X-Sonder-Project-Modified-At"] == project.modified_at
@@ -3625,12 +3630,7 @@ def test_compile_conflict_projection_does_not_serialize_full_project(
     }]
     project = TimelineProject.from_dict(raw_project, project_dir=str(project_dir))
     serialized = project.to_dict()
-    expected = {
-        "project_id": serialized["project_id"],
-        "modified_at": serialized["modified_at"],
-        "prompt_semantic_units": serialized["prompt_semantic_units"],
-        "prompt_context_profiles": serialized["prompt_context_profiles"],
-    }
+    expected = _expected_conflict_from_read(route_module, project)
     monkeypatch.setattr(
         route_module, "_load_project_from_request",
         lambda _request, **_kwargs: project)
@@ -3657,11 +3657,14 @@ def test_compile_conflict_projection_does_not_serialize_full_project(
     }
     assert response.headers["X-Sonder-Project-Modified-At"] == project.modified_at
     assert response.headers["X-Sonder-Project-Id"] == "proj"
-    assert payload["project"]["prompt_semantic_units"][0]["future_unit"] == {
+    unit = payload["project"]["prompt_semantic_units"][0]
+    assert "future_unit" not in unit and "future_source" not in unit["sources"][0]
+    assert "future_profile" not in payload["project"]["prompt_context_profiles"][0]
+    assert serialized["prompt_semantic_units"][0]["future_unit"] == {
         "nested": {"preserved": True}}
-    assert payload["project"]["prompt_semantic_units"][0]["sources"][0][
+    assert serialized["prompt_semantic_units"][0]["sources"][0][
         "future_source"] == {"nested": ["preserved"]}
-    assert payload["project"]["prompt_context_profiles"][0]["future_profile"] == {
+    assert serialized["prompt_context_profiles"][0]["future_profile"] == {
         "nested": [1, 2]}
 
 

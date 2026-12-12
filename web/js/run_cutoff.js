@@ -120,6 +120,10 @@ export const HEADER_NOT_RUN_READ = "X-Sonder-Not-Run-Read";
 // which a job reads at Run and does not freeze, so a long upload never delays staging.
 const STAGE_EXCLUDED = new Set(["media sync", "asset replace"]);
 
+export function excludedFromStage(label) {
+    return STAGE_EXCLUDED.has(label);
+}
+
 export function cleanLabel(value, fallback = "edit") {
     const text = String(value || "").replace(LABEL_RE, "").replace(/\s+/g, " ").trim().slice(0, 48);
     return text || fallback;
@@ -447,6 +451,7 @@ export function createRunCutoff({
         const handle = {
             id: record.id,
             unit: record.unit,
+            label: () => record.label,
             ordinal() {
                 if (!record.unit) return 0;
                 record.ordinals += 1;
@@ -1184,7 +1189,7 @@ export function createRunCutoff({
             const skip = new Set([own, ...(exclude || [])].map((handle) => handle?._record).filter(Boolean));
             collected = [...items.values()].filter((record) => !record.settled
                 && record.projectId === projectId && !skip.has(record)
-                && !STAGE_EXCLUDED.has(record.category) && !STAGE_EXCLUDED.has(record.label));
+                && !excludedFromStage(record.category) && !excludedFromStage(record.label));
         } finally {
             // A refused row still on screen: listed, then ended unsent (refused).
             for (const handle of endAfterListing) handle.end();

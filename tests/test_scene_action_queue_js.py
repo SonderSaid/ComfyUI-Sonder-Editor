@@ -972,3 +972,17 @@ out.plainFlag = nav.strippedRemote;
     assert out["flag"] is True
     assert out["shape"] == [["remote", {}], ["nav", None, 1]]
     assert out["plainFlag"] is False
+
+def test_an_immediate_switch_flushes_the_item_on_the_source_scene():
+    result = _editor("""
+for (const kind of ["navigation", "remote", "lifecycle"]) {
+    const w = makeWidget();
+    const sequence = [];
+    w._flushItemEditor = () => { w._flushItemEditor = null; sequence.push(w.activeSceneId); };
+    if (kind === "navigation") w._cycleScene(1);
+    if (kind === "remote") w.applyWidgetState({scene_id:"B"});
+    if (kind === "lifecycle") await w._awaitSceneLifecycle("new", {allowSceneSwitch:true});
+    out[kind] = [...sequence,w.activeSceneId];
+}
+""")
+    assert result == {"navigation": ["A", "B"], "remote": ["A", "B"], "lifecycle": ["A", "A"]}

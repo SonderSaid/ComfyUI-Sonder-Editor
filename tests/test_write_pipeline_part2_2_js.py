@@ -792,10 +792,16 @@ def test_attach_resolves_its_section_in_the_scene_held_now_and_refuses_a_gone_on
     panel = (WEB / "editor_prompt_panel.js").read_text(encoding="utf-8")
     attach = panel[panel.index("const attachReference = async (owner, target, overrides = null) => {"):]
     attach = attach[:attach.index("identityPanelCleanup = mountPromptIdentityPanel(")]
-    live = attach.index("const liveScene = host.activeScene?.scene_id === scene?.scene_id ? host.activeScene : scene;")
-    resolve = attach.index("host._promptSectionIndexById(liveScene, target?.promptId)")
-    refuse = attach.index("sectionIndex < 0")
-    assert live < resolve < refuse < attach.index("host._materializeReferenceMemberHandle?.(")
+    planner = attach.index("const planAttachment = (liveScene) => {")
+    live = attach.index("liveScene.scene_id !== scene.scene_id")
+    resolve = attach.index("host._promptSectionIndexById(liveScene, target.promptId)")
+    refuse = attach.index("if (scoped && !section?.prompt_id) return null;")
+    prepare = attach.index("let plan = planAttachment(host.activeScene)")
+    assert planner < live < resolve < refuse < prepare
+    assert prepare < attach.index("if (!plan) throw new Error(gone)") < attach.index(
+        "host._materializeReferenceMemberHandle?.(")
+    refresh = attach.index("await host._fetchScenes(")
+    assert refresh < attach.index("plan = planAttachment(host.activeScene)", refresh)
     assert "liveScene.prompt_sections?.[sectionIndex]" in attach
     assert "scene.prompt_sections?.[" not in attach.replace("liveScene.prompt_sections", "")
     assert "target?.sectionIndex" not in attach

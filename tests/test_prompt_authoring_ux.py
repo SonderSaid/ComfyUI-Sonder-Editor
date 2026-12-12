@@ -1071,7 +1071,7 @@ console.log(JSON.stringify({{physical, identity}}));
         'await host._awaitSceneLifecycle("attach prompt Reference"')
     materialize = panel.index("_materializeReferenceMemberHandle", lifecycle)
     scene_commit = panel.index(
-        "const committed = await commit(operations, label, history, lifecycleToken)",
+        "const send = (diagnostics = null) => commit(plan.operations, label, history, lifecycleToken,",
         materialize)
     lifecycle_end = panel.index(
         "host._endSceneHistoryLifecycle?.(lifecycleToken)", scene_commit)
@@ -10695,3 +10695,82 @@ assert.deepEqual([...sequential.errors,...pending.errors,...moved.errors],[]);
 console.log(JSON.stringify({{passed:true}}));
 """)
     assert result["passed"] is True
+
+def test_attach_replans_once_on_a_fresh_scene_inside_the_history_turn():
+    panel = _source("web/js/editor_prompt_panel.js")
+    commit = panel[panel.index("        const commit = async (operations, label, history"):
+                   panel.index('        profile.addEventListener("change", () => commit(')]
+    attach = panel[panel.index("        const sameReferenceOwner ="):
+                   panel.index("        identityPanelCleanup = mountPromptIdentityPanel")]
+    result = _run_node("""
+const cases = {};
+for (const test of ["insert", "other", "attached", "removed", "twice", "offline", "switch", "destroy"]) {
+    const token = {}, scene = {scene_id:"s", prompt_sections:[{prompt_id:"p"}]};
+    const owner = {type:"identity",identityId:"u",handle:"subject"};
+    const identityProfile = {}, notices = [], writes = [], history = [];
+    let reads = 0, rolledBack = 0, ended = 0;
+    const notifySuccess = m => notices.push(m), notifyWarning = notifySuccess;
+    const render = () => {};
+    const normalizePromptAttachments = a => a || [];
+    const promptReferenceAttachment = () => ({kind:"reference",source:{semantic_unit_ids:["u"]}});
+    const promptEditFields = (before, after) => ({before,after});
+    const materializePromptIdentityOwner = async owner =>
+        ({owner,previous:{},next:{handle:owner.handle}});
+    const rollbackPromptIdentityAttachment = async () => { rolledBack++; };
+    const host = {
+        activeScene:scene, activeSceneId:"s", projectDir:"p",
+        _withMutationGesture: (_, fn) => fn({}),
+        _reserveRunCutoff: d => {d.reserved=true;},
+        _awaitSceneLifecycle: async () => token,
+        _endSceneHistoryLifecycle(t) { if (t === token) ended++; },
+        _promptSectionIndexById: (s,id) => s.prompt_sections.findIndex(row=>row.prompt_id===id),
+        _pushUndo() { const entry = {}; history.push(entry); return entry; },
+        _discardUndoEntry(entry) { if (history.pop() !== entry) throw Error("wrong history"); },
+        _pushPromptIdentityUndo() { history.push("handle"); },
+        async _runSceneMutation([op], opts) {
+            if (opts.failureMessage() !== null || opts.retryOnConflict !== false) throw Error("replay");
+            if (writes.length && !opts.diagnostics?.reserved) throw Error("unreserved retry");
+            writes.push(op);
+            if (test==="twice" || writes.length===1) throw test==="insert"
+                ? {payload:{code:"identity_mismatch"}} : {code:"project_version_conflict"};
+            return {};
+        },
+        async _fetchScenes(opts) {
+            if (opts.sceneHistoryLifecycleToken !== token) throw Error("wrong lifecycle");
+            if (opts.reason !== "prompt_attach_conflict") return true;
+            reads++;
+            if (test==="switch") this.projectDir="new";
+            if (test==="destroy") this._destroyed=true;
+            const attachments = test==="attached" ? [promptReferenceAttachment()] : [{kind:"peer"}];
+            const rows = test==="removed" ? [] : [{prompt_id:"p",attachments}];
+            if (test==="insert") rows.unshift({prompt_id:"new"});
+            this.activeScene = {...scene, prompt_sections:rows};
+            return test!=="offline";
+        },
+    };
+""" + commit + attach + """
+    try { await attachReference(owner,{scope:"section",promptId:"p"}); }
+    catch (error) { notices.push(error.message); }
+    cases[test] = {writes, reads, ended, notices, history, rolledBack};
+}
+console.log(JSON.stringify(cases));
+""")
+    for case in result.values():
+        assert case["reads"] == case["ended"] == len(case["notices"]) == 1
+    for key, index in (("insert", 1), ("other", 0)):
+        case = result[key]
+        first, retry = case["writes"]
+        assert retry["index"] == index
+        assert first["expected"] == retry["expected"] == {"prompt_id": "p"}
+        assert retry["fields"]["before"]["attachments"] == [{"kind": "peer"}]
+        assert len(case["history"]) == 1 and not case["rolledBack"]
+        assert case["notices"][0].startswith("Attached")
+    assert len(result["attached"]["writes"]) == 1
+    assert result["attached"]["history"] == ["handle"]
+    for key, attempts in (("removed", 1), ("twice", 2), ("offline", 1)):
+        assert len(result[key]["writes"]) == attempts
+        assert result[key]["rolledBack"] == 1 and not result[key]["history"]
+    assert "removed" in result["removed"]["notices"][0]
+    for key in ("switch", "destroy"):
+        assert len(result[key]["writes"]) == 1 and not result[key]["rolledBack"]
+        assert "changed during Attach" in result[key]["notices"][0]

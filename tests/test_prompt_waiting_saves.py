@@ -554,3 +554,56 @@ def test_every_surface_takes_the_registry_from_the_host():
     assert widget.count("_promptToolDrafts = new Map()") == 1
     assert "_promptToolDrafts ||= new Map()" not in widget
     assert "const drafts = host._promptDrafts?.() ||" in panel
+
+
+def test_close_drains_a_late_reserved_write_but_not_an_upload():
+    widget = _source("web/js/editor_widget.js")
+    cutoff = json.dumps((ROOT / "web/js/run_cutoff.js").as_uri())
+    exit_method = _method(widget, "_requestExitFullscreen", "_exitFullscreen")
+    script = _ROW + _HOST + f"""
+const {{excludedFromStage}} = await import({cutoff});
+globalThis.notifyProgress = () => ({{dismiss() {{}}}});
+globalThis.sessionDiagBeginLoad = () => "";
+globalThis.sessionDiagEndLoad = () => {{}};
+""" + _drain_class(_method(widget, "_withMutationGesture", "_snapshotMutationDiagnostics") + exit_method + """
+    _stopPlayback() {}
+    _hidePromptEditor() {}
+    _exitFullscreen() { this.isFullscreen = false; }
+""") + """
+const results = [];
+for (const tab of [false, true]) {
+    host.isFullscreen = true;
+    let release, finish;
+    const capture = new Promise(r => release=r);
+    const send = new Promise(r => finish=r);
+    const steps = [];
+    const gesture = (label, task) => host._withMutationGesture("edit", async g => {
+        g.cutoffReservation = {label: () => label};
+        await task();
+    });
+    void gesture("asset replace", () => new Promise(()=>{}));
+    void gesture("timeline edit", async () => {
+        await capture;
+        void host._projectMutationQueue.enqueue({key:"guide",run:async()=>{
+            steps.push("queued"); await send; steps.push("saved");
+        }});
+    });
+    const close = (tab ? host._drainProjectMutations("tab_displaced", {closing:true})
+        : host._requestExitFullscreen()).then(()=>steps.push("closed"));
+    await tick();
+    const field = label => () => {
+        host._flushItemEditor = null;
+        void host._projectMutationQueue.enqueue({key:label,run:async()=>steps.push(label)});
+    };
+    host._flushItemEditor = field("late");
+    host.beforeExitFullscreen = async () => { host._flushItemEditor = field("hook"); };
+    steps.push("release"); release();
+    await tick(); finish(); await close;
+    results.push(steps);
+}
+console.log(JSON.stringify(results));
+"""
+    assert _run_node(script) == [
+        ["release", "queued", "saved", "late", "hook", "closed"],
+        ["release", "queued", "saved", "late", "closed"],
+    ]

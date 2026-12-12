@@ -798,7 +798,8 @@ async function runSdkTab() {
         // Edits held for a Run go first (Part 2.4), then today's drain.
         drain: () => {
             getRunCutoff().releaseHolds("displaced");
-            return editor._drainProjectMutations?.("sdk_tab_displaced");
+            editor._closeEditorWaits?.("sdk_tab_displaced");
+            return editor._drainProjectMutations?.("sdk_tab_displaced", { closing: true });
         },
         destroyEditor: () => {
             editor.destroy();
@@ -1171,7 +1172,8 @@ async function main() {
         // Edits held for a Run go first (Part 2.4), then today's drain.
         drain: () => {
             runCutoff.releaseHolds("displaced");
-            return editor._drainProjectMutations?.("tab_displaced");
+            editor._closeEditorWaits?.("tab_displaced");
+            return editor._drainProjectMutations?.("tab_displaced", { closing: true });
         },
         // Draining (Phase 1b.2): a run still waits for what this page sent until it
         // settles, and for a prompt save still waiting behind another; then the page

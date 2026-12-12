@@ -4258,7 +4258,7 @@ Server value: ${serverValue}` : ""}`;
         // built against the scene shown now. `dropNotice: false` for a caller
         // that words its own outcome.
         const commit = async (operations, label, history = {}, lifecycleToken = null,
-            { dropNotice = true } = {}) => {
+            { dropNotice = true, reportRefusal = false, diagnostics = null } = {}) => {
             const ownsLifecycle = !lifecycleToken;
             const token = lifecycleToken || await host._awaitSceneLifecycle(label,
                 { sceneBound: true, sceneId: scene?.scene_id, noticeLabel: "Prompt format change", dropNotice });
@@ -4272,6 +4272,7 @@ Server value: ${serverValue}` : ""}`;
                         // These operations may carry complete setup/recipe arrays.
                         // Replan after a conflict instead of replaying stale arrays.
                         retryOnConflict: false,
+                        diagnostics, failureMessage: reportRefusal ? () => null : null,
                     });
                     // Adopted by the scenes read below (write pipeline Phase 2).
                     host._deferOwnWrite?.(written, ["scenes"]);
@@ -4281,6 +4282,7 @@ Server value: ${serverValue}` : ""}`;
                     } else {
                         host._discardLastUndo?.(label);
                     }
+                    if (reportRefusal) return { error };
                     // A reply-lost outcome the host's resolver told is told once.
                     if (!host._replyLostTold?.(error)) {
                         notifyWarning(error?.message || "Prompt Context change was refused.",
@@ -4336,7 +4338,17 @@ Server value: ${serverValue}` : ""}`;
         // Undo step (`_applyPromptIdentityChange`, write pipeline Phase 3).
         const saveSemanticUnitChange = (change, label, options = {}) =>
             host._applyPromptIdentityChange(change, label, options);
+        const attachmentProject = host.projectDir;
         const attachReference = async (owner, target, overrides = null) => {
+            // A dialog and its history token belong to one project. In
+            // particular, never compensate a handle in a newly opened project.
+            const checkOwner = () => {
+                if (host._destroyed || host.projectDir !== attachmentProject
+                        || host.activeScene?.scene_id !== scene.scene_id) {
+                    throw new Error("The editor, project or scene changed during Attach.");
+                }
+            };
+            checkOwner();
             // The handles as they are when the author acts, not as the row was
             // drawn: the render after a handle edit can be deferred behind the
             // very press that clicked Attach, and the target picker holds the
@@ -4367,142 +4379,159 @@ Server value: ${serverValue}` : ""}`;
                 { sceneBound: true, sceneId: scene?.scene_id, noticeLabel: "Attach" });
             if (!lifecycleToken) return false;
             try {
-                // The dialog names the section by `prompt_id`; its index is
-                // resolved now, through the editor's one id resolver.
-                // Against the scene the editor holds NOW: the panel does not
-                // rebuild while this dialog is open, so `scene` is the one it
-                // rendered (Rollback Phase 2 audit #3).
-                const liveScene = host.activeScene?.scene_id === scene?.scene_id ? host.activeScene : scene;
-                const sectionIndex = target?.scope === "section"
-                    ? host._promptSectionIndexById(liveScene, target?.promptId) : -1;
-            if (target?.scope === "section" && sectionIndex < 0) {
-                notifyWarning("This prompt section changed or was removed since it was shown.",
-                    { source: "prompt-reference-attach-refused" });
-                return false;
-            }
-            const section = target?.scope === "section"
-                ? liveScene.prompt_sections?.[sectionIndex] : null;
-            const current = normalizePromptAttachments(section
-                ? section.attachments : liveScene.global_attachments);
-            const alreadyAttached = current.some((attachment) =>
-                sameReferenceOwner(attachment, owner));
-            // Validate/build before crossing either durable handle mutation
-            // seam. A profile with no Reference parts must not leave a newly
-            // stored handle behind when attachment construction refuses.
-            const attachment = alreadyAttached
-                ? null : promptReferenceAttachment(owner, identityProfile);
-            if (attachment && overrides && typeof overrides === "object"
-                    && Object.keys(overrides).length) {
-                attachment.config = { ...attachment.config, overrides };
-            }
-            let materializedHandle = "";
-            let history = {};
-            let identityMaterialization = null;
-            // A handle edit still saving is waited for, not overwritten: the
-            // materialize is queued behind it and expects the typed handle,
-            // which the server then returns unchanged (and Attach does not own).
-            if (owner?.type === "physical" && (!owner.storedHandle || owner.handlePending)) {
-                const physicalMaterialization = await host._materializeReferenceMemberHandle?.({
-                    referenceId: owner.referenceId, memberId: owner.memberId,
-                    suggestion: owner.handle || owner.suggestion,
-                    // A cleared handle still saving expects "": the route then
-                    // materializes the suggestion, and Attach owns it.
-                    expectedHandle: owner.handlePending ? String(owner.pendingHandle || "") : "",
-                });
-                materializedHandle = String(physicalMaterialization?.handle || "");
-                if (!materializedHandle) {
-                    throw new Error("The physical Reference handle could not be materialized.");
+                checkOwner();
+                // Rebuild the delta from the scene we are about to edit. The
+                // dialog holds a section id, never a position or an attachment list.
+                const planAttachment = (liveScene) => {
+                    if (!liveScene || liveScene.scene_id !== scene.scene_id) return null;
+                    const scoped = target?.scope === "section";
+                    const sectionIndex = scoped
+                        ? host._promptSectionIndexById(liveScene, target.promptId) : -1;
+                    const section = scoped ? liveScene.prompt_sections?.[sectionIndex] : null;
+                    if (scoped && !section?.prompt_id) return null;
+                    const current = normalizePromptAttachments(section
+                        ? section.attachments : liveScene.global_attachments);
+                    if (current.some((attachment) => sameReferenceOwner(attachment, owner))) {
+                        return { alreadyAttached: true };
+                    }
+                    const attachment = promptReferenceAttachment(owner, identityProfile);
+                    if (overrides && typeof overrides === "object" && Object.keys(overrides).length) {
+                        attachment.config = { ...attachment.config, overrides };
+                    }
+                    const next = [...current, attachment];
+                    return { operations: section ? [{
+                        type: "update_prompt_section", index: sectionIndex,
+                        expected: { prompt_id: section.prompt_id },
+                        fields: promptEditFields({ attachments: current }, { attachments: next }),
+                    }] : [{
+                        type: "update_scene_fields", fields: promptEditFields(
+                            { global_attachments: current }, { global_attachments: next }, { global: true }),
+                    }] };
+                };
+                const gone = "This prompt section changed or was removed since it was shown.";
+                // Validate before taking ownership of a first-use handle.
+                let plan = planAttachment(host.activeScene);
+                if (!plan) throw new Error(gone);
+                let materializedHandle = "";
+                let history = {};
+                let identityMaterialization = null;
+                // A handle edit still saving is waited for, not overwritten: the
+                // materialize is queued behind it and expects the typed handle,
+                // which the server then returns unchanged (and Attach does not own).
+                if (owner?.type === "physical" && (!owner.storedHandle || owner.handlePending)) {
+                    const physicalMaterialization = await host._materializeReferenceMemberHandle?.({
+                        referenceId: owner.referenceId, memberId: owner.memberId,
+                        suggestion: owner.handle || owner.suggestion,
+                        // A cleared handle still saving expects "": the route then
+                        // materializes the suggestion, and Attach owns it.
+                        expectedHandle: owner.handlePending ? String(owner.pendingHandle || "") : "",
+                    });
+                    materializedHandle = String(physicalMaterialization?.handle || "");
+                    if (!materializedHandle) {
+                        throw new Error("The physical Reference handle could not be materialized.");
+                    }
+                    if (physicalMaterialization?.ownsHandle) {
+                        history = {
+                            referenceOperations: [{
+                                type: "update_member", reference_id: owner.referenceId,
+                                member_id: owner.memberId, fields: { handle: "" },
+                                expected: { handle: materializedHandle },
+                            }],
+                            inverseReferenceOperations: [{
+                                type: "update_member", reference_id: owner.referenceId,
+                                member_id: owner.memberId, fields: { handle: materializedHandle },
+                                expected: { handle: "" },
+                            }],
+                        };
+                    }
+                } else if (owner?.type === "identity") {
+                    identityMaterialization = await materializePromptIdentityOwner(
+                        owner, host._promptSemanticUnits || [], saveSemanticUnitChange,
+                        { recordUndo: false });
+                    owner = identityMaterialization.owner;
+                    materializedHandle = owner.storedHandle;
+                    if (identityMaterialization.next) {
+                        // Target-owned expected-state changes preserve unrelated
+                        // identities and formats when Undo/Redo rebases onto a
+                        // newer project version.
+                        history = {
+                            ...history,
+                            promptIdentityChange: {
+                                type: "upsert",
+                                value: identityMaterialization.previous,
+                                expected: identityMaterialization.next,
+                            },
+                            inversePromptIdentityChange: {
+                                type: "upsert",
+                                value: identityMaterialization.next,
+                                expected: identityMaterialization.previous,
+                            },
+                        };
+                    }
                 }
-                if (physicalMaterialization?.ownsHandle) {
-                    history = {
-                        referenceOperations: [{
-                            type: "update_member", reference_id: owner.referenceId,
-                            member_id: owner.memberId, fields: { handle: "" },
-                            expected: { handle: materializedHandle },
-                        }],
-                        inverseReferenceOperations: [{
-                            type: "update_member", reference_id: owner.referenceId,
-                            member_id: owner.memberId, fields: { handle: materializedHandle },
-                            expected: { handle: "" },
-                        }],
-                    };
+                checkOwner();
+                const label = "attach prompt Reference";
+                let refusal = null;
+                if (!plan.alreadyAttached) {
+                    const send = (diagnostics = null) => commit(plan.operations, label, history, lifecycleToken,
+                        { reportRefusal: true, diagnostics });
+                    const result = await send();
+                    checkOwner();
+                    refusal = result === true ? null : result.error;
+                    if (refusal?.code === "project_version_conflict"
+                            || refusal?.payload?.code === "identity_mismatch") {
+                        // A new attempt owns the read and the rebuilt write.
+                        // Exit must not fall through the gap between queue slots.
+                        await host._withMutationGesture("replanAttachment", async (diagnostics) => {
+                            host._reserveRunCutoff(diagnostics, "prompt edit");
+                            try {
+                                const applied = await host._fetchScenes({
+                                    ignoreMutationGate: true, reason: "prompt_attach_conflict",
+                                    sceneHistoryLifecycleToken: lifecycleToken,
+                                });
+                                checkOwner();
+                                if (!applied) return;
+                                plan = planAttachment(host.activeScene);
+                                if (!plan) refusal = new Error(gone);
+                                else if (!plan.alreadyAttached) {
+                                    const retry = await send(diagnostics);
+                                    refusal = retry === true ? null : retry.error;
+                                }
+                            } catch (error) {
+                                refusal = error;
+                            }
+                        });
+                        checkOwner();
+                    }
                 }
-            } else if (owner?.type === "identity") {
-                identityMaterialization = await materializePromptIdentityOwner(
-                    owner, host._promptSemanticUnits || [], saveSemanticUnitChange,
-                    { recordUndo: false });
-                owner = identityMaterialization.owner;
-                materializedHandle = owner.storedHandle;
-                if (identityMaterialization.next) {
-                    // Target-owned expected-state changes preserve unrelated
-                    // identities and formats when Undo/Redo rebases onto a
-                    // newer project version.
-                    history = {
-                        ...history,
-                        promptIdentityChange: {
-                            type: "upsert",
-                            value: identityMaterialization.previous,
-                            expected: identityMaterialization.next,
-                        },
-                        inversePromptIdentityChange: {
-                            type: "upsert",
-                            value: identityMaterialization.next,
-                            expected: identityMaterialization.previous,
-                        },
-                    };
+                if (plan?.alreadyAttached) {
+                    // The durable handle materialization is still a user-visible
+                    // mutation even when the target already owns the attachment.
+                    // Record a same-scene snapshot so one Undo removes the handle.
+                    if (history.referenceOperations?.length) {
+                        host._pushReferenceUndo?.("materialize prompt Reference handle",
+                            history.referenceOperations, history.inverseReferenceOperations);
+                    }
+                    if (history.promptIdentityChange) {
+                        host._pushPromptIdentityUndo?.("materialize prompt identity handle",
+                            history.promptIdentityChange, history.inversePromptIdentityChange);
+                    }
+                    notifySuccess(`@${materializedHandle || owner.handle || "Reference"} is already attached here.`,
+                        { source: "prompt-reference-reused" });
+                    return true;
                 }
-            }
-            if (alreadyAttached) {
-                // The durable handle materialization is still a user-visible
-                // mutation even when the target already owns the attachment.
-                // Record a same-scene snapshot so one Undo removes the handle.
-                if (history.referenceOperations?.length) {
-                    host._pushReferenceUndo?.("materialize prompt Reference handle",
-                        history.referenceOperations, history.inverseReferenceOperations);
+                if (refusal) {
+                    // An unknown outcome may have attached successfully. Never
+                    // erase its handle or duplicate the receipt resolver's warning.
+                    if (host._replyLostTold?.(refusal)) return false;
+                    if (history.referenceOperations?.length) await rollbackPromptPhysicalAttachment(host, history);
+                    if (history.promptIdentityChange) await rollbackPromptIdentityAttachment(host, history);
+                    if (refusal.message === gone) throw refusal;
+                    throw new Error("The Reference could not be attached. Reopen Attach and try again.");
                 }
-                if (history.promptIdentityChange) {
-                    host._pushPromptIdentityUndo?.("materialize prompt identity handle",
-                        history.promptIdentityChange, history.inversePromptIdentityChange);
-                }
-                notifySuccess(`@${materializedHandle || owner.handle || "Reference"} is already attached here.`,
-                    { source: "prompt-reference-reused" });
+                notifySuccess(`Attached @${materializedHandle || owner.handle || "Reference"}.`,
+                    { source: "prompt-reference-attached" });
                 return true;
-            }
-            // Overrides authored in the Attach dialog ride the SAME scene batch
-            // as the attachment, so one Undo removes both — and, on the
-            // first-use path, the materialized handle with them.
-            const next = [...current, attachment];
-            // A section edit names its section (write pipeline Phase 4); one this
-            // editor painted whose write has not come back has no id yet.
-            if (section && !String(section.prompt_id || "").trim()) {
-                notifyWarning("This prompt section is still being saved. Try again in a moment.",
-                    { source: "prompt-reference-attach-refused" });
-                return false;
-            }
-            const operations = section ? [{
-                type: "update_prompt_section", index: sectionIndex,
-                // Identity only: attaching does not move the section, so
-                // another writer's retime must not refuse it.
-                expected: { prompt_id: section.prompt_id },
-                fields: promptEditFields(
-                    { attachments: current }, { attachments: next }),
-            }] : [{
-                type: "update_scene_fields", fields: promptEditFields(
-                    { global_attachments: current }, { global_attachments: next },
-                    { global: true }),
-            }];
-            const label = "attach prompt Reference";
-            const committed = await commit(operations, label, history, lifecycleToken);
-            if (!committed && history.referenceOperations?.length) {
-                await rollbackPromptPhysicalAttachment(host, history);
-            }
-            if (!committed && history.promptIdentityChange) {
-                await rollbackPromptIdentityAttachment(host, history);
-            }
-            if (!committed) throw new Error("The prompt Reference attachment was refused.");
-            notifySuccess(`Attached @${materializedHandle || owner.handle || "Reference"}.`,
-                { source: "prompt-reference-attached" });
-            return true;
             } finally {
                 if (lifecycleToken) host._endSceneHistoryLifecycle?.(lifecycleToken);
             }

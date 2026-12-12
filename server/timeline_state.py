@@ -124,42 +124,12 @@ def project_prompt_fields_with_unknowns(
     raw: Any,
     semantic_units: list,
     context_profiles: list,
-    *,
-    deep_copy: bool = True,
 ) -> tuple[list, list]:
-    """Overlay the two project-level prompt collections without other fields."""
+    """Preserve future fields on save, never in a conflict's read projection."""
     raw_project = raw if isinstance(raw, dict) else {}
-
-    def overlay_record(raw_record: Any, canonical: dict, modeled=()) -> dict:
-        if deep_copy:
-            return _overlay_unknown_record(raw_record, canonical, modeled)
-        result = {
-            key: value for key, value in raw_record.items()
-            if key in canonical or key not in modeled
-        } if isinstance(raw_record, dict) else {}
-        result.update(canonical)
-        return result
-
-    def overlay_keyed(raw_values: Any, canonical_values: list, key: str,
-                      modeled=()) -> list:
-        raw_by_id = {
-            str(item.get(key) or ""): item
-            for item in (raw_values if isinstance(raw_values, list) else [])
-            if isinstance(item, dict) and item.get(key)
-        }
-        return [
-            overlay_record(raw_by_id.get(str(item.get(key) or "")), item, modeled)
-            if isinstance(item, dict)
-            else (copy.deepcopy(item) if deep_copy else item)
-            for item in canonical_values
-        ]
-
-    units = overlay_keyed(
-        raw_project.get("prompt_semantic_units"),
-        semantic_units if isinstance(semantic_units, list) else [],
-        "semantic_unit_id",
-        prompt_context.SEMANTIC_UNIT_FIELDS,
-    )
+    units = _overlay_unknown_keyed_records(
+        raw_project.get("prompt_semantic_units"), semantic_units,
+        "semantic_unit_id", prompt_context.SEMANTIC_UNIT_FIELDS)
     raw_units = {
         str(item.get("semantic_unit_id") or ""): item
         for item in raw_project.get("prompt_semantic_units", [])
@@ -169,11 +139,11 @@ def project_prompt_fields_with_unknowns(
         raw_unit = raw_units.get(str(unit.get("semantic_unit_id") or ""), {})
         raw_sources = {
             (str(item.get("entity_id") or ""), str(item.get("member_id") or "")): item
-            for item in raw_unit.get("sources", [])
+            for item in (raw_unit["sources"] if isinstance(raw_unit.get("sources"), list) else [])
             if isinstance(item, dict)
         }
         unit["sources"] = [
-            overlay_record(
+            _overlay_unknown_record(
                 raw_sources.get((str(item.get("entity_id") or ""),
                                  str(item.get("member_id") or ""))), item)
             for item in unit.get("sources", []) if isinstance(item, dict)
@@ -187,7 +157,7 @@ def project_prompt_fields_with_unknowns(
         if isinstance(item, dict) and item.get("profile_id")
     }
     profiles = [
-        overlay_record(
+        _overlay_unknown_record(
             raw_profiles.get((str(item.get("profile_id") or ""),
                               str(item.get("version") or "1"))), item,
             prompt_context.PROFILE_FIELDS)
@@ -1438,7 +1408,59 @@ def repair_reference_ids(project: "TimelineProject") -> None:
             seen_members.add(member_id)
 
 
-def repair_prompt_semantic_unit_ids(project: "TimelineProject") -> None:
+def load_project_prompt_fields(raw_project: dict, project_id: str, *,
+                               rejected: list | None = None) -> tuple[list, list]:
+    """Read the same normalized lists for project loads and both conflict paths.
+
+    A malformed stored record must not prevent the rest of a project loading
+    or turn a conflict into a server error. The save overlay owns unknown keys.
+    """
+    data = raw_project if isinstance(raw_project, dict) else {}
+    raw_profiles = data.get("prompt_context_profiles", [])
+    if not isinstance(raw_profiles, list):
+        raw_profiles = []
+    profiles = []
+    # Keep unreadable records only for storage. Rebuilding them from a diff
+    # against raw ids would also resurrect identities the author deleted.
+    invalid = (ValueError, TypeError, OverflowError, AttributeError, KeyError, IndexError, RecursionError)
+    for index, profile in enumerate(raw_profiles):
+        try:
+            profiles.append(prompt_context.normalize_profile(profile))
+        except invalid:
+            logger.warning("Skipped invalid custom prompt context profile at index %d", index)
+            if rejected is not None:
+                rejected.append(("prompt_context_profiles", index, copy.deepcopy(profile)))
+    raw_units = data.get("prompt_semantic_units", [])
+    if not isinstance(raw_units, list):
+        raw_units = []
+    # One-time conversion for the unreleased pre-redesign shape. This is
+    # deliberately outside normalize_semantic_unit: after the project takes
+    # its next normal save, `sources` is the only authored authority and no
+    # permanent dual-read compatibility branch remains.
+    units = []
+    for index, raw_unit in enumerate(raw_units):
+        if not isinstance(raw_unit, dict):
+            if rejected is not None:
+                rejected.append(("prompt_semantic_units", index, copy.deepcopy(raw_unit)))
+            continue
+        unit = dict(raw_unit)
+        if "sources" not in unit and isinstance(unit.get("source_members"), list):
+            unit["sources"] = [
+                {**source, "contribution": ""}
+                for source in unit["source_members"] if isinstance(source, dict)
+            ]
+        unit.pop("source_members", None)
+        try:
+            units.append(prompt_context.normalize_semantic_unit(unit, mint_id=False))
+        except invalid:
+            logger.warning("Skipped invalid prompt identity at index %d", index)
+            if rejected is not None:
+                rejected.append(("prompt_semantic_units", index, copy.deepcopy(raw_unit)))
+    repair_prompt_semantic_unit_ids(units, project_id)
+    return profiles, units
+
+
+def repair_prompt_semantic_unit_ids(units: list, project_id: str) -> None:
     """Repair blank/duplicate explicit identity ids without merging authored data.
 
     The retired auto-mint path used to coalesce duplicate generated ids and could
@@ -1447,8 +1469,7 @@ def repair_prompt_semantic_unit_ids(project: "TimelineProject") -> None:
     existing bindings continue to resolve to the first serialized identity.
     """
     seen: set[str] = set()
-    project_id = str(getattr(project, "project_id", "") or "")
-    for index, unit in enumerate(getattr(project, "prompt_semantic_units", []) or []):
+    for index, unit in enumerate(units):
         if not isinstance(unit, dict):
             continue
         unit_id = str(unit.get("semantic_unit_id") or "").strip()
@@ -2858,8 +2879,9 @@ class TimelineProject:
     metadata: dict = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     modified_at: str = field(default_factory=lambda: datetime.now().isoformat())
-    # Persistence-only compatibility and restore-commit state. Neither is part
-    # of the public project API returned by ``to_dict()``.
+    # Persistence only. Unreadable prompt records stay opaque until a future
+    # loader recognizes them. They cannot be edited through the current API.
+    _unreadable_prompt_records: list = field(default_factory=list, repr=False, compare=False)
     _raw_data: dict = field(default_factory=dict, repr=False, compare=False)
     _scene_restore_receipts: list = field(default_factory=list, repr=False, compare=False)
 
@@ -3029,6 +3051,8 @@ class TimelineProject:
         data.pop("clips", None)
         data.pop("audio_tracks", None)
         if include_internal:
+            for key, index, raw in self._unreadable_prompt_records:
+                data[key].insert(index, copy.deepcopy(raw))
             data["_scene_restore_receipts"] = copy.deepcopy(
                 self._scene_restore_receipts)
         else:
@@ -3072,40 +3096,8 @@ class TimelineProject:
         project.reference_recipes = [
             normalize_reference_recipe_data(recipe) for recipe in raw_reference_recipes if isinstance(recipe, dict)
         ]
-        raw_profiles = data.get("prompt_context_profiles", [])
-        if not isinstance(raw_profiles, list):
-            raw_profiles = []
-        project.prompt_context_profiles = []
-        for profile in raw_profiles:
-            try:
-                project.prompt_context_profiles.append(
-                    prompt_context.normalize_profile(profile))
-            except ValueError:
-                logger.warning("Dropped invalid custom prompt context profile")
-        raw_units = data.get("prompt_semantic_units", [])
-        if not isinstance(raw_units, list):
-            raw_units = []
-        # One-time conversion for the unreleased pre-redesign shape. This is
-        # deliberately outside normalize_semantic_unit: after the project takes
-        # its next normal save, `sources` is the only authored authority and no
-        # permanent dual-read compatibility branch remains.
-        converted_units = []
-        for raw_unit in raw_units:
-            if not isinstance(raw_unit, dict):
-                continue
-            unit = dict(raw_unit)
-            if "sources" not in unit and isinstance(unit.get("source_members"), list):
-                unit["sources"] = [
-                    {**source, "contribution": ""}
-                    for source in unit["source_members"] if isinstance(source, dict)
-                ]
-            unit.pop("source_members", None)
-            converted_units.append(unit)
-        project.prompt_semantic_units = [
-            prompt_context.normalize_semantic_unit(unit, mint_id=False)
-            for unit in converted_units
-        ]
-        repair_prompt_semantic_unit_ids(project)
+        project.prompt_context_profiles, project.prompt_semantic_units = load_project_prompt_fields(
+            data, project.project_id, rejected=project._unreadable_prompt_records)
         repair_reference_ids(project)
         project.generation_queue = [
             GenerationJob.from_dict(j) for j in data.get("generation_queue", [])

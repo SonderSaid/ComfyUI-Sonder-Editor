@@ -1250,7 +1250,7 @@ GUARD_EXEMPT_REASONS = {
 # `fields: body`, `fields: { ...props }`). It is recorded rather than skipped so
 # an opaque site is distinguishable from a transparent one.
 GUARD_EXEMPT_SITES = {
-    "editor_prompt_panel.js:attachReference:update_scene_fields": [
+    "editor_prompt_panel.js:planAttachment:update_scene_fields": [
         ('fields', 'fields.<opaque>', 'type'),
     ],
     "editor_prompt_panel.js:openProfileEditor:update_scene_fields": [
@@ -3123,7 +3123,7 @@ GUARD_SITE_DISPOSITIONS = {
     # `expected` protects here is the prior VALUE of a field. Four of the sixteen
     # fields get that (GUARD_CONTRACTS). None of these eight names one of them --
     # but two carry a stronger guard the scan structurally cannot read.
-    "editor_prompt_panel.js:attachReference:update_scene_fields": (_REASONED,
+    "editor_prompt_panel.js:planAttachment:update_scene_fields": (_REASONED,
         "`fields` is `promptEditFields` (prompt_edit_intent.js), which emits "
         "`prompt_edit: { attachments: { <id>: { expected, value } } }` -- a "
         "per-attachment exact-prior-value guard that `_merge_prompt_edit_fields` "

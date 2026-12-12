@@ -21,7 +21,7 @@ from . import server_settings
 from .pack_version import pack_version
 from .path_security import path_within
 from .project_file_lock import CONTENDED, HELD, ProjectBusyError, ProjectFileLock
-from .timeline_state import TimelineProject, project_prompt_fields_with_unknowns
+from .timeline_state import TimelineProject, load_project_prompt_fields
 
 logger = logging.getLogger("sonder_editor")
 
@@ -302,37 +302,17 @@ def project_conflict_projection(source: TimelineProject | dict | None) -> dict:
     if isinstance(source, TimelineProject):
         project_id = getattr(source, "project_id", "")
         modified_at = getattr(source, "modified_at", "")
-        semantic_units, profiles = project_prompt_fields_with_unknowns(
-            getattr(source, "_raw_data", {}),
-            getattr(source, "prompt_semantic_units", []),
-            getattr(source, "prompt_context_profiles", []),
-            deep_copy=False,
-        )
-    elif isinstance(source, dict):
-        project_id = source.get("project_id", "")
-        modified_at = source.get("modified_at", "")
-        semantic_units = [
-            dict(item) if isinstance(item, dict) else item
-            for item in (source.get("prompt_semantic_units", [])
-                         if isinstance(source.get("prompt_semantic_units"), list)
-                         else [])
-        ]
-        profiles = [
-            dict(item) if isinstance(item, dict) else item
-            for item in (source.get("prompt_context_profiles", [])
-                         if isinstance(source.get("prompt_context_profiles"), list)
-                         else [])
-        ]
+        raw = source._raw_data
     else:
-        project_id = ""
-        modified_at = ""
-        semantic_units = []
-        profiles = []
+        raw = source if isinstance(source, dict) else {}
+        project_id = raw.get("project_id", "")
+        modified_at = raw.get("modified_at", "")
+    profiles, semantic_units = load_project_prompt_fields(raw, str(project_id or ""))
     return {
         "project_id": str(project_id or ""),
         "modified_at": str(modified_at or ""),
-        "prompt_semantic_units": semantic_units if isinstance(semantic_units, list) else [],
-        "prompt_context_profiles": profiles if isinstance(profiles, list) else [],
+        "prompt_semantic_units": semantic_units,
+        "prompt_context_profiles": profiles,
     }
 
 

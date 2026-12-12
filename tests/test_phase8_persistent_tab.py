@@ -14,7 +14,7 @@ from server.project_commit import (
     save_generated_project,
     snapshot_item_ids,
 )
-from server.routes import _compact_empty_media_lane
+from server.routes import _compact_empty_media_lane, _references_payload
 from server.project_manager import (
     ProjectVersionConflict,
     create_project,
@@ -63,10 +63,11 @@ def test_versioned_save_rejects_stale_writer():
         current.name = "Current"
         current.prompt_semantic_units = [{
             "semantic_unit_id": "unit-1",
+            "identity_kind": "subject",
             "future_unit": {"nested": ["preserved"]},
         }]
         current.prompt_context_profiles = [{
-            "profile_id": "profile-1",
+            "profile_id": "profile-1", "capabilities": {},
             "future_profile": {"nested": {"preserved": True}},
         }]
         save_project(current, expected_modified_at=base_version)
@@ -75,7 +76,17 @@ def test_versioned_save_rejects_stale_writer():
         stale.name = "Stale"
         with open(os.path.join(project.project_dir, "project.json"),
                   "r", encoding="utf-8") as handle:
-            expected_projection = project_conflict_projection(json.load(handle))
+            raw = json.load(handle)
+        references = _references_payload(stale)
+        expected_projection = {key: references[key] for key in (
+            "project_id", "modified_at", "prompt_semantic_units", "prompt_context_profiles")}
+        assert expected_projection["prompt_context_profiles"]
+        assert "identity_kind" not in expected_projection["prompt_semantic_units"][0]
+        assert expected_projection["prompt_semantic_units"][0]["sources"] == []
+        assert project_conflict_projection(raw) == expected_projection
+        # A pending edit on the model must not leak into a stale-writer reply.
+        stale.prompt_semantic_units[0]["name"] = "Unpublished"
+        assert project_conflict_projection(stale) == expected_projection
         with pytest.raises(ProjectVersionConflict) as raised:
             save_project(stale, expected_modified_at=base_version)
 
@@ -85,15 +96,46 @@ def test_versioned_save_rejects_stale_writer():
             "prompt_semantic_units", "prompt_context_profiles",
         }
         assert conflict.current_data == expected_projection
-        assert conflict.current_data["prompt_semantic_units"][0]["future_unit"] == {
-            "nested": ["preserved"]}
-        assert conflict.current_data["prompt_context_profiles"][0]["future_profile"] == {
-            "nested": {"preserved": True}}
         assert "assets" not in conflict.current_data
         assert "scenes" not in conflict.current_data
 
         restored = load_project(project.project_dir)
         assert restored.name == "Current"
+        save_project(restored)
+        with open(os.path.join(project.project_dir, "project.json"), encoding="utf-8") as handle:
+            saved = json.load(handle)
+        assert saved["prompt_semantic_units"][0]["identity_kind"] == "subject"
+        assert saved["prompt_semantic_units"][0]["future_unit"] == {"nested": ["preserved"]}
+        assert saved["prompt_context_profiles"][0]["future_profile"] == {"nested": {"preserved": True}}
+
+
+def test_conflict_skips_malformed_prompt_records_and_repairs_missing_ids():
+    raw = {"project_id": "qa", "prompt_context_profiles": [None],
+           "prompt_semantic_units": [{"sources": 1}, {"name": "valid", "source_members": [
+               {"entity_id": "r", "member_id": "m"}]}]}
+    conflict = project_conflict_projection(raw)
+    assert conflict == project_conflict_projection(raw)
+    assert conflict["prompt_context_profiles"] == []
+    unit, = conflict["prompt_semantic_units"]
+    assert unit["semantic_unit_id"]
+    assert unit["sources"] == [{"entity_id": "r", "member_id": "m", "contribution": ""}]
+
+
+def test_an_unrelated_save_preserves_unreadable_identities_without_reviving_deletions():
+    from server.timeline_state import TimelineProject
+
+    bad = {"semantic_unit_id": "u", "sources": 1, "definition": "keep", "identity_kind": "subject"}
+    raw = {"project_id": "p", "prompt_semantic_units": [{"semantic_unit_id": "deleted"}, bad],
+           "prompt_context_profiles": [{"profile_id": "invalid", "capabilities": None}]}
+    project = TimelineProject.from_dict(raw)
+    assert [u["semantic_unit_id"] for u in project.prompt_semantic_units] == ["deleted"]
+    project.prompt_semantic_units.clear()
+    for _ in range(2):
+        saved = project.to_dict(include_internal=True)
+        assert saved["prompt_semantic_units"] == [bad]
+        assert saved["prompt_context_profiles"] == raw["prompt_context_profiles"]
+        assert project_conflict_projection(saved)["prompt_semantic_units"] == []
+        project = TimelineProject.from_dict(saved)
 
 
 def test_generated_commit_merges_into_newer_editor_version():

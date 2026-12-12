@@ -651,7 +651,7 @@ import {
     restoreTakeGeometry, takeAudioCovers, takeRestorationSource, TAKE_RESTORATION_REASONS,
 } from "./take_restoration.js";
 import { ProjectMutationQueue } from "./project_mutation_queue.js";
-import { cutoffHeadersFor, getRunCutoff, toldText } from "./run_cutoff.js";
+import { cutoffHeadersFor, excludedFromStage, getRunCutoff, toldText } from "./run_cutoff.js";
 import { SceneActionQueue, SCENE_RELATIVE_FIELDS, mergeRemoteValues, sceneActionNotice } from "./scene_action_queue.js";
 import { createPromptCompileCoordinator } from "./prompt_compile_coordinator.js";
 import {
@@ -1825,6 +1825,7 @@ export class EditorWidget {
         const carriesScene = Object.prototype.hasOwnProperty.call(values, "scene_id");
         if (carriesScene && String(values.scene_id || "") !== String(this.activeSceneId || "")) {
             this._commitOpenPromptBar?.();
+            if (!this._historyIsBusy()) this._flushItemEditor?.();
         }
         if (Object.keys(values).length > 0
                 && (this._historyIsBusy() || this._sceneActionsWaiting?.())) {
@@ -2046,10 +2047,11 @@ export class EditorWidget {
             }
         }
         if (result && typeof result.then === "function") {
-            return Promise.resolve(result).finally(() => {
+            gesture.settled = Promise.resolve(result).finally(() => {
                 endReservation();
                 sessionDiagEndLoad("gesture", gestureId, endPayload());
             });
+            return gesture.settled;
         }
         endReservation();
         sessionDiagEndLoad("gesture", gestureId, endPayload());
@@ -2644,7 +2646,10 @@ export class EditorWidget {
             && lifecycleToken.allowSceneSwitch);
         const changesScene = this.activeSceneId
             && String(scene?.scene_id || "") !== String(this.activeSceneId);
-        if (changesScene) this._commitOpenPromptBar?.();
+        if (changesScene) {
+            this._commitOpenPromptBar?.();
+            if (lifecycleOwnsSwitch || !this._historyIsBusy()) this._flushItemEditor?.();
+        }
         if (this._historyIsBusy() && !lifecycleOwnsSwitch && changesScene) {
             if (!quietRefusal) {
                 notifyInfo("Finish saving, Undo, or Redo before switching scenes.",
@@ -7019,7 +7024,7 @@ export class EditorWidget {
     /** `asker` (Run cutoff Part 2.4): drain only up to work held for a Run the
      *  asker predates, which waits for the asker itself (audit finding 1). The
      *  held work then runs after the asker's write, in the order it was made. */
-    async _drainProjectMutations(reason = "drain", { asker = null } = {}) {
+    async _drainProjectMutations(reason = "drain", { asker = null, closing = false } = {}) {
         const check = getRunCutoff();
         if (asker != null && !check.stub) {
             const queue = this._projectMutationQueue;
@@ -7041,12 +7046,27 @@ export class EditorWidget {
             return;
         }
         for (;;) {
+            // A capture can still be preparing its first queued write. Only
+            // closing waits here: an ordinary drain can itself be in a gesture.
+            if (closing) {
+                this._flushItemEditor?.();
+                const gestures = this._liveReservedGestures();
+                if (gestures.length) await Promise.allSettled(gestures);
+            }
             await this._projectMutationQueue?.drain?.(reason);
+            if (closing && (this._flushItemEditor || this._liveReservedGestures().length)) continue;
             const saves = pendingPromptDraftSaves(this._promptToolDrafts);
             if (!saves.length && !this._projectMutationQueue?.isBusy?.()) break;
             await Promise.allSettled(saves);
         }
         this._replayDeferredProjectBackedRefresh();
+    }
+
+    _liveReservedGestures() {
+        return [...(this._liveMutationGestures || [])]
+            .filter(({ cutoffReservation, settled }) =>
+                settled && cutoffReservation && !excludedFromStage(cutoffReservation.label()))
+            .map(({ settled }) => settled);
     }
 
     // Every attempt names this editor as its owner: an old editor's retry after
@@ -23111,6 +23131,32 @@ export class EditorWidget {
         const { type, id, data } = this.selectedItem;
         const locked = !!this._isItemLocked(this.selectedItem);
         const editTarget = { type, id, data };
+        const project = this.projectDir;
+        const sceneId = this.activeSceneId;
+        const currentEditor = () => !this._destroyed && this._itemEditorEl === editor
+            && this.projectDir === project && this.activeSceneId === sceneId;
+        // Remember which fields the author touched. Merely displaying a rounded
+        // value, or receiving a new scene snapshot, must never create an edit.
+        const edited = new Set();
+        // Removal, change and a closing drain may all see the same draft.
+        // Consume it once. A later keystroke arms a fresh flush, even while
+        // an earlier save or the host's Exit hook is still waiting.
+        const watch = (input, commit) => input.addEventListener("input", () => {
+            if (!currentEditor()) return;
+            edited.add(input);
+            this._flushItemEditor = () => {
+                this._flushItemEditor = null;
+                commit();
+            };
+        });
+        const timecode = this._timecodeMode === "timecode";
+        const cancel = () => {
+            edited.clear();
+            this._flushItemEditor = null;
+            this._hideItemEditor();
+            this._clearSelection();
+            this._renderTimeline();
+        };
         const refuseLocked = () => this._refuseLockedItemEdit(editTarget);
         const isMotionDriverClip = type === "clip" && this._isMotionDriverClip(data);
         let setupBtnForLock = null;
@@ -23300,24 +23346,39 @@ export class EditorWidget {
                 editor.append(volLabel, volInput, volVal, muteBtn);
             }
 
-            // Apply button and Enter share one commit, refusals included.
-            const commitStart = () => {
+            let pendingStart = null;
+            let refusedStart = null;
+            const commitStart = (explicit = false) => {
+                if (!currentEditor() || !edited.has(startInput)) return;
+                this._flushItemEditor = null;
+                const row = this._findSceneItemBySelection(type, id)?.data;
+                if (!row) return;
+                const current = type === "reference" ? row.start_frame : row.timeline_start_frame;
+                const next = this._parseItemEditorPosition(startInput, current, "Start", timecode);
+                if (next === null || next === pendingStart) return;
+                // A refused move can still be painted if its healing read failed.
+                // Only an explicit retry may treat that paint as unsaved.
+                if (next === current && !(explicit && next === refusedStart)) return;
                 if (refuseLocked()) return;
-                const newStart = this._parseItemEditorPosition(startInput, startFrame, "Start");
-                if (newStart !== null) this._moveItemToFrame(type, id, data, newStart);
+                pendingStart = next;
+                void Promise.resolve(this._moveItemToFrame(type, id, data, next)).then((saved) => {
+                    if (pendingStart !== next) return;
+                    pendingStart = null;
+                    refusedStart = saved === false ? next : null;
+                });
             };
+            watch(startInput, commitStart);
+            startInput.addEventListener("change", () => {
+                if (currentEditor()) this._flushItemEditor?.();
+            });
             const applyBtn = this._makeBtn("Apply", "Apply timeline position");
-            applyBtn.addEventListener("click", commitStart);
+            applyBtn.addEventListener("click", () => commitStart(true));
             editor.appendChild(applyBtn);
-
-            // Enter key in input
             startInput.addEventListener("keydown", (e) => {
-                if (e.key === "Enter") {
-                    commitStart();
-                } else if (e.key === "Escape") {
-                    this._hideItemEditor();
-                    this._clearSelection();
-                    this._renderTimeline();
+                if (e.key === "Enter") commitStart(true);
+                if (e.key === "Escape") {
+                    startInput.value = this._formatPositionInput(startFrame);
+                    cancel();
                 }
                 e.stopPropagation();
             });
@@ -23336,7 +23397,8 @@ export class EditorWidget {
 
             const strengthLabel = this._makeEditorLabel("Strength:");
             const strengthInput = this._makeEditorInput((data.strength ?? 1.0).toFixed(2), 0, 1);
-            strengthInput.step = "0.05";
+            strengthInput.type = "text";
+            strengthInput.inputMode = "decimal";
             editor.append(strengthLabel, strengthInput);
 
             const guideAsset = this._getGuideAsset(data);
@@ -23363,41 +23425,60 @@ export class EditorWidget {
             editor.appendChild(guideMuteBtn);
             this._appendFitModeControls(editor, type, id, data);
 
-            const applyGuideEdit = () => {
-                if (refuseLocked()) return;
-                const newIdx = this._parseItemEditorPosition(frameInput, idx, "Frame");
-                const strength = Math.max(0, Math.min(1, parseFloat(strengthInput.value)));
-                if (newIdx !== null && !isNaN(strength)) {
-                    this._moveGuideToFrame(data, newIdx, strength);
+            const applyGuideEdit = (explicit = false) => {
+                if (!currentEditor() || !edited.size) return;
+                this._flushItemEditor = null;
+                const current = this._guideMatchingIdentity(data.frame_index, this._guideSnapshotIdentity(data));
+                if (!current) {
+                    this._guideIdentityForAction(data);
+                    return;
                 }
+                const frame = edited.has(frameInput)
+                    ? this._parseItemEditorPosition(frameInput, idx, "Frame", timecode) : current.frame_index;
+                let strength = current.strength ?? 1;
+                if (edited.has(strengthInput)) {
+                    const text = strengthInput.value.trim();
+                    const parsed = Number(text);
+                    if (!text || !Number.isFinite(parsed)) {
+                        strengthInput.value = strength.toFixed(2);
+                        edited.delete(strengthInput);
+                        notifyWarning("Strength must be a number between 0 and 1.",
+                            { source: "guide-strength-invalid" });
+                    } else {
+                        strength = Math.max(0, Math.min(1, parsed));
+                    }
+                }
+                if (frame === null || (frame === current.frame_index && strength === (current.strength ?? 1))) return;
+                if (!explicit && this.activeScene.guide_frames.some((g) =>
+                    g !== current && g.frame_index === frame)) {
+                    notifyWarning(`Press Enter to replace the guide on frame ${frame}.`,
+                        { source: "guide-replace-confirm" });
+                    return;
+                }
+                edited.clear();
+                if (!refuseLocked()) void this._moveGuideToFrame(current, frame, strength);
             };
-
-            // Apply button
             const applyBtn = this._makeBtn("Apply", "Apply guide changes");
-            applyBtn.addEventListener("click", applyGuideEdit);
+            applyBtn.addEventListener("click", () => applyGuideEdit(true));
             editor.appendChild(applyBtn);
-
-            // Enter key in input
-            frameInput.addEventListener("keydown", (e) => {
-                if (e.key === "Enter") {
-                    applyGuideEdit();
-                } else if (e.key === "Escape") {
-                    this._hideItemEditor();
-                    this._clearSelection();
-                    this._renderTimeline();
-                }
-                e.stopPropagation();
-            });
-            strengthInput.addEventListener("keydown", (e) => {
-                if (e.key === "Enter") {
-                    applyGuideEdit();
-                } else if (e.key === "Escape") {
-                    this._hideItemEditor();
-                    this._clearSelection();
-                    this._renderTimeline();
-                }
-                e.stopPropagation();
-            });
+            for (const input of [frameInput, strengthInput]) {
+                watch(input, applyGuideEdit);
+                input.addEventListener("focusout", (event) => {
+                    if (currentEditor() && event.relatedTarget !== frameInput
+                            && event.relatedTarget !== strengthInput && event.relatedTarget !== applyBtn) {
+                        this._flushItemEditor?.();
+                    }
+                });
+                input.addEventListener("keydown", (event) => {
+                    if (event.key === "Enter") applyGuideEdit(true);
+                    if (event.key === "Escape") {
+                        frameInput.value = this._formatPositionInput(idx);
+                        strengthInput.value = (data.strength ?? 1).toFixed(2);
+                        cancel();
+                    }
+                    event.stopPropagation();
+                });
+            }
         }
 
         // Delete button (always present)
@@ -23440,10 +23521,18 @@ export class EditorWidget {
 
     _hideItemEditor() {
         if (this._itemEditorEl) {
-            this._itemEditorEl.remove();
-            this._itemEditorEl = null;
-            this._itemEditorLocked = null;
+            const editor = this._itemEditorEl;
+            const flush = this._flushItemEditor;
+            this._flushItemEditor = null;
+            // Retire the old lock watcher before a refusal can rebuild this
+            // same editor recursively while it is already being replaced.
             this._itemEditorItem = null;
+            flush?.();
+            // A guide move or lock refusal can itself close/rebuild the editor.
+            if (this._itemEditorEl !== editor) return;
+            this._itemEditorEl = null;
+            editor.remove();
+            this._itemEditorLocked = null;
             this._refreshTimelineLayout();
         }
     }
@@ -23491,7 +23580,7 @@ export class EditorWidget {
      *  which, and restores the field to `current`. Frames mode rounds half-up,
      *  as the timecode branch's seconds-to-frames conversion already does.
      */
-    _parseItemEditorPosition(input, current, fieldName = "Start") {
+    _parseItemEditorPosition(input, current, fieldName, timecode) {
         const numeric = evalNumericExpression(input?.value);
         const refuse = (message, source) => {
             notifyWarning(message, { source });
@@ -23499,7 +23588,7 @@ export class EditorWidget {
             return null;
         };
         if (!Number.isFinite(numeric)) {
-            return refuse(this._timecodeMode === "timecode"
+            return refuse(timecode
                 ? `${fieldName} must be a time in seconds.`
                 : `${fieldName} must be a frame number.`, "item-editor-position-unreadable");
         }
@@ -23507,7 +23596,7 @@ export class EditorWidget {
             return refuse(`${fieldName} cannot be before the start of the scene.`,
                 "item-editor-position-negative");
         }
-        return this._timecodeMode === "timecode" ? this._secondsToFrames(numeric) : Math.round(numeric);
+        return timecode ? this._secondsToFrames(numeric) : Math.round(numeric);
     }
 
     _makeEditorLabel(text) {
@@ -23605,7 +23694,7 @@ export class EditorWidget {
             // The open item editor was built on a row the answer's reconcile
             // may have replaced, and a second Start from it would guard
             // against a stale range. The move closes it on success anyway.
-            this._hideItemEditor();
+            if (this._isItemEditorFor({ type, id })) this._hideItemEditor();
         }
         const hit = { type, id, data };
         // Backstop for any caller: the item's own lane, before Undo or paint.
@@ -23656,9 +23745,6 @@ export class EditorWidget {
         // what the author saw, and the Reference branch above reads
         // `data.start_frame` / `data.end_frame` to build it -- applying first
         // would make that guard compare the client's own answer against itself.
-        // The plan's contract names this rule first for a reason: the existing
-        // counter-example in this file, `_moveGuideToFrameWithinGesture`, reads
-        // its guard after the apply and is correct only by accident.
         const painted = this._applyLocalItemMove(hit, applyLinked, operation);
         if (painted) this._renderSceneAfterLocalMutation();
 
@@ -23677,8 +23763,10 @@ export class EditorWidget {
                 failureMessage: (error) => error?.message
                     || "The move was refused — timeline restored.",
             });
-            this._clearSelection();
-            this._hideItemEditor();
+            if (this.selectedItem?.type === type && this.selectedItem.id === id) {
+                this._clearSelection();
+                this._hideItemEditor();
+            }
             this._renderTimeline();
         } catch (e) {
             // The refetch discards the optimistic position. It is called here
@@ -23693,6 +23781,7 @@ export class EditorWidget {
                 this._renderSceneAfterLocalMutation();
             }
             console.warn("[Sonder] Failed to move item:", e);
+            return this._replyLostTold(e) ? undefined : false;
         }
     }
 
@@ -24101,6 +24190,8 @@ export class EditorWidget {
         const undoLabel = "move guide";
         this._pushUndo(undoLabel);
         const oldIdx = guideData.frame_index;
+        const selected = this.selectedItem?.type === "guide" && this.selectedItem.id === oldIdx;
+        const replacementGuard = this._guideReplacementGuard(newIdx, guideData.guide_id);
         const fields = {
             guide_id: guideData.guide_id || this._newLocalItemId("guide"),
             asset_id: guideData.asset_id,
@@ -24120,8 +24211,10 @@ export class EditorWidget {
         if (this._guideMatchingIdentity(oldIdx, this._guideSnapshotIdentity(guideData))) {
             this._applyLocalMoveGuide(oldIdx, newIdx, guideData, fields);
         }
-        this._clearSelection();
-        this._hideItemEditor();
+        if (selected) {
+            this._clearSelection();
+            this._hideItemEditor();
+        }
         this._renderSceneAfterLocalMutation();
 
         try {
@@ -24138,7 +24231,7 @@ export class EditorWidget {
                         // sits on the frame it lands on, exactly as
                         // `create_guide` does, and the keys above only identify
                         // the guide being moved.
-                        ...this._guideReplacementGuard(newIdx, guideData.guide_id),
+                        ...replacementGuard,
                     },
                     ...fields,
                 }],
@@ -24553,7 +24646,9 @@ export class EditorWidget {
 
             if (this._destroyed || this._projectDirName() !== dirName
                     || String(this.activeSceneId || "") !== pressedSceneId) {
-                notifyWarning("The scene changed while the frame was captured, so no guide was added.",
+                const cause = this._destroyed ? "The editor closed"
+                    : this._projectDirName() !== dirName ? "The project changed" : "The scene changed";
+                notifyWarning(`${cause} while the frame was captured, so no guide was added.`,
                     { source: "guide-frame-dropped", transient: true });
                 return;
             }
@@ -27674,9 +27769,7 @@ export class EditorWidget {
             // the saves this loop flushes end at once if theirs is lost too.
             this._closeEditorWaits("fullscreen_exit");
             this._stopPlayback();
-            // Said only when the wait is long enough to look like nothing
-            // happened, and only while prompt text, or a Render Queue job waiting
-            // for its earlier edits (Run cutoff Phase 3, audit L-3), is what it waits for.
+            // Only show a notice if the wait is long enough to be visible.
             let notice = null;
             let noticeText = "";
             const noticeTimer = setInterval(() => {
@@ -27685,6 +27778,8 @@ export class EditorWidget {
                     text = "Saving prompt text before closing…";
                 } else if (!this._destroyed && [...(this._pendingStages || [])].some((stage) => !stage.gateOpen)) {
                     text = "Waiting for earlier edits to save before queuing the job…";
+                } else if (!this._destroyed && this._liveReservedGestures().length) {
+                    text = "Waiting for an edit to save before closing…";
                 }
                 if (text && text === noticeText) return;
                 notice?.dismiss?.();
@@ -27699,12 +27794,12 @@ export class EditorWidget {
                     // it rather than dying with the fullscreen DOM.
                     this._hidePromptEditor();
                     this._promptPanelHandle?.flushFocused?.();
-                    await this._drainProjectMutations(`fullscreen_exit:${reason}`);
+                    await this._drainProjectMutations(`fullscreen_exit:${reason}`, { closing: true });
                     if (this._destroyed || !this.isFullscreen) break;
-                    // Editing stays possible while it waits: another pass for a
-                    // bar opened, or panel text typed, meanwhile.
+                    // Editing stays possible during the drain. Include an item
+                    // field or prompt opened while an earlier edit was saving.
                     this._promptPanelHandle?.flushFocused?.();
-                    if (!this._promptEditorEl
+                    if (!this._promptEditorEl && !this._flushItemEditor && !this._liveReservedGestures().length
                             && !pendingPromptDraftSaves(this._promptToolDrafts).length) break;
                 }
             } finally {
@@ -27716,6 +27811,9 @@ export class EditorWidget {
                     await this.beforeExitFullscreen({ reason });
                 } catch (error) {
                     console.warn("[Sonder] the host's Exit wait failed:", error);
+                }
+                if (!this._destroyed && this.isFullscreen && this._flushItemEditor) {
+                    await this._drainProjectMutations(`fullscreen_exit:${reason}`, { closing: true });
                 }
             }
             if (!this._destroyed && this.isFullscreen) {
@@ -30973,6 +31071,7 @@ export class EditorWidget {
                 active.blur?.();
             }
         }
+        this._flushItemEditor?.();
         this._promptPanelHandle?.flushFocused?.();
     }
 
@@ -31127,6 +31226,7 @@ export class EditorWidget {
     _requestSceneNavigation({ target = null, step = 0 } = {}) {
         if (this._destroyed) return false;
         this._commitOpenPromptBar?.();
+        if (!this._historyIsBusy()) this._flushItemEditor?.();
         const targetId = target ? String(target.scene_id || target || "") : null;
         const queue = this._sceneActionQueue();
         if (queue.isEmpty() && !this._historyIsBusy()) {
@@ -31167,7 +31267,10 @@ export class EditorWidget {
         sceneId = null,
     } = {}) {
         if (this._destroyed) return Promise.resolve(null);
-        if (allowSceneSwitch) this._commitOpenPromptBar?.();
+        if (allowSceneSwitch) {
+            this._commitOpenPromptBar?.();
+            if (!this._historyIsBusy()) this._flushItemEditor?.();
+        }
         const what = noticeLabel || label;
         const boundScene = sceneBound
             ? String(sceneId ?? this.activeSceneId ?? "") : null;
