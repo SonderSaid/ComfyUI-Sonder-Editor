@@ -264,7 +264,7 @@ def test_a_pin_that_cannot_be_taken_fails_the_read_and_never_reads_live(worker):
     sub = page["ids"][0]
     runs.bind_cutoff("pr", stamped(sub, p=0))
     with pytest.raises(run_cutoff.CutoffReadError, match=r"could not keep this run's copy of the project \(unavailable\)"):
-        run_cutoff.await_read(stamped(sub, p=0), "pr", EDITOR, TARGET, progress=lambda *a: None)
+        run_cutoff.await_read(stamped(sub, p=0), "pr", EDITOR, TARGET)
     failed = [e for e in seen if e["type"] == "failed"]
     assert failed and failed[0]["submission"] == sub and failed[0]["verdict"] == "pin"
 
@@ -274,14 +274,14 @@ def test_the_read_returns_the_pin_and_says_it_is_keeping_the_project_state(worke
     page = hello()
     sub = page["ids"][0]
     runs.bind_cutoff("pr", stamped(sub, p=0), "client-1")
-    texts = []
+    stages = []
     ticks = iter(range(0, 10_000))
     outcome = {}
 
     def go():
         try:
             outcome["pin"] = run_cutoff.await_read(
-                stamped(sub, p=0), "pr", EDITOR, TARGET, progress=lambda t, n, c: texts.append((t, c)),
+                stamped(sub, p=0), "pr", EDITOR, TARGET, stage=lambda *a: stages.append(a),
                 clock=lambda: next(ticks) * 0.6)
         except BaseException as exc:  # noqa: BLE001 - inspected below
             outcome["error"] = exc
@@ -291,7 +291,8 @@ def test_the_read_returns_the_pin_and_says_it_is_keeping_the_project_state(worke
     worker.gate.set()
     thread.join(3)
     assert outcome["pin"].owner == sub
-    assert texts and texts[0][0].startswith("Keeping this run's project state") and texts[0][1] == "client-1"
+    # Told once, on the run's notification: nothing left to save (left 0).
+    assert stages == [(0, {}, "Keeping this run's project state")]
 
 
 def test_an_interrupt_ends_the_wait_for_a_pin(worker):
@@ -310,7 +311,7 @@ def test_an_interrupt_ends_the_wait_for_a_pin(worker):
 
     def go():
         try:
-            run_cutoff.await_read(stamped(sub, p=0), "pr", EDITOR, TARGET, Interrupt(), progress=lambda *a: None)
+            run_cutoff.await_read(stamped(sub, p=0), "pr", EDITOR, TARGET, Interrupt())
         except BaseException as exc:  # noqa: BLE001
             outcome["error"] = exc
     thread = threading.Thread(target=go)

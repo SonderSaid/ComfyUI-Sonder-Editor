@@ -6,6 +6,7 @@ Plan: `Memories/plans/run-cutoff-phase1-2026-12.md`, Part 1.1 section 7.
 
 import ast
 import asyncio
+import re
 import threading
 import time as real_time
 import types
@@ -665,7 +666,7 @@ def _gate_in_thread(prompt, prompt_id, **kwargs):
     return thread, outcome
 
 
-def test_the_gate_waits_reports_progress_and_reads_once_committed():
+def test_the_gate_waits_notes_its_wait_and_reads_once_committed():
     runs.reset_for_tests()
     seen = events()
     answer = hello()
@@ -673,18 +674,16 @@ def test_the_gate_waits_reports_progress_and_reads_once_committed():
     pending = eid()
     runs.bind_cutoff("pr-1", stamped(sub), "client-1")
     runs.cutoff_items(page, sub, [item(pending, label="clip move")])
-    texts, stages = [], []
+    stages = []
     thread, outcome = _gate_in_thread(stamped(sub), "pr-1", interrupt=FakeInterrupt(),
-                                      progress=lambda text, node, client: texts.append((text, node, client)),
-                                      stage=lambda left, kinds: stages.append((left, kinds)))
+                                      stage=lambda left, kinds, text: stages.append((left, kinds, text)))
     real_time.sleep(0.3)
     assert thread.is_alive()
     attempt(page, pending, 200, commit=True)
     thread.join(2)
     assert outcome == {"ok": True}
     # "clip move" is outside the vocabulary: an edit (validation fixes Phase 2.2).
-    assert texts and texts[0] == ("Waiting for the timeline edit to save (0 s)", EDITOR, "client-1")
-    assert stages[:1] == [(1, {"clip move": 1})]
+    assert stages[:1] == [(1, {"clip move": 1}, "Waiting for the timeline edit to save")]
     waits = [e for e in seen if e["type"] == "wait"]
     assert waits and waits[0]["left"] == 1 and waits[0]["kinds"] == {"clip move": 1}
     assert waits[0]["text"] == "Waiting for the timeline edit to save"
@@ -777,39 +776,113 @@ def test_a_run_without_a_page_re_notes_the_stage_when_its_kinds_change(monkeypat
     real_read = runs.cutoff_read_state
     monkeypatch.setattr(runs, "cutoff_read_state",
                         lambda *args: {**real_read(*args), "page_id": ""})
-    texts, stages = [], []
+    stages = []
     thread, outcome = _gate_in_thread(stamped(sub), "pr-1", interrupt=FakeInterrupt(),
-                                      progress=lambda text, node, client: texts.append(text),
-                                      stage=lambda left, kinds: stages.append((left, dict(kinds))))
+                                      stage=lambda left, kinds, text: stages.append((left, dict(kinds), text)))
     real_time.sleep(0.3)
     attempt(page, edit, 200, commit=True)
     real_time.sleep(0.5)
     attempt(page, sync, 200, commit=True)
     thread.join(3)
     assert outcome == {"ok": True}
-    assert texts[0] == "Waiting for 2 edits to save (0 s)"
-    assert stages[0] == (2, {"media sync": 1, "timeline edit": 1})
-    assert (1, {"media sync": 1}) in stages, stages
+    assert stages[0] == (2, {"media sync": 1, "timeline edit": 1}, "Waiting for 2 edits to save")
+    assert (1, {"media sync": 1}, "Waiting for the media sync to save") in stages, stages
 
 
-def test_progress_text_never_broadcasts(monkeypatch):
+def test_the_gate_sends_no_node_progress_text(monkeypatch):
+    """The canvas save-wait fix (maintainer decision 2026-12-11): ComfyUI drew the
+    gate's progress text inside the Editor node and it clipped the card. The wait is
+    told on the run's notification only, so the gate never calls send_progress_text."""
     sent = []
     fake_server = types.SimpleNamespace(instance=types.SimpleNamespace(
-        send_progress_text=lambda text, node, sid=None: sent.append(sid)))
-    monkeypatch.setitem(__import__("sys").modules, "server.PromptServer", fake_server)
+        send_progress_text=lambda *a, **k: sent.append(a)))
     import server as server_package
     monkeypatch.setattr(server_package, "PromptServer", fake_server, raising=False)
-    run_cutoff._send_progress_text("x", EDITOR, "")
-    run_cutoff._send_progress_text("x", EDITOR, "client-1")
-    assert sent == ["client-1"]
+    runs.reset_for_tests()
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    pending = eid()
+    runs.bind_cutoff("pr-1", stamped(sub), "client-1")
+    runs.cutoff_items(page, sub, [item(pending, label="clip move")])
+    stages = []
+    thread, outcome = _gate_in_thread(stamped(sub), "pr-1", interrupt=FakeInterrupt(),
+                                      stage=lambda *a: stages.append(a))
+    real_time.sleep(0.3)
+    attempt(page, pending, 200, commit=True)
+    thread.join(2)
+    assert outcome == {"ok": True} and stages
+    assert sent == []
+    assert not hasattr(run_cutoff, "_send_progress_text")
 
 
+def _scripted_gate(monkeypatch, script, pins=None):
+    """The gate against a scripted read state (the last one repeats) and a fake clock
+    that moves 0.1 s per wake: what it notes and what it tells the page."""
+    seq = list(script)
+    pin_answers = list(pins or [{"state": runs.PIN_READY, "pin": "PIN"}])
+    now, events, stages = [0.0], [], []
+
+    def wake(_sec):
+        now[0] += 0.1
+    monkeypatch.setattr(runs, "cutoff_stamp", lambda node: ("sub", 1))
+    monkeypatch.setattr(runs, "cutoff_read_state", lambda *a: seq.pop(0) if len(seq) > 1 else seq[0])
+    monkeypatch.setattr(runs, "cutoff_read_pin", lambda *a: pin_answers.pop(0) if len(pin_answers) > 1 else pin_answers[0])
+    monkeypatch.setattr(runs, "emit_cutoff_event", lambda event: events.append((event["left"], event["kinds"])))
+    monkeypatch.setattr(runs, "wait_for_cutoff_change", wake)
+    monkeypatch.setattr(run_cutoff, "ensure_pin_worker", lambda: None)
+    pin = run_cutoff.await_read({EDITOR: {}}, "pr", EDITOR, DIR,
+                                stage=lambda left, kinds, text: stages.append((left, text)), clock=lambda: now[0])
+    return pin, events, stages
+
+
+_WAIT = {"state": runs.READ_WAIT, "page_id": "pg", "submission": "sub"}
+_READY = {"state": runs.READ_READY}
+
+
+def test_the_stage_names_the_tab_and_is_re_noted_when_only_the_tab_changes(monkeypatch):
+    """While an invited tab has not listed its edits the notice names it. Another tab at
+    the same count re-notes the stage, but the page's wait event is not sent again."""
+    pin, events, stages = _scripted_gate(monkeypatch, [{**_WAIT, "left": None, "kinds": {}, "tab": "Shot A"}] * 3
+                                         + [{**_WAIT, "left": None, "kinds": {}, "tab": "Shot B"}] * 5 + [_READY])
+    assert pin == "PIN"
+    assert stages[:2] == [(None, "Waiting for the editor tab (Shot A) to list its edits"),
+                          (None, "Waiting for the editor tab (Shot B) to list its edits")]
+    assert events == [(None, {})]
+
+
+def test_the_notice_moves_on_at_once_when_the_wait_ends(monkeypatch):
+    """Audit, Low 1: once the edits saved the record never keeps naming them while the
+    pin is taken and the project read; a slow pin is not told a second time."""
+    _pin, _events, stages = _scripted_gate(
+        monkeypatch, [{**_WAIT, "left": None, "kinds": {}, "tab": "Shot A"}, _READY],
+        pins=[{"state": "waiting"}] * 25 + [{"state": runs.PIN_READY, "pin": "PIN"}])
+    assert stages == [(None, "Waiting for the editor tab (Shot A) to list its edits"),
+                      (0, "Keeping this run's project state")]
+
+
+def test_a_count_that_bounces_back_inside_the_throttle_is_not_told_twice(monkeypatch):
+    """Audit, Nit 1: the page is compared with what it was told, not with the queue."""
+    two = {**_WAIT, "left": 2, "kinds": {"clip move": 2}}
+    one = {**_WAIT, "left": 1, "kinds": {"clip move": 1}}
+    _pin, events, _stages = _scripted_gate(monkeypatch, [two, one, two, two, two, two, two, _READY])
+    assert events == [(2, {"clip move": 2})]
+
+
+def test_the_editor_passes_the_gate_sentence_to_the_run_notice():
+    """Audit, Low 4: the Editor's stage callback hands all three values to
+    `run_feedback.note_waiting`, whose fifth parameter is the sentence (a wrong arity
+    would be swallowed by `_note_run_feedback` and warned once)."""
+    import inspect
+    from server import run_feedback
+    source = (ROOT / "nodes" / "editor_node.py").read_text(encoding="utf-8")
+    assert re.search(r'stage=lambda left, kinds, text: _note_run_feedback\(\s*"note_waiting", prompt, unique_id, '
+                     r'left, kinds, text\)', source)
+    assert list(inspect.signature(run_feedback.note_waiting).parameters) == ["prompt", "node_id", "left", "kinds", "text"]
 def test_the_gate_raises_the_native_interrupt_while_waiting():
     runs.reset_for_tests()
     answer = hello()
     runs.bind_cutoff("pr-1", stamped(answer["ids"][0]), "")
-    thread, outcome = _gate_in_thread(stamped(answer["ids"][0]), "pr-1", interrupt=FakeInterrupt(after=2),
-                                      progress=lambda *a: None)
+    thread, outcome = _gate_in_thread(stamped(answer["ids"][0]), "pr-1", interrupt=FakeInterrupt(after=2))
     thread.join(3)
     assert isinstance(outcome.get("error"), KeyboardInterrupt)
 
@@ -822,7 +895,7 @@ def test_the_gate_fails_on_a_refusal_and_tells_the_page():
     bad = eid()
     runs.bind_cutoff("pr-1", stamped(sub), "")
     runs.cutoff_items(page, sub, [item(bad, label="scene delete")])
-    thread, outcome = _gate_in_thread(stamped(sub), "pr-1", progress=lambda *a: None)
+    thread, outcome = _gate_in_thread(stamped(sub), "pr-1")
     attempt(page, bad, 409, "project_version_conflict")
     runs.cutoff_item_state(page, bad, "sent_ended")
     thread.join(2)
@@ -836,7 +909,7 @@ def test_the_gate_fails_when_its_binding_is_released_while_waiting():
     runs.reset_for_tests()
     answer = hello()
     runs.bind_cutoff("pr-1", stamped(answer["ids"][0]), "")
-    thread, outcome = _gate_in_thread(stamped(answer["ids"][0]), "pr-1", progress=lambda *a: None)
+    thread, outcome = _gate_in_thread(stamped(answer["ids"][0]), "pr-1")
     real_time.sleep(0.2)
     runs.release_cutoff_prompts(["pr-1"])
     thread.join(2)

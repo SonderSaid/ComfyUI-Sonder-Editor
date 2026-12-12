@@ -194,6 +194,12 @@ def test_the_waiting_stage_carries_the_sentence_that_names_its_kinds(clean):
     # The older one-argument call still works: no kinds, only the count.
     run_feedback.note_waiting(prompt, "1", 2)
     assert records(clean)[-1]["waiting"] == {"left": 2, "text": "Waiting for 2 edits to save"}
+    # The gate's own sentence wins (`run_cutoff.waiting_notice`): the tab, the pin wait.
+    run_feedback.note_waiting(prompt, "1", None, {}, "Waiting for the editor tab (Shot A) to list its edits")
+    assert records(clean)[-1]["waiting"] == {"left": None,
+                                             "text": "Waiting for the editor tab (Shot A) to list its edits"}
+    run_feedback.note_waiting(prompt, "1", 0, {}, "Keeping this run's project state")
+    assert records(clean)[-1]["waiting"] == {"left": 0, "text": "Keeping this run's project state"}
 
 
 def test_counts_are_throttled_and_the_trailing_update_carries_the_latest(clean):

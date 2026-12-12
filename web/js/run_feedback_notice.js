@@ -96,10 +96,11 @@ function countProgress(count) {
 /**
  * The ``waiting_for_edits`` stage (Run Marks the Cutoff): the Editor's project read
  * waits for edits made before Run. ``left`` is how many are still saving (null when
- * the server cannot count them); ``estimateMs``, known only on the page that sealed
- * the run, is a recent save time for the project, said as "about S s". ``waiting``
+ * the server cannot count them, 0 once it waits only for the run's pin);
+ * ``estimateMs``, known only on the page that sealed the run, is a recent save time
+ * for the project, said as "about S s" (never with ``left`` 0). ``waiting``
  * is the record's ``{left, text}``: ``text`` is the server's one sentence naming
- * what it waits for (`run_cutoff.waiting_text`, validation fixes Phase 2.2); a
+ * what it waits for (`run_cutoff.waiting_notice`, validation fixes Phase 2.2); a
  * record without one (an older server) is counted as before.
  */
 export function waitingLine(waiting, estimateMs = null) {
@@ -269,6 +270,10 @@ export function createRunFeedbackDriver({
     let destroyed = false;
 
     const mode = () => (timecodeMode() === "timecode" ? "timecode" : "frames");
+    // The save estimate is for edits still saving: none while the run waits only for
+    // its pin (``waiting.left`` 0, "Keeping this run's project state").
+    const savingEstimate = (record) => (record?.stage === "waiting_for_edits" && record?.waiting?.left !== 0
+        ? estimate?.() ?? null : null);
 
     function keep(record) {
         const pid = String(record?.prompt_id || "");
@@ -435,7 +440,7 @@ export function createRunFeedbackDriver({
         if (followed.ending) return; // its outcome is on the way: keep the last line
         const notice = noticeFor(recordOf(followed), appMode ? followed.app : null, {
             timecodeMode: mode(), waiting: open.length - 1, workflow: appMode ? followed.app?.template_name || "" : "",
-            estimateMs: recordOf(followed)?.stage === "waiting_for_edits" ? estimate?.() ?? null : null,
+            estimateMs: savingEstimate(recordOf(followed)),
         });
         // The clock counts this run's own time: since it started, or since it was queued.
         const fields = { ...notice, startedAt: (isRunning(followed) ? startedAtOf(followed) : queuedSinceOf(followed)) || null };

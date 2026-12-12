@@ -53,7 +53,10 @@ TOKEN_PREFIX = "run:"  # Expiry: retire when sdk_progress keys watches by prompt
 
 # ``waiting_for_edits``: the Editor's read gate waits for the run's pre-cutoff edits
 # (Run Marks the Cutoff); the record then carries ``waiting: {"left": n | None, "text"}``,
-# ``text`` the one sentence (`run_cutoff.waiting_text`), "" while the count is unknown.
+# ``text`` the gate's one sentence (`run_cutoff.waiting_notice`). ``left`` is None while
+# the count is unknown and 0 while the run waits only for its pin (nothing left to save).
+# On the canvas this notification is the only place the wait is told: the node shows no
+# progress text (the page's ``cutoff_wait`` events and the App's own waiting line remain).
 STAGES = frozenset({"rendering", "preparing_inputs", "encoding", "saving", "waiting_for_edits"})
 WAITING_STAGE = "waiting_for_edits"
 # Stages that show their node's native count; the others never show one (the
@@ -224,15 +227,17 @@ def note_stage(prompt: Any, node_id: Any, stage: str) -> None:
     _publish(prompt_id, force=True)
 
 
-def note_waiting(prompt: Any, node_id: Any, left: Any, kinds: Any = None) -> None:
+def note_waiting(prompt: Any, node_id: Any, left: Any, kinds: Any = None, text: Any = None) -> None:
     """The Editor's read gate waits for ``left`` edits (None: the run's list of edits has
-    not arrived yet) of ``kinds`` (``{label: n}``), worded by `run_cutoff.waiting_text`.
-    A no-op for unobserved prompts; noted again when what it waits for changes."""
+    not arrived yet; 0: only for its pin) of ``kinds`` (``{label: n}``). ``text`` is the
+    gate's sentence (`run_cutoff.waiting_notice`); without one, `run_cutoff.waiting_text`
+    words the count. A no-op for unobserved prompts; noted again when what it waits for
+    changes."""
     prompt_id = _prompt_id_for(prompt)
     if not prompt_id:
         return
     count = left if isinstance(left, int) and not isinstance(left, bool) else None
-    text = run_cutoff.waiting_text(count, kinds)
+    text = text.strip() if isinstance(text, str) and text.strip() else run_cutoff.waiting_text(count, kinds)
     with _LOCK:
         data = _DATA.get(prompt_id)
         if data is None or data["state"] in TERMINAL_STATES:

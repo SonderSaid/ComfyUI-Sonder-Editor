@@ -14,11 +14,13 @@ this Editor's project has committed, and fails visibly if one did not.
   this project: raises an ordinary exception, which ComfyUI reports as an
   ``execution_error`` at the Editor. The message names the edit kind, never a value.
 * **Otherwise it waits,** waking on every cutoff change and at least every 100 ms. It
-  checks ComfyUI's interrupt each time, sends progress text once a second to the
-  run's own client (never broadcast: an empty ``sid`` would reach every client, L4),
-  notes the ``waiting_for_edits`` stage, and pushes ``cutoff_wait`` to the page at
-  most four times a second when what it waits for changes. While an invited tab has
-  not listed its edits, the text names the tab.
+  checks ComfyUI's interrupt each time, notes the ``waiting_for_edits`` stage on the
+  run's notification with the sentence `waiting_notice` builds, and pushes
+  ``cutoff_wait`` to the page, each at most four times a second when what it waits
+  for changes. While an invited tab has not listed its edits, the sentence names the
+  tab. It sends no node progress text: ComfyUI drew that inside the Editor node and
+  it clipped the card (maintainer decision, 2026-12-11); the run notification, which
+  has its own clock, is the one place the wait is told.
 
 It holds nothing: no claim, no lease, no project lock, and it keeps no state of its
 own; everything it reads lives in `sdk_runs`.
@@ -30,8 +32,9 @@ edits committed, however long it then waits in the queue. Once the read state is
 ready, `await_read` returns the pin (``None`` only for a legacy replay, which reads
 live). The pin worker below takes it as soon as the read would go ahead, usually
 before the prompt worker reaches the Editor; a read that finds none asks for it and
-waits, saying "Keeping this run's project state" after a second. A pin that cannot be
-taken fails the read, naming its code; a stamped run never reads live.
+waits. The run's notification says "Keeping this run's project state" at once when
+the edits wait ends, or after a second for a run that never waited for edits. A pin
+that cannot be taken fails the read, naming its code; a stamped run never reads live.
 
 **The pin worker** is one daemon thread (`ensure_pin_worker`), never the event loop,
 the prompt worker or under ``sdk_runs._LOCK``: taking and releasing a pin block on
@@ -58,7 +61,6 @@ from .path_security import project_root
 logger = logging.getLogger(__name__)
 
 WAKE_SEC = 0.1
-PROGRESS_EVERY_SEC = 1.0
 WAIT_EVENT_MIN_SEC = 0.25
 
 NOT_RECORDED_MESSAGE = (
@@ -69,6 +71,8 @@ NOT_BOUND_MESSAGE = (
 # After this long waiting only for its pin, the read says so (Part 2.3).
 PIN_TEXT_AFTER_SEC = 1.0
 PIN_WAIT_TEXT = "Keeping this run's project state"
+# The wait before the run's list of edits arrived: how many there are is not known.
+RECORDING_TEXT = "Waiting for this run's edits to be recorded"
 # The pin worker's backstop wake: a missed signal costs at most this long.
 PIN_WORKER_WAKE_SEC = 1.0
 
@@ -92,31 +96,15 @@ def canonical_dir(project_dir: Any) -> str:
     return os.path.normcase(os.path.normpath(root)) if root else ""
 
 
-def _send_progress_text(text: str, node_id: str, client_id: str) -> None:
-    if not client_id:
-        return  # an empty sid broadcasts to every client (L4)
-    try:
-        from server import PromptServer  # ComfyUI's own; absent outside ComfyUI
-    except Exception:
-        return
-    instance = getattr(PromptServer, "instance", None)
-    sender = getattr(instance, "send_progress_text", None)
-    if callable(sender):
-        try:
-            sender(text, node_id, sid=client_id)
-        except Exception:
-            logger.debug("Could not send cutoff progress text", exc_info=True)
-
-
 # What a run waits for, in words (validation fixes Phase 2.2). The one vocabulary: an
 # edit's label (the page's gesture, such as "move item" or "scene fps", or a route
 # category, `cleanLabel`ed) maps to a noun, singular and plural. A few labels are
 # named exactly; any other is named by the first keyword it contains, in the order
 # below, so a new gesture label finds its kind without an entry here. A label with
 # none of them is an "edit". The read state counts its waiting edits per label
-# (`sdk_runs.waiting_kinds`); `waiting_text` builds the one sentence the progress
-# text, the run notice and the Sonder App all show. No second wording exists in JS:
-# the page shows ``waiting.text``.
+# (`sdk_runs.waiting_kinds`); `waiting_text` builds the one sentence the run notice
+# and the Sonder App show, and `waiting_notice` adds the gate's other waits. No second
+# wording exists in JS: the page shows ``waiting.text``.
 _EDIT_NOUN = ("edit", "edits")
 _TIMELINE_NOUN = ("timeline edit", "timeline edits")
 _KIND_NOUNS: dict[str, tuple[str, str]] = {
@@ -167,31 +155,29 @@ def waiting_text(left: Any, kinds: Any = None) -> str:
     return f"Waiting for {left} {plural} to save"
 
 
-def _wait_text(left: int | None, elapsed: float, tab: str | None = None, kinds: Any = None) -> str:
-    seconds = int(elapsed)
+def waiting_notice(left: Any, kinds: Any = None, tab: str | None = None) -> str:
+    """The read gate's sentence for the run notification: ``waiting_text``, or, while a
+    mounted tab the server asked has not listed its edits (Phase 1b.2), the tab by its
+    workflow name, or, before the run's list of edits arrived, that it is being
+    recorded. The node's progress text said these until the card stopped showing it."""
     if tab is not None:
-        # A mounted tab the server asked has not listed its edits yet (Phase 1b.2).
         named = f" ({tab})" if tab else ""
-        return f"Waiting for the editor tab{named} to list its edits ({seconds} s)"
-    text = waiting_text(left, kinds)
-    if not text:
-        return f"Waiting for this run's edits to be recorded ({seconds} s)"
-    return f"{text} ({seconds} s)"
+        return f"Waiting for the editor tab{named} to list its edits"
+    return waiting_text(left, kinds) or RECORDING_TEXT
 
 
 def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
                interrupt: Any = None,
-               progress: Callable[[str, str, str], None] | None = None,
-               stage: Callable[[int | None, dict[str, int]], None] | None = None,
+               stage: Callable[[int | None, dict[str, int], str], None] | None = None,
                *, clock: Callable[[], float] = time.monotonic) -> Any:
     """Wait until this Editor may read ``project_dir``; return its run pin, or None to
     read live (no stamp, or a legacy replay); raise when it must not read.
 
     ``interrupt`` has ``raise_if_set()`` (the Editor's `_ComfyInterruptSignal`).
-    ``progress(text, node_id, client_id)`` sends progress text (default: ComfyUI's
-    ``send_progress_text``, only for a non-empty client id). ``stage(left, kinds)`` notes
-    the ``waiting_for_edits`` stage on the run's notification, again whenever what it
-    waits for changes; ``kinds`` is ``{label: count}``.
+    ``stage(left, kinds, text)`` notes the ``waiting_for_edits`` stage on the run's
+    notification, again whenever what it waits for changes; ``kinds`` is ``{label:
+    count}`` and ``text`` the `waiting_notice` sentence. While it waits only for its pin
+    it notes ``left = 0`` (nothing left to save) with `PIN_WAIT_TEXT`.
     """
     editor_key = str(editor_key or "")
     node = prompt.get(editor_key) if isinstance(prompt, dict) else None
@@ -203,12 +189,10 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
     # The id may be given lazily: a run with no stamp never pays for resolving it.
     prompt_id = str((prompt_id() if callable(prompt_id) else prompt_id) or "")
     directory = canonical_dir(project_dir)
-    send = progress or _send_progress_text
     ensure_pin_worker()
-    started = clock()
-    last_progress = None
     last_event_at = None
     last_signature = None
+    last_told = None
     pending_signature = None
     while True:
         state = sdk_runs.cutoff_read_state(prompt_id, editor_key, directory)
@@ -216,7 +200,14 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
         if kind == sdk_runs.READ_READY:
             if state.get("verdict") == sdk_runs.VERDICT_LEGACY:
                 return None  # a replay of a released id reads live (not promised)
-            return _await_pin(prompt_id, editor_key, directory, str(project_dir or ""), interrupt, send, clock)
+            # A run that was told it waits for edits (or a tab) is told at once that the
+            # wait moved on, so the notice never names edits that already saved while the
+            # pin is taken and the project read.
+            waited = stage is not None and last_signature is not None
+            if waited:
+                _note_stage(stage, 0, {}, PIN_WAIT_TEXT)
+            return _await_pin(prompt_id, editor_key, directory, str(project_dir or ""), interrupt, stage, clock,
+                              told=waited)
         if kind == sdk_runs.READ_UNBOUND:
             raise CutoffReadError(NOT_RECORDED_MESSAGE if stamp[1] else NOT_BOUND_MESSAGE)
         if kind == sdk_runs.READ_FAIL:
@@ -231,42 +222,43 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
         now = clock()
         left = state.get("left")
         kinds = dict(state.get("kinds") or {})
-        if last_progress is None or now - last_progress >= PROGRESS_EVERY_SEC:
-            if last_progress is None and stage is not None:
-                _note_stage(stage, left, kinds)
-            last_progress = now
-            send(_wait_text(left, now - started, state.get("tab"), kinds), editor_key,
-                 str(state.get("client_id") or ""))
-        signature = (left, tuple(sorted(kinds.items())))
+        tab = state.get("tab")
+        signature = (left, tuple(sorted(kinds.items())), tab)
         if signature != last_signature:
             pending_signature = signature
-        # What it waits for changed: tell the page, and re-note the stage (every run,
-        # with a page or none: the notice names the kinds), at most four times a second.
+        # What it waits for changed: re-note the stage (every run, with a page or none:
+        # the notice names the kinds and the tab) and tell the page when the count or the
+        # kinds changed, at most four times a second. The first wait is told at once.
         if pending_signature is not None and (
                 last_event_at is None or now - last_event_at >= WAIT_EVENT_MIN_SEC):
-            if state.get("page_id"):
+            # What is sent is the current state (a value that bounced back inside the
+            # throttle is compared with what the page was last told, not with the queue).
+            told = signature[:2]
+            if state.get("page_id") and told != last_told:
                 sdk_runs.emit_cutoff_event({
                     "type": "wait", "page_id": state["page_id"], "submission": state.get("submission", ""),
                     "prompt_id": prompt_id, "left": left, "kinds": kinds,
                     "text": waiting_text(left, kinds)})
-            if stage is not None and last_signature is not None:
-                _note_stage(stage, left, kinds)  # the first was noted above
-            last_signature, pending_signature, last_event_at = pending_signature, None, now
+            if stage is not None:
+                _note_stage(stage, left, kinds, waiting_notice(left, kinds, tab))
+            last_signature, last_told, pending_signature, last_event_at = signature, told, None, now
         sdk_runs.wait_for_cutoff_change(WAKE_SEC)
 
 
-def _note_stage(stage: Callable[[Any, dict], None], left: Any, kinds: dict) -> None:
+def _note_stage(stage: Callable[[Any, dict, str], None], left: Any, kinds: dict, text: str) -> None:
     try:
-        stage(left, kinds)
+        stage(left, kinds, text)
     except Exception:
         logger.debug("Could not note the waiting stage", exc_info=True)
 
 
 def _await_pin(prompt_id: str, editor_key: str, directory: str, target: str, interrupt: Any,
-               send: Callable[[str, str, str], None], clock: Callable[[], float]) -> Any:
-    """The read state is ready: wait for this directory's pin and return it."""
+               stage: Callable[[Any, dict, str], None] | None, clock: Callable[[], float],
+               *, told: bool = False) -> Any:
+    """The read state is ready: wait for this directory's pin and return it. After
+    `PIN_TEXT_AFTER_SEC` the run's notification says so, once (``told``: already said
+    when the edits wait ended)."""
     started = clock()
-    last_progress = None
     while True:
         answer = sdk_runs.cutoff_read_pin(prompt_id, editor_key, directory, target)
         kind = answer.get("state")
@@ -281,11 +273,9 @@ def _await_pin(prompt_id: str, editor_key: str, directory: str, target: str, int
             raise CutoffReadError(message)
         if interrupt is not None:
             interrupt.raise_if_set()
-        now = clock()
-        waited = now - started
-        if waited >= PIN_TEXT_AFTER_SEC and (last_progress is None or now - last_progress >= PROGRESS_EVERY_SEC):
-            last_progress = now
-            send(f"{PIN_WAIT_TEXT} ({int(waited)} s)", editor_key, str(answer.get("client_id") or ""))
+        if not told and stage is not None and clock() - started >= PIN_TEXT_AFTER_SEC:
+            told = True
+            _note_stage(stage, 0, {}, PIN_WAIT_TEXT)
         sdk_runs.wait_for_cutoff_change(WAKE_SEC)
 
 

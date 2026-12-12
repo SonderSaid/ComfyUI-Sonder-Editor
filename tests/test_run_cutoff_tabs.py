@@ -420,8 +420,12 @@ def test_a_gone_tab_page_is_told_to_the_registry(clock):
 # -- the gate and its words ------------------------------------------------------------
 
 def test_the_wait_text_names_the_tab():
-    assert run_cutoff._wait_text(None, 3.2, LABEL) == f"Waiting for the editor tab ({LABEL}) to list its edits (3 s)"
-    assert run_cutoff._wait_text(None, 3.2, "") == "Waiting for the editor tab to list its edits (3 s)"
+    # The run notification's sentence (the node shows no progress text since the
+    # canvas save-wait fix); its own clock counts the seconds.
+    assert run_cutoff.waiting_notice(None, {}, LABEL) == f"Waiting for the editor tab ({LABEL}) to list its edits"
+    assert run_cutoff.waiting_notice(None, {}, "") == "Waiting for the editor tab to list its edits"
+    assert run_cutoff.waiting_notice(None, {}) == "Waiting for this run's edits to be recorded"
+    assert run_cutoff.waiting_notice(2, {"clip move": 2}) == "Waiting for 2 timeline edits to save"
 
 
 def test_the_gate_fails_a_run_whose_tab_never_answers(clock, monkeypatch):

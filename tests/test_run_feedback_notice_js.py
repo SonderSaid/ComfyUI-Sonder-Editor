@@ -127,6 +127,26 @@ assert.equal(list.length, 1);
 console.log('ok');
 '''
 
+WAITING_ESTIMATE = r'''
+// The run's wait is told only here (the node shows no progress text). The sealing
+// page's save estimate goes with edits still saving, never with the pin wait.
+const d = driver({estimate: () => 3000});
+d.applyRecord(rec('a', 1, 'running', {stage: 'waiting_for_edits', elapsed_ms: 100,
+    waiting: {left: 2, text: 'Waiting for 2 timeline edits to save'}}));
+assert.equal(list[0].verb, 'Waiting for 2 timeline edits to save');
+assert.match(list[0].message, /about 3 s/);
+d.applyRecord(rec('a', 2, 'running', {stage: 'waiting_for_edits', elapsed_ms: 900,
+    waiting: {left: null, text: 'Waiting for the editor tab (Shot A) to list its edits'}}));
+assert.equal(list[0].verb, 'Waiting for the editor tab (Shot A) to list its edits');
+assert.match(list[0].message, /about 3 s/, 'an uncounted wait is still for edits');
+d.applyRecord(rec('a', 3, 'running', {stage: 'waiting_for_edits', elapsed_ms: 1500,
+    waiting: {left: 0, text: "Keeping this run's project state"}}));
+assert.equal(list.length, 1);
+assert.equal(list[0].verb, "Keeping this run's project state");
+assert.doesNotMatch(list[0].message, /about/, 'nothing is left to save while it keeps its project state');
+console.log('ok');
+'''
+
 BATCH = r'''
 // A batch of three: one live toast with "+N waiting"; earlier outcomes become
 // receipts that coalesce and still list their runs; the last run resolves the live toast.
@@ -442,7 +462,8 @@ def run(body, tmp_path, name):
     assert result.stdout.strip().endswith('ok'), result.stdout
 
 
-@pytest.mark.parametrize('name,body', [('model', MODEL), ('single', SINGLE), ('batch', BATCH), ('read', READ),
+@pytest.mark.parametrize('name,body', [('model', MODEL), ('single', SINGLE), ('waiting_estimate', WAITING_ESTIMATE),
+                                       ('batch', BATCH), ('read', READ),
                                        ('app', APP), ('coalesce', COALESCE),
                                        ('removed_sources', REMOVED_SOURCES), ('save_outcome', SAVE_OUTCOME)])
 def test_run_notifications(tmp_path, name, body):
