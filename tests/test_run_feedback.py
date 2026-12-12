@@ -178,6 +178,24 @@ def test_declared_stages_counts_and_the_saving_stage_shows_no_count(clean):
     assert saving["stage"] == "saving" and saving["count"] is None
 
 
+def test_the_waiting_stage_carries_the_sentence_that_names_its_kinds(clean):
+    """Validation fixes Phase 2.2 (528): the record says what the run waits for, in the
+    one sentence `run_cutoff.waiting_text` builds; a note with new kinds re-publishes."""
+    prompt = bind()
+    start("p1", prompt)
+    sdk_progress.observe("executing", {"prompt_id": "p1", "node": "1"})
+    run_feedback.note_waiting(prompt, "1", None, {})
+    first = records(clean)[-1]
+    assert first["stage"] == "waiting_for_edits" and first["waiting"] == {"left": None, "text": ""}
+    run_feedback.note_waiting(prompt, "1", 1, {"media sync": 1})
+    assert records(clean)[-1]["waiting"] == {"left": 1, "text": "Waiting for the media sync to save"}
+    run_feedback.note_waiting(prompt, "1", 3, {"timeline edit": 2, "prompt edit": 1})
+    assert records(clean)[-1]["waiting"] == {"left": 3, "text": "Waiting for 3 edits to save"}
+    # The older one-argument call still works: no kinds, only the count.
+    run_feedback.note_waiting(prompt, "1", 2)
+    assert records(clean)[-1]["waiting"] == {"left": 2, "text": "Waiting for 2 edits to save"}
+
+
 def test_counts_are_throttled_and_the_trailing_update_carries_the_latest(clean):
     """Audit #5: the trailing update is built when it fires, never frozen."""
     prompt = bind()

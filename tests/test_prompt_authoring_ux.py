@@ -138,7 +138,11 @@ def _run_node(script: str):
         widget = _source("web/js/editor_widget.js")
         errors = widget[widget.index("const PROJECT_ERROR_MESSAGES"):
                         widget.index("export function importFailureMessage")]
-        script = errors + script
+        # The map's version-conflict default is api_client.js's sentence.
+        api = _source("web/js/api_client.js")
+        sentence = api[api.index("export const PROJECT_VERSION_CONFLICT_MESSAGE"):]
+        sentence = sentence[len("export "):sentence.index(";") + 1]
+        script = sentence + chr(10) + errors + script
     result = subprocess.run(
         [node, "--input-type=module"], input=script, capture_output=True,
         text=True, encoding="utf-8")
@@ -7130,13 +7134,15 @@ console.log(JSON.stringify(calls));
             "tier": "warning",
             "message": 'Deleting "Saloon" was refused — the project changed elsewhere.'
                        " Reloading the latest version.",
-            "detail": "Project changed",
+            # A conflict's message is its sentence; it is never repeated as detail.
+            "detail": None,
             "source": "project-mutation-failed",
         },
         {
             "tier": "warning",
             "message": 'Duplicating "Saloon" was refused — the project changed elsewhere.',
-            "detail": "Project changed",
+            # A conflict's message is its sentence; it is never repeated as detail.
+            "detail": None,
             "source": "project-mutation-failed",
         },
         {

@@ -2172,6 +2172,16 @@ def _not_live(code: str, words: str) -> dict[str, Any]:
             "reason": code, "message": f"{words}; nothing was generated. Generate again."}
 
 
+def waiting_kinds(labels: Any) -> dict[str, int]:
+    """How many waiting edits each label holds, ``{label: n}``; an unlabeled edit counts
+    as ``edit`` (validation fixes Phase 2.2). `run_cutoff.waiting_text` words it."""
+    counts: dict[str, int] = {}
+    for label in labels or ():
+        key = str(label or "") or "edit"
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def cutoff_session_state(sub_id: Any) -> dict[str, Any]:
     """What a Sonder App Generate waits for before it builds: ``{"state", ...}``.
 
@@ -2180,7 +2190,7 @@ def cutoff_session_state(sub_id: Any) -> dict[str, Any]:
     unknown, or a submission that is not live (a page id the server never issued, one
     expired, released, abandoned or capped, a damaged list, a page gone before its
     list), with ``code``, ``label`` and a Generate ``message``; else ``wait`` with
-    ``left`` (None until the list arrives) and ``kinds``. A list with no session item is
+    ``left`` (None until the list arrives) and ``kinds`` (``{label: n}``). A list with no session item is
     ready: its project items are waited for in each child's Editor.
     """
     now = time.time()
@@ -2198,7 +2208,7 @@ def cutoff_session_state(sub_id: Any) -> dict[str, Any]:
                 if page is None or _page_gone_locked(page, now):
                     return _not_live("page_gone_before_list",
                                      "This Generate's page closed before its edits were recorded")
-                return {"state": SESSION_WAIT, "left": None, "kinds": []}
+                return {"state": SESSION_WAIT, "left": None, "kinds": {}}
             if sub_id in _CUTOFF_RELEASED:
                 return _not_live("released", "This Generate's record of its edits was released")
             if sub_id in _CUTOFF_TOMBSTONES:
@@ -2223,7 +2233,7 @@ def cutoff_session_state(sub_id: Any) -> dict[str, Any]:
         if not sub["items_known"]:
             if page is None or _page_gone_locked(page, now):
                 return _not_live("page_gone_before_list", "This Generate's page closed before its edits were recorded")
-            return {"state": SESSION_WAIT, "left": None, "kinds": []}
+            return {"state": SESSION_WAIT, "left": None, "kinds": {}}
         waiting, failures = [], []
         for item_id, category in sub["session_items"].items():
             outcome, code = _outcome_locked(page, item_id, now)
@@ -2237,7 +2247,7 @@ def cutoff_session_state(sub_id: Any) -> dict[str, Any]:
         if failures:
             return _session_fail(failures)
         if waiting:
-            return {"state": SESSION_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
+            return {"state": SESSION_WAIT, "left": len(waiting), "kinds": waiting_kinds(waiting)}
         return {"state": SESSION_READY}
 
 
@@ -2809,7 +2819,7 @@ def _lost_read_locked(sub: dict[str, Any], directory: str, now: float,
             deciding.append(record)
             lost += bad
     if waiting:
-        return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
+        return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": waiting_kinds(waiting)}
     if consume:
         for record in deciding:
             _end_lost_record_locked(record)
@@ -3215,7 +3225,8 @@ def _matches(directory: str, item_dir: str) -> bool:
 
 
 def cutoff_read_state(prompt_id: Any, editor_key: Any, directory: str) -> dict[str, Any]:
-    """What one Editor's read waits for: ``{"state", "left", "kinds", "message", ...}``.
+    """What one Editor's read waits for: ``{"state", "left", "kinds", "message", ...}``;
+    ``kinds`` counts the waiting edits per label (`waiting_kinds`).
 
     ``directory`` is the Editor's canonical project directory (`run_cutoff.canonical_dir`).
     Only this project's items hold it; the list's arrival is the only shared wait.
@@ -3258,17 +3269,17 @@ def _submission_read_locked(sub: dict[str, Any], directory: str, now: float, bas
         if failures:
             return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
         if tab_waiting is not None:
-            return {**base, "state": READ_WAIT, "left": None, "kinds": [], "tab": tab_waiting}
+            return {**base, "state": READ_WAIT, "left": None, "kinds": {}, "tab": tab_waiting}
         if late_waiting:
             return {**base, "state": READ_WAIT, "left": len(late_waiting),
-                    "kinds": sorted(set(filter(None, late_waiting)))}
+                    "kinds": waiting_kinds(late_waiting)}
         return _lost_read_locked(sub, directory, now, base, consume=consume) or {**base, "state": READ_READY}
     page = _CUTOFF_PAGES.get(sub["page_id"])
     if not sub["items_known"]:
         if page is None or _page_gone_locked(page, now):
             return {**base, "state": READ_FAIL, "verdict": OUTCOME_UNKNOWN,
                     "message": _failure_message([("", OUTCOME_UNKNOWN, "page_gone_before_list")])}
-        return {**base, "state": READ_WAIT, "left": None, "kinds": []}
+        return {**base, "state": READ_WAIT, "left": None, "kinds": {}}
     waiting, failures = [], []
     for item_id, (item_dir, item_project) in sub["item_kinds"].items():
         if not _matches(directory, item_dir):
@@ -3288,11 +3299,11 @@ def _submission_read_locked(sub: dict[str, Any], directory: str, now: float, bas
         return {**base, "state": READ_FAIL, "verdict": failures[0][1], "message": _failure_message(failures)}
     if tab_waiting is not None:
         # A tab has not listed yet: how many edits it holds is not known.
-        return {**base, "state": READ_WAIT, "left": None, "kinds": sorted(set(filter(None, waiting))),
+        return {**base, "state": READ_WAIT, "left": None, "kinds": waiting_kinds(waiting),
                 "tab": tab_waiting}
     waiting.extend(invite_waiting)
     if waiting:
-        return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": sorted(set(filter(None, waiting)))}
+        return {**base, "state": READ_WAIT, "left": len(waiting), "kinds": waiting_kinds(waiting)}
     return _lost_read_locked(sub, directory, now, base, consume=consume) or {**base, "state": READ_READY}
 
 

@@ -38,7 +38,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from . import sdk_progress, sdk_runs
+from . import run_cutoff, sdk_progress, sdk_runs
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +52,8 @@ EPOCH = uuid.uuid4().hex[:12]
 TOKEN_PREFIX = "run:"  # Expiry: retire when sdk_progress keys watches by prompt id alone.
 
 # ``waiting_for_edits``: the Editor's read gate waits for the run's pre-cutoff edits
-# (Run Marks the Cutoff); the record then carries ``waiting: {"left": n | None}``.
+# (Run Marks the Cutoff); the record then carries ``waiting: {"left": n | None, "text"}``,
+# ``text`` the one sentence (`run_cutoff.waiting_text`), "" while the count is unknown.
 STAGES = frozenset({"rendering", "preparing_inputs", "encoding", "saving", "waiting_for_edits"})
 WAITING_STAGE = "waiting_for_edits"
 # Stages that show their node's native count; the others never show one (the
@@ -84,7 +85,7 @@ def _new(prompt_id: str) -> dict[str, Any]:
     return {
         "prompt_id": prompt_id, "seq": 0, "receipt_rev": 1, "sent_receipt_rev": 0,
         "state": "queued", "queued_at": now, "started_at": 0.0,
-        "stage": "", "stage_node": "", "node": "", "display": "", "count": None, "waiting_left": None,
+        "stage": "", "stage_node": "", "node": "", "display": "", "count": None, "waiting_left": None, "waiting_text": "",
         "queued_receipt": [], "windows": {}, "jobs": {}, "modes": None,
         "removed_sources": {},
         "aliases": [], "terminal": None, "terminal_sent": False,
@@ -223,17 +224,21 @@ def note_stage(prompt: Any, node_id: Any, stage: str) -> None:
     _publish(prompt_id, force=True)
 
 
-def note_waiting(prompt: Any, node_id: Any, left: Any) -> None:
+def note_waiting(prompt: Any, node_id: Any, left: Any, kinds: Any = None) -> None:
     """The Editor's read gate waits for ``left`` edits (None: the run's list of edits has
-    not arrived yet). A no-op for unobserved prompts."""
+    not arrived yet) of ``kinds`` (``{label: n}``), worded by `run_cutoff.waiting_text`.
+    A no-op for unobserved prompts; noted again when what it waits for changes."""
     prompt_id = _prompt_id_for(prompt)
     if not prompt_id:
         return
+    count = left if isinstance(left, int) and not isinstance(left, bool) else None
+    text = run_cutoff.waiting_text(count, kinds)
     with _LOCK:
         data = _DATA.get(prompt_id)
         if data is None or data["state"] in TERMINAL_STATES:
             return
-        data["waiting_left"] = left if isinstance(left, int) and not isinstance(left, bool) else None
+        data["waiting_left"] = count
+        data["waiting_text"] = text
     note_stage(prompt, node_id, WAITING_STAGE)
 
 
@@ -620,7 +625,7 @@ def _compose(prompt_id: str, bound: dict | None, prompt: Any, full: bool,
         "receipt_rev": data["receipt_rev"],
     }
     if stage == WAITING_STAGE:
-        record["waiting"] = {"left": data.get("waiting_left")}
+        record["waiting"] = {"left": data.get("waiting_left"), "text": data.get("waiting_text", "")}
     if data["terminal"] is not None:
         record["terminal"] = dict(data["terminal"])
     if full or data["receipt_rev"] != data["sent_receipt_rev"]:

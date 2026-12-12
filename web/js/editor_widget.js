@@ -628,6 +628,8 @@ import {
     isUnknownWriteOutcome,
     mutationRequestIdOf,
     postProjectJsonWithReconcile,
+    PROJECT_VERSION_CONFLICT_MESSAGE,
+    projectErrorDetail,
     projectErrorFromAnswer,
     readApplied,
     readEnded,
@@ -707,7 +709,7 @@ function coerceBoolean(value, defaultValue = false) {
 
 const PROJECT_ERROR_MESSAGES = {
     project_version_conflict: {
-        default: "The project changed while this operation was running. Try again.",
+        default: PROJECT_VERSION_CONFLICT_MESSAGE,
         preview: "The preview could not refresh because the project changed while it was compiling. Any previous preview remains visible; your next edit will try again.",
         history: "The project kept changing while scene history was applied. Try again.",
     },
@@ -3695,9 +3697,11 @@ export class EditorWidget {
         // read "…was refused ×3" over a gesture that may well have committed. It also
         // split the outage class away from the sticky errors `_queueProjectMutation`
         // already emits, which stacks a fresh toast per gesture instead of counting them.
+        // A conflict's message is a sentence already (`PROJECT_VERSION_CONFLICT_MESSAGE`)
+        // and says what this notice says, so it is not repeated as `detail`.
         (conflicted ? notifyWarning : notifyError)(message, {
             source: "project-mutation-failed",
-            detail: error?.message || null,
+            detail: conflicted ? null : (error?.message || null),
         });
     }
 
@@ -4726,7 +4730,7 @@ export class EditorWidget {
                 label: "create custom Reference recipe",
                 failureMessage: (error) => Number.isInteger(error?.status)
                     ? "The custom recipe could not be created." : undefined,
-                failureDetail: (error) => error?.payload?.error || error?.message || null,
+                failureDetail: projectErrorDetail,
             }).then(() => "ok", () => "failed");
         // A copy: a recipe left on the timeline's own entry would be re-sent
         // by its next lock or rename.
@@ -9989,7 +9993,7 @@ export class EditorWidget {
                 historyEntry,
                 diagnostics,
                 failureMessage: "The Reference item could not be deleted.",
-                failureDetail: (error) => error?.payload?.error || error?.message || null,
+                failureDetail: projectErrorDetail,
                 failureTier: "warning",
             });
         } catch (error) {
@@ -10222,7 +10226,7 @@ export class EditorWidget {
                 historyEntry,
                 diagnostics,
                 failureMessage: surface.failureMessage,
-                failureDetail: (error) => error?.payload?.error || error?.message || null,
+                failureDetail: projectErrorDetail,
                 failureTier: "warning",
             });
             if (!result) outcome = "refused";
@@ -16667,7 +16671,7 @@ export class EditorWidget {
                         this._referenceRefusedCreateIds?.has(String(member?.member_id || "")))
                     ? "The new Library member was not saved, so it could not be staged."
                     : "The Reference item could not be staged.",
-                failureDetail: (error) => error?.payload?.error || error?.message || null,
+                failureDetail: projectErrorDetail,
                 failureTier: "warning",
             });
         } catch (error) {
@@ -24690,7 +24694,9 @@ export class EditorWidget {
             void this._fetchAssets({ reason: "guide_frame_unconfirmed" });
             return;
         }
-        const detail = error?.payload && typeof error.payload === "object" ? error.payload.error || "" : "";
+        // The body's own text; a version conflict's body names only its code.
+        const detail = error?.code === "project_version_conflict" ? projectErrorDetail(error)
+            : error?.payload && typeof error.payload === "object" ? error.payload.error || "" : "";
         notifyWarning(detail ? `The frame was not added. ${detail}` : "The frame was not added. Try again.");
     }
 

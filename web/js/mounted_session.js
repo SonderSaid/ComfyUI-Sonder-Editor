@@ -76,8 +76,19 @@ export function releaseReason(reason, owner = null) {
     return String(reason || "");
 }
 
-/** What a released tab says, by reason (Phase 1b.1, bug A). */
-export function releasedPageText(reason) {
+export const RUN_NOT_STARTED_LINE = "The Run you pressed here was not started.";
+
+/**
+ * What a released tab says, by reason (Phase 1b.1, bug A). `runNotStarted`: a Run
+ * pressed here was refused because the tab lost the editor (`owner_changed`), so
+ * the canvas never ran it (validation fixes Phase 2.3, 565). It leads the detail.
+ */
+export function releasedPageText(reason, { runNotStarted = false } = {}) {
+    const copy = releasedPageCopy(reason);
+    return runNotStarted ? { ...copy, more: `${RUN_NOT_STARTED_LINE} ${copy.more}` } : copy;
+}
+
+function releasedPageCopy(reason) {
     switch (reason) {
     case "fullscreen":
         return { text: "The editor was opened on the canvas.", more: "This tab no longer edits. You can close it." };

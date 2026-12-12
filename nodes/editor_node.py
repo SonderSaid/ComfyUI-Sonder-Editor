@@ -1035,7 +1035,8 @@ class SonderEditor:
                 # It holds nothing; no stamp costs a lookup and reads live.
                 pin = run_cutoff.await_read(
                     prompt, lambda: _executing_prompt_id(prompt), unique_id, project_dir, interrupt,
-                    stage=lambda left: _note_run_feedback("note_waiting", prompt, unique_id, left))
+                    stage=lambda left, kinds: _note_run_feedback(
+                        "note_waiting", prompt, unique_id, left, kinds))
                 proj = _load_read_model(project_dir, pin)
 
             proj_fps = proj.fps

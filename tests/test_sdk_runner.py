@@ -1282,6 +1282,10 @@ def test_generate_names_nodes_missing_since_a_replace(world):
 
 from server import write_request  # noqa: E402
 
+# What the App's waiting parent carries: per-kind counts and the one sentence
+# (validation fixes Phase 2.2).
+WAITING_CONTROLS = {"left": 1, "kinds": {"Controls change": 1}, "text": "Waiting for the Controls change to save"}
+
 
 @pytest.fixture
 def quick_poll(monkeypatch):
@@ -1332,7 +1336,7 @@ def test_a_generate_waits_for_its_session_items_then_submits_stamped_children(wo
         task = asyncio.create_task(world.runner.generate(
             session, tab_session_id="tab-1", count=2, editor_values=editor_values(), editor_values_seq=1,
             cutoff={"submission": sub, "pending": True}))
-        await until(lambda: session.runs and session.runs[0].waiting == {"left": 1, "kinds": ["Controls change"]})
+        await until(lambda: session.runs and session.runs[0].waiting == WAITING_CONTROLS)
         waiting = session.runs[0]
         public = waiting.public()
         # Reserved against the cap: the parent plus one more take.
@@ -1345,7 +1349,7 @@ def test_a_generate_waits_for_its_session_items_then_submits_stamped_children(wo
         return session, waiting, state, position, result
 
     session, parent, state, position, result = asyncio.run(go())
-    assert state == (1, 1, "submitting", {"left": 1, "kinds": ["Controls change"]}, [], 2)
+    assert state == (1, 1, "submitting", WAITING_CONTROLS, [], 2)
     assert position == 40
     assert result["run_ids"][0] == parent.run_id and len(result["run_ids"]) == 2
     stamps = [graph["1"]["_meta"]["sonder_cutoff"] for graph in world.client.submitted]

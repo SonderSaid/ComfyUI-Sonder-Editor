@@ -55,6 +55,7 @@ for the canvas with no time limit; until the canvas starts it, **Cancel**
 stops it.
 
 After **Force Release** on the card, the mounted tab stops editing; close it.
+A View pane **Run** still waiting for the canvas then does not run.
 
 Reloading the tab keeps your scene and any run in progress.
 

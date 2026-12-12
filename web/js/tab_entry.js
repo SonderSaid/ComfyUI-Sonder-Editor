@@ -9,7 +9,7 @@ import { modelMessage } from "./launcher_view.js";
 import { createMountedControlsHost } from "./controls_host_remote.js";
 import { commitPanelsForRun } from "./controls_run_wait.js";
 import { getRunCutoff, installOutcomeTeller, installRunCutoff, pageChannelUrl, toldText } from "./run_cutoff.js";
-import { createRunOutputsClient, createRunRequestClient } from "./run_outputs_client.js";
+import { createRunOutputsClient, createRunRequestClient, refusedForOwnerChange } from "./run_outputs_client.js";
 import { createMountedViewsHost, createSdkViewsHost } from "./views_hosts.js";
 import { newSessionId } from "./session_ids.js";
 import { createPageDisplacement, createRunReadDriver, heartbeatAction, mountedRefusalText, mountedSecret, ownerChangeAction, releasedPageText, releaseReason, storedMountedSecret } from "./mounted_session.js";
@@ -1195,18 +1195,38 @@ async function main() {
         },
         // The canvas took the editor back, or this tab's session ended (Phase 1b.1,
         // bug A): no Take over, the tab is done.
+        // A Run pressed here that the canvas never ran (validation fixes Phase 2.3):
+        // the server refuses a request still waiting when the tab loses the editor
+        // (`owner_changed`). The request client reads each one still followed once
+        // more now, since this page's hints stopped with its work, and the blocker
+        // adds the line when such an answer arrives. A request the canvas claimed
+        // before the release ends queued: no line.
         showReleased: (reason) => {
             tabDiagRecord("tab_released", { reason });
             setStatus("");
             document.body.classList.add("ready");
             blocker.style.display = "none";
             statusPill.remove();
-            const copy = releasedPageText(reason);
-            createPageBlocker().show({
-                text: copy.text,
-                more: copy.more,
-                action: { label: "Close tab", onClick: () => window.close() },
-            });
+            const releasedBlocker = createPageBlocker();
+            const showCopy = () => {
+                const runNotStarted = runRequests.settled().some(refusedForOwnerChange);
+                const copy = releasedPageText(reason, { runNotStarted });
+                releasedBlocker.show({
+                    text: copy.text,
+                    more: copy.more,
+                    action: { label: "Close tab", onClick: () => window.close() },
+                });
+                return runNotStarted;
+            };
+            if (!showCopy()) {
+                const stop = runRequests.onSettled((outcome) => {
+                    if (!refusedForOwnerChange(outcome)) return;
+                    stop();
+                    tabDiagRecord("tab_released_run_not_started", { request_id: outcome.request_id });
+                    showCopy();
+                });
+            }
+            runRequests.ownerEnded();
         },
     });
     const releaseThisTab = (reason) => {

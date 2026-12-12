@@ -61,7 +61,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import control_descriptors, control_expectations, controls_snapshot, launcher_state, prompt_graph, run_control, run_feedback, sdk_proxy, sdk_progress, sdk_runs, sdk_templates, session_registry, validation_refusal, write_request
+from . import control_descriptors, control_expectations, controls_snapshot, launcher_state, prompt_graph, run_control, run_cutoff, run_feedback, sdk_proxy, sdk_progress, sdk_runs, sdk_templates, session_registry, validation_refusal, write_request
 from .control_manifest import RELAY_CLASS_TYPE
 from .editor_inputs import clean_editor_value, clean_editor_values, editor_optional_inputs
 from .sdk_install import install_state, uninstall_running
@@ -174,7 +174,8 @@ class SdkRun:
     placed_count: int = 0
     gallery_count: int = 0
     # A parent waiting for the edits made before its click (Run cutoff Part 1.4):
-    # ``{"left", "kinds"}`` until its wait ends, else None.
+    # ``{"left", "kinds": {label: n}, "text"}`` until its wait ends, else None;
+    # ``text`` is `run_cutoff.waiting_text`, the sentence the App shows.
     waiting: dict | None = None
     # The cutoff submission this run's admission still holds (an unconfirmed
     # submit): let go when presence or run_finished resolves the run.
@@ -1072,7 +1073,7 @@ class SdkRunner:
                 parent = SdkRun(
                     run_id=f"run-{uuid.uuid4().hex[:12]}", token="", session_id=session.session_id, index=1,
                     count=count, template_id=template_id, template_name=self._template_names.get(template_id, ""),
-                    purpose=purpose, waiting={"left": None, "kinds": []},
+                    purpose=purpose, waiting={"left": None, "kinds": {}, "text": ""},
                 )
                 cutoff.parent = parent
                 session.runs.append(parent)
@@ -1172,7 +1173,9 @@ class SdkRunner:
                 if state["state"] == sdk_runs.SESSION_FAIL:
                     raise SdkError(state["message"], state["code"], 409, label=state.get("label", ""),
                                    reason=state.get("reason", ""), stale=stale)
-                waiting = {"left": state.get("left"), "kinds": list(state.get("kinds") or [])}
+                kinds = dict(state.get("kinds") or {})
+                waiting = {"left": state.get("left"), "kinds": kinds,
+                           "text": run_cutoff.waiting_text(state.get("left"), kinds)}
                 if parent.waiting != waiting:
                     parent.waiting = waiting
                     self._emit(session)

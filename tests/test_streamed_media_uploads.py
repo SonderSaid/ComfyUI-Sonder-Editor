@@ -536,6 +536,10 @@ def test_upload_errors_keep_codes_and_name_failed_file(host_kind):
         pytest.skip("node is required for browser helper tests")
     source = (Path(__file__).parents[1] / "web/js/editor_widget.js").read_text(encoding="utf-8")
     helpers = source[source.index("const PROJECT_ERROR_MESSAGES"):source.index("export function buildProjectAssetViewURL")]
+    # The map's version-conflict default is api_client.js's sentence.
+    api = (Path(__file__).parents[1] / "web/js/api_client.js").read_text(encoding="utf-8")
+    sentence = api[api.index("export const PROJECT_VERSION_CONFLICT_MESSAGE"):]
+    helpers = sentence[len("export "):sentence.index(";") + 1] + "\n" + helpers
     uploads = source[source.index("export async function importFileIntoProject"):source.index("// ── Constants")]
     method = source[source.index("    async _importFilesWithProgressWithinGesture("):source.index("    async _importFile(file")]
     if host_kind == "dormant":

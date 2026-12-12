@@ -44,7 +44,7 @@ the first identity's connection (into its grace) before it opens the new one.
   ``cutoff_items`` is (``ok``, ``not_invited``, ``malformed``).
 
 **Server to page.** ``cutoff_ping``; ``cutoff_outcome {id, outcome, code}``;
-``cutoff_wait {submission, prompt_id, left, kinds}``; ``cutoff_failed {submission,
+``cutoff_wait {submission, prompt_id, left, kinds: {label: n}, text}``; ``cutoff_failed {submission,
 prompt_id, reason}``; ``cutoff_join_ask {submission, project_id, host_id}`` and
 ``cutoff_join_cancel {submission}`` (Phase 1b.2); ``cutoff_bound {submission,
 projects}`` once a run's projects resolved (also when that is none) and
@@ -107,9 +107,12 @@ def _event_message(event: dict[str, Any]) -> dict[str, Any] | None:
         return {"type": message_type, "submission": event.get("submission", ""),
                 "project_id": event.get("project_id", ""), "host_id": event.get("host_id", "")}
     if message_type == "cutoff_wait":
+        kinds = event.get("kinds") if isinstance(event.get("kinds"), dict) else {}
         return {"type": message_type, "submission": event.get("submission", ""),
                 "prompt_id": event.get("prompt_id", ""), "left": event.get("left"),
-                "kinds": list(event.get("kinds") or [])}
+                "kinds": {str(kind): int(count) for kind, count in kinds.items()
+                          if isinstance(count, int) and not isinstance(count, bool)},
+                "text": str(event.get("text") or "")}
     return {"type": message_type, "submission": event.get("submission", ""),
             "prompt_id": event.get("prompt_id", ""), "reason": event.get("reason", "")}
 

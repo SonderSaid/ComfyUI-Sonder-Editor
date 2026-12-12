@@ -50,7 +50,7 @@ import {
 } from "./editor_graph_lifecycle.js";
 import { createEditorNodeSurface } from "./editor_node_surface.js";
 import { observeWidgetValue } from "./widget_value_observer.js";
-import { createBridgeFolderReads } from "./bridge_folder_reads.js";
+import { bridgePickersMissTheirFolder, createBridgeFolderReads } from "./bridge_folder_reads.js";
 import { getProjectVersion } from "./api_client.js";
 
 injectSonderFontFaces();
@@ -209,6 +209,8 @@ const listProjectAssetFolders = createBridgeFolderReads({
     fetchFolders: fetchProjectAssetFolders,
     getVersion: getProjectVersion,
 });
+// The Save Bridge nodes with an installed folder picker, until they are removed.
+const bridgeFolderPickers = new Set();
 
 function notifySourceWorkflow(message, tier = "warning") {
     console.info(`[Sonder] ${message}`);
@@ -777,14 +779,22 @@ async function syncBridgeTargetFolderWidget(node) {
 
     const projectId = getSaveBridgeProjectId(node);
     let folders = [];
+    // What the last read listed (null when none answered): a run end compares the
+    // committed label with it (`refreshBridgeFolderPickersAfterRun`).
+    let listed = null;
     if (projectId) {
         try {
             folders = await listProjectAssetFolders(projectId);
+            listed = uniqueFolderValues(folders).filter(Boolean);
         } catch (error) {
             console.warn("[Sonder] Failed to load bridge folder suggestions:", error);
         }
     }
     if (syncToken !== node._sonderBridgeFolderSyncToken) return [];
+    node._sonderBridgeFolderListed = listed;
+    for (const label of node._sonderBridgeLabelsQueued || []) {
+        if (listed?.includes(label)) node._sonderBridgeLabelsQueued.delete(label);
+    }
 
     // The widget is the authority; the box shows a draft only while it is being
     // edited, so a sync can never put stale box text back over a newer value.
@@ -932,6 +942,12 @@ function installBridgeFolderPicker(node) {
 
     node._sonderBridgeFolderInput = input;
     node._sonderBridgeFolderDatalist = datalist;
+    bridgeFolderPickers.add(node);
+    const origOnRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        bridgeFolderPickers.delete(this);
+        return origOnRemoved?.apply(this, arguments);
+    };
     observeWidgetValue(node, "target_folder", () => showExternalBridgeFolder(node, folderWidget, input));
 
     const origOnConfigure = node.onConfigure;
@@ -986,9 +1002,11 @@ function getTrackedBridgeEditorNodes() {
 // bridges and returned any job the run left running. It is the only moment a
 // bridge's assets are known to have landed; ComfyUI's own "queue empty" status
 // arrives before that, so the ladder below only refreshes early and never decides.
-async function handleRunFinished(editorNode) {
+async function handleRunFinished(editorNode, event = null) {
     const controller = editorNode?._sonderController;
     if (!controller) return;
+    // A run that saved anything may have registered a Save Bridge folder label.
+    if (event?.take_saved) void refreshBridgeFolderPickersAfterRun(getEditorProjectId(editorNode));
     try {
         if (pendingBridgeEditorNodeIds.has(editorNode.id)) {
             await controller.handleBridgeExecutionSettled?.({ attemptIndex: "run_finished" });
@@ -1013,6 +1031,60 @@ function scheduleBridgeTrackingExpiry(editorNode) {
         editorNode._sonderController?.completeBridgeExecutionTracking?.();
         pendingBridgeEditorNodeIds.delete(editorNode.id);
     }, RUN_FINISHED_GRACE_MS);
+}
+
+// Validation fixes Phase 2.4 (517): a saving run end (`run_finished` with
+// `take_saved`) checks the folder labels of every Save Bridge of the project that
+// can run: its current label and the labels it held when this page registered a
+// run since (a run queued under a new label, then switched to a listed one). When
+// one is a label its picker's last read did not list, the bridge may have
+// registered it: one fresh read of the project's folders (past the reads' 5 s
+// reuse), and every picker of that project shows it before its first click; the
+// picker reads on focus too late for the list it opens. A run into folders
+// already listed reads nothing. A bypassed or muted bridge never saves, so it is
+// not checked. A runnable bridge whose label never registers (its input left
+// unconnected, nothing to save) costs one read per saving run end of its project
+// while it stays on the page. The canvas cannot say which bridges ran: ComfyUI
+// calls `onExecuted` only for a node with UI output, and the Save Bridge has none.
+// Ungated, as a run end is not an edit (`architecture.md`, change certificates).
+const LITEGRAPH_MODE_NEVER = 2;
+const LITEGRAPH_MODE_BYPASS = 4;
+const BRIDGE_QUEUED_LABELS_KEPT = 8;
+function bridgeFolderValue(node) {
+    return normalizeFolderValue(node?.widgets?.find((widget) => widget.name === "target_folder")?.value);
+}
+// A run was registered: each picker's label may be the one its bridge saves under,
+// whatever the box holds by the time the run ends. A read that lists a label drops it.
+function noteQueuedBridgeLabels() {
+    for (const node of bridgeFolderPickers) {
+        const value = bridgeFolderValue(node);
+        if (!value || node._sonderBridgeFolderListed?.includes(value)) continue;
+        const queued = node._sonderBridgeLabelsQueued ||= new Set();
+        queued.delete(value);
+        queued.add(value);
+        while (queued.size > BRIDGE_QUEUED_LABELS_KEPT) queued.delete(queued.values().next().value);
+    }
+}
+async function refreshBridgeFolderPickersAfterRun(projectId) {
+    if (!projectId) return;
+    const ofProject = (node) => !!node?.graph && getSaveBridgeProjectId(node) === projectId;
+    const canRun = (node) => node.mode !== LITEGRAPH_MODE_NEVER && node.mode !== LITEGRAPH_MODE_BYPASS;
+    const ran = [...bridgeFolderPickers].filter((node) => ofProject(node) && canRun(node));
+    const stale = bridgePickersMissTheirFolder(ran.flatMap((node) => {
+        const listed = node._sonderBridgeFolderListed ?? null;
+        const labels = new Set([bridgeFolderValue(node), ...(node._sonderBridgeLabelsQueued || [])]);
+        return [...labels].map((value) => ({ value, listed }));
+    }));
+    if (!stale) return;
+    try {
+        await listProjectAssetFolders(projectId, { fresh: true });
+    } catch (error) {
+        console.warn("[Sonder] Failed to refresh bridge folder suggestions after a run:", error);
+        return;
+    }
+    for (const node of bridgeFolderPickers) {
+        if (ofProject(node)) void syncBridgeTargetFolderWidget(node);
+    }
 }
 
 function schedulePostPromptRefresh() {
@@ -1112,6 +1184,7 @@ function detachUnrelayedRuns() {
 }
 
 function noteRegisteredRunPrompt(promptId) {
+    noteQueuedBridgeLabels();
     registeredRunPrompts.add(String(promptId));
     while (registeredRunPrompts.size > MAX_REGISTERED_RUN_PROMPTS) {
         registeredRunPrompts.delete(registeredRunPrompts.values().next().value);
@@ -1184,7 +1257,7 @@ app.registerExtension({
 
                 const controller = new EditorNodeController(node, projectWidget, { app });
                 node._sonderController = controller;
-                controller.onRunFinished = () => handleRunFinished(node);
+                controller.onRunFinished = (event) => handleRunFinished(node, event);
                 pageEditorControllers.add(controller);
                 controller.onRunProgress = (event) => canvasRunFeedback().applyRecord(event?.record, { project: event?.project_id });
                 // A read speaks only for its own host's runs.

@@ -156,6 +156,69 @@ def test_a_refused_scene_create_and_selection_add_say_so():
     """ % (ROOT / "web/js/editor_notifications.js").as_uri())
 
 
+def test_a_version_conflict_is_told_in_words_and_never_repeated_as_detail():
+    """Validation fixes Phase 2.1 (stale lane, 441): a version conflict's message is
+    the one sentence, never its code; the posters that show `error.message` (a drop,
+    Writing Apply, the queue's own fallback) read it, and `_notifyMutationRefusal`
+    does not repeat it as `detail`."""
+    _run_gesture_node(FULLSCREEN + """
+        const api = await import(%r);
+        const { subscribe } = await import(%r);
+        let shown = [];
+        subscribe((list) => { shown = list.map((item) => ({ message: item.message, detail: item.detail })); });
+        const conflict = api.projectErrorFromAnswer(409, { code: 'project_version_conflict',
+            error: 'project_version_conflict', expected_modified_at: 'v4', actual_modified_at: 'v5',
+            project: { modified_at: 'v5' } }, 'r1', 'project');
+        assert.equal(conflict.message, api.PROJECT_VERSION_CONFLICT_MESSAGE);
+        assert.equal(conflict.code, 'project_version_conflict');
+        assert.equal(conflict.payload.error, 'project_version_conflict', 'the body is kept as it came');
+        assert.equal(conflict.actualModifiedAt, 'v5');
+        assert.deepEqual(conflict.project, { modified_at: 'v5' });
+        // Every other refusal keeps the server's own words.
+        const other = api.projectErrorFromAnswer(409, { code: 'identity_mismatch', error: 'Lane changed.' });
+        assert.equal(other.message, 'Lane changed.');
+        assert.equal(other.code, undefined);
+        // A history conflict keeps its own sentence through the editor's map.
+        const history = api.projectErrorFromAnswer(409, { code: 'project_version_conflict',
+            error: 'Project kept changing while scene history was applied.' });
+        assert.equal(history.message, api.PROJECT_VERSION_CONFLICT_MESSAGE);
+        // A notice's detail from the server's body: a conflict's body names only its
+        // code, so the detail is the sentence (Reference stage and recipe failures).
+        assert.equal(api.projectErrorDetail(conflict), api.PROJECT_VERSION_CONFLICT_MESSAGE);
+        assert.equal(api.projectErrorDetail(other), 'Lane changed.');
+        assert.equal(api.projectErrorDetail(new Error('Failed to fetch')), 'Failed to fetch');
+        assert.equal(api.projectErrorDetail(null), null);
+
+        // The queue's fallback for a caller that shows `error.message`.
+        await assert.rejects(w._queueProjectMutation({ key: 'k', label: 'drop clip', refreshScenes: false,
+            failureMessage: (error) => error?.message,
+            run: async () => { throw conflict; } }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const queued = shown.find((item) => item.message === api.PROJECT_VERSION_CONFLICT_MESSAGE);
+        assert.ok(queued, JSON.stringify(shown));
+        assert.ok(!shown.some((item) => item.message.includes('project_version_conflict')), JSON.stringify(shown));
+
+        // `_notifyMutationRefusal`: a sentence, and no detail repeating it.
+        w.scenes = [{ scene_id: 'scene' }];
+        w._endSceneHistoryLifecycle = () => {};
+        w._defaultNewSceneDuration = () => 48;
+        replies.push(stale, stale);
+        await w._createScene();
+        const refused = shown.find((item) => item.message.startsWith('Creating a scene was refused'));
+        assert.ok(refused, JSON.stringify(shown));
+        assert.equal(refused.detail ?? null, null, JSON.stringify(refused));
+        // A failure that is not a conflict keeps its raw text as the detail.
+        requests.length = 0;
+        globalThis.prompt = () => 'Take';
+        w.selectionStart = 0; w.selectionEnd = 10; w._selectionDraftAnchor = null;
+        w._contextFrameValue = () => 0;
+        replies.push('network');
+        await w._saveCurrentSelection();
+        const unconfirmed = shown.find((item) => item.message.startsWith('Saving the selection could not be confirmed'));
+        assert.equal(unconfirmed?.detail, 'Failed to fetch', JSON.stringify(shown));
+    """ % ((ROOT / "web/js/api_client.js").as_uri(), (ROOT / "web/js/editor_notifications.js").as_uri()))
+
+
 def test_a_format_re_create_carries_the_marker_and_is_retried_once():
     """Rollback Phase 4b (R5): a format step's Redo is an identity write
     (`create_prompt_context_profile`), so a version conflict is retried once,

@@ -188,9 +188,29 @@ export function createRunOutputsClient({ mode, identity, apiURL, fetchImpl = glo
 // with what it waits for, claimed), so the pane can say so and offer Cancel. On a
 // refusal, a cancel or an unknown end the tab lets go of its sealed submission
 // (audit L3); the server lets go too.
+//
+// Validation fixes Phase 2.3 (565): the client keeps each request's settled
+// outcome (`settled`, `onSettled`), so a released tab can say its Run was not
+// started. `ownerEnded()` (the tab no longer edits) wakes every request still
+// followed for one immediate read, since the page's hints stop with it, and a Run
+// still committing, naming or sealing then posts nothing: it ends `refused` with
+// `owner_changed`, as the server ends one it had.
 
 const REQUEST_TERMINAL = new Set(["queued", "refused", "unconfirmed", "unknown", "cancelled"]);
 export const REQUEST_POLL_MS = 5000;
+// Settled outcomes kept for a later reader (the released tab), newest last.
+const SETTLED_KEPT = 32;
+const OWNER_CHANGED = Object.freeze({ state: "refused", code: "owner_changed" });
+
+// The refusals that say the tab no longer owns its editor: a waiting request the
+// canvas took back (`owner_changed`), or a first post the owner gate refused once
+// the tab had lost it (`not_owner`, `session_orphaned`; audit L5).
+const OWNER_GONE_CODES = new Set(["owner_changed", "not_owner", "session_orphaned"]);
+
+/** A request the server refused because the tab no longer owns its editor. */
+export function refusedForOwnerChange(outcome) {
+    return outcome?.state === "refused" && OWNER_GONE_CODES.has(outcome?.code);
+}
 
 function mintId() {
     return randomUuid();
@@ -219,67 +239,126 @@ export function createRunRequestClient({
         }
     };
     const strip = ({ ok: _ok, http_ok: _h, status: _s, ...rest }) => rest;
+    // Requests not yet settled: id -> {wake}. `wake` ends the follow's wait.
+    const open = new Map();
+    const settled = [];
+    const settledListeners = new Set();
+    let ended = false;
+    const settle = (requestId, outcome) => {
+        open.delete(requestId);
+        const entry = Object.freeze({ request_id: requestId, state: String(outcome?.state || ""),
+            code: String(outcome?.code || "") });
+        settled.push(entry);
+        if (settled.length > SETTLED_KEPT) settled.shift();
+        for (const listener of [...settledListeners]) {
+            try { listener(entry); } catch (_error) { /* a reader's problem, not the run's */ }
+        }
+    };
+    const runOne = async (requestId, entry, target, onProgress) => {
+        // Released meanwhile: the release itself fails the tab's pending Controls
+        // writes (`stopWork` destroys their host), so `ended` is asked first (audit L5).
+        const flushed = await flush();
+        if (ended) return { ...OWNER_CHANGED };
+        if (flushed === false) return { state: "refused", code: "controls_unsaved" };
+        let need;
+        try {
+            need = await needs();
+        } catch (_error) {
+            return ended ? { ...OWNER_CHANGED } : { state: "refused", code: "controls_unsaved" };
+        }
+        if (ended) return { ...OWNER_CHANGED };
+        let sealed = null;
+        try {
+            sealed = seal();
+        } catch (_error) {
+            return { state: "refused", code: "cutoff_seal_failed" };
+        }
+        const submission = sealed?.pending && sealed.submission ? String(sealed.submission) : "";
+        const body = {
+            request_id: requestId, target: String(target ?? ""),
+            needs: { widget_rev: Number(need?.widget_rev) || 0, controls: [...(need?.controls || [])] },
+            ...(submission ? { cutoff: { submission } } : {}),
+        };
+        const progress = (answer) => {
+            try { onProgress?.(answer); } catch (_error) { /* the pane's problem, not the run's */ }
+        };
+        const finish = (outcome) => {
+            if (submission && !["queued", "unconfirmed"].includes(outcome.state)) release(submission);
+            // A click with nothing pending holds the tab's later edits until its
+            // join answer (Part 2.4): a run that was not queued ends that hold.
+            try { sealed?.provisional?.settle?.(outcome.state); } catch (_error) { /* best effort */ }
+            return outcome;
+        };
+        // Released while it committed, named or sealed: the tab no longer edits,
+        // so the Run is not asked for (validation fixes Phase 2.3).
+        if (ended) return finish({ ...OWNER_CHANGED });
+        let answer = await post(body);
+        if (!answer.ok && answer.code !== "unreachable") return finish({ state: "refused", code: answer.code || "refused" });
+        let wake = null;
+        const relay = (projectId, event) => {
+            if (event?.type === "run_request_changed" && event.request_id === body.request_id) wake?.();
+        };
+        hintListeners.add(relay);
+        try {
+            while (!(answer.ok && REQUEST_TERMINAL.has(answer.state))) {
+                progress(answer.ok ? strip(answer) : { state: "reconnecting", request_id: body.request_id });
+                // A release that came while a post was out reads again at once.
+                if (entry.woken) entry.woken = false;
+                else {
+                    await new Promise((resolve) => {
+                        wake = entry.wake = resolve;
+                        setTimeout(resolve, pollMs);
+                    });
+                    wake = entry.wake = null;
+                }
+                answer = await post({ ...body, follow: true });  // same id: answers, never re-dispatches
+                // The row ends the follow, not the gate (audit M1): this session's
+                // own row is answered whatever the owner gate says, so another code
+                // or a reply without JSON is the server's moment, not the run's end.
+                if (!answer.ok && answer.code === "unknown_request") return finish({ state: "unknown" });
+                if (!answer.ok && FOLLOW_FINAL_CODES.has(answer.code)) return finish({ state: "refused", code: answer.code });
+                if (!answer.ok) answer = { ok: false, code: "unreachable" };
+            }
+        } finally {
+            hintListeners.delete(relay);
+        }
+        const { request_id: _r, ...outcome } = strip(answer);
+        return finish(outcome);
+    };
     return {
         // Resolves to {state: "queued", prompt_id} | {state: "refused", code, problems?, change?} |
         // {state: "cancelled" | "unconfirmed" | "unknown"}. Never on a clock.
         async runBranch(target, { onProgress = null } = {}) {
-            if ((await flush()) === false) return { state: "refused", code: "controls_unsaved" };
-            let need;
+            const requestId = mint();
+            const entry = { wake: null, woken: false };
+            open.set(requestId, entry);
+            let outcome = { state: "unknown" };
             try {
-                need = await needs();
-            } catch (_error) {
-                return { state: "refused", code: "controls_unsaved" };
-            }
-            let sealed = null;
-            try {
-                sealed = seal();
-            } catch (_error) {
-                return { state: "refused", code: "cutoff_seal_failed" };
-            }
-            const submission = sealed?.pending && sealed.submission ? String(sealed.submission) : "";
-            const body = {
-                request_id: mint(), target: String(target ?? ""),
-                needs: { widget_rev: Number(need?.widget_rev) || 0, controls: [...(need?.controls || [])] },
-                ...(submission ? { cutoff: { submission } } : {}),
-            };
-            const progress = (answer) => {
-                try { onProgress?.(answer); } catch (_error) { /* the pane's problem, not the run's */ }
-            };
-            const finish = (outcome) => {
-                if (submission && !["queued", "unconfirmed"].includes(outcome.state)) release(submission);
-                // A click with nothing pending holds the tab's later edits until its
-                // join answer (Part 2.4): a run that was not queued ends that hold.
-                try { sealed?.provisional?.settle?.(outcome.state); } catch (_error) { /* best effort */ }
+                outcome = await runOne(requestId, entry, target, onProgress);
                 return outcome;
-            };
-            let answer = await post(body);
-            if (!answer.ok && answer.code !== "unreachable") return finish({ state: "refused", code: answer.code || "refused" });
-            let wake = null;
-            const relay = (projectId, event) => {
-                if (event?.type === "run_request_changed" && event.request_id === body.request_id) wake?.();
-            };
-            hintListeners.add(relay);
-            try {
-                while (!(answer.ok && REQUEST_TERMINAL.has(answer.state))) {
-                    progress(answer.ok ? strip(answer) : { state: "reconnecting", request_id: body.request_id });
-                    await new Promise((resolve) => {
-                        wake = resolve;
-                        setTimeout(resolve, pollMs);
-                    });
-                    wake = null;
-                    answer = await post({ ...body, follow: true });  // same id: answers, never re-dispatches
-                    // The row ends the follow, not the gate (audit M1): this session's
-                    // own row is answered whatever the owner gate says, so another code
-                    // or a reply without JSON is the server's moment, not the run's end.
-                    if (!answer.ok && answer.code === "unknown_request") return finish({ state: "unknown" });
-                    if (!answer.ok && FOLLOW_FINAL_CODES.has(answer.code)) return finish({ state: "refused", code: answer.code });
-                    if (!answer.ok) answer = { ok: false, code: "unreachable" };
-                }
             } finally {
-                hintListeners.delete(relay);
+                settle(requestId, outcome);
             }
-            const { request_id: _r, ...outcome } = strip(answer);
-            return finish(outcome);
+        },
+        // The tab no longer edits (released): every request it still follows is read
+        // once more at once, and none still preparing is posted. Idempotent.
+        ownerEnded() {
+            if (ended) return;
+            ended = true;
+            for (const entry of open.values()) {
+                const wake = entry.wake;
+                entry.wake = null;
+                // Between waits (a post out): the next wait is skipped instead.
+                if (wake) wake();
+                else entry.woken = true;
+            }
+        },
+        // `[{request_id, state, code}]`, the settled requests kept, oldest first.
+        settled: () => settled.slice(),
+        // `listener({request_id, state, code})` as each request settles. Returns cleanup.
+        onSettled(listener) {
+            settledListeners.add(listener);
+            return () => settledListeners.delete(listener);
         },
         // Cancel a request the canvas has not claimed. {ok, code, state}.
         async cancel(requestId) {

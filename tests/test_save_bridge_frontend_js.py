@@ -132,6 +132,7 @@ def test_bridge_folder_box_is_a_draft_and_the_widget_stays_the_authority():
 import assert from 'node:assert/strict';
 const {{ observeWidgetValue }} = await import({json.dumps(observer)});
 {normalization}
+const bridgeFolderPickers = new Set();
 const THEME = {{}}, FONT = {{}};
 const chromeInputCss = () => "";
 const setWidgetHidden = () => false, commitWidgetVisibility = () => {{}};
@@ -438,7 +439,7 @@ def test_bridge_tracking_lifecycle_is_wired_to_extension_and_controller():
     finished = _between(extension, "async function handleRunFinished", "function schedulePostPromptRefresh")
     assert finished.index("handleBridgeExecutionSettled") < finished.index("completeBridgeExecutionTracking")
     assert "pendingBridgeEditorNodeIds.delete(editorNode.id);" in finished
-    assert "controller.onRunFinished = () => handleRunFinished(node);" in extension
+    assert "controller.onRunFinished = (event) => handleRunFinished(node, event);" in extension
 
     destroy_start = controller.index("    destroy()")
     destroy_end = controller.index("    getElement()", destroy_start)
@@ -519,6 +520,26 @@ console.log(JSON.stringify({{ calls, afterBridge }}));
         "calls": [["bridge", "run_finished"], ["complete"], ["queue"]],
         "afterBridge": [],
     }
+
+
+def test_only_a_saving_run_end_checks_the_bridge_folder_pickers():
+    """VF2-6: `run_finished` with `take_saved` checks the pickers of the Editor's
+    project; a run that saved nothing leaves them alone."""
+    extension = EXTENSION.read_text(encoding="utf-8")
+    finished = _between(extension, "async function handleRunFinished", "function scheduleBridgeTrackingExpiry")
+    script = f"""
+const pendingBridgeEditorNodeIds = new Map();
+const checked = [];
+const refreshBridgeFolderPickersAfterRun = async (projectId) => {{ checked.push(projectId); }};
+const getEditorProjectId = (node) => node.project;
+const controller = {{ async handleQueueExecutionSettled() {{}} }};
+{finished}
+await handleRunFinished({{ id: 1, project: "p1", _sonderController: controller }}, {{ take_saved: true }});
+await handleRunFinished({{ id: 1, project: "p1", _sonderController: controller }}, {{ take_saved: false }});
+await handleRunFinished({{ id: 1, project: "p1", _sonderController: controller }});
+console.log(JSON.stringify({{ checked }}));
+"""
+    assert _run_node(script) == {"checked": ["p1"]}
 
 
 def test_bridge_tracking_expires_only_for_the_run_it_was_scheduled_for():

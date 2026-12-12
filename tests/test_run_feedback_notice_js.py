@@ -45,6 +45,16 @@ assert.equal(M.stageLine(null, {state: 'submitting'}).verb, 'Sending');
 assert.deepEqual(M.stageLine(null, {state: 'submitting', waiting: {left: 2, kinds: ['Controls change']}}),
     {verb: 'Waiting for 2 edits to save', note: '', progress: null});
 assert.equal(M.stageLine(null, {state: 'submitting', waiting: {left: null, kinds: []}}).verb, 'Waiting for edits to save');
+// Validation fixes Phase 2.2 (528): the server's sentence names the kind, on the App
+// path and on the canvas record; a record without one is counted as before.
+assert.equal(M.stageLine(null, {state: 'submitting', waiting: {left: 1, kinds: {'Controls change': 1},
+    text: 'Waiting for the Controls change to save'}}).verb, 'Waiting for the Controls change to save');
+assert.deepEqual(M.stageLine(rec('a', 1, 'running', {stage: 'waiting_for_edits',
+    waiting: {left: 1, text: 'Waiting for the media sync to save'}}), null, {estimateMs: 2400}),
+    {verb: 'Waiting for the media sync to save', note: 'about 2 s', progress: null});
+assert.equal(M.stageLine(rec('a', 1, 'running', {stage: 'waiting_for_edits', waiting: {left: 2, text: ''}})).verb,
+    'Waiting for 2 edits to save');
+assert.equal(M.stageLine(rec('a', 1, 'running', {stage: 'waiting_for_edits'})).verb, 'Waiting for edits to save');
 assert.equal(M.stageLine(null, {state: 'submitting', waiting: {left: 1}, canceling: true}).verb, 'Canceling');
 assert.equal(M.stageLine(rec('a', 1, 'queued'), {state: 'queued', canceling: true}).verb, 'Canceling');
 assert.equal(M.stageLine(rec('a', 1, 'completed'), {state: 'finishing'}).verb, 'Finishing', 'the App still lands the take');

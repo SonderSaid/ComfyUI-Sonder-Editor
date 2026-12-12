@@ -796,29 +796,55 @@ export async function fetchProjectJson(input, init = {}, { projectId: fallbackPr
 }
 
 /**
+ * What a refused version check says to the user: the one sentence for it. The
+ * server's body names only the code, and every poster that shows `error.message`
+ * would otherwise print `project_version_conflict` (validation fixes Phase 2.1).
+ * The editor's per-context variants (`PROJECT_ERROR_MESSAGES`) default to it.
+ */
+export const PROJECT_VERSION_CONFLICT_MESSAGE =
+    "The project changed elsewhere before this could be saved. Try again.";
+
+/**
  * The error a non-2xx project answer throws, from its status and body. Shared by
  * `fetchProjectJson` and an answer learned later from a request receipt (Rollback
  * Phase 4a), so both read the same: it records the version the body carries first,
- * as an answer does, so a stored conflict heals the version map too.
+ * as an answer does, so a stored conflict heals the version map too. A version
+ * conflict's message is a sentence, never its code; `code`, `payload` and the
+ * versions keep the machine facts.
  */
 export function projectErrorFromAnswer(status, payload, requestId = "", projectId = "") {
     if (payload && typeof payload === "object") {
         rememberProjectVersionFromPayload(payload, projectId);
     }
-    const message = payload && typeof payload === "object"
-        ? (payload.error || payload.message || `Request failed: ${status}`)
-        : (payload || `Request failed: ${status}`);
+    const versionConflict = status === 409 && payload?.code === "project_version_conflict";
+    const message = versionConflict
+        ? PROJECT_VERSION_CONFLICT_MESSAGE
+        : payload && typeof payload === "object"
+            ? (payload.error || payload.message || `Request failed: ${status}`)
+            : (payload || `Request failed: ${status}`);
     const error = new Error(message);
     error.status = status;
     error.payload = payload;
     error.requestId = requestId;
-    if (status === 409 && payload?.code === "project_version_conflict") {
+    if (versionConflict) {
         error.code = "project_version_conflict";
         error.expectedModifiedAt = payload.expected_modified_at || "";
         error.actualModifiedAt = payload.actual_modified_at || "";
         error.project = payload.project || null;
     }
     return error;
+}
+
+/**
+ * The server's own words for a refused project write, for a notice's detail: a
+ * version conflict's sentence (its body's `error` is only the code), else the
+ * body's `error`, else the error's message (validation fixes Phase 2.1).
+ */
+export function projectErrorDetail(error) {
+    if (!error) return null;
+    if (error.code === "project_version_conflict") return error.message || PROJECT_VERSION_CONFLICT_MESSAGE;
+    const payload = error.payload && typeof error.payload === "object" ? error.payload : null;
+    return payload?.error || error.message || null;
 }
 
 /**

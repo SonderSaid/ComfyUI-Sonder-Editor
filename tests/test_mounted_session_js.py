@@ -82,6 +82,7 @@ out.release_reasons = {
 };
 out.released_text = Object.fromEntries(["fullscreen", "force_release", "orphan_expired", ""]
     .map(reason => [reason || "other", session.releasedPageText(reason)]));
+out.released_not_started = session.releasedPageText("force_release", { runNotStarted: true });
 {
     const log = [];
     const displace = session.createPageDisplacement({
@@ -298,6 +299,10 @@ def test_a_release_ends_the_page_once_and_says_why(results):
     assert text["other"]["text"] == "The editor session ended."
     assert text["fullscreen"]["more"] == text["force_release"]["more"] == "This tab no longer edits. You can close it."
     assert text["orphan_expired"]["more"] == text["other"]["more"] == "Open the editor again from the canvas."
+    # Validation fixes Phase 2.3 (565): a Run refused for the owner change leads the detail.
+    assert results["released_not_started"] == {
+        "text": "The editor was taken back on the canvas.",
+        "more": "The Run you pressed here was not started. This tab no longer edits. You can close it."}
     assert results["release"] == {
         "before": "", "first": True, "again": False, "twice": False, "endedAs": "released", "displaced": True,
         # The host is let go after the drain, before the editor closes (1b.2 audit 1).

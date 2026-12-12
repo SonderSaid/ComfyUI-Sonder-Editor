@@ -97,11 +97,16 @@ function countProgress(count) {
  * The ``waiting_for_edits`` stage (Run Marks the Cutoff): the Editor's project read
  * waits for edits made before Run. ``left`` is how many are still saving (null when
  * the server cannot count them); ``estimateMs``, known only on the page that sealed
- * the run, is a recent save time for the project, said as "about S s".
+ * the run, is a recent save time for the project, said as "about S s". ``waiting``
+ * is the record's ``{left, text}``: ``text`` is the server's one sentence naming
+ * what it waits for (`run_cutoff.waiting_text`, validation fixes Phase 2.2); a
+ * record without one (an older server) is counted as before.
  */
-export function waitingLine(left, estimateMs = null) {
+export function waitingLine(waiting, estimateMs = null) {
+    const left = waiting?.left ?? null;
+    const text = typeof waiting?.text === "string" ? waiting.text.trim() : "";
     const count = Number.isInteger(left) && left > 0 ? left : null;
-    const verb = count ? `Waiting for ${count} edit${count === 1 ? "" : "s"} to save` : "Waiting for edits to save";
+    const verb = text || (count ? `Waiting for ${count} edit${count === 1 ? "" : "s"} to save` : "Waiting for edits to save");
     const seconds = Number.isFinite(estimateMs) && estimateMs > 0 ? Math.max(1, Math.round(estimateMs / 1000)) : null;
     return { verb, note: seconds ? `about ${seconds} s` : "", progress: null };
 }
@@ -116,7 +121,7 @@ export function stageLine(record, appRun = null, { estimateMs = null } = {}) {
     if (appRun?.canceling) return { verb: "Canceling", note: "Waiting for ComfyUI to stop it", progress: null };
     // A Generate the server holds until the session's Controls and workflow edits
     // made before its click are saved (Run cutoff Part 1.4).
-    if (appRun?.state === "submitting" && appRun?.waiting) return waitingLine(appRun.waiting.left ?? null, estimateMs);
+    if (appRun?.state === "submitting" && appRun?.waiting) return waitingLine(appRun.waiting, estimateMs);
     if (appRun?.state === "submitting" || appRun?.state === "unconfirmed") return { verb: "Sending", note: "", progress: null };
     // An App run's own state leads once the record has ended (the App still
     // lands the take), and before a record exists.
@@ -131,7 +136,7 @@ export function stageLine(record, appRun = null, { estimateMs = null } = {}) {
         case "preparing_inputs": return { verb: "Preparing graph inputs", note: "", progress: null };
         case "encoding": return { verb: "Encoding frames", note: "", progress: count };
         case "saving": return { verb: branch ? "Saving the output" : "Saving the take", note: "", progress: null };
-        case "waiting_for_edits": return waitingLine(record?.waiting?.left ?? null, estimateMs);
+        case "waiting_for_edits": return waitingLine(record?.waiting, estimateMs);
         default: break;
     }
     const title = String(record?.node_title || "");

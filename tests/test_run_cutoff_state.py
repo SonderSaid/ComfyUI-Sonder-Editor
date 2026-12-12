@@ -230,7 +230,7 @@ def test_a_commit_recorded_before_the_list_and_a_list_before_the_commit_both_set
     assert waiting["state"] == "wait" and waiting["left"] is None
     assert runs.cutoff_items(page, ids[1], [item(late)]) == "ok"
     waiting = read("pr-2")
-    assert waiting["state"] == "wait" and waiting["left"] == 1 and waiting["kinds"] == ["clip move"]
+    assert waiting["state"] == "wait" and waiting["left"] == 1 and waiting["kinds"] == {"clip move": 1}
     assert waiting["client_id"] == "client-1"
     attempt(page, late, 200, commit=True)
     assert read("pr-2")["state"] == "ready"
@@ -676,17 +676,120 @@ def test_the_gate_waits_reports_progress_and_reads_once_committed():
     texts, stages = [], []
     thread, outcome = _gate_in_thread(stamped(sub), "pr-1", interrupt=FakeInterrupt(),
                                       progress=lambda text, node, client: texts.append((text, node, client)),
-                                      stage=stages.append)
+                                      stage=lambda left, kinds: stages.append((left, kinds)))
     real_time.sleep(0.3)
     assert thread.is_alive()
     attempt(page, pending, 200, commit=True)
     thread.join(2)
     assert outcome == {"ok": True}
-    assert texts and texts[0] == ("Waiting for 1 edit to save (0 s)", EDITOR, "client-1")
-    assert stages[:1] == [1]
+    # "clip move" is outside the vocabulary: an edit (validation fixes Phase 2.2).
+    assert texts and texts[0] == ("Waiting for the timeline edit to save (0 s)", EDITOR, "client-1")
+    assert stages[:1] == [(1, {"clip move": 1})]
     waits = [e for e in seen if e["type"] == "wait"]
-    assert waits and waits[0]["left"] == 1 and waits[0]["kinds"] == ["clip move"]
+    assert waits and waits[0]["left"] == 1 and waits[0]["kinds"] == {"clip move": 1}
+    assert waits[0]["text"] == "Waiting for the timeline edit to save"
     assert waits[0]["page_id"] == page and waits[0]["prompt_id"] == "pr-1"
+
+
+@pytest.mark.parametrize("left, kinds, text", [
+    (1, {"media sync": 1}, "Waiting for the media sync to save"),
+    (2, {"timeline edit": 2}, "Waiting for 2 timeline edits to save"),
+    (2, {"timeline edit": 1, "media drop": 1}, "Waiting for 2 timeline edits to save"),
+    (1, {"prompt settings": 1}, "Waiting for the prompt edit to save"),
+    (3, {"scene create": 1, "scene delete": 1, "scene duplicate": 1}, "Waiting for 3 scene changes to save"),
+    (1, {"reference framing": 1}, "Waiting for the Reference edit to save"),
+    (2, {"queue edit": 2}, "Waiting for 2 queue edits to save"),
+    (1, {"Controls change": 1}, "Waiting for the Controls change to save"),
+    (1, {"undo": 1}, "Waiting for the Undo to save"),
+    (2, {"redo": 2}, "Waiting for 2 Redos to save"),
+    (1, {"clip move": 1}, "Waiting for the timeline edit to save"),
+    (1, {"Move Item To  New Lane": 1}, "Waiting for the timeline edit to save"),
+    (1, {"move reference lane": 1}, "Waiting for the Reference edit to save"),
+    (1, {"restore failed redo identity cleanup": 1}, "Waiting for the Redo to save"),
+    (1, {"scene fps": 1}, "Waiting for the scene change to save"),
+    (1, {"Mode choice": 1}, "Waiting for the Controls change to save"),
+    (1, {"project open": 1}, "Waiting for the edit to save"),
+    (1, {"edit": 1}, "Waiting for the edit to save"),
+    (3, {"media sync": 1, "timeline edit": 2}, "Waiting for 3 edits to save"),
+    (2, {"timeline edit": 1, "edit": 1}, "Waiting for 2 edits to save"),
+    (2, None, "Waiting for 2 edits to save"),
+    (None, {"media sync": 1}, ""),
+    (0, {}, ""),
+    (True, {"undo": 1}, ""),
+])
+def test_the_wait_names_its_kind_from_one_vocabulary(left, kinds, text):
+    """Validation fixes Phase 2.2 (528): one kind is named, several are counted."""
+    assert run_cutoff.waiting_text(left, kinds) == text
+
+
+def _labels_the_page_sends():
+    """Every literal label the page can give a run cutoff item: gesture labels in the
+    editor, Controls writes, prompt drafts and the run-reading route categories."""
+    import re as _re
+    labels = set()
+    for path in sorted((ROOT / "web" / "js").glob("*.js")):
+        source = path.read_text(encoding="utf-8")
+        if path.name in {"editor_widget.js", "prompt_edit_intent.js", "project_mutation_queue.js"}:
+            # Gesture labels are lowercase; capitalized ones there are menu items.
+            labels |= set(_re.findall(r'label: "([a-z][A-Za-z0-9 -]*)"', source))
+        labels |= set(_re.findall(r'runWrite\("([A-Za-z][A-Za-z0-9 -]*)"', source))
+        labels |= set(_re.findall(r'runCutoffLabel\([^,]+, "([A-Za-z][A-Za-z0-9 -]*)"\)', source))
+    routes = (ROOT / "web" / "js" / "run_reading_routes.js").read_text(encoding="utf-8")
+    labels |= set(_re.findall(r'\[\s*"(?:GET|POST|PUT|DELETE)",[^\]]*?"([a-z][a-z ]*)"\]', routes))
+    labels |= set(_re.findall(r'SDK_VALUES_CATEGORY = "([a-z ]+)"', routes))
+    return labels
+
+
+def test_every_label_the_page_sends_has_a_kind():
+    """Audit L3 (validation fixes Phase 2.2): a waiting edit reads as a bare "edit" only
+    for a label with no kind at all; every gesture and route label the page sends is
+    named. A new label is named by its keyword; one this test lists needs a keyword."""
+    labels = _labels_the_page_sends()
+    assert {"move item", "item property", "scene fps", "Mode choice", "media sync",
+            "editor values"} <= labels, sorted(labels)
+    unnamed = sorted(label for label in labels
+                     if run_cutoff.waiting_text(1, {label: 1}) == "Waiting for the edit to save")
+    # Opening a project is not an edit a user made; it stays generic.
+    assert unnamed == ["project open"], unnamed
+
+
+def test_the_read_state_counts_its_waiting_edits_per_kind(clock):
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    sync, first, second, bare = eid(), eid(), eid(), eid()
+    runs.bind_cutoff("pr-1", stamped(sub), "client-1")
+    runs.cutoff_items(page, sub, [item(sync, label="media sync"), item(first, label="timeline edit"),
+                                  item(second, label="timeline edit"), item(bare, label="")])
+    state = read("pr-1")
+    assert state["left"] == 4 and state["kinds"] == {"edit": 1, "media sync": 1, "timeline edit": 2}
+    assert runs.waiting_kinds(["a", "", "a", None]) == {"a": 2, "edit": 2}
+
+
+def test_a_run_without_a_page_re_notes_the_stage_when_its_kinds_change(monkeypatch):
+    """The stage is re-noted when what it waits for changes, for every run: before Phase
+    2.2 only a run with a page re-noted it. The progress text names the kind."""
+    runs.reset_for_tests()
+    answer = hello()
+    page, sub = answer["page_id"], answer["ids"][0]
+    sync, edit = eid(), eid()
+    runs.bind_cutoff("pr-1", stamped(sub), "client-1")
+    runs.cutoff_items(page, sub, [item(sync, label="media sync"), item(edit, label="timeline edit")])
+    real_read = runs.cutoff_read_state
+    monkeypatch.setattr(runs, "cutoff_read_state",
+                        lambda *args: {**real_read(*args), "page_id": ""})
+    texts, stages = [], []
+    thread, outcome = _gate_in_thread(stamped(sub), "pr-1", interrupt=FakeInterrupt(),
+                                      progress=lambda text, node, client: texts.append(text),
+                                      stage=lambda left, kinds: stages.append((left, dict(kinds))))
+    real_time.sleep(0.3)
+    attempt(page, edit, 200, commit=True)
+    real_time.sleep(0.5)
+    attempt(page, sync, 200, commit=True)
+    thread.join(3)
+    assert outcome == {"ok": True}
+    assert texts[0] == "Waiting for 2 edits to save (0 s)"
+    assert stages[0] == (2, {"media sync": 1, "timeline edit": 1})
+    assert (1, {"media sync": 1}) in stages, stages
 
 
 def test_progress_text_never_broadcasts(monkeypatch):
@@ -806,7 +909,10 @@ def test_channel_events_become_page_messages():
     assert cutoff_channel._event_message({"type": "outcome", "id": "a", "outcome": "committed", "code": ""}) == {
         "type": "cutoff_outcome", "id": "a", "outcome": "committed", "code": ""}
     assert cutoff_channel._event_message({"type": "wait", "submission": "s", "prompt_id": "p", "left": 2,
-                                          "kinds": ["trim"]})["type"] == "cutoff_wait"
+                                          "kinds": {"timeline edit": 2, "bad": True},
+                                          "text": "Waiting for 2 timeline edits to save"}) == {
+        "type": "cutoff_wait", "submission": "s", "prompt_id": "p", "left": 2,
+        "kinds": {"timeline edit": 2}, "text": "Waiting for 2 timeline edits to save"}
     assert cutoff_channel._event_message({"type": "failed", "reason": "r"})["reason"] == "r"
     assert cutoff_channel._event_message({"type": "other"}) is None
 
@@ -1234,11 +1340,11 @@ def test_session_state_waits_for_the_list_then_for_each_session_item(clock):
     answer = hello()
     page, sub = answer["page_id"], answer["ids"][0]
     # Issued, no list yet: wait (left unknown).
-    assert runs.cutoff_session_state(sub) == {"state": "wait", "left": None, "kinds": []}
+    assert runs.cutoff_session_state(sub) == {"state": "wait", "left": None, "kinds": {}}
     controls, project_edit = eid(), eid()
     assert runs.cutoff_items(page, sub, [session_item(controls), item(project_edit)], kind="sdk") == "ok"
     state = runs.cutoff_session_state(sub)
-    assert state["state"] == "wait" and state["left"] == 1 and state["kinds"] == ["Controls change"]
+    assert state["state"] == "wait" and state["left"] == 1 and state["kinds"] == {"Controls change": 1}
     # Only the session item counts: the project item is each child's Editor's to wait for.
     attempt(page, controls, 200, commit=True)
     assert runs.cutoff_session_state(sub) == {"state": "ready"}

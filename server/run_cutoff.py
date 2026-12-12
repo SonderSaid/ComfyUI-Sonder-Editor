@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -107,30 +108,90 @@ def _send_progress_text(text: str, node_id: str, client_id: str) -> None:
             logger.debug("Could not send cutoff progress text", exc_info=True)
 
 
-def _wait_text(left: int | None, elapsed: float, tab: str | None = None) -> str:
+# What a run waits for, in words (validation fixes Phase 2.2). The one vocabulary: an
+# edit's label (the page's gesture, such as "move item" or "scene fps", or a route
+# category, `cleanLabel`ed) maps to a noun, singular and plural. A few labels are
+# named exactly; any other is named by the first keyword it contains, in the order
+# below, so a new gesture label finds its kind without an entry here. A label with
+# none of them is an "edit". The read state counts its waiting edits per label
+# (`sdk_runs.waiting_kinds`); `waiting_text` builds the one sentence the progress
+# text, the run notice and the Sonder App all show. No second wording exists in JS:
+# the page shows ``waiting.text``.
+_EDIT_NOUN = ("edit", "edits")
+_TIMELINE_NOUN = ("timeline edit", "timeline edits")
+_KIND_NOUNS: dict[str, tuple[str, str]] = {
+    "timeline export": ("export", "exports"),
+    "storage repair": ("project repair", "project repairs"),
+    "workflow switch": ("workflow switch", "workflow switches"),
+    "editor values": ("editor setting", "editor settings"),
+}
+_KIND_KEYWORDS: tuple[tuple[re.Pattern[str], tuple[str, str]], ...] = tuple(
+    (re.compile(r"\b(?:" + "|".join(words) + r")\b"), nouns) for words, nouns in (
+        (("undo",), ("Undo", "Undos")),
+        (("redo",), ("Redo", "Redos")),
+        (("media sync",), ("media sync", "media syncs")),
+        (("controls", "mode choice"), ("Controls change", "Controls changes")),
+        (("reference", "recipe"), ("Reference edit", "Reference edits")),
+        (("prompt",), ("prompt edit", "prompt edits")),
+        (("queue",), ("queue edit", "queue edits")),
+        (("scene",), ("scene change", "scene changes")),
+        (("asset", "assets", "trash"), ("asset change", "asset changes")),
+        (("setting",), ("setting", "settings")),
+        (("timeline", "media", "clip", "item", "items", "lane", "lanes", "guide", "guides",
+          "track", "drop", "trim", "link", "driver", "audio", "consolidate"), _TIMELINE_NOUN)))
+
+
+def _kind_nouns(label: Any) -> tuple[str, str]:
+    text = " ".join(str(label or "").strip().lower().split())
+    exact = _KIND_NOUNS.get(text)
+    if exact is not None:
+        return exact
+    for pattern, nouns in _KIND_KEYWORDS:
+        if pattern.search(text):
+            return nouns
+    return _EDIT_NOUN
+
+
+def waiting_text(left: Any, kinds: Any = None) -> str:
+    """The sentence for ``left`` waiting edits of ``kinds`` (``{label: count}``), or ""
+    when the count is not known (the run's list has not arrived): the caller then says
+    so in its own words. One kind is named ("Waiting for the media sync to save",
+    "Waiting for 2 timeline edits to save"); several are counted together."""
+    if not isinstance(left, int) or isinstance(left, bool) or left <= 0:
+        return ""
+    nouns = {_kind_nouns(label) for label, count in dict(kinds or {}).items()
+             if isinstance(count, int) and count > 0}
+    singular, plural = nouns.pop() if len(nouns) == 1 else _EDIT_NOUN
+    if left == 1:
+        return f"Waiting for the {singular} to save"
+    return f"Waiting for {left} {plural} to save"
+
+
+def _wait_text(left: int | None, elapsed: float, tab: str | None = None, kinds: Any = None) -> str:
     seconds = int(elapsed)
     if tab is not None:
         # A mounted tab the server asked has not listed its edits yet (Phase 1b.2).
         named = f" ({tab})" if tab else ""
         return f"Waiting for the editor tab{named} to list its edits ({seconds} s)"
-    if left is None:
+    text = waiting_text(left, kinds)
+    if not text:
         return f"Waiting for this run's edits to be recorded ({seconds} s)"
-    noun = "edit" if left == 1 else "edits"
-    return f"Waiting for {left} {noun} to save ({seconds} s)"
+    return f"{text} ({seconds} s)"
 
 
 def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
                interrupt: Any = None,
                progress: Callable[[str, str, str], None] | None = None,
-               stage: Callable[[int | None], None] | None = None,
+               stage: Callable[[int | None, dict[str, int]], None] | None = None,
                *, clock: Callable[[], float] = time.monotonic) -> Any:
     """Wait until this Editor may read ``project_dir``; return its run pin, or None to
     read live (no stamp, or a legacy replay); raise when it must not read.
 
     ``interrupt`` has ``raise_if_set()`` (the Editor's `_ComfyInterruptSignal`).
     ``progress(text, node_id, client_id)`` sends progress text (default: ComfyUI's
-    ``send_progress_text``, only for a non-empty client id). ``stage(left)`` notes the
-    ``waiting_for_edits`` stage on the run's notification.
+    ``send_progress_text``, only for a non-empty client id). ``stage(left, kinds)`` notes
+    the ``waiting_for_edits`` stage on the run's notification, again whenever what it
+    waits for changes; ``kinds`` is ``{label: count}``.
     """
     editor_key = str(editor_key or "")
     node = prompt.get(editor_key) if isinstance(prompt, dict) else None
@@ -169,29 +230,36 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
             interrupt.raise_if_set()
         now = clock()
         left = state.get("left")
+        kinds = dict(state.get("kinds") or {})
         if last_progress is None or now - last_progress >= PROGRESS_EVERY_SEC:
             if last_progress is None and stage is not None:
-                try:
-                    stage(left)
-                except Exception:
-                    logger.debug("Could not note the waiting stage", exc_info=True)
+                _note_stage(stage, left, kinds)
             last_progress = now
-            send(_wait_text(left, now - started, state.get("tab")), editor_key, str(state.get("client_id") or ""))
-        signature = (left, tuple(state.get("kinds") or ()))
+            send(_wait_text(left, now - started, state.get("tab"), kinds), editor_key,
+                 str(state.get("client_id") or ""))
+        signature = (left, tuple(sorted(kinds.items())))
         if signature != last_signature:
             pending_signature = signature
-        if pending_signature is not None and state.get("page_id") and (
+        # What it waits for changed: tell the page, and re-note the stage (every run,
+        # with a page or none: the notice names the kinds), at most four times a second.
+        if pending_signature is not None and (
                 last_event_at is None or now - last_event_at >= WAIT_EVENT_MIN_SEC):
-            sdk_runs.emit_cutoff_event({
-                "type": "wait", "page_id": state["page_id"], "submission": state.get("submission", ""),
-                "prompt_id": prompt_id, "left": left, "kinds": list(pending_signature[1])})
+            if state.get("page_id"):
+                sdk_runs.emit_cutoff_event({
+                    "type": "wait", "page_id": state["page_id"], "submission": state.get("submission", ""),
+                    "prompt_id": prompt_id, "left": left, "kinds": kinds,
+                    "text": waiting_text(left, kinds)})
             if stage is not None and last_signature is not None:
-                try:
-                    stage(left)
-                except Exception:
-                    logger.debug("Could not note the waiting stage", exc_info=True)
+                _note_stage(stage, left, kinds)  # the first was noted above
             last_signature, pending_signature, last_event_at = pending_signature, None, now
         sdk_runs.wait_for_cutoff_change(WAKE_SEC)
+
+
+def _note_stage(stage: Callable[[Any, dict], None], left: Any, kinds: dict) -> None:
+    try:
+        stage(left, kinds)
+    except Exception:
+        logger.debug("Could not note the waiting stage", exc_info=True)
 
 
 def _await_pin(prompt_id: str, editor_key: str, directory: str, target: str, interrupt: Any,

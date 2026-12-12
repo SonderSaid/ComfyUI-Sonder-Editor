@@ -193,6 +193,7 @@ def test_a_graph_load_asks_once_per_bridge_and_connection_changes_wait_for_it():
 const {{ observeWidgetValue }} = await import({json.dumps(observer)});
 const {{ createBridgeFolderReads }} = await import({json.dumps(MODULE)});
 {normalization}
+const bridgeFolderPickers = new Set();
 const THEME = {{}}, FONT = {{}};
 const chromeInputCss = () => "";
 const setWidgetHidden = () => false, commitWidgetVisibility = () => {{}};
@@ -240,3 +241,139 @@ console.log(JSON.stringify({{ duringConfigure, afterLoad, choices, afterLink: re
         "choices": [["", "Shots"]] * 6,
         "afterLink": 1,
     }
+
+
+def test_a_fresh_read_takes_only_an_answer_sent_after_it():
+    """Validation fixes Phase 2.4 (517): `fresh` skips the 5 s reuse and an answer to
+    a request sent before the call; fresh readers waiting together share one read."""
+    result = _run_node(HARNESS + """
+const held = read("a");
+answer(0, ["Shots"], "v1");
+await held;
+clock = 100;
+const reused = await read("a");
+const beforeFresh = sent.length;
+const fresh = read("a", { fresh: true });
+const joined = read("a", { fresh: true });
+const plain = read("a");
+const duringFresh = sent.length;
+answer(1, ["Shots", "New"], "v1");
+const values = await Promise.all([fresh, joined, plain]);
+// A fresh read while an older request is out: it waits, then asks once more.
+const older = read("b");
+const freshB = read("b", { fresh: true });
+const freshB2 = read("b", { fresh: true });
+answer(2, ["Old"], "v1");
+await settle();
+const afterOlder = sent.length;
+answer(3, ["Old", "Made"], "v1");
+const bValues = await Promise.all([older, freshB, freshB2]);
+console.log(JSON.stringify({ reused, beforeFresh, duringFresh, values, afterOlder, bValues, total: sent.length }));
+""")
+    assert result == {
+        "reused": ["Shots"], "beforeFresh": 1, "duringFresh": 2,
+        # An ordinary read inside the reuse window still takes the held answer.
+        "values": [["Shots", "New"], ["Shots", "New"], ["Shots"]],
+        "afterOlder": 4,
+        "bValues": [["Old"], ["Old", "Made"], ["Old", "Made"]],
+        "total": 4,
+    }
+
+
+def test_a_run_needs_a_read_only_when_a_bridge_committed_a_label_its_list_lacks():
+    result = _run_node(f"""
+const {{ bridgePickersMissTheirFolder: miss }} = await import({json.dumps(MODULE)});
+console.log(JSON.stringify([
+    miss([]),
+    miss([{{ value: "", listed: ["Shots"] }}]),
+    miss([{{ value: "Shots", listed: ["Shots"] }}]),
+    miss([{{ value: "Shots", listed: ["Shots"] }}, {{ value: "New", listed: ["Shots"] }}]),
+    miss([{{ value: "New", listed: null }}]),
+]));
+""")
+    assert result == [False, False, False, True, True]
+
+
+def test_a_run_that_registered_a_label_refreshes_every_picker_of_its_project_once():
+    """VF2-6/VF2-7: one fresh read after a run whose bridge made a new label, and
+    every picker of the project lists it; a run into listed folders reads nothing,
+    and a bypassed bridge's unlisted label forces no read."""
+    source = EXTENSION.read_text(encoding="utf-8")
+    normalization = _between(source, "function normalizeFolderValue", "function projectIdFromProjectValue")
+    picker = _between(source, "function buildBridgeFolderOptions", "const pendingBridgeEditorNodeIds")
+    refresh = _between(source, "const LITEGRAPH_MODE_NEVER", "function schedulePostPromptRefresh")
+    observer = (ROOT / "web" / "js" / "widget_value_observer.js").as_uri()
+    result = _run_node(f"""
+const {{ observeWidgetValue }} = await import({json.dumps(observer)});
+const {{ bridgePickersMissTheirFolder, createBridgeFolderReads }} = await import({json.dumps(MODULE)});
+{normalization}
+const bridgeFolderPickers = new Set();
+const THEME = {{}}, FONT = {{}};
+const chromeInputCss = () => "";
+const setWidgetHidden = () => false, commitWidgetVisibility = () => {{}};
+function style(el) {{ return el; }}
+const app = {{ configuringGraph: false, graph: {{ setDirtyCanvas() {{}} }} }};
+function getSaveBridgeProjectId(node) {{ return node.project; }}
+const requests = [];
+let folders = ["Shots"];
+const listProjectAssetFolders = createBridgeFolderReads({{
+    fetchFolders: async (projectId) => {{ requests.push(projectId); return {{ folders: [...folders], version: "v1" }}; }},
+}});
+class Element {{
+  constructor() {{ this.value = ""; this.children = []; }}
+  append(...c) {{ this.children.push(...c); }}
+  appendChild(c) {{ this.children.push(c); }}
+  setAttribute() {{}}
+  set innerHTML(v) {{ this.children = []; }}
+  addEventListener() {{}}
+}}
+const document = {{ createElement: () => new Element() }};
+{picker}
+{refresh}
+const makeNode = (project, value = "") => ({{ project, graph: {{}}, addDOMWidget() {{ return {{}}; }},
+  widgets: [{{ name: "target_folder", value, options: {{}} }}] }});
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+const [made, other, elsewhere] = [makeNode("p1", "Shots"), makeNode("p1"), makeNode("p2", "Keep")];
+// A bypassed bridge never saves: its unlisted label forces no read.
+const bypassed = Object.assign(makeNode("p1", "Ghost"), {{ mode: 4 }});
+[made, other, elsewhere, bypassed].forEach(installBridgeFolderPicker);
+await tick();
+const afterInstall = requests.length;
+// The run's bridge into a listed folder: nothing is read.
+await refreshBridgeFolderPickersAfterRun("p1");
+const listedRun = requests.length;
+// The user commits a new label and runs; the server registers it.
+made.widgets[0].value = "Fresh";
+folders = ["Shots", "Fresh"];
+await refreshBridgeFolderPickersAfterRun("p1");
+await tick();
+const afterNewLabel = requests.slice(afterInstall);
+const otherChoicesAfterNew = [...other.widgets[0].options.values];
+// A run queued under a new label, then the box set back to a listed one before
+// the run ended (audit L4): the run end still reads, once.
+made.widgets[0].value = "Later";
+noteQueuedBridgeLabels();
+made.widgets[0].value = "Shots";
+folders = ["Shots", "Fresh", "Later"];
+const beforeQueued = requests.length;
+await refreshBridgeFolderPickersAfterRun("p1");
+await tick();
+const queuedReads = requests.length - beforeQueued;
+const queuedLeft = [...(made._sonderBridgeLabelsQueued || [])];
+await refreshBridgeFolderPickersAfterRun("p1");
+const queuedReadsAgain = requests.length - beforeQueued;
+// A removed bridge is let go of.
+other.onRemoved();
+console.log(JSON.stringify({{ afterInstall, listedRun, afterNewLabel, queuedReads, queuedLeft, queuedReadsAgain,
+    laterChoices: other.widgets[0].options.values, otherChoices: otherChoicesAfterNew, madeListed: made._sonderBridgeFolderListed,
+    elsewhereChoices: elsewhere.widgets[0].options.values, kept: bridgeFolderPickers.has(other) }}));
+""")
+    assert result["listedRun"] == result["afterInstall"]
+    assert result["afterNewLabel"] == ["p1"]  # one fresh read, the other project untouched
+    assert result["otherChoices"] == ["", "Shots", "Fresh"]
+    assert result["queuedReads"] == 1 and result["queuedReadsAgain"] == 1
+    assert result["queuedLeft"] == []  # the read that listed it let it go
+    assert result["laterChoices"] == ["", "Shots", "Fresh", "Later"]
+    assert result["madeListed"] == ["Shots", "Fresh", "Later"]
+    assert result["elsewhereChoices"] == ["", "Keep", "Shots"]
+    assert result["kept"] is False
