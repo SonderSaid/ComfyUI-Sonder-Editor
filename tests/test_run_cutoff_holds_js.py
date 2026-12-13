@@ -503,6 +503,24 @@ out.push({ waiting, settled, heldBeforeEnd, laterAfterEnd: later.held(), syncHel
     assert result["n"] is True
 
 
+def test_a_left_edit_a_stage_names_is_told_by_the_stage_alone():
+    """Exit wait (audit H1): + Queue staged behind an edit, then Leave anyway, then the
+    edit is refused. The stage's refusal ("Not queued: ...") names it and marks it told;
+    the teller does not tell it again."""
+    (result,) = _run(STAGE + """
+const notes = [];
+cut.installOutcomeTeller(check, (title) => notes.push(title));
+const edit = project("Proj", "scene duration");
+const stage = check.stageSeal({ projectId: "Proj" });
+check.markLeft([edit.id]);
+const a = send("POST", `${P}/scenes/S/mutations`, edit.headers()); reply(a.token, 409); edit.end();
+const result = await stage.settled();
+await settle();
+out.push({ failed: result.failed.map(cut.toldText), notes });
+""")
+    assert result == {"failed": ["Scene duration was not saved"], "notes": []}
+
+
 def test_a_stage_reports_refused_and_unconfirmed_edits_and_ignores_later_ones():
     (result,) = _run(STAGE + """
 const resolution = project("Proj", "scene resolution");

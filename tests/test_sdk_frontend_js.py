@@ -1015,11 +1015,14 @@ def test_every_save_is_drained_and_sequence_protects_keepalive(results):
         "sequences": [1, 2, 3, 4], "keepalive": True, "unsaved": False}
     assert results["drain_timeout"] is False
     source = (ROOT / "web/js/tab_entry.js").read_text(encoding="utf-8")
-    # Run cutoff Part 1.4: App Exit waits for its run items (whenSettled) in the
-    # editor's beforeExitFullscreen hook, no longer for drainSaves.
+    # Run cutoff Part 1.4: App Exit waits for its run items (whenSettled), no longer
+    # for drainSaves; since Exit wait Phase 1 inside the editor's one Exit wait,
+    # page-wide (an empty scope).
     assert "await host.drainSaves()" not in source
-    assert "beforeExitFullscreen: () => appExitWait()" in source
-    assert "getRunCutoff().whenSettled(" in source
+    assert 'exitWait: {\n            scope: { projectId: "", exclude: null, untilEnded: false },' \
+        in source.replace("\r\n", "\n")
+    widget = (ROOT / "web/js/editor_widget.js").read_text(encoding="utf-8")
+    assert "getRunCutoff().whenSettled({ ...scope, onProgress })" in widget
 
 
 def test_failure_details_survive_newer_snapshots_and_fetch_once(results):

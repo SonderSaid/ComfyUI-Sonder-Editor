@@ -1,7 +1,7 @@
 import { installComfyApiShim } from "./comfy_api_shim.js";
 import { FONT, THEME, applyNativeControlTheme, chromeButtonCss, injectSonderFontFaces, statusPillCss } from "./editor_theme.js";
 import { mountToastStack } from "./editor_toast_stack.js";
-import { configureNotifications, notify, notifyProgress, notifySuccess, notifyWarning } from "./editor_notifications.js";
+import { configureNotifications, notify, notifySuccess, notifyWarning } from "./editor_notifications.js";
 import { getEditorSettings, notificationCoreConfig, subscribeEditorSettings } from "./editor_settings.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { LAUNCHER_WINDOW_NAME } from "./sdk_setup_client.js";
@@ -603,8 +603,25 @@ async function runSdkTab() {
         generationHost: host,
         onProjectLoadFailed: status => failProjectLoad(status),
         // Exit waits for the edits made before it, and for a Generate not yet
-        // answered, while the page is intact (Run cutoff Part 1.4).
-        beforeExitFullscreen: () => appExitWait(),
+        // answered, while the page is intact (Run cutoff Part 1.4), inside the
+        // editor's one Exit wait (Exit wait Phase 1): every page item, each until it
+        // settles, since this page goes to the Launcher.
+        exitWait: {
+            scope: { projectId: "", exclude: null, untilEnded: false },
+            // A focused Controls field and a waiting seed step save now, with their items.
+            prepare: () => {
+                exitNotice = null;
+                commitPanelsForRun();
+                void host.flushValues();
+            },
+            afterEdits: async ({ setText }) => {
+                if (host.generateInFlight > 0) {
+                    setText("Waiting for Generate to start…");
+                    await host.whenGeneratesAnswered();
+                }
+            },
+            onDone: outcome => appExitDone(outcome),
+        },
         // Exit returns to the Launcher; takes still generating keep going and
         // the Launcher says so.
         onFullscreenExit: async () => {
@@ -621,70 +638,29 @@ async function runSdkTab() {
     // What the Launcher says once after this Exit: edits told while leaving, and
     // those Leave anyway left unconfirmed.
     let exitNotice = null;
-    async function appExitWait() {
-        exitNotice = null;
-        // A focused Controls field and a waiting seed step save now, with their items.
-        commitPanelsForRun();
-        void host.flushValues();
-        // Declared before whenSettled: its first progress call runs synchronously.
-        let remaining = 0, phase = "edits", notice = null, shown = false, leftAnyway = false, leaveNow;
-        const leave = new Promise(resolve => { leaveNow = resolve; });
-        const watch = getRunCutoff().whenSettled({ onProgress: left => { remaining = left; if (shown) paint(); } });
-        const text = () => phase === "edits"
-            ? `Saving ${remaining} ${remaining === 1 ? "edit" : "edits"} before closing…`
-            : "Waiting for Generate to start…";
-        function paint() {
-            if (!shown) return;
-            if (notice?.alive?.()) {
-                notice.update({ message: text() });
-                return;
-            }
-            notice = notifyProgress({ verb: null, message: text(), source: "sdk-exit-wait", foreground: false,
-                actions: [{ label: "Leave anyway", variant: "warning", dismiss: true, fn: () => {
-                    leftAnyway = true;
-                    leaveNow();
-                } }] });
+    // After the editor's Exit wait: what the Launcher says once. `told` holds only the
+    // edits this Exit waited for, never failures told earlier in the session.
+    async function appExitDone({ leftAnyway = false, unconfirmed = [], told = [] } = {}) {
+        let canceled = false;
+        if (leftAnyway) {
+            // Runs already submitted keep going; only Generates waiting for edits stop (R6).
+            const result = await Promise.race([host.cancelWaiting({ keepalive: true }),
+                new Promise(resolve => setTimeout(() => resolve(null), 1500))]);
+            canceled = Array.isArray(result?.payload?.canceling) && result.payload.canceling.length > 0;
         }
-        const timer = setTimeout(() => { shown = true; paint(); }, 500);
-        try {
-            let told = await Promise.race([watch.promise, leave]);
-            let unconfirmed = [];
-            if (leftAnyway) {
-                unconfirmed = watch.pending();
-                // Only the edits this Exit waited for, never failures told earlier in the session.
-                told = watch.abandon();
-            }
-            const toldNow = Array.isArray(told) ? told : [];
-            if (!leftAnyway && host.generateInFlight > 0) {
-                phase = "generate";
-                if (shown) paint();
-                await Promise.race([host.whenGeneratesAnswered(), leave]);
-            }
-            let canceled = false;
-            if (leftAnyway) {
-                // Runs already submitted keep going; only Generates waiting for edits stop (R6).
-                const result = await Promise.race([host.cancelWaiting({ keepalive: true }),
-                    new Promise(resolve => setTimeout(() => resolve(null), 1500))]);
-                canceled = Array.isArray(result?.payload?.canceling) && result.payload.canceling.length > 0;
-            }
-            const edits = [
-                ...toldNow.map(toldText),
-                ...unconfirmed.map(label => toldText({ label, outcome: "unknown" })),
-            ];
-            const details = [...(edits.length > 1 ? edits : []),
-                ...(canceled ? [`The Generate waiting for ${edits.length === 1 ? "it" : "them"} was canceled`] : [])];
-            if (edits.length || canceled) {
-                exitNotice = {
-                    title: edits.length === 1 ? `${edits[0]}.`
-                        : edits.length ? `${edits.length} edits made before Exit were not saved.`
-                            : "A Generate waiting for edits was canceled.",
-                    detail: details.length && edits.length ? details.join(". ") + "." : "",
-                };
-            }
-        } finally {
-            clearTimeout(timer);
-            shown = false;
-            notice?.dismiss?.();
+        const edits = [
+            ...(Array.isArray(told) ? told : []).map(toldText),
+            ...unconfirmed.map(entry => toldText({ label: entry.label, outcome: "unknown" })),
+        ];
+        const details = [...(edits.length > 1 ? edits : []),
+            ...(canceled ? [`The Generate waiting for ${edits.length === 1 ? "it" : "them"} was canceled`] : [])];
+        if (edits.length || canceled) {
+            exitNotice = {
+                title: edits.length === 1 ? `${edits[0]}.`
+                    : edits.length ? `${edits.length} edits made before Exit were not saved.`
+                        : "A Generate waiting for edits was canceled.",
+                detail: details.length && edits.length ? details.join(". ") + "." : "",
+            };
         }
     }
     editor.updateProject(projectId);
@@ -1080,7 +1056,16 @@ async function main() {
         host, controlsHost,
         hostMode: "tab",
         onProjectLoadFailed: status => failProjectLoad(status),
-        onFullscreenExit: () => window.close(),
+        // Exit wait Phase 1: the editor's project at Exit, uploads left out (the
+        // defaults), each item until it settles, since the tab closes after. Leave
+        // anyway does not close it: the tab gives the editor back and lists what
+        // could not be confirmed (`leaveTab`).
+        exitWait: {
+            scope: { untilEnded: false },
+            onDone: ({ leftAnyway, unconfirmed }) => { if (leftAnyway) leaveTab(unconfirmed); },
+        },
+        // A tab that left anyway stays open on its released screen.
+        onFullscreenExit: () => { if (!displace.isDisplaced()) window.close(); },
         // The tab is named after its project, as the Sonder App names its workflow.
         onProjectIdentityChanged: name => {
             document.title = name ? `${name} · Sonder Editor` : "Sonder Editor";
@@ -1201,7 +1186,7 @@ async function main() {
         // more now, since this page's hints stopped with its work, and the blocker
         // adds the line when such an answer arrives. A request the canvas claimed
         // before the release ends queued: no line.
-        showReleased: (reason) => {
+        showReleased: (reason, { unconfirmed = [] } = {}) => {
             tabDiagRecord("tab_released", { reason });
             setStatus("");
             document.body.classList.add("ready");
@@ -1210,7 +1195,7 @@ async function main() {
             const releasedBlocker = createPageBlocker();
             const showCopy = () => {
                 const runNotStarted = runRequests.settled().some(refusedForOwnerChange);
-                const copy = releasedPageText(reason, { runNotStarted });
+                const copy = releasedPageText(reason, { runNotStarted, unconfirmed });
                 releasedBlocker.show({
                     text: copy.text,
                     more: copy.more,
@@ -1232,6 +1217,19 @@ async function main() {
     const releaseThisTab = (reason) => {
         if (projectLoadFailed) return;
         displace.release(reason);
+    };
+    // Exit's Leave anyway (Exit wait Phase 1): the released teardown first, so a later
+    // session change, heartbeat or pagehide finds the page displaced and does nothing
+    // (keys stop, publishing stops before the claim goes, the bounded drain, the
+    // run-cutoff unbind once settled, the editor destroyed), then the claim goes back
+    // so the canvas can open the editor again. The page and its teller stay.
+    const leaveTab = (unconfirmed = []) => {
+        if (projectLoadFailed || displace.isDisplaced()) return;
+        tabDiagRecord("tab_left_anyway", { unconfirmed: unconfirmed.length });
+        displace.release("left_anyway", {
+            unconfirmed: unconfirmed.map(entry => toldText({ label: entry.label, outcome: "unknown" })),
+        });
+        releaseEditorSession(projectId, sessionId, false, hostId, sourceNodeId).catch(() => {});
     };
 
     const updateBlocker = () => {

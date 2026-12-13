@@ -257,7 +257,7 @@ process.exit(0);
 
 def _show_released_source():
     source = (JS / "tab_entry.js").read_text(encoding="utf-8").replace("\r\n", "\n")
-    start = source.index("        showReleased: (reason) => {")
+    start = source.index("        showReleased: (reason, { unconfirmed = [] } = {}) => {")
     end = source.index("\n        },\n    });", start) + len("\n        }")
     return "const showReleased = " + source[start:end].strip()[len("showReleased: "):] + ";"
 

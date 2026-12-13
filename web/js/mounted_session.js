@@ -83,13 +83,21 @@ export const RUN_NOT_STARTED_LINE = "The Run you pressed here was not started.";
  * pressed here was refused because the tab lost the editor (`owner_changed`), so
  * the canvas never ran it (validation fixes Phase 2.3, 565). It leads the detail.
  */
-export function releasedPageText(reason, { runNotStarted = false } = {}) {
-    const copy = releasedPageCopy(reason);
+export function releasedPageText(reason, { runNotStarted = false, unconfirmed = [] } = {}) {
+    const copy = releasedPageCopy(reason, unconfirmed);
     return runNotStarted ? { ...copy, more: `${RUN_NOT_STARTED_LINE} ${copy.more}` } : copy;
 }
 
-function releasedPageCopy(reason) {
+/** `unconfirmed`: worded lines ("Scene duration could not be confirmed"), for
+ *  `"left_anyway"`: Exit's Leave anyway on a mounted tab (Exit wait Phase 1). */
+function releasedPageCopy(reason, unconfirmed = []) {
     switch (reason) {
+    case "left_anyway": {
+        const lines = (Array.isArray(unconfirmed) ? unconfirmed : []).map((line) => String(line || "").trim())
+            .filter(Boolean).map((line) => (/[.!?]$/.test(line) ? line : `${line}.`));
+        return { text: "The editor closed with edits still saving.",
+            more: `${lines.length ? `${lines.join(" ")} ` : ""}This tab no longer edits. You can close it.` };
+    }
     case "fullscreen":
         return { text: "The editor was opened on the canvas.", more: "This tab no longer edits. You can close it." };
     case "force_release":
@@ -206,9 +214,9 @@ export function createPageDisplacement({
         if (!displaced) endedAs = "displaced";
         return end(show);
     };
-    displace.release = (reason = "") => {
+    displace.release = (reason = "", options = {}) => {
         if (!displaced) endedAs = "released";
-        return end(() => showReleased(reason));
+        return end(() => showReleased(reason, options));
     };
     displace.isDisplaced = () => displaced;
     displace.endedAs = () => endedAs;

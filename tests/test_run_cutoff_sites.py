@@ -307,13 +307,20 @@ def test_the_app_generate_seals_in_the_click_task():
 def test_app_exit_waits_in_the_editors_hook_and_pagehide_keeps_a_waiting_generate():
     widget = _source("editor_widget.js")
     exit_body = _method_body(widget, "_requestExitFullscreen")
-    assert exit_body.index("_closeEditorWaits(") < exit_body.index("await this.beforeExitFullscreen(") \
+    # Exit wait Phase 1: the App's wait is the editor's one Exit wait, its Generate
+    # phase inside it (`afterEdits`) and its Launcher notice after it (`onDone`).
+    assert exit_body.index("_closeEditorWaits(") < exit_body.index("host.prepare?.()") \
+        < exit_body.index("await runExitWait(") < exit_body.index("await host.onDone(outcome)") \
         < exit_body.index("this._exitFullscreen()")
+    assert "afterEdits: host.afterEdits || null," in exit_body
+    assert 'label: "Leave anyway"' in _source("exit_wait.js")
     assert "openOn: (projectId)" in widget
     tab = _source("tab_entry.js")
     sdk = tab[tab.index("async function runSdkTab()"):tab.index("async function main()")]
     assert sdk.index("installProjectVersionFetchPatch();") < sdk.index("installRunCutoff(") < sdk.index("installOutcomeTeller(")
-    assert 'label: "Leave anyway"' in sdk and "host.cancelWaiting({ keepalive: true })" in sdk
+    assert "exitWait: {" in sdk and "onDone: outcome => appExitDone(outcome)," in sdk
+    assert "await host.whenGeneratesAnswered();" in sdk and "host.cancelWaiting({ keepalive: true })" in sdk
+    assert 'label: "Leave anyway"' not in sdk  # one notice, the editor's
     assert "const generating = host.generateInFlight > 0;" in sdk
     assert '|| savingValues || generating) return;' in sdk
     assert "installOutcomeTeller(" in _source("extension.js")

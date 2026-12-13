@@ -144,8 +144,12 @@ def test_the_queue_failure_notice_skips_a_told_error():
     source = WIDGET_JS.read_text(encoding="utf-8")
     start = source.index("console.warn(`[Sonder] Project mutation failed (")
     window = source[start:start + 4000]
+    window = window.replace("\r\n", "\n")
     assert ("const replyLostTold = this._replyLostTold(error) "
-            "|| error?.replyLostClaimed === true;") in window
+            "|| error?.replyLostClaimed === true\n") in window
+    # After Exit's Leave anyway the page's teller tells what was left (Exit wait
+    # Phase 1); a staged job's refusal is still said here (audit H1).
+    assert '|| (this._exitLeftAnyway === true && error?.stageMessage === undefined);' in window
     assert "!replyLostTold && message !== null" in window
 
 

@@ -156,10 +156,13 @@ function createStub() {
         onOutcome: () => () => {},
         onOverlap: () => () => {},
         surface: "",
-        whenSettled: () => ({ promise: Promise.resolve([]), abandon: () => [], pending: () => [] }),
+        whenSettled: () => ({ promise: Promise.resolve([]), abandon: () => [], pending: () => [],
+            pendingEntries: () => [], isDone: () => true }),
         takeUntold: () => [],
         markTold() {},
         hostOpenOn: () => false,
+        markLeft() {},
+        takeLeft: () => [],
         itemById: () => null,
         pageId: () => "",
         observeSend: () => null,
@@ -1355,8 +1358,26 @@ export function createRunCutoff({
      * `onProgress(left)` follows the count. Resolves to the items that settled
      * refused or unknown during the wait and were not yet told, marking them told.
      * `abandon()` stops waiting and resolves with what failed so far.
+     *
+     * A scope narrows it (Exit wait Phase 1): `projectId` keeps one project's items,
+     * `exclude(name)` leaves some out by label or category (canvas and tab Exit pass
+     * `excludedFromStage`: an upload never holds Exit), and `untilEnded` counts an item
+     * only until its request has ended, so a lost reply's outcome is not waited for
+     * (the canvas page stays and tells it). The scope is applied before the re-list
+     * step, which settles only scoped items.
      */
-    function whenSettled({ onProgress = null } = {}) {
+    function whenSettled({ onProgress = null, projectId = "", exclude = null, untilEnded = false } = {}) {
+        const scopeProject = String(projectId || "");
+        const inScope = (record) => {
+            if (scopeProject && record.projectId !== scopeProject) return false;
+            if (typeof exclude === "function") {
+                try {
+                    if (exclude(record.label) || (record.category && exclude(record.category))) return false;
+                } catch (_error) { /* a scope that cannot say keeps the item */ }
+            }
+            return true;
+        };
+        const counts = (record) => !record.settled && !(untilEnded && record.state === "ended");
         const watched = new Set();
         let done = false;
         let resolvePromise;
@@ -1389,11 +1410,12 @@ export function createRunCutoff({
         function countLeft() {
             let left = 0;
             for (const record of [...items.values()]) {
-                if (record.settled) continue;
+                if (record.settled || !inScope(record)) continue;
                 if (record.relist && record.state === "ended") {
                     settle(record, "unknown", "server_restarted");
                     continue;
                 }
+                if (!counts(record)) continue;
                 watched.add(record.id);
                 left += 1;
             }
@@ -1403,10 +1425,14 @@ export function createRunCutoff({
         listeners.change.add(check);
         check();
         // `pending()`: the labels of the watched items still unsettled (Leave anyway).
-        const pending = () => [...watched].map((id) => items.get(id))
-            .filter((record) => record && !record.settled).map((record) => record.label || "edit");
+        const pendingRecords = () => [...watched].map((id) => items.get(id))
+            .filter((record) => record && !record.settled);
+        const pending = () => pendingRecords().map((record) => record.label || "edit");
+        // `pendingEntries()`: the same with ids, for Exit's Leave anyway to mark them left
+        // (`markLeft`), so the teller tells each that does not commit.
+        const pendingEntries = () => pendingRecords().map((record) => ({ id: record.id, label: record.label || "edit" }));
         // `abandon()` stops waiting and returns what the wait told (its watched failures).
-        return { promise, abandon: finish, pending };
+        return { promise, abandon: finish, pending, pendingEntries, isDone: () => done };
     }
 
     /** Refused or unknown items not yet told, marked told (the subscriber's and Exit's). */
@@ -1484,6 +1510,21 @@ export function createRunCutoff({
             if (record) record.told = true;
         },
         hostOpenOn,
+        /** Exit's Leave anyway left these items (Exit wait Phase 1): the teller tells each
+         *  that does not commit, whatever its owner and whichever editor is open. */
+        markLeft(ids) {
+            for (const id of ids || []) {
+                const record = items.get(String(id || ""));
+                if (record && !record.settled) record.left = true;
+            }
+        },
+        /** A left item settled other than committed and not yet told: marked told. */
+        takeLeft(id) {
+            const record = items.get(String(id || ""));
+            if (!record?.left || record.told || !record.settled || record.settled === "committed") return [];
+            record.told = true;
+            return [describeTold(record)];
+        },
         itemById: (id) => items.get(String(id || ""))?.handle || null,
         pageId: () => channel.pageId(),
         observeSend,
@@ -1572,7 +1613,9 @@ function describeTold(record) {
 export function toldText(entry) {
     const label = String(entry?.label || "edit");
     const what = label.charAt(0).toUpperCase() + label.slice(1);
-    return entry?.outcome === "refused" ? `${what} was not saved` : `${what} could not be confirmed`;
+    // A skipped item was never sent (Exit's Leave anyway): not saved either.
+    return entry?.outcome === "refused" || entry?.outcome === "skipped"
+        ? `${what} was not saved` : `${what} could not be confirmed`;
 }
 
 const OVERLAP_PLACES = { window: "in another window", app: "in the Sonder App", client: "by another program" };
@@ -1609,7 +1652,11 @@ export function overlapText(kinds, surface = "") {
  * The page's one teller (Part 1.4, and the overlap notice of Part 2.5): an item made while an editor showed its project
  * that settles refused or unknown once no open editor shows it (it closed with Exit,
  * switched project, or was displaced) is told once. Otherwise the open editor's own conflict handling tells
- * it. `notify(title, detail, source)` draws it. Returns the unsubscribe.
+ * it. An item Exit's Leave anyway left (`markLeft`, Exit wait Phase 1) is told whenever it
+ * settles other than committed (a gesture dropped unsent too), also with the project open
+ * again, since that editor knows nothing of it; a staged job's refusal that already named
+ * it (it marked it told) is not repeated.
+ * `notify(title, detail, source)` draws it. Returns the unsubscribe.
  */
 export function installOutcomeTeller(cutoff, notify) {
     if (!cutoff?.onOutcome || cutoff.stub) return () => {};
@@ -1621,9 +1668,18 @@ export function installOutcomeTeller(cutoff, notify) {
         } catch (_error) { /* the notice is best-effort */ }
     });
     const stopOutcome = cutoff.onOutcome((event) => {
-        if (event.outcome !== "refused" && event.outcome !== "unknown") return;
-        // Microtask: an editor closing in the same task as the reply counts as closed.
+        if (event.outcome === "committed") return;
+        // Microtask: an editor closing in the same task as the reply counts as closed,
+        // and a staged job that names the item has marked it told.
         queueMicrotask(() => {
+            const left = cutoff.takeLeft?.(event.id) || [];
+            if (left.length) {
+                try {
+                    notify(toldText(left[0]), "It was still saving when you left the editor.", TOLD_SOURCE);
+                } catch (_error) { /* the notice is best-effort */ }
+                return;
+            }
+            if (event.outcome !== "refused" && event.outcome !== "unknown") return;
             if (cutoff.hostOpenOn(event.projectId)) return;
             const told = cutoff.takeUntold((record) => record.id === event.id && record.openedInEditor);
             if (!told.length) return;

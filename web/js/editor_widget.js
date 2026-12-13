@@ -654,6 +654,7 @@ import {
 } from "./take_restoration.js";
 import { ProjectMutationQueue } from "./project_mutation_queue.js";
 import { cutoffHeadersFor, excludedFromStage, getRunCutoff, toldText } from "./run_cutoff.js";
+import { runExitWait } from "./exit_wait.js";
 import { SceneActionQueue, SCENE_RELATIVE_FIELDS, mergeRemoteValues, sceneActionNotice } from "./scene_action_queue.js";
 import { createPromptCompileCoordinator } from "./prompt_compile_coordinator.js";
 import {
@@ -1299,9 +1300,13 @@ export class EditorWidget {
         // landing after Exit is someone else's change for the next editor.
         this._writeOwner = createWriteOwner(`editor:${options.hostMode || "node"}`);
         this.onFullscreenExit = options.onFullscreenExit || null;
-        // Awaited after Exit's own drain, before fullscreen closes, while the page
-        // is intact: the Sonder App waits there for its run items (Run cutoff Part 1.4).
-        this.beforeExitFullscreen = options.beforeExitFullscreen || null;
+        // What a host adds to Exit's one wait (`_requestExitFullscreen`, Exit wait
+        // Phase 1): `scope` (whenSettled's; default this project, uploads left out,
+        // until each request ends), `prepare()` before it, `afterEdits({setText})`
+        // inside it while the page is intact (the App's Generate phase, Run cutoff
+        // Part 1.4), and `onDone({leftAnyway, unconfirmed, told})` after it. Without
+        // `onDone`, Leave anyway says what was still saving (the canvas).
+        this.exitWait = options.exitWait || null;
         this.onMountInTab = options.onMountInTab || null;
         // Opt-in: the mounted tab titles its page after the project. The canvas
         // never passes it, since ComfyUI owns that page's title.
@@ -3714,6 +3719,8 @@ export class EditorWidget {
     // repainted row is silent data loss from the user's side; they are told instead.
     // Shares the `project-mutation-failed` source so a burst yields one counted toast.
     _notifyMutationRefusal(error, label, { resynced = true } = {}) {
+        // After Exit's Leave anyway the page's teller tells what was left (Exit wait Phase 1).
+        if (this._exitLeftAnyway) return;
         const conflicted = error?.code === "project_version_conflict";
         // "It failed" and "I could not find out" are different claims, and only one is
         // safe to make. `fetchProjectJson` attaches `status` only when a complete
@@ -7237,6 +7244,9 @@ export class EditorWidget {
             // A caller inside Undo or Redo tells it in its own words; the queue's
             // generic failure notice skips it too.
             if (replyLost === "caller") error.replyLostClaimed = true;
+            // After Exit's Leave anyway the page's teller tells the outcome once the
+            // server has it (Exit wait Phase 1): the failure counts as told here.
+            if (replyLost === "warn" && !error.replyLostTold && this._exitLeftAnyway) error.replyLostTold = true;
             if (replyLost === "warn" && !error.replyLostTold) {
                 error.originalMessage = error.message;
                 try {
@@ -8160,7 +8170,11 @@ export class EditorWidget {
                 // A reply-lost outcome the resolver already told, or a caller claimed
                 // to tell in its own words (Rollback Phase 4a), is told once; the
                 // resolver arms its heal read either way.
-                const replyLostTold = this._replyLostTold(error) || error?.replyLostClaimed === true;
+                const replyLostTold = this._replyLostTold(error) || error?.replyLostClaimed === true
+                    // After Exit's Leave anyway the page's teller tells what was left
+                    // (Exit wait Phase 1); a staged job's refusal is still said here,
+                    // since it alone says the job was not queued.
+                    || (this._exitLeftAnyway === true && error?.stageMessage === undefined);
                 // A `failureMessage` function returning null: the caller has
                 // already said it, or a sibling write of the same gesture has.
                 if (!panelOwnsPromptConflict && !replyLostTold && message !== null)
@@ -28002,6 +28016,9 @@ export class EditorWidget {
     async _requestExitFullscreen({ reason = "user" } = {}) {
         if (!this.isFullscreen) return;
         if (this._projectMutationCloseInProgress) {
+            // Exit pressed again while it waits: a wait notice the author closed
+            // comes back, with Leave anyway (Exit wait Phase 1).
+            this._exitWaitControl?.reshow?.();
             return this._projectMutationCloseInProgress;
         }
         this._projectMutationCloseInProgress = (async () => {
@@ -28009,52 +28026,74 @@ export class EditorWidget {
             // the saves this loop flushes end at once if theirs is lost too.
             this._closeEditorWaits("fullscreen_exit");
             this._stopPlayback();
-            // Only show a notice if the wait is long enough to be visible.
-            let notice = null;
-            let noticeText = "";
-            const noticeTimer = setInterval(() => {
-                let text = "";
-                if (!this._destroyed && pendingPromptDraftSaves(this._promptToolDrafts).length > 0) {
-                    text = "Saving prompt text before closing…";
-                } else if (!this._destroyed && [...(this._pendingStages || [])].some((stage) => !stage.gateOpen)) {
-                    text = "Waiting for earlier edits to save before queuing the job…";
-                } else if (!this._destroyed && this._liveReservedGestures().length) {
-                    text = "Waiting for an edit to save before closing…";
-                }
-                if (text && text === noticeText) return;
-                notice?.dismiss?.();
-                notice = text ? notifyProgress({ verb: "Waiting", message: text,
-                    progress: null, source: "fullscreen-exit-prompt-saves" }) : null;
-                noticeText = text;
-            }, 600);
+            // One wait for every surface (Exit wait Phase 1): the editor stays open
+            // while its edits save, and from half a second on one notice says what it
+            // waits for, with Leave anyway (`exit_wait.js`).
+            const host = this.exitWait || {};
             try {
-                for (;;) {
-                    // Flush an open prompt bar, and a box being typed in in the
-                    // Prompt panel, before the drain so a pending edit is part of
-                    // it rather than dying with the fullscreen DOM.
+                host.prepare?.();
+            } catch (error) {
+                console.warn("[Sonder] the host's Exit preparation failed:", error);
+            }
+            const drainLabel = `fullscreen_exit:${reason}`;
+            // This editor's project, uploads left out, each item until its request
+            // ended; a host overrides any of them (the tab and the App wait until
+            // each settles, the App page-wide).
+            const scope = { projectId: this._projectDirName(), exclude: excludedFromStage, untilEnded: true,
+                ...(host.scope || {}) };
+            const outcome = await runExitWait({
+                openWatch: ({ onProgress }) => getRunCutoff().whenSettled({ ...scope, onProgress }),
+                // One pass. Flush an open prompt bar, and a box being typed in in the
+                // Prompt panel, before the drain so a pending edit is part of it
+                // rather than dying with the fullscreen DOM. Editing stays possible
+                // during the drain: another pass takes an item field or prompt
+                // opened while an earlier edit was saving.
+                drain: async () => {
                     this._hidePromptEditor();
                     this._promptPanelHandle?.flushFocused?.();
-                    await this._drainProjectMutations(`fullscreen_exit:${reason}`, { closing: true });
-                    if (this._destroyed || !this.isFullscreen) break;
-                    // Editing stays possible during the drain. Include an item
-                    // field or prompt opened while an earlier edit was saving.
+                    await this._drainProjectMutations(drainLabel, { closing: true });
+                    if (this._destroyed || !this.isFullscreen) return false;
                     this._promptPanelHandle?.flushFocused?.();
-                    if (!this._promptEditorEl && !this._flushItemEditor && !this._liveReservedGestures().length
-                            && !pendingPromptDraftSaves(this._promptToolDrafts).length) break;
-                }
-            } finally {
-                clearInterval(noticeTimer);
-                notice?.dismiss?.();
+                    return !!(this._promptEditorEl || this._flushItemEditor || this._liveReservedGestures().length
+                        || pendingPromptDraftSaves(this._promptToolDrafts).length);
+                },
+                // The specific waits keep their own words.
+                busyText: () => {
+                    if (this._destroyed) return "";
+                    if (pendingPromptDraftSaves(this._promptToolDrafts).length > 0) {
+                        return "Saving prompt text before closing…";
+                    }
+                    if ([...(this._pendingStages || [])].some((stage) => !stage.gateOpen)) {
+                        return "Waiting for earlier edits to save before queuing the job…";
+                    }
+                    if (this._liveReservedGestures().length) return "Waiting for an edit to save before closing…";
+                    return "";
+                },
+                afterEdits: host.afterEdits || null,
+                // An item field opened while the host waited.
+                finalDrain: host.afterEdits ? async () => {
+                    if (!this._destroyed && this.isFullscreen && this._flushItemEditor) {
+                        await this._drainProjectMutations(drainLabel, { closing: true });
+                    }
+                } : null,
+                notify: notifyProgress,
+                onControl: (control) => { this._exitWaitControl = control; },
+            });
+            this._exitWaitControl = null;
+            if (outcome.leftAnyway) {
+                // Its queue keeps sending after it closes. What Leave anyway left is
+                // marked on the page, and the page's teller tells each of them that
+                // does not commit, once, also when the project is opened again; this
+                // editor says nothing more of its writes, but a staged job's refusal.
+                getRunCutoff().markLeft?.(outcome.unconfirmed.map((entry) => entry.id));
+                this._exitLeftAnyway = true;
+                sessionDiagRecord("exit_left_anyway", { reason, unconfirmed: outcome.unconfirmed.length });
             }
-            if (!this._destroyed && this.isFullscreen && this.beforeExitFullscreen) {
-                try {
-                    await this.beforeExitFullscreen({ reason });
-                } catch (error) {
-                    console.warn("[Sonder] the host's Exit wait failed:", error);
-                }
-                if (!this._destroyed && this.isFullscreen && this._flushItemEditor) {
-                    await this._drainProjectMutations(`fullscreen_exit:${reason}`, { closing: true });
-                }
+            try {
+                if (host.onDone) await host.onDone(outcome);
+                else if (outcome.leftAnyway) this._tellLeftAnyway(outcome.unconfirmed);
+            } catch (error) {
+                console.warn("[Sonder] the host's Exit wait failed:", error);
             }
             if (!this._destroyed && this.isFullscreen) {
                 // A remote state that waited behind history reaches the host
@@ -28068,6 +28107,24 @@ export class EditorWidget {
         } finally {
             this._projectMutationCloseInProgress = null;
         }
+    }
+
+    /** Leave anyway on the canvas (Exit wait Phase 1): the editor closes, its queue
+     *  keeps sending on the page, and one warning says what was still saving. Each of
+     *  those edits that does not commit is told later by the page's teller. */
+    _tellLeftAnyway(unconfirmed = []) {
+        const sentence = (label) => {
+            const text = String(label || "").trim();
+            return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+        };
+        const labels = [...new Set(unconfirmed.map((entry) => sentence(entry?.label)))].filter(Boolean);
+        const count = unconfirmed.length;
+        const title = count === 1 ? "1 edit was still saving when the editor closed"
+            : count > 1 ? `${count} edits were still saving when the editor closed`
+                : "The editor closed while edits were still saving";
+        const detail = `${labels.length ? `${labels.join(", ")}. ` : ""}`
+            + `If ${count === 1 ? "it does" : "one does"} not save, Sonder will say so.`;
+        notifyWarning(title, { source: "editor-exit-left-anyway", detail });
     }
 
     _exitFullscreen() {
@@ -29701,6 +29758,9 @@ export class EditorWidget {
                     try {
                         const { failed, gone } = await gate;
                         if (gone === "cancelled") return null;
+                        // The refusal below is the one notice: the job's own item is told
+                        // by it, never again by the page's teller (Exit wait Phase 1).
+                        if (gone || failed.length) getRunCutoff().markTold(item?.id);
                         if (gone) throw stageRefusal("Not queued: the editor was closed or taken over.");
                         if (failed.length) {
                             throw stageRefusal(`Not queued: ${toldText(failed[0])}`

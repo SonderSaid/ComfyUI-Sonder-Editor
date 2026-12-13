@@ -17,6 +17,16 @@ from test_prompt_authoring_ux import ROOT, _method, _run_node, _source
 INTENT = json.dumps((ROOT / "web/js/prompt_edit_intent.js").as_uri())
 QUEUE = json.dumps((ROOT / "web/js/project_mutation_queue.js").as_uri())
 SCENE_ACTIONS = json.dumps((ROOT / "web/js/scene_action_queue.js").as_uri())
+EXIT_WAIT = json.dumps((ROOT / "web/js/exit_wait.js").as_uri())
+CUTOFF = json.dumps((ROOT / "web/js/run_cutoff.js").as_uri())
+# What `_requestExitFullscreen` reads beside the drain (Exit wait Phase 1): the one
+# Exit wait, and the page's run cutoff (its stub here: no items).
+_EXIT = f"""
+const {{ runExitWait }} = await import({EXIT_WAIT});
+const {{ getRunCutoff, excludedFromStage }} = await import({CUTOFF});
+globalThis.runExitWait = runExitWait; globalThis.getRunCutoff = getRunCutoff;
+globalThis.excludedFromStage = excludedFromStage; globalThis.sessionDiagRecord ??= () => {{}};
+"""
 
 _ROW = f"""
 const I = await import({INTENT});
@@ -161,6 +171,7 @@ class Host {{
   constructor() {{ this._projectMutationQueue = new ProjectMutationQueue(); this._promptToolDrafts = drafts;
     this.projectDir = "p"; this.activeSceneId = "A"; this.replays = 0; this.isFullscreen = true; }}
   _replayDeferredProjectBackedRefresh() {{ this.replays += 1; }}
+  _projectDirName() {{ return this.projectDir; }}
   // What the savers do: one queue slot per send, and an answer several
   // microtasks behind the slot, which is past the queue's own drain grace.
   async save(edit) {{ const n = calls.push(edit.documents.visual.value.text) - 1;
@@ -206,7 +217,7 @@ console.log(JSON.stringify({ calls, rows: [...drafts.keys()] }));
 def test_exit_waits_says_so_and_commits_a_bar_opened_meanwhile():
     widget = _source("web/js/editor_widget.js")
     exit_method = _method(widget, "_requestExitFullscreen", "_exitFullscreen")
-    result = _run_node(_ROW + _HOST + """
+    result = _run_node(_ROW + _HOST + _EXIT + """
 const notices = [];
 globalThis.notifyProgress = (opts) => { notices.push(opts.message); return { dismiss: () => notices.push("dismissed") }; };
 """ + _drain_class(exit_method + """
@@ -239,7 +250,7 @@ def test_exit_commits_a_panel_box_typed_in_while_it_waits():
     """Closing the editor tears the panel down without committing (audit 5)."""
     widget = _source("web/js/editor_widget.js")
     exit_method = _method(widget, "_requestExitFullscreen", "_exitFullscreen")
-    result = _run_node(_ROW + _HOST + """
+    result = _run_node(_ROW + _HOST + _EXIT + """
 globalThis.notifyProgress = () => ({ dismiss() {} });
 """ + _drain_class(exit_method + """
   _stopPlayback() {} _hidePromptEditor() {}
@@ -269,7 +280,7 @@ def test_the_panel_flush_commits_through_the_box_s_own_blur():
 def test_a_quick_exit_says_nothing():
     widget = _source("web/js/editor_widget.js")
     exit_method = _method(widget, "_requestExitFullscreen", "_exitFullscreen")
-    result = _run_node(_ROW + _HOST + """
+    result = _run_node(_ROW + _HOST + _EXIT + """
 const notices = []; globalThis.notifyProgress = (opts) => { notices.push(opts.message); return { dismiss() {} }; };
 """ + _drain_class(exit_method + """
   _stopPlayback() {} _hidePromptEditor() {} _exitFullscreen() { this.isFullscreen = false; }
@@ -356,7 +367,7 @@ console.log(JSON.stringify({ taken, commits, notices }));
 def test_create_scene_sends_what_waits_before_it_takes_the_author_away():
     """Its lifecycle owns the switch, so the guard lets it through (audit 3)."""
     widget = _source("web/js/editor_widget.js")
-    result = _run_node(_ROW + _HOST + """
+    result = _run_node(_ROW + _HOST + _EXIT + """
 globalThis.api = { apiURL: (value) => value };
 let answer; globalThis.fetch = () => new Promise((resolve) => { answer = () => resolve({ ok: true, json: async () => ({ scene_id: "NEW" }) }); });
 globalThis.withEditorMutationDiagnostics = (init) => init;
@@ -558,10 +569,8 @@ def test_every_surface_takes_the_registry_from_the_host():
 
 def test_close_drains_a_late_reserved_write_but_not_an_upload():
     widget = _source("web/js/editor_widget.js")
-    cutoff = json.dumps((ROOT / "web/js/run_cutoff.js").as_uri())
     exit_method = _method(widget, "_requestExitFullscreen", "_exitFullscreen")
-    script = _ROW + _HOST + f"""
-const {{excludedFromStage}} = await import({cutoff});
+    script = _ROW + _HOST + _EXIT + f"""
 globalThis.notifyProgress = () => ({{dismiss() {{}}}});
 globalThis.sessionDiagBeginLoad = () => "";
 globalThis.sessionDiagEndLoad = () => {{}};
@@ -588,15 +597,18 @@ for (const tab of [false, true]) {
             steps.push("queued"); await send; steps.push("saved");
         }});
     });
-    const close = (tab ? host._drainProjectMutations("tab_displaced", {closing:true})
-        : host._requestExitFullscreen()).then(()=>steps.push("closed"));
-    await tick();
     const field = label => () => {
         host._flushItemEditor = null;
         void host._projectMutationQueue.enqueue({key:label,run:async()=>steps.push(label)});
     };
+    // The host's phase inside the wait (the App's Generate wait), given at
+    // construction: an item field opened during it is taken by the final drain
+    // (Exit wait Phase 1, audit M3).
+    host.exitWait = { afterEdits: async () => { host._flushItemEditor = field("hook"); } };
+    const close = (tab ? host._drainProjectMutations("tab_displaced", {closing:true})
+        : host._requestExitFullscreen()).then(()=>steps.push("closed"));
+    await tick();
     host._flushItemEditor = field("late");
-    host.beforeExitFullscreen = async () => { host._flushItemEditor = field("hook"); };
     steps.push("release"); release();
     await tick(); finish(); await close;
     results.push(steps);

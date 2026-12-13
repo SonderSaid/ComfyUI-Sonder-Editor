@@ -878,6 +878,76 @@ out.push(check.takeUntold().map((entry) => entry.label));
     assert still_untold == ["clip move"]
 
 
+def test_a_scoped_wait_watches_only_its_project_and_leaves_uploads_out():
+    """Exit wait (EW 1.1): canvas and tab Exit wait for their editor's project only,
+    and never for an upload (`excludedFromStage`), as today's Exit never did."""
+    (pending, left, entries, done_before, done_after) = _run("""
+ready();
+const edit = check.open({ projectId: "Proj", label: "timeline edit" });
+const other = check.open({ projectId: "Other", label: "clip move" });
+const upload = check.open({ projectId: "Proj", label: "asset replace" });
+const sync = check.open({ projectId: "Proj", label: "media sync" });
+[edit, other, upload, sync].forEach((h) => h.markSent());
+const counts = [];
+const watch = check.whenSettled({ projectId: "Proj", exclude: cut.excludedFromStage,
+    onProgress: (n) => counts.push(n) });
+out.push(watch.pending());
+out.push(counts.slice(-1)[0]);
+out.push(watch.pendingEntries().map((entry) => [entry.id === edit.id, entry.label]));
+out.push(watch.isDone());
+edit.reply(1, "ok"); edit.end();
+await tick();
+out.push(watch.isDone());
+""")
+    assert pending == ["timeline edit"]
+    assert left == 1
+    assert entries == [[True, "timeline edit"]]
+    assert done_before is False and done_after is True
+
+
+def test_until_ended_stops_counting_a_lost_reply_and_the_default_still_waits():
+    """Exit wait (EW 1.1): the canvas never waits on a lost reply's outcome (its page
+    stays and tells it); the App's page-wide wait still waits for it."""
+    (scoped_done, plain_done, plain_after) = _run("""
+ready();
+const lost = check.open({ projectId: "Proj", label: "timeline edit" });
+lost.markSent();
+const scoped = check.whenSettled({ projectId: "Proj", untilEnded: true });
+const plain = check.whenSettled();
+lost.reply(1, "lost"); lost.end();
+await tick();
+out.push(scoped.isDone());
+out.push(plain.isDone());
+deliver({ type: "cutoff_outcome", id: lost.id, outcome: "committed", code: "" });
+await tick();
+out.push(plain.isDone());
+""")
+    assert scoped_done is True
+    assert plain_done is False and plain_after is True
+
+
+def test_a_scoped_wait_settles_only_its_own_relisted_items():
+    """Exit wait (EW 1.1): the re-list step settles an item sent under a lost identity
+    as unknown; a scoped wait does that only for items in its scope."""
+    (own, other) = _run("""
+ready();
+const mine = check.open({ projectId: "Proj", label: "timeline edit" });
+const theirs = check.open({ projectId: "Other", label: "clip move" });
+mine.markSent(); theirs.markSent(); mine.end(); theirs.end();
+check.itemById(mine.id);
+// A server restart: a new incarnation re-lists both, and neither is in its outcomes.
+deliver({ type: "cutoff_ready", page_id: "page-A", resume: "secret2", incarnation: "inc-2", ids,
+    seq: 0, resumed: false, outcomes: [] });
+await tick();
+check.whenSettled({ projectId: "Proj" });
+await tick();
+out.push(check.itemById(mine.id)?.outcome?.() || "");
+out.push(check.itemById(theirs.id)?.outcome?.() || "");
+""")
+    assert own == "unknown"
+    assert other == ""
+
+
 def test_the_teller_tells_a_refusal_once_only_when_no_editor_shows_its_project():
     (told,) = _run("""
 ready();
@@ -903,6 +973,38 @@ await tick();
 out.push(notes);
 """)
     assert told == ["Scene delete could not be confirmed"]
+
+
+def test_the_teller_tells_what_leave_anyway_left_once_whatever_its_owner_and_the_open_editor():
+    """Exit wait (EW1-4/5/6, audit H2, M2): the items Leave anyway left are told when
+    they settle other than committed, also with the project open again and for items
+    with no owner (prompt saves, gallery, jobs); a gesture dropped unsent is "not saved";
+    a committed one says nothing; an item not left keeps today's rule."""
+    (told,) = _run("""
+ready();
+const notes = [];
+check.registerHost({ openOn: (project) => !project || project === "Proj" });   // reopened on Proj
+cut.installOutcomeTeller(check, (title, detail) => notes.push([title, detail]));
+const refused = check.open({ projectId: "Proj", label: "scene duration", owner: {} });
+const prompt = check.open({ projectId: "Proj", label: "prompt edit" });
+const dropped = check.open({ projectId: "Proj", label: "scene delete", unit: true });
+const saved = check.open({ projectId: "Proj", label: "clip move" });
+const notLeft = check.open({ projectId: "Proj", label: "clip trim" });
+for (const h of [refused, prompt, saved, notLeft]) h.markSent();
+check.markLeft([refused.id, prompt.id, dropped.id, saved.id]);
+refused.end(); prompt.end(); dropped.end(); saved.end(); notLeft.end();
+deliver({ type: "cutoff_outcome", id: refused.id, outcome: "refused", code: "x" });
+deliver({ type: "cutoff_outcome", id: prompt.id, outcome: "unknown", code: "lost" });
+deliver({ type: "cutoff_outcome", id: saved.id, outcome: "committed", code: "" });
+deliver({ type: "cutoff_outcome", id: notLeft.id, outcome: "refused", code: "x" });
+await tick();
+deliver({ type: "cutoff_outcome", id: refused.id, outcome: "refused", code: "x" });
+await tick();
+out.push(notes);
+""")
+    assert sorted(title for title, _ in told) == ["Prompt edit could not be confirmed", "Scene delete was not saved",
+                                                  "Scene duration was not saved"]
+    assert {detail for _, detail in told} == {"It was still saving when you left the editor."}
 
 
 def test_the_teller_leaves_a_write_made_with_no_editor_open_to_its_own_surface():

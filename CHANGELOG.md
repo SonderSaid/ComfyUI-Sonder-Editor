@@ -18,6 +18,7 @@ a fresh `[Unreleased]` block.
 
 ### Fixed
 - Exit and Force Release now wait for **Add Frame to Guides** to finish, so the guide reaches your next Run.
+- **Exit** now says what it is waiting for on every surface (canvas, mounted tab and Sonder App): after half a second, *Saving N edit(s) before closing…* with **Leave anyway**, instead of a silent wait that a save that never answers could make endless. An edit left that way and then not saved is reported once.
 - Leaving a clip, audio or Reference **Start** field saves its value. Guide **Frame** and **Strength** save together. Replacing another guide requires Enter or Apply.
 - **Attach** keeps the selected prompt section when another window inserts a section or makes an unrelated edit. Renaming different prompt identities in separate windows also works in older projects.
 - A save refused because the project changed in another window now says *The project changed elsewhere before this could be saved. Try again.* Before, some notices showed the code `project_version_conflict`, as the notice or as its detail.

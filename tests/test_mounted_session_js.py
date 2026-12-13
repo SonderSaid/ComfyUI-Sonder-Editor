@@ -392,7 +392,7 @@ def test_a_released_tab_stops_being_an_editor():
     orphan expiry, a session that ended) goes through the displaced page's teardown,
     without Take over, and every relay handler returns once the page is not live."""
     main = _tab_source()[_tab_source().index("async function main()"):]
-    assert "showReleased: (reason) => {" in main
+    assert "showReleased: (reason, { unconfirmed = [] } = {}) => {" in main
     assert 'action: { label: "Close tab", onClick: () => window.close() },' in main
     assert "releaseThisTab(releaseReason(result.reason, result.owner));" in main
     assert "releaseThisTab(releaseReason(event.reason, owner));" in main
@@ -440,3 +440,28 @@ def test_the_panel_says_the_canvas_is_gone():
     panel = (JS / "editor_controls_panel.js").read_text(encoding="utf-8")
     assert "The canvas is not connected. Your Controls come back" in panel
     assert 'view.state === "disconnected" ? CANVAS_DISCONNECTED' in panel
+
+
+def test_the_left_anyway_released_copy_lists_what_could_not_be_confirmed():
+    """Exit wait Phase 1 (EW1-7): the tab's Leave anyway screen."""
+    import json as _json
+    import shutil as _shutil
+    import subprocess as _subprocess
+    node = _shutil.which("node")
+    if not node:
+        pytest.skip("node is required for browser module tests")
+    module = (Path(__file__).resolve().parents[1] / "web" / "js" / "mounted_session.js").as_uri()
+    script = f"""
+const m = await import({_json.dumps(module)});
+console.log(JSON.stringify([
+  m.releasedPageText("left_anyway", {{ unconfirmed: ["Scene duration could not be confirmed", "Clip move could not be confirmed."] }}),
+  m.releasedPageText("left_anyway"),
+]));
+"""
+    result = _subprocess.run([node, "--input-type=module"], input=script, capture_output=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr
+    listed, empty = _json.loads(result.stdout.strip().splitlines()[-1])
+    assert listed == {"text": "The editor closed with edits still saving.",
+                      "more": "Scene duration could not be confirmed. Clip move could not be confirmed. "
+                              "This tab no longer edits. You can close it."}
+    assert empty["more"] == "This tab no longer edits. You can close it."
