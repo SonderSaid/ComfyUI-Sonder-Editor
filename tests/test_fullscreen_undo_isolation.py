@@ -60,6 +60,7 @@ class Editor {
  _undo(){if(!this.empty)this.undos++;} _redo(){if(!this.empty)this.redos++;}
  _keyboardConsumerId(){return 'test-editor';} _keyboardDebug(){} _keyboardDebugSnapshot(){return {};}
  _managementModalMounted(){return false;}
+ _sceneLoading(){return false;}
 }
 function event(tag='BODY',key='z',extra={},kind=''){
  const target=new Element(tag,kind);document.activeElement=target;

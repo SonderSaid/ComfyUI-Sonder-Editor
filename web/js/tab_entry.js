@@ -833,6 +833,8 @@ async function runSdkTab() {
             if (reconnected) {
                 void host.refreshStatus();
                 void host.refreshRunFeedback();
+                // A scene that could not load is read again (Exit wait Phase 2).
+                editor.onProjectConnectionRestored?.();
             }
         },
     }, {
@@ -1533,6 +1535,9 @@ async function main() {
             tabDiagRecord("transport_state", { state });
             updatePill(state);
             runReads.connection(state);
+            // A scene that could not load is read again once the socket is back
+            // (Exit wait Phase 2); it does nothing otherwise.
+            if (state === "open" && !displace.isDisplaced()) editor.onProjectConnectionRestored?.();
         },
     }, {
         clientId: hostId,

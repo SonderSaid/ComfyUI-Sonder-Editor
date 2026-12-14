@@ -8931,7 +8931,10 @@ export function mountSharedAssetGallery(container, options = {}) {
 
         if (!renderedAnything) {
             const empty = style(document.createElement("div"), `padding:10px;border-radius:6px;background:${THEME.bg2};color:${THEME.fg2};font-size:10px;`);
-            empty.textContent = data.assets.length ? "No assets match the current filter." : "No assets in this project yet. Drag files here or use Import.";
+            // `loading`: the host has not read this project's assets yet (the
+            // editor while it opens); the node card never sets it.
+            empty.textContent = data.assets.length ? "No assets match the current filter."
+                : (data.loading ? "Loading assets…" : "No assets in this project yet. Drag files here or use Import.");
             listScroller.appendChild(empty);
         }
 
@@ -9359,6 +9362,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         const nextFolders = Array.isArray(payload.folders) ? payload.folders.map(normalizeFolderName).filter(Boolean) : [];
         data.assets = nextAssets;
         data.folders = nextFolders;
+        data.loading = !!payload.loading;
         if (sameProject) {
             overlayPendingAssetPatches();
         } else {

@@ -110,6 +110,13 @@ const QUEUED_HISTORY_NOTICE_DELAY_MS = 300;
 // wait growing by this step each time, before telling the host.
 const PROJECT_LOAD_RETRIES = 2;
 const PROJECT_LOAD_RETRY_STEP_MS = 1000;
+// Exit wait Phase 2: the keys the editor's own shortcuts take (lowercase `key`),
+// taken and dropped while the scene loads. It must match the shortcut branches
+// of the editor key consumer (pinned by test_scene_loading_state_js.py).
+const SCENE_LOADING_TAKEN_KEYS = new Set([
+    "delete", "backspace", " ", "arrowleft", "arrowright", "home", "end",
+    "i", "o", "x", "c", "s", "m", "t", "a", "f", "?", "=", "+", "-", "_",
+]);
 const PROMPT_BAR_LABEL_MEMO = new WeakMap();
 
 if (typeof window !== "undefined" && !window.SONDER_DEBUG_SESSION) {
@@ -543,6 +550,9 @@ import {
     EDITOR_COLORS as COLORS,
     FONT,
     LANE_PALETTE,
+    DISABLED_OPACITY,
+    SPACE,
+    TYPE,
     applyNativeControlTheme,
     chromeSelectCss,
     lightenColor,
@@ -1321,6 +1331,13 @@ export class EditorWidget {
         this._projectLoadSettledFor = "";
         // Re-reads of a first read that may pass (a server error, no answer).
         this._projectLoadRetry = { projectDir: "", count: 0, timer: null };
+        // The project whose first scene read has applied (Exit wait Phase 2). Until
+        // it matches `projectDir`, the editor is loading: its scene controls are
+        // inert and it says so. Ephemeral: no setting, nothing in the workflow.
+        this._scenesReadFor = "";
+        // Re-reads of a first scene read that failed (a server error, no answer);
+        // `failed` once they are spent, until Retry or a reconnect reads again.
+        this._sceneLoadRetry = { projectDir: "", count: 0, timer: null, failed: false };
         this.hostMode = options.hostMode || "node";
         // A host that runs the workflow itself (Sonder App): the toolbar shows
         // Generate ×N for it (generate_controls.js). Absent on the canvas modes.
@@ -1687,6 +1704,13 @@ export class EditorWidget {
                 else if (this._settingsPanelHandle) this._refreshRenderCacheUsage();
             };
             api.addEventListener("status", this._renderCacheStatusHandler);
+            // The canvas page's socket came back: a scene that could not load is
+            // read again (Exit wait Phase 2). The tab and the App tell the editor
+            // from their own project socket.
+            this._reconnectedHandler = () => {
+                if (!this._destroyed) this.onProjectConnectionRestored();
+            };
+            api.addEventListener("reconnected", this._reconnectedHandler);
         }
 
         // Window resize handler for fullscreen
@@ -2262,6 +2286,17 @@ export class EditorWidget {
 
         // Events
         this._setupTimelineEvents();
+        // While the scene loads the timeline is inert, so a drag over it lands on
+        // this container: a no-drop, and nothing it carries reaches the page's
+        // own drop handling (Exit wait Phase 2). The gallery is in the sidebar then.
+        const refuseDropWhileLoading = (event) => {
+            if (!this._sceneLoading()) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
+        };
+        this.container.addEventListener("dragover", refuseDropWhileLoading);
+        this.container.addEventListener("drop", refuseDropWhileLoading);
 
         // Observe container size changes for auto-resize
         if (this._containerResizeObserver) {
@@ -2368,7 +2403,11 @@ export class EditorWidget {
             onReplaceAsset: async (assetId, file) => await this._replaceAsset(assetId, file),
             // Create, Rebuild, Remove Proxy and Build now (proxy_actions.js).
             onProxyAction: (action, assetIds) => runProxyAction(this._projectDirName(), action, assetIds),
-            onSetSceneAspectRatio: (width, height) => this._setSceneAspectRatioFromDimensions(width, height),
+            // Live while the scene loads, so refused aloud then (Exit wait Phase 2).
+            onSetSceneAspectRatio: (width, height) => {
+                if (this._refuseWhileSceneLoading()) return;
+                this._setSceneAspectRatioFromDimensions(width, height);
+            },
             // A detail or search read found the gallery's list older than the asset.
             onRequestAssetListRefresh: async ({ requiredVersion = "", reason = "gallery_detail_mismatch" } = {}) =>
                 await this._fetchAssets({ mode: "read", requiredVersion, reason }),
@@ -2627,15 +2666,21 @@ export class EditorWidget {
                 // Any applied read heals what a pending heal retry was waiting to
                 // read, whichever path it came from (write pipeline Phase 4).
                 this._clearSceneHealRetry();
+                // Set only here, after `_setActiveScene` took the scene (or the
+                // project has none): the editor stops loading (Exit wait Phase 2).
+                this._markScenesRead(fetchedProjectDir);
                 return true;
             } else if (resp.status === 404) {
                 this._showProjectNotFound();
+            } else {
+                this._noteSceneLoadReadFailed(fetchedProjectDir);
             }
             this._ownReadEnded("scenes");
             return false;
         } catch (e) {
             console.warn("[Sonder] Failed to fetch scenes:", e);
             this._ownReadEnded("scenes");
+            this._noteSceneLoadReadFailed(fetchedProjectDir);
             // No answer at all: the network, not the server, refused it. Only a
             // caller that retries asks to be told apart (the deferred-refresh owner).
             return reportTransportFailure && this.projectDir === fetchedProjectDir
@@ -2649,6 +2694,9 @@ export class EditorWidget {
     }
 
     async _createSceneWithinGesture(diagnostics) {
+        // Not before the project's scenes are read: the new scene would be made
+        // from the placeholder and the node moved onto it (Exit wait Phase 2).
+        if (this._refuseWhileSceneLoading()) return;
         // It waits for history before its write: a Run pressed meanwhile waits for it.
         const cutoffAsker = this._gestureCutoffAsker(this._reserveRunCutoff(diagnostics, "scene create"));
         if (!this.projectDir) return;
@@ -3143,6 +3191,12 @@ export class EditorWidget {
      *  Returns `{status: "refused"}` or `{status: "applied", frames}`.
      */
     _commitSceneDurationInput(rawValue) {
+        // No scene (still loading, or none): nothing to apply it to, so the field
+        // shows the duration it had, never a value that was not applied.
+        if (!this.activeScene) {
+            this._refreshDurationInput();
+            return { status: "refused" };
+        }
         const requested = this._timecodeMode === "timecode"
             ? Math.max(1, this._secondsToFrames(parseFloat(rawValue) || 0))
             : Math.max(1, parseInt(rawValue, 10) || this._defaultNewSceneDuration?.() || 241);
@@ -5983,10 +6037,13 @@ export class EditorWidget {
             park.style.height = canvas.style.height || `${canvas.height}px`;
             if (!park.isConnected) document.body.appendChild(park);
         } else park.remove();
-        for (const el of [canvas, this._vpFrameLabel]) {
+        for (const el of [canvas, this._vpFrameLabel, this._vpSceneLoadEl]) {
             if (!el) continue;
             el.dataset.sonderComposite = "true";
-            if (el.parentElement !== target) target.appendChild(el);
+            // The loading notice never goes to the off-screen park (its Retry
+            // must stay reachable): with no pane, it covers the viewport.
+            const to = el === this._vpSceneLoadEl && target === park ? this._fsViewportContent : target;
+            if (el.parentElement !== to) to.appendChild(el);
         }
         canvas.style.alignSelf = "center";
         canvas.style.margin = "auto";
@@ -6129,7 +6186,11 @@ export class EditorWidget {
             inspectAsset: (asset) => this._inspectReferenceAsset(asset),
             editMemberMedia: ({ asset, draft, readOnly, onApply }) => this._openReferenceMediaEditor({ asset, draft, readOnly, onApply }),
             previewMemberMedia: ({ asset, draft, readOnly }) => this._openReferenceMediaEditor({ asset, draft, readOnly }),
-            addToTimeline: (payload) => void this._placeReferencePayload(payload, this.playhead, undefined),
+            // The Library stays live while the scene loads; placing waits for it.
+            addToTimeline: (payload) => {
+                if (this._refuseWhileSceneLoading()) return;
+                void this._placeReferencePayload(payload, this.playhead, undefined);
+            },
             assetPreviewUrl: (asset) => this._referenceAssetPreviewUrl(asset),
             // A refusal the user cannot see is indistinguishable from a broken
             // drag. The library reaches the notification bus only through this
@@ -11798,6 +11859,11 @@ export class EditorWidget {
     }
 
     async _handleTemplateSelectionChangeWithinGesture(diagnostics) {
+        // The list is not the project's yet while the scene loads: no write.
+        if (this._refuseWhileSceneLoading()) {
+            this._rebuildTemplateOptions();
+            return;
+        }
         const nextTemplateId = getTemplateById(this._templateSelect?.value, this._settings).id;
         if (!nextTemplateId || nextTemplateId === this._templateId) {
             this._rebuildTemplateOptions();
@@ -12236,6 +12302,12 @@ export class EditorWidget {
     }
 
     _commitManualSelectionEndpoint(edge, frame, { searchDirection = null } = {}) {
+        // No scene (still loading, or none): In and Out show the real selection,
+        // never a typed endpoint that was not taken.
+        if (!this.activeScene) {
+            this._refreshSelectionInputs({ force: true });
+            return { status: "refused", endpoint: null };
+        }
         const nextEdge = edge === "start" ? "start" : "end";
         const maxFrame = Math.max(0, parseInt(this.activeScene?.duration_frames, 10) || this.totalFrames || 0);
         const candidate = Math.max(0, Math.min(maxFrame, Math.round(Number(frame) || 0)));
@@ -27151,13 +27223,19 @@ export class EditorWidget {
         const addScene = this._makeBtn("+ Scene", "Create new scene");
         addScene.style.cssText += `font-size: 12px; padding: 3px 8px; margin-left: 8px; color: ${COLORS.textDim}; flex-shrink: 0;`;
         addScene.addEventListener("click", () => this._createScene());
+        // Inert while the scene loads (`_applySceneLoadingState`).
+        this._fsSceneWrap = sceneWrap;
+        this._fsAddScene = addScene;
 
         zone.append(brand, divider, this._fsProjectPill, chevron, sceneWrap, addScene);
         return zone;
     }
 
     _updateSceneIdentity(name) {
-        const text = name || "No Scene";
+        // Until the scene is read there is no scene to name, not "No Scene".
+        const text = this._sceneLoading()
+            ? (this._sceneLoadFailed() ? "Not loaded" : "Loading…")
+            : (name || "No Scene");
         if (this.sceneLabel) this.sceneLabel.textContent = text;
         if (this._fsSceneLabel) this._fsSceneLabel.textContent = text;
     }
@@ -27972,7 +28050,9 @@ export class EditorWidget {
         // selector (the EditorWidget is always fullscreen — no dormant scene bar).
         if (this._sceneSelectGroup) this._sceneSelectGroup.style.display = "none";
         this._updateProjectIdentity();
-        this._updateSceneIdentity(this.activeScene?.name || "No Scene");
+        // The scene name, or *Loading…* with the scene controls inert: the chrome
+        // built just now has not been told the state yet.
+        this._applySceneLoadingState();
 
         // Insert placeholder into node
         this._fullscreenPlaceholder = document.createElement("div");
@@ -28266,6 +28346,22 @@ export class EditorWidget {
                     ? true : PRESERVE_DEFAULT;
             }
 
+            // While the scene loads, no shortcut acts on the placeholder (Exit wait
+            // Phase 2). A key the editor's own shortcuts below would take (Undo,
+            // Delete, I/O, cut, play…) is taken here and does nothing, so it never
+            // passes on to LiteGraph and the graph behind the editor either. Any
+            // other key goes on as usual: Enter and the up/down arrows still work
+            // in the gallery and the Launcher. Escape still exits; Delete still
+            // goes to a gallery that owns the selection; copy, cut and paste keep
+            // their native default.
+            if (this._sceneLoading() && key !== "Escape") {
+                if (isUndo) return true;
+                if (!SCENE_LOADING_TAKEN_KEYS.has(normalizedKey)) return false;
+                if ((key === "Delete" || key === "Backspace")
+                    && this._assetGallery?.hasSelectionOwnership?.()) return false;
+                return ctrl && ["c", "x", "v"].includes(normalizedKey) ? PRESERVE_DEFAULT : true;
+            }
+
             // ── Escape ──
             if (key === "Escape") {
                 if (this.isFullscreen) { void this._requestExitFullscreen({ reason: "escape" }); return true; }
@@ -28427,6 +28523,9 @@ export class EditorWidget {
                     !!candidate?.closest?.("[data-sonder-asset-gallery='1']"))
                     && Array.from(event?.clipboardData?.items || []).some((item) =>
                         item?.kind === "file" && String(item?.type || "").startsWith("image/"));
+                // An image pasted on the gallery imports it, while the scene loads
+                // too (the gallery stays live); any other paste is consumed here,
+                // loading or not, so the graph behind never receives it.
                 if (galleryImagePaste) return false;
                 return true;
             },
@@ -33695,7 +33794,12 @@ export class EditorWidget {
         this._resetReferenceItemWriteState();
         this._resetRowFieldWriteState();
         this._queueBatchExpanded = {};
-        this._updateSceneIdentity("Loading…");
+        // Loading until this project's first scene read applies (Exit wait Phase 2).
+        this._scenesReadFor = "";
+        this._resetSceneLoadRetry(projectDir || "");
+        this._applySceneLoadingState();
+        // Not the last project's list, and not "No assets" before the first read.
+        this._assetGallery?.setData({ assets: [], folders: [], loading: !!projectDir });
         this._updateProjectIdentity();
 
         // Stop playback and clear video cache on project change
@@ -33716,7 +33820,15 @@ export class EditorWidget {
         this._fetchAssets({
             mode: "sync",
             reason: "editor_surface_entry",
-        }).then(() => this._fetchScenes());
+        }).then((result) => {
+            // A first asset read that failed shows the gallery's own empty text,
+            // not *Loading assets…* for good (a deferred read replays by itself).
+            if (result === null && !this._destroyed && this.projectDir === projectDir
+                && !this._viewsAssetsLoaded) {
+                this._assetGallery?.setData({ assets: [], folders: [] });
+            }
+            return this._fetchScenes();
+        });
         void this._fetchReferences({ reason: "load_project", force: true });
         // Read even while collapsed: the header shows the count, and every
         // later refresh reads the queue collapsed too (it read 0 on load,
@@ -33929,6 +34041,151 @@ export class EditorWidget {
             this.onProjectLoadFailed(status);
         } catch (error) {
             console.warn("[Sonder] Project load failure handler threw:", error);
+        }
+    }
+
+    // ── Opening window (Exit wait Phase 2) ───────────────────────────────
+    // From a project's load until its first scene read applies, the editor shows a
+    // placeholder: no scene, 241 frames, an empty list of models. A value typed
+    // against that means nothing for the real scene, so the scene controls are
+    // inert, the screen says it is loading, and nothing is queued for later.
+
+    /** True from a project's load until its first scene read has applied. */
+    _sceneLoading() {
+        return !!this.projectDir && this._scenesReadFor !== this.projectDir;
+    }
+
+    /** Loading, and the first scene read failed past its re-reads. */
+    _sceneLoadFailed() {
+        const retry = this._sceneLoadRetry;
+        return this._sceneLoading() && retry.failed && retry.projectDir === this.projectDir;
+    }
+
+    _markScenesRead(projectDir) {
+        if (this._destroyed || projectDir !== this.projectDir || this._scenesReadFor === projectDir) return;
+        this._scenesReadFor = projectDir;
+        this._resetSceneLoadRetry();
+        this._applySceneLoadingState();
+    }
+
+    _resetSceneLoadRetry(projectDir = "") {
+        const retry = this._sceneLoadRetry;
+        clearTimeout(retry.timer);
+        Object.assign(retry, { projectDir, count: 0, timer: null, failed: false });
+    }
+
+    // A first scene read that got a server error or no answer is read again
+    // twice, 1 s then 2 s later (the project read's steps), then the editor says
+    // it could not load the scene and offers Retry. A read deferred behind a write
+    // or replaced by a newer one is not a failure: it reads again by itself.
+    _noteSceneLoadReadFailed(projectDir) {
+        if (this._destroyed || projectDir !== this.projectDir || !this._sceneLoading()) return;
+        const retry = this._sceneLoadRetry;
+        if (retry.projectDir !== projectDir) this._resetSceneLoadRetry(projectDir);
+        // A read already scheduled answers for this one too.
+        if (retry.failed || retry.timer) return;
+        if (retry.count < PROJECT_LOAD_RETRIES) {
+            retry.count += 1;
+            retry.timer = setTimeout(() => {
+                retry.timer = null;
+                if (this._destroyed || this.projectDir !== projectDir || !this._sceneLoading()) return;
+                void this._fetchScenes({ reason: "scene_load_retry" });
+            }, PROJECT_LOAD_RETRY_STEP_MS * retry.count);
+            return;
+        }
+        retry.failed = true;
+        this._applySceneLoadingState();
+    }
+
+    /** Retry on *Could not load the scene.*: the scene again, and the assets if
+     *  their first read failed too. */
+    _retrySceneLoad() {
+        if (this._destroyed || !this._sceneLoading()) return;
+        this._resetSceneLoadRetry(this.projectDir);
+        this._applySceneLoadingState();
+        if (!this._viewsAssetsLoaded) void this._fetchAssets({ reason: "scene_load_retry" });
+        void this._fetchScenes({ reason: "scene_load_retry" });
+    }
+
+    /** The host's connection to the server came back: a scene that could not
+     *  load is read again. */
+    onProjectConnectionRestored() {
+        if (this._sceneLoadFailed()) this._retrySceneLoad();
+    }
+
+    /** A gesture that would change the scene, refused while it loads. Returns
+     *  true when refused; the author is told, never left with a silent no-op. */
+    _refuseWhileSceneLoading() {
+        if (!this._sceneLoading()) return false;
+        notifyWarning(this._sceneLoadFailed()
+            ? "The scene could not be loaded. Press Retry first."
+            : "The scene is still loading.",
+        { source: "scene-loading", transient: true });
+        return true;
+    }
+
+    /** Puts every surface in step with `_sceneLoading()`. */
+    _applySceneLoadingState() {
+        const loading = this._sceneLoading();
+        // Only the scene pills and + Scene of the identity zone: the project pill
+        // stays live, so another project can be chosen while this one loads.
+        const targets = [...(this._toolbarSceneGroups || []), this.timelineCanvas,
+            this._fsSceneWrap, this._fsAddScene];
+        for (const element of targets) {
+            if (!element) continue;
+            element.toggleAttribute("inert", loading);
+            element.style.opacity = loading ? DISABLED_OPACITY : "";
+        }
+        this._updateSceneIdentity(this.activeScene?.name);
+        for (const element of [this._vpFrameCounter, this._vpFrameLabel]) {
+            if (element) element.style.visibility = loading ? "hidden" : "";
+        }
+        this._updateSceneLoadOverlay();
+    }
+
+    /** Where the loading notice goes: over the Composite, wherever a View pane
+     *  shows it. With the Composite in no pane its canvas is parked off screen,
+     *  so the notice covers the viewport instead: Retry must stay reachable. */
+    _sceneLoadOverlayParent() {
+        const parent = this._vpCanvas?.parentElement || null;
+        if (parent && parent === this._vpCompositePark) return this._fsViewportContent || null;
+        return parent;
+    }
+
+    /** *Loading scene…*, or *Could not load the scene.* with Retry, over the
+     *  Composite (it travels with the canvas into a View pane). */
+    _updateSceneLoadOverlay() {
+        const canvas = this._vpCanvas;
+        if (!this._sceneLoading() || !canvas) {
+            this._vpSceneLoadEl?.remove();
+            this._vpSceneLoadEl = null;
+            return;
+        }
+        let overlay = this._vpSceneLoadEl;
+        if (!overlay) {
+            overlay = document.createElement("div");
+            overlay.dataset.sonderComposite = "true";
+            overlay.dataset.sonderSceneLoading = "true";
+            overlay.setAttribute("role", "status");
+            overlay.style.cssText = `
+                position: absolute; inset: 0; z-index: 1;
+                display: flex; flex-direction: column; align-items: center; justify-content: center; gap: ${SPACE.s2}px;
+                background: ${COLORS.bg}; color: ${COLORS.textMuted}; font: ${TYPE.fwNormal} ${TYPE.t12}px ${FONT.sans}; text-align: center;
+            `;
+            this._vpSceneLoadEl = overlay;
+        }
+        const parent = this._sceneLoadOverlayParent();
+        if (parent && overlay.parentElement !== parent) parent.appendChild(overlay);
+        const state = this._sceneLoadFailed() ? "failed" : "loading";
+        if (overlay.dataset.state === state) return;
+        overlay.dataset.state = state;
+        const title = document.createElement("div");
+        title.textContent = state === "failed" ? "Could not load the scene." : "Loading scene…";
+        overlay.replaceChildren(title);
+        if (state === "failed") {
+            const retry = this._makeBtn("Retry", "Read the scene again");
+            retry.addEventListener("click", () => this._retrySceneLoad());
+            overlay.appendChild(retry);
         }
     }
 
@@ -35364,6 +35621,7 @@ export class EditorWidget {
         clearTimeout(this._proxyOverviewTimer);
         TimelineCanvas._releaseTimelineLayerCache(this);
         clearTimeout(this._projectLoadRetry?.timer);
+        clearTimeout(this._sceneLoadRetry?.timer);
         // Undecided own writes settle as not adopted at once, so a write that
         // lands after Exit is someone else's change to the next editor and the
         // dormant card (write pipeline Phase 2, baseline case C).
@@ -35473,6 +35731,10 @@ export class EditorWidget {
         if (this._renderCacheStatusHandler && typeof api.removeEventListener === "function") {
             api.removeEventListener("status", this._renderCacheStatusHandler);
             this._renderCacheStatusHandler = null;
+        }
+        if (this._reconnectedHandler && typeof api.removeEventListener === "function") {
+            api.removeEventListener("reconnected", this._reconnectedHandler);
+            this._reconnectedHandler = null;
         }
         this._renderCacheSweepSeq += 1;
         this._renderCacheSweepInFlight = null;

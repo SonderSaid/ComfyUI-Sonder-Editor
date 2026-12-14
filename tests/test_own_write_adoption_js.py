@@ -74,8 +74,13 @@ class Harness {
     this.applied = [];
     this.refuseScene = false;
     this.staleAccept = null;
+    this.sceneLoad = [];
   }
   _projectDirName() { return "P"; }
+  // Exit wait Phase 2: the opening window's hooks, recorded.
+  _markScenesRead(dir) { this.sceneLoad.push(["read", dir]); }
+  _noteSceneLoadReadFailed(dir) { this.sceneLoad.push(["failed", dir]); }
+  _clearSceneHealRetry() {}
   _hasPendingProjectMutations() { return this._pendingMutations > 0; }
   // The prompt change detector (write pipeline Phase 3) is covered by
   // test_prompt_change_detector_js.py; inert here.
@@ -194,6 +199,7 @@ console.log(JSON.stringify({ applied: ledger.get(applied.requestId).state,
     ("refused_scene", "not_adopted"),
     ("not_found", "not_adopted"),
     ("network", "not_adopted"),
+    ("server_error", "not_adopted"),
 ])
 def test_every_fetch_scenes_exit_has_its_outcome(exit_kind, expected):
     result = _run("""
@@ -226,10 +232,17 @@ if (kind === "stale_retry") { editor.staleAccept = false; fetchPlan = [response(
 if (kind === "refused_scene") { editor.refuseScene = true; fetchPlan = [response(200, "v5", scenes)]; }
 if (kind === "not_found") fetchPlan = [response(404, "", [])];
 if (kind === "network") fetchPlan = ["throw"];
+if (kind === "server_error") fetchPlan = [response(500, "", [])];
 if (fetchPlan.length) await editor._fetchScenes({ ignoreMutationGate: true });
-console.log(JSON.stringify({ state: ledger.get(result.requestId).state }));
+console.log(JSON.stringify({ state: ledger.get(result.requestId).state, sceneLoad: editor.sceneLoad }));
 """.replace("EXIT", json.dumps(exit_kind)))
-    assert result == {"state": expected}
+    assert result["state"] == expected
+    # Exit wait Phase 2: only the applied read ends the opening window; a server
+    # error or no answer counts toward its retry; a 404 has its own screen.
+    load = {"applied": [["read", "C:/projects/P"]], "network": [["failed", "C:/projects/P"]],
+            "server_error": [["failed", "C:/projects/P"]], "not_found": []}
+    if exit_kind in load:
+        assert result["sceneLoad"] == load[exit_kind]
 
 
 def test_the_gallery_acknowledges_from_the_replys_records_and_adopts():

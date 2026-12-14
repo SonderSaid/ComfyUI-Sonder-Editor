@@ -7413,6 +7413,8 @@ class Harness {{
   _setActiveScene(scene){{this.activeSceneId=scene.scene_id;}}
   _governStaleVersionReplay(){{return true;}}
   _clearSceneHealRetry(){{}}
+  _markScenesRead(){{}}
+  _noteSceneLoadReadFailed(){{}}
 }}
 const h=new Harness();const token=h._sceneHistoryLifecycleOwner;
 globalThis.fetch=async()=>{{throw new Error("offline");}};

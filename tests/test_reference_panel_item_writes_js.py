@@ -265,6 +265,8 @@ const settle = async (n = 6) => {
 };
 Object.assign(w, {
   projectDir:'project', projectId:'project', activeSceneId:'scene',
+  // Constructor state: the project's first scene read applied (Exit wait Phase 2).
+  _scenesReadFor:'project', _sceneLoadRetry:{ projectDir:'', count:0, timer:null, failed:false },
   activeScene: null, scenes: structuredClone(fixture.scenes),
   assets: fixture.assets, _references: fixture.references, _referencesLoaded: true,
   _referenceRecipePresets:[], _customReferenceRecipes:[], _referenceRecipeFieldSchema:[],

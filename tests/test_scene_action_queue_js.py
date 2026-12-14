@@ -302,6 +302,8 @@ function makeWidget() {{
   const scenes = ["A", "B", "C", "D"].map((id, i) => ({{ scene_id: id, name: "Scene " + (i + 1) }}));
   Object.assign(w, {{
     projectDir: "projects/p", scenes, activeSceneId: "A", activeScene: scenes[0],
+    // Constructor state: the project's first scene read applied (Exit wait Phase 2).
+    _scenesReadFor: "projects/p", _sceneLoadRetry: {{ projectDir: "", count: 0, timer: null, failed: false }},
     isDragging: false, dragType: null, _timelineMutationDepth: 0, _pendingApplyWidgetState: null,
     _projectMutationQueue: new ProjectMutationQueue(), _undoStack: [], _redoStack: [],
     _queuedHistoryOperationCount: 0, _historyStackRevision: 0, _maxUndoSteps: 50,

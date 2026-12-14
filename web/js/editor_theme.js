@@ -339,6 +339,10 @@ export function setButtonVariant(button, variant = "secondary", options = {}) {
     return button;
 }
 
+/** How far a control that cannot be used right now is dimmed: a disabled
+ *  button, and the editor's scene controls while its scene is still loading. */
+export const DISABLED_OPACITY = "0.42";
+
 /** Disable a chrome button so it also LOOKS disabled.
  *
  *  `button.disabled` alone stops the click but changes nothing visible, because
@@ -348,7 +352,7 @@ export function setButtonVariant(button, variant = "secondary", options = {}) {
 export function setButtonDisabled(button, disabled = true) {
     if (!button?.style) return button;
     button.disabled = !!disabled;
-    button.style.opacity = disabled ? "0.42" : "";
+    button.style.opacity = disabled ? DISABLED_OPACITY : "";
     button.style.cursor = disabled ? "not-allowed" : "pointer";
     button.setAttribute?.("aria-disabled", disabled ? "true" : "false");
     return button;

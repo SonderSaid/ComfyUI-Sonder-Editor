@@ -373,6 +373,8 @@ let answer; globalThis.fetch = () => new Promise((resolve) => { answer = () => r
 globalThis.withEditorMutationDiagnostics = (init) => init;
 """ + _guard_class().replace("class Host {", "class Host {\n" + _method(widget, "_createSceneWithinGesture", "_setActiveScene")
                              + "\n  _defaultNewSceneDuration() { return 10; }"
+                             # Exit wait Phase 2: the scene has loaded.
+                             + "\n  _refuseWhileSceneLoading() { return false; }"
                              # Write pipeline Phase 2: the create is owned and adopted;
                              # Phase 5: it goes through the shared helper.
                              + "\n  _withMutationDiagnosticHeaders(init) { return init; }"

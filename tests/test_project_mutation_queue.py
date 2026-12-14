@@ -825,6 +825,8 @@ def _run_gesture_node(body: str, *, debug: bool = True) -> None:
             const widget = Object.create(EditorWidget.prototype);
             Object.assign(widget, {{
                 projectDir: 'project', activeSceneId: 'scene', activeScene: {{scene_id:'scene'}},
+                // Constructor state: the project's first scene read applied (Exit wait Phase 2).
+                _scenesReadFor: 'project', _sceneLoadRetry: {{ projectDir: '', count: 0, timer: null, failed: false }},
                 _activeMutationGesture: null, _timelineMutationDepth: 0,
                 _sceneMutationInvalidationSeq: 0,
                 _projectMutationQueue: new ProjectMutationQueue(),

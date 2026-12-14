@@ -805,6 +805,9 @@ export function buildEditorToolbar(widget) {
     );
 
     widget._toolbar = toolbar;
+    // The groups that act on the scene: inert while the editor's first scene read
+    // is still to come. The utilities (Launcher, help, settings) stay live.
+    widget._toolbarSceneGroups = [toolbarHistoryGroup, toolbarToolsGroup, widget._sceneGeometryGroup];
     // Wrapper so UI scaling (transform:scale) can reserve real layout height via the
     // wrapper's explicit height — pushing the timeline down instead of overlapping it
     // (transform/zoom are visual-only and reserve no flow space on their own).

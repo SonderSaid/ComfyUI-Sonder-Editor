@@ -197,6 +197,8 @@ class Host {{
   _openEditorWaits() {{}}
   _updateSceneIdentity() {{}}
   _updateProjectIdentity() {{}}
+  _resetSceneLoadRetry() {{}}
+  _applySceneLoadingState() {{}}
   _closeViewInspect() {{}}
   _stopPlayback() {{}}
   _clearVideoCache() {{}}
