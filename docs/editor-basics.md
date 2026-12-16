@@ -36,16 +36,14 @@ closes it at once, and those edits may be lost.
 ### Mount in Tab
 
 **Mount in Tab**, at the top right of the editor, moves the editor into a
-browser tab of its own, so the editor and the graph are both in view. Keep the
-canvas page open: the tab shows **● Canvas connected** while it can run the
-graph, and pauses run controls when the canvas is gone. On the canvas, the
-card's button reads **Open Mounted Editor** and brings that tab forward. If the
-tab was closed without exiting, click **Force Release** on the card.
+browser tab of its own, so the editor and the graph are both in view. On the
+canvas, the card's button reads **Open Mounted Editor** and brings that tab
+forward. If the tab was closed without exiting, click **Force Release** on the
+card.
 
-The tab works with the workflow you opened it from, so keep that workflow on
-screen on the ComfyUI page. While another workflow is on screen, the tab shows
-**Canvas not connected**; go back to yours and it reconnects. If you closed the
-page, open ComfyUI again with that workflow. If the tab doesn't reconnect, click
+The tab works only while the workflow you opened it from is on screen on the
+ComfyUI page. If you close that page or switch to another workflow, the tab
+pauses until yours is back on screen. If it doesn't reconnect, click
 **Reconnect it** on the card.
 
 Reloading the tab keeps your scene and any run in progress.

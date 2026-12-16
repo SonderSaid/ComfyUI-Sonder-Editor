@@ -496,7 +496,7 @@ The text beside the source button says what is happening:
 | **Switched off** | The node is muted or bypassed; the last result stays. |
 | **Didn't run:** and the reason | **Run** couldn't start, for example because another output is waiting for ComfyUI. |
 | **This View is no longer in the workflow** | Its node was deleted. Pick another source, or delete the View in **Manage**. |
-| **Disconnected** | In a mounted tab: the canvas page is closed or reloading. |
+| **Disconnected** | In a mounted tab: the canvas page is closed, reloading or showing another workflow. |
 | **Waiting for the canvas** | In a mounted tab: the ComfyUI page hasn't started this run yet. **Cancel** stops it. |
 
 ### Following the timeline
