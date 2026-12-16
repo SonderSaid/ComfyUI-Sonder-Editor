@@ -368,7 +368,8 @@ def client_for(monkeypatch):
     for route in module.routes:
         if route.path in ('/sonder-editor/project/{project_id}/controls',
                           '/sonder-editor/project/{project_id}/control_changes',
-                          '/sonder-editor/project/{project_id}/controls_visibility', '/sonder-editor/ws'):
+                          '/sonder-editor/project/{project_id}/controls_visibility',
+                          '/sonder-editor/session/{project_id}/canvas_host', '/sonder-editor/ws'):
             app.router.add_route(route.method, route.path, route.handler)
     return TestClient(TestServer(app))
 
@@ -519,6 +520,33 @@ def test_deliberate_canvas_departure_unregisters_after_grace_but_a_plain_close_w
             else:
                 assert state['canvas_host_connected'] is False
                 assert (await sr.get_controls_view(PID, HID))['view'] is None
+    asyncio.run(run())
+
+
+def test_a_canvas_that_left_before_its_socket_opened_unregisters_over_http(monkeypatch):
+    """The first heartbeat registers the host before the socket opens, so the socket
+    cannot say that it left. Matched on session, as the socket's own departure."""
+    monkeypatch.setattr(sr, 'CANVAS_HOST_DEPARTURE_GRACE_SECONDS', 0.03)
+    async def run():
+        await setup()
+        async with client_for(monkeypatch) as client:
+            async def send(session, **extra):
+                response = await client.post(f'/sonder-editor/session/{PID}/canvas_host', json={
+                    'host_id': HID, 'source_node_id': 'editor-1', 'session_id': session, **extra})
+                assert response.status == 200
+            async def connected():
+                await asyncio.sleep(0.15)
+                return (await sr.get_widget_state(PID, 'editor-1', host_id=HID))['canvas_host_connected']
+            await send('canvas-B')
+            await send(CANVAS, leaving=True)  # an earlier connection's: not this host's session
+            assert await connected() is True
+            for body in ({'host_id': HID}, {'session_id': 'canvas-B'}):  # would match any live canvas
+                response = await client.post(f'/sonder-editor/session/{PID}/canvas_host',
+                                             json={'source_node_id': 'editor-1', 'leaving': True, **body})
+                assert response.status == 400
+            assert await connected() is True
+            await send('canvas-B', leaving=True)
+            assert await connected() is False
     asyncio.run(run())
 
 

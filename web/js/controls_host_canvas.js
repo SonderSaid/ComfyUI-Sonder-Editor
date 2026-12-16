@@ -13,6 +13,7 @@ import { freshWithin } from "./controls_fresh_view.js";
 import { canonical, readRows, writeRows } from "./control_rows.js";
 import { twoLaneHash } from "./text_hash.js";
 import { noteHostWrite } from "./controls_run_wait.js";
+import { isNodeShown } from "./workflow_tab_id.js";
 
 const DESCRIBE_URL = "/sonder-editor/controls/describe";
 const DEBOUNCE_MS = 400;
@@ -108,7 +109,10 @@ export function createCanvasControlsHost({app, api, getEditorNode,
     const needed = () => visible || mountedVisible || viewsDemand;
     const notify = () => { for (const cb of subscribers) cb(view); };
     const identity = () => ({root: rootGraph(), editor: getEditorNode()});
-    const sameGraph = id => !destroyed && id.root === rootGraph() && id.editor === getEditorNode() && !app.configuringGraph;
+    // The Editor's own workflow must be the one on screen: frontend 1.61 keeps the
+    // Editors of hidden workflows alive, and this host works on the shown graph.
+    const sameGraph = id => !destroyed && id.root === rootGraph() && id.editor === getEditorNode() && !app.configuringGraph
+        && isNodeShown(id.editor, id.root);
     // Visibility and graph events retire passive reads (epoch) but never a write
     // in flight: its fresh-export comparisons already refuse a changed workflow,
     // and hiding the panel right after an edit must not discard it.

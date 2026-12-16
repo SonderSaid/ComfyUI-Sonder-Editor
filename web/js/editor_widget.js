@@ -576,6 +576,7 @@ import {
     PRIORITY as KEY_PRIORITY,
     PRESERVE_DEFAULT,
 } from "./keyboard_ownership.js";
+import { installDropGuard } from "./editor_drop_guard.js";
 import {
     CROP_POSITION_OPTIONS,
     CUSTOM_OUTPUT_KIND_VIDEO,
@@ -2286,17 +2287,6 @@ export class EditorWidget {
 
         // Events
         this._setupTimelineEvents();
-        // While the scene loads the timeline is inert, so a drag over it lands on
-        // this container: a no-drop, and nothing it carries reaches the page's
-        // own drop handling (Exit wait Phase 2). The gallery is in the sidebar then.
-        const refuseDropWhileLoading = (event) => {
-            if (!this._sceneLoading()) return;
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
-        };
-        this.container.addEventListener("dragover", refuseDropWhileLoading);
-        this.container.addEventListener("drop", refuseDropWhileLoading);
 
         // Observe container size changes for auto-resize
         if (this._containerResizeObserver) {
@@ -28045,6 +28035,7 @@ export class EditorWidget {
 
         // Show overlay
         this._fullscreenOverlay.style.display = "flex";
+        this._removeDropGuard ??= installDropGuard(document.body);
 
         // Identity zone owns scene + project; hide the redundant in-bar scene
         // selector (the EditorWidget is always fullscreen — no dormant scene bar).
@@ -28259,6 +28250,8 @@ export class EditorWidget {
 
         // Hide overlay
         this._fullscreenOverlay.style.display = "none";
+        this._removeDropGuard?.();
+        this._removeDropGuard = null;
 
         // Restore heights
         this.isFullscreen = false;
@@ -35810,6 +35803,8 @@ export class EditorWidget {
         }
         this._clearVideoCache();
 
+        this._removeDropGuard?.();
+        this._removeDropGuard = null;
         if (this._fullscreenOverlay) {
             this._fullscreenOverlay.remove();
             this._fullscreenOverlay = null;

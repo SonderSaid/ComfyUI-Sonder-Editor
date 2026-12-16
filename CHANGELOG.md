@@ -11,6 +11,13 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+### Fixed
+- The editor opens again where the node card stayed on **Workflow still loading**: on older ComfyUI versions, and when another workflow opened over yours.
+- On ComfyUI 0.48 and newer, a **Mount in Tab** tab disconnects while another workflow is on screen, as on older versions. Before, its **Run** and **Controls** could act on that other workflow.
+- On ComfyUI 0.48 and newer, the fullscreen editor saves and closes when another workflow opens, as on older versions.
+- On ComfyUI older than 0.48, going back to a workflow you left with its editor open no longer shows **Owned by Workflow**.
+- A file dropped on the fullscreen editor outside the gallery no longer opens in ComfyUI.
+
 ## [0.10.0] - 2026-12-15
 
 ### Added

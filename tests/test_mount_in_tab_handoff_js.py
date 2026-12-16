@@ -202,8 +202,6 @@ def test_the_fallback_poll_waits_for_the_seed_answer():
     setup = controller[controller.index("    _setupProjectSync() {"):]
     setup = setup[:setup.index("\n    }\n")]
     assert "this._widgetSeedAnswered = false;" in setup
-    # One wait for the workflow tab, however often setup is asked before it settles.
-    assert "if (!this._projectSyncAwaitingTab) {" in setup
 
 
 def test_only_a_final_answer_ends_a_mounted_tab():

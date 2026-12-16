@@ -19,6 +19,7 @@ class Graph {
     add(n){n.graph=this;this._nodes.push(n);}
     remove(n){this._nodes.splice(this._nodes.indexOf(n),1);n.graph=null;}
     getLink(id){return this.links.get(id)??null;}
+    getNodeById(id){return this._nodes.find(n=>n.id===id)??null;}
 }
 const root = new Graph();
 const widget = (name,value,extra={}) => ({name,value,options:{},callbacks:0,callback(v){this.callbacks++;},...extra});
@@ -552,6 +553,19 @@ if(SCENARIO.startsWith('restore')) {
 }
 // Run cutoff Part 1.3: a Run waits for a write in flight (controls_run_wait.js);
 // the write leaves the wait when it settles, refused or not.
+if(SCENARIO==='off-screen') {
+    // Frontend 1.61 keeps a hidden workflow's Editor alive: same node ids, another graph.
+    const hidden = new Graph();editor.graph=hidden;hidden._nodes.push(editor);root._nodes.splice(root._nodes.indexOf(editor),1);
+    const result=await host.applyChanges({'binding:steps:value':'31'});
+    assert.equal(result.ok,false);
+    assert.equal(sampler.widgets[0].value,20);assert.equal(captures,0);
+    await host.refresh(true);
+    assert.equal(host.getView()?.bindings?.length??0,0,JSON.stringify(host.getView()));
+    // Back on screen it works again.
+    hidden._nodes.length=0;root.add(editor);
+    assert.equal((await host.applyChanges({'binding:steps:value':'31'})).ok,true);
+    assert.equal(Number(sampler.widgets[0].value),31);
+}
 if(SCENARIO==='run-wait-registration') {
     const runWait=await import(new URL('./controls_run_wait.js',MODULE_URL).href);
     assert.equal(runWait.controlsRunWaitState().writes,0);
@@ -575,7 +589,7 @@ SCENARIOS = ['restore', 'restore-rollback', 'restore-stale', 'restore-rebind', '
              'destroy', 'rollback', 'serial', 'history-failure', 'precision-refusal', 'hide-during-write',
              'event-during-write', 'expected-unrelated-write', 'expected-keeps-moving', 'expected-other-workflow', 'group-batch-order', 'groups', 'groups-stale', 'groups-reparse', 'group-new-relay',
              'preset', 'preset-rollback', 'preset-no-relay', 'dynamic-prompt',
-             'category', 'category-rollback', 'category-no-relay', 'category-refused', 'run-wait-registration']
+             'category', 'category-rollback', 'category-no-relay', 'category-refused', 'run-wait-registration', 'off-screen']
 
 
 @pytest.mark.parametrize('scenario', SCENARIOS)

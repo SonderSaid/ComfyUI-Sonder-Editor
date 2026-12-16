@@ -25,7 +25,8 @@ GRAPH = r"""
 import assert from 'node:assert/strict';
 const B = await import(BINDINGS_URL);
 class Graph { constructor(id){this.id=id;this._nodes=[];this.links=new Map();this.subgraphs=new Map();this.inputs=[];this.dirty=0;}
-    setDirtyCanvas(){this.dirty++;} add(n){n.graph=this;this._nodes.push(n);} remove(n){this._nodes.splice(this._nodes.indexOf(n),1);} getLink(id){return this.links.get(id)??null;} }
+    setDirtyCanvas(){this.dirty++;} add(n){n.graph=this;this._nodes.push(n);} remove(n){this._nodes.splice(this._nodes.indexOf(n),1);} getLink(id){return this.links.get(id)??null;}
+    getNodeById(id){return this._nodes.find(n=>n.id===id)??null;} }
 const OUTPUT = new Set(['PreviewImage','SaveVideo']);
 globalThis.LiteGraph = {registered_node_types: Object.fromEntries([...OUTPUT].map(t=>[t,{nodeData:{output_node:true}}]))};
 const root = new Graph('root');

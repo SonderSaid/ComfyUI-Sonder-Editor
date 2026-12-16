@@ -42,10 +42,11 @@ graph, and pauses run controls when the canvas is gone. On the canvas, the
 card's button reads **Open Mounted Editor** and brings that tab forward. If the
 tab was closed without exiting, click **Force Release** on the card.
 
-The tab works with the workflow you opened it from, so keep that workflow open
-on the ComfyUI page. If you closed the page, open ComfyUI again with that
-workflow and the tab reconnects. If it doesn't, click **Reconnect it** on the
-card.
+The tab works with the workflow you opened it from, so keep that workflow on
+screen on the ComfyUI page. While another workflow is on screen, the tab shows
+**Canvas not connected**; go back to yours and it reconnects. If you closed the
+page, open ComfyUI again with that workflow. If the tab doesn't reconnect, click
+**Reconnect it** on the card.
 
 Reloading the tab keeps your scene and any run in progress.
 

@@ -447,7 +447,7 @@ if(SCENARIO==='relay-fit'){
 }
 if(SCENARIO==='canvas-http'||SCENARIO==='relay-error-recovery'||SCENARIO==='canvas-revoked'){
     const editor={id:1,type:'SonderEditor'},ctl={id:2,type:'KSampler',widgets:[{name:'steps',value:'20'}]};
-    const root={_nodes:[editor,ctl]};let describes=0,reads=0,fail=true,revoked=false;
+    const root={_nodes:[editor,ctl],getNodeById:id=>root._nodes.find(n=>n.id===id)??null};editor.graph=root;let describes=0,reads=0,fail=true,revoked=false;
     const api={addEventListener(){},removeEventListener(){},async fetchApi(path,init){
         if(path.endsWith('/controls/describe')){describes++;if(SCENARIO==='relay-error-recovery'&&fail)return{ok:false};
             if(SCENARIO==='canvas-revoked')revoked=true;

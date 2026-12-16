@@ -31,6 +31,7 @@ import {
     getEditorSession,
     getEditorWidgetState,
     heartbeatCanvasHost,
+    leaveCanvasHost,
     heartbeatEditorSession,
     newEditorSessionId,
     putEditorWidgetState,
@@ -38,7 +39,7 @@ import {
     releaseEditorSession,
 } from "./editor_session_client.js";
 import { randomToken } from "./session_ids.js";
-import { workflowTabIds } from "./workflow_tab_id.js";
+import { isNodeShown, workflowTabIds } from "./workflow_tab_id.js";
 import { connectProjectSync } from "./cross_tab_sync.js";
 import { blockedState, changedAssetIds, displayVideoSource, proxyStore } from "./media_display_source.js";
 import { mediaFailedToDecode } from "./media_preview_support.js";
@@ -77,6 +78,9 @@ import {
 
 // A Controls wait that did not end `ok`, as a branch refusal code (views_model.js words them).
 const CONTROLS_WAIT_CODES = { refused: "controls_unsaved", cancelled: "controls_cancelled", workflow_changed: "run_workflow_changed" };
+
+/** This Editor's workflow left the screen meanwhile. Nothing to tell: the user left it. */
+class WorkflowOffScreenError extends Error {}
 
 // Session-diagnostic mode is gated by `window.SONDER_DEBUG_SESSION === true`.
 // When off, the helpers below are no-ops with zero allocation. Do NOT enable
@@ -1529,11 +1533,13 @@ export class EditorNodeController {
         this._ownerPollQueued = false;
         this._pendingHandoffTimer = null;
         this._pendingHandoffWindow = null;
-        // The workflow tab this Editor sits in (workflow_tab_id.js), known once its
-        // graph's load settles; until then it has no host key (Phase 1b.1).
+        // The workflow tab this Editor sits in (workflow_tab_id.js), known while its
+        // workflow is on screen; without it there is no host key (Phase 1b.1).
         this._workflowTabId = "";
         this._workflow = null;
-        this._workflowTabWait = null;
+        this._wasOffScreen = false;
+        this._fullscreenClaim = null;
+        this._stopWorkflowChecks = workflowTabIds().onSettle(() => this._reconcileWorkflow());
         this._widgetStateSeeded = false;
         this.state.strandedTabs = [];
         this._cachedHostNodeId = "";
@@ -1681,6 +1687,7 @@ export class EditorNodeController {
     destroy() {
         if (this._destroyed) return;
         this._destroyed = true;
+        this._stopWorkflowChecks?.();
         retireWriteOwner(this._writeOwner);
         this._controlsHost?.destroy();
         this._controlsHost = null;
@@ -1978,8 +1985,8 @@ export class EditorNodeController {
     }
 
     // One canvas page, one workflow tab on it, one node (Phase 1b.1): another
-    // workflow with the same node id and project is another host. "" until this
-    // Editor's workflow is known.
+    // workflow with the same node id and project is another host. "" while this
+    // Editor's workflow is loading or off screen.
     _hostId() {
         if (!this._workflowTabId) return "";
         const sourceNodeId = this._sourceNodeId() || "anon";
@@ -2002,33 +2009,89 @@ export class EditorNodeController {
     }
 
     /**
-     * This Editor's workflow tab, once its graph's load settles. An Editor whose
-     * node left the shown graph meanwhile (a replaced load) is destroyed by
-     * ComfyUI; it never takes the new workflow's id.
+     * Which workflow this Editor sits in, asked again each time a load settles and
+     * when its project changes. An Editor is connected only while its workflow is on
+     * screen: frontend 1.61 keeps the Editors of hidden workflows alive, and one that
+     * stayed connected would run and change the workflow on screen for its mounted
+     * tab. Older frontends destroy it on the switch, so `_disconnectFromWorkflow`
+     * leaves what a new controller has.
      */
-    _whenWorkflowTabReady() {
-        if (this._workflowTabId) return Promise.resolve(true);
-        if (!this._workflowTabWait) {
-            this._workflowTabWait = workflowTabIds().settled().then((workflow) => {
-                this._workflowTabWait = null;
-                if (this._destroyed || !this._nodeInShownGraph()) return false;
-                this._workflow = workflow;
-                this._workflowTabId = workflowTabIds().idFor(workflow);
-                this._cachedHostId = "";
-                return true;
-            });
+    _reconcileWorkflow() {
+        if (this._destroyed) return;
+        const ids = workflowTabIds();
+        if (ids.isSettled() && this.node?.graph) {
+            const id = this._nodeInShownGraph() ? ids.shownId(this._shownRoot()) : null;
+            const leaving = !!this._workflowTabId && (id === null || (!!id && id !== this._workflowTabId));
+            if (leaving) {
+                if (this.fullscreenSession) {
+                    // Its Exit saves first; this check runs again once it closed.
+                    void this.fullscreenSession.destroy();
+                    return;
+                }
+                this._disconnectFromWorkflow();
+            }
+            if (id) {
+                this._workflow = ids.settledWorkflow();
+                if (!this._workflowTabId) {
+                    this._workflowTabId = id;
+                    this._cachedHostId = "";
+                    this._setupProjectSync();
+                    if (this._wasOffScreen && this.state.projectDir) {
+                        // What changed in the project meanwhile reached no socket.
+                        void this._refreshSummaryThenReloadModules(["project", "assets", "scene", "queue", "preview"]);
+                    }
+                    this._wasOffScreen = false;
+                    this.render();
+                    return;
+                }
+                if (this._runRequestsHeld) void this._drainRunRequests();
+            } else if (id === null) {
+                // Hidden before it ever connected too: what it read is old on return.
+                this._wasOffScreen = true;
+            }
         }
-        return this._workflowTabWait;
+        if (!this._projectSyncMatches()) this._setupProjectSync();
+    }
+
+    /**
+     * This Editor's workflow left the screen, or its id was another workflow's. The
+     * new session id names the next connection: the server's delayed unregister of
+     * this one, and any answer still on its way, belong to the old id.
+     */
+    _disconnectFromWorkflow() {
+        this._recordDiagEvent("workflow_disconnect", { host_id: this._hostId() });
+        this._teardownProjectSync();
+        this._resetBridgeAssetTracking({ clearKnown: true });
+        clearTimeout(this._pendingHandoffTimer);
+        this._pendingHandoffTimer = null;
+        this._pendingHandoffWindow = null;
+        this._workflowTabId = "";
+        this._workflow = null;
+        this._cachedHostId = "";
+        this._editorSessionId = newEditorSessionId("fullscreen");
+        this._editorSessionTag = "";
+        // A tab mounted before Save As follows the copy and keeps this window name.
+        this._mountedTabWindowName = `sonder-editor-tab-${randomToken(8)}`;
+        this._widgetRevHost = "";
+        this._widgetRev = 0;
+        // A summary read that started before never answers the one on return.
+        this._projectGeneration += 1;
+        this._wasOffScreen = true;
+        this.state.activeOwner = null;
+        this.state.sessionStatus = "";
+        this.state.lastOwnerSignature = "";
+        this.state.strandedTabs = [];
+        this.state.pendingTabHandoff = null;
+        this.render();
+    }
+
+    _shownRoot() {
+        return this._controlsApp?.rootGraph || this._controlsApp?.graph || null;
     }
 
     // The node is in the graph ComfyUI shows, an Editor inside a subgraph included.
     _nodeInShownGraph() {
-        const node = this.node;
-        let graph = node?.graph;
-        if (!graph || graph.getNodeById?.(node.id) !== node) return false;
-        const root = graph.rootGraph || graph;
-        const shown = this._controlsApp?.rootGraph || this._controlsApp?.graph || root;
-        return root === shown;
+        return isNodeShown(this.node, this._shownRoot());
     }
 
     _currentWidgetStateValues() {
@@ -2070,8 +2133,19 @@ export class EditorNodeController {
         this._stopOwnerPolling();
         const closed = !!this._syncConnection;
         if (this._syncConnection) {
-            this._syncConnection.close();
+            const told = this._syncConnection.close();
             this._syncConnection = null;
+            if (this._canvasHostBeat && (!told || this._canvasHostBeating)) {
+                // The heartbeats registered this host without its socket, and one still
+                // on its way would register it again. Not when this session is back.
+                const [projectId, sessionId, hostId, sourceNodeId] =
+                    [this._syncProjectId, this._editorSessionId, this._syncHostId, this._syncSourceNodeId];
+                void this._canvasHostBeat.then(() => {
+                    const back = this._syncProjectId === projectId && this._syncHostId === hostId && this._editorSessionId === sessionId;
+                    return back ? null : leaveCanvasHost(projectId, sessionId, hostId, sourceNodeId);
+                }).catch(() => {});
+            }
+            this._canvasHostBeat = null;
         }
         this._syncProjectId = "";
         this._syncHostId = "";
@@ -2108,7 +2182,8 @@ export class EditorNodeController {
             const gapMs = lastSentAt > 0 ? now - lastSentAt : 0;
             lastSentAt = now;
             this._recordDiagEvent("canvas_host_heartbeat_send", { gap_ms: gapMs, project_id: projectId });
-            heartbeatCanvasHost(projectId, this._editorSessionId, hostId, sourceNodeId, this._fullscreenOwnerInfo()).then((result) => {
+            this._canvasHostBeating = true;
+            const beat = this._canvasHostBeat = heartbeatCanvasHost(projectId, this._editorSessionId, hostId, sourceNodeId, this._fullscreenOwnerInfo()).then((result) => {
                 this._recordDiagEvent("canvas_host_heartbeat_recv", {
                     duration_ms: performance.now() - now,
                     ok: !!(result && result.ok),
@@ -2130,6 +2205,8 @@ export class EditorNodeController {
                     error: String(error && error.message ? error.message : error),
                 });
                 console.warn("[Sonder] Canvas host heartbeat failed:", error);
+            }).finally(() => {
+                if (beat === this._canvasHostBeat) this._canvasHostBeating = false;
             });
         };
         sendHeartbeat();
@@ -2144,21 +2221,11 @@ export class EditorNodeController {
             return;
         }
         if (!this._workflowTabId) {
-            // No host key before the workflow is known (Phase 1b.1).
+            // No host key before the workflow is known (Phase 1b.1);
+            // `_reconcileWorkflow` connects once it is on screen.
             this._teardownProjectSync();
             this.state.syncConnectionState = "workflow_loading";
             this.render();
-            // One setup waits, however many callers asked meanwhile.
-            if (!this._projectSyncAwaitingTab) {
-                this._projectSyncAwaitingTab = true;
-                void this._whenWorkflowTabReady().then((ready) => {
-                    this._projectSyncAwaitingTab = false;
-                    if (ready && !this._destroyed) {
-                        this.render();
-                        this._setupProjectSync();
-                    }
-                });
-            }
             return;
         }
         clearTimeout(this._syncRetryTimer);
@@ -2176,7 +2243,7 @@ export class EditorNodeController {
             }, 250);
             return;
         }
-        const hostId = this._hostId();
+        const hostId = this._hostId(), sessionId = this._editorSessionId;
         this._teardownProjectSync();
         this._syncProjectId = projectId;
         this._syncHostId = hostId;
@@ -2256,7 +2323,7 @@ export class EditorNodeController {
         this._startWidgetStateFallbackPolling(projectId, hostId, sourceNodeId);
         this._startOwnerPolling(4000);
         getEditorSession(projectId, hostId, sourceNodeId).then((result) => {
-            if (this._destroyed || projectId !== this._projectId()) return;
+            if (this._destroyed || projectId !== this._projectId() || sessionId !== this._editorSessionId) return;
             this._applyOwnerState(result.owner || null, "initial");
         }).catch(() => {});
     }
@@ -2271,7 +2338,9 @@ export class EditorNodeController {
         const projectId = this._projectId();
         const hostId = this._hostId();
         if (!projectId || !hostId) return;
-        putEditorWidgetState(projectId, this._sourceNodeId(), this._editorSessionId, values, { seed, hostId }).then((payload) => {
+        const sessionId = this._editorSessionId;
+        putEditorWidgetState(projectId, this._sourceNodeId(), sessionId, values, { seed, hostId }).then((payload) => {
+            if (sessionId !== this._editorSessionId) return;
             if (payload?.source_tag) this._editorSessionTag = payload.source_tag;
             if (seed && hostId === this._hostId()) this._widgetSeedAnswered = true;
             // A mounted tab owns this host's values: the server kept them and this
@@ -2285,6 +2354,7 @@ export class EditorNodeController {
                 }
             }
         }).catch((error) => {
+            if (sessionId !== this._editorSessionId) return;
             // A failed seed leaves the server's values as they were: read them.
             if (seed && hostId === this._hostId()) this._widgetSeedAnswered = true;
             console.warn("[Sonder] Failed to publish editor widget state:", error);
@@ -2808,9 +2878,9 @@ export class EditorNodeController {
             this.state.sessionStatus = "";
             this.state.lastOwnerSignature = "";
             this.state.pendingTabHandoff = null;
-            this._setupProjectSync();
+            this._reconcileWorkflow();
         } else if (!this._projectSyncMatches()) {
-            this._setupProjectSync();
+            this._reconcileWorkflow();
         }
 
         let healedProject = null;
@@ -3237,12 +3307,17 @@ export class EditorNodeController {
     _releaseFullscreenSession() {
         clearInterval(this._sessionHeartbeatTimer);
         this._sessionHeartbeatTimer = null;
-        const projectId = this._projectId();
-        if (!projectId || this._suppressNextSessionRelease) {
+        // Released as it was claimed: the project, workflow or session may differ by now.
+        const claim = this._fullscreenClaim || {
+            projectId: this._projectId(), sessionId: this._editorSessionId,
+            hostId: this._hostId(), sourceNodeId: this._sourceNodeId(),
+        };
+        this._fullscreenClaim = null;
+        if (!claim.projectId || !claim.hostId || this._suppressNextSessionRelease) {
             this._suppressNextSessionRelease = false;
             return;
         }
-        releaseEditorSession(projectId, this._editorSessionId, false, this._hostId(), this._sourceNodeId()).catch(() => {});
+        releaseEditorSession(claim.projectId, claim.sessionId, false, claim.hostId, claim.sourceNodeId).catch(() => {});
     }
 
     _fullscreenOwnerInfo() {
@@ -3278,11 +3353,18 @@ export class EditorNodeController {
         const projectId = this._projectId();
         if (!projectId) throw new Error("No project selected");
         installProjectVersionFetchPatch();
-        const claim = await claimEditorSession(projectId, this._editorSessionId, "fullscreen", this._fullscreenOwnerInfo(), "", this._hostId());
+        const claimed = { projectId, sessionId: this._editorSessionId, hostId: this._hostId(), sourceNodeId: this._sourceNodeId() };
+        const claim = await claimEditorSession(projectId, claimed.sessionId, "fullscreen", this._fullscreenOwnerInfo(), "", claimed.hostId);
         if (!claim.ok) {
             const owner = claim.owner;
             const label = owner?.host_mode ? `${owner.host_mode} editor` : "another editor";
             throw new Error(`Project is already owned by ${label}.`);
+        }
+        this._fullscreenClaim = claimed;
+        if (this._destroyed || claimed.sessionId !== this._editorSessionId || !this._nodeInShownGraph()) {
+            // The workflow left the screen while the server answered.
+            this._releaseFullscreenSession();
+            throw new WorkflowOffScreenError();
         }
         if (claim.session_tag) this._editorSessionTag = claim.session_tag;
         this._applyOwnerState(claim.owner || null, "claim_fullscreen");
@@ -3306,7 +3388,8 @@ export class EditorNodeController {
         // then normally takes the wait's fast path.
         const waited = await waitForControls();
         if (waited !== "ok") return { state: "refused", code: CONTROLS_WAIT_CODES[waited] || "controls_unsaved" };
-        return runBranch(target, { hostId: this._hostId(), receipt, cutoff });
+        return runBranch(target, { hostId: this._hostId(), receipt, cutoff,
+            shown: () => !this._destroyed && this._nodeInShownGraph() });
     }
 
     // The mounted tab's run lane: claim its requests once, run each in turn under
@@ -3342,7 +3425,10 @@ export class EditorNodeController {
             let claimed = true, relayTries = 0, relayDelay = 250, relayFirst = "", pageWaits = 0;
             while ((claimed || this._runRequestsAgain) && !this._destroyed) {
                 this._runRequestsAgain = false;
-                if (projectId !== this._projectId() || hostId !== this._hostId()) break;
+                if (projectId !== this._projectId() || hostId !== this._hostId() || sessionId !== this._editorSessionId) break;
+                // Switched away, the load not settled yet: the requests stay pending.
+                this._runRequestsHeld = !this._nodeInShownGraph();
+                if (this._runRequestsHeld) break;
                 const notApplied = relayTries >= RELAY_TRIES ? relayFirst : "";
                 const claimPage = pageId();
                 const claim = await post("/claim", { page_id: claimPage, widget_rev: this._widgetRevFor(),
@@ -3405,6 +3491,8 @@ export class EditorNodeController {
             }
         } finally {
             this._drainingRunRequests = false;
+            // This loop stood in for the connection that replaced its own.
+            if (sessionId !== this._editorSessionId) void this._drainRunRequests();
         }
     }
 
@@ -3416,6 +3504,7 @@ export class EditorNodeController {
             window.alert?.("The browser blocked the editor tab.");
             return;
         }
+        const sessionId = this._editorSessionId;
         try {
             await this._ensureFullscreenSessionOwner();
             let handoff = await createEditorHandoff(projectId, this._editorSessionId, this._hostId(), this._sourceNodeId());
@@ -3429,6 +3518,7 @@ export class EditorNodeController {
                 const ownerLabel = owner?.host_mode ? ` Current owner: ${owner.host_mode}.` : "";
                 throw new Error(`Could not create editor handoff token${reason}.${ownerLabel}`);
             }
+            if (sessionId !== this._editorSessionId) throw new WorkflowOffScreenError();
             this.state.pendingTabHandoff = { token: handoff.token, openedAt: Date.now() };
             // Kept so an owner poll can tell the tab was closed before it claimed.
             this._pendingHandoffWindow = opened;
@@ -3449,8 +3539,9 @@ export class EditorNodeController {
             this._pendingHandoffWindow = null;
             clearTimeout(this._pendingHandoffTimer);
             this._pendingHandoffTimer = null;
-            this._startOwnerPolling(4000);
+            if (this._workflowTabId) this._startOwnerPolling(4000);
             this.render();
+            if (error instanceof WorkflowOffScreenError) return;
             console.warn("[Sonder] Failed to mount editor in tab:", error);
             window.alert?.(error?.message || String(error));
         }
@@ -3458,8 +3549,7 @@ export class EditorNodeController {
 
     async openFullscreen() {
         if (this._destroyed || !this.state.projectDir || this.fullscreenSession || this.state.isFullscreenOpen) return;
-        if (!(await this._whenWorkflowTabReady())) return;
-        if (this._destroyed || this.fullscreenSession || this.state.isFullscreenOpen) return;
+        if (!this._workflowTabId) return;
         const owner = this.state.activeOwner;
         if (owner?.host_mode === "tab") {
             this.focusMountedTab();
@@ -3474,6 +3564,7 @@ export class EditorNodeController {
         try {
             await this._claimFullscreenSession();
         } catch (error) {
+            if (error instanceof WorkflowOffScreenError) return;
             console.warn("[Sonder] Failed to claim fullscreen editor session:", error);
             window.alert?.(error?.message || String(error));
             return;
@@ -3515,13 +3606,17 @@ export class EditorNodeController {
 
     onFullscreenSessionDestroyed(session) {
         this._releaseGraphPreviewSuppression();
-        if (this._destroyed) return;
         if (this.fullscreenSession === session) {
             this.fullscreenSession = null;
         }
+        // Also when ComfyUI destroyed the Editor on a workflow switch (up to frontend
+        // 1.60): a session still held would lock the Editor that comes back.
         this._releaseFullscreenSession();
+        if (this._destroyed) return;
 
         this.state.isFullscreenOpen = false;
+        // Closed because its workflow left the screen: the Editor disconnects now.
+        this._reconcileWorkflow();
         this.syncStateFromWidgets();
         const refreshKeys = ["scene", "assets", "queue", "preview"];
         const restoreModuleId = this._preFullscreenModuleId;

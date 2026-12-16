@@ -13564,6 +13564,15 @@ if routes is not None:
         host_id = str(body.get("host_id") or "")
         source_node_id = str(body.get("source_node_id") or "")
         session_id = str(body.get("session_id") or "")
+        if body.get("leaving") is True:
+            # The canvas left while its socket was not open, so it could not say so there.
+            if not host_id or not session_id:
+                # An empty session would match whichever canvas is live there.
+                return web.json_response({"ok": False, "code": "invalid_host"}, status=400)
+            task = asyncio.create_task(unregister_departed_canvas_host(project_id, source_node_id, session_id, host_id))
+            _DEPARTURE_TASKS.add(task)
+            task.add_done_callback(_DEPARTURE_TASKS.discard)
+            return web.json_response({"ok": True})
         workflow_info = body.get("workflow") if isinstance(body.get("workflow"), dict) else None
         result = await refresh_canvas_host(project_id, host_id, source_node_id, session_id, workflow_info)
         if not result.get("ok"):

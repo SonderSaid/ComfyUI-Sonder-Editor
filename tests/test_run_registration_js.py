@@ -340,6 +340,33 @@ out.push({ busy, answered, second, after, purposes: capPosts.map(p => p.body.pur
     assert result["purposes"] == ["branch", "branch", "branch"]
 
 
+def test_a_branch_never_queues_another_workflow():
+    """The asking Editor's workflow left the screen: while the prompt was built, or
+    while ComfyUI held the submission behind another (frontend 1.60 builds it then)."""
+    (result,) = _branch("""
+let shown = false, posts = 0;
+reply = () => { posts++; return Promise.resolve({ prompt_id: "p" }); };
+const early = await mod.runBranch("4", { shown: () => shown });
+shown = true;
+deferred = [];
+const waiting = mod.runBranch("4", { shown: () => shown });
+await new Promise((r) => setTimeout(r, 20));
+shown = false;
+const held = deferred.shift();
+deferred = null;
+await held().catch(() => {});
+const late = await waiting;
+shown = true;
+const after = await mod.runBranch("4", { shown: () => shown });
+await new Promise((r) => setTimeout(r, 10));
+out.push({ early, late, after, posts, registered: capPosts.length });
+""")
+    changed = {"state": "refused", "code": "run_workflow_changed"}
+    assert result["early"] == changed and result["late"] == changed
+    assert result["after"] == {"state": "queued", "prompt_id": "p"}
+    assert result["posts"] == 1 and result["registered"] == 1
+
+
 def test_a_mounted_request_runs_under_its_preregistered_receipt():
     (result,) = _branch("""
 let stamped = null;

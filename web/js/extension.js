@@ -1211,7 +1211,7 @@ installControlsRunWait({
 });
 
 // One host key per workflow tab per page (Phase 1b.1): each open workflow gets an
-// id, and Editors wait for their graph's load to settle before they read theirs.
+// id, and Editors read theirs each time a load settles.
 // The duplicated-tab probe starts now, before any Editor exists.
 setWorkflowStoreSource(() => app.extensionManager?.workflow ?? null);
 workflowTabIds().start();
@@ -1577,15 +1577,18 @@ app.registerExtension({
 
     // The workflow tab id gate (workflow_tab_id.js): closed while a graph loads,
     // open once ComfyUI set the active workflow, or when the load failed or was
-    // replaced (an Editor of a dropped graph is destroyed, and stops).
+    // replaced. `beforeConfigureGraph` stands in on frontends without the others.
     beforeLoadGraph() {
         workflowTabIds().close();
+    },
+    beforeConfigureGraph() {
+        workflowTabIds().configuring();
     },
     afterLoadGraph() {
         workflowTabIds().settle();
     },
     onGraphLoadError() {
-        workflowTabIds().settle();
+        workflowTabIds().failed();
     },
 
     setup() {

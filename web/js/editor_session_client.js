@@ -69,6 +69,13 @@ export function heartbeatCanvasHost(projectId, sessionId, hostId = "", sourceNod
     });
 }
 
+/** This canvas host leaves, when its socket is not open to say so. */
+export function leaveCanvasHost(projectId, sessionId, hostId, sourceNodeId) {
+    return apiJson(`/sonder-editor/session/${encodeURIComponent(projectId)}/canvas_host`, {
+        host_id: hostId, source_node_id: sourceNodeId, session_id: sessionId, leaving: true,
+    });
+}
+
 export function getEditorSession(projectId, hostId = "", sourceNodeId = "") {
     return apiGetJson(`/sonder-editor/session/${encodeURIComponent(projectId)}${hostQuery(hostId, sourceNodeId)}`);
 }

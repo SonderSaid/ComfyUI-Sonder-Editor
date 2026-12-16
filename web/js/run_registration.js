@@ -295,10 +295,15 @@ function defaultIsOutputNode(classType) {
     return !!(type?.nodeData?.output_node ?? type?.prototype?.constructor?.nodeData?.output_node);
 }
 
+const WORKFLOW_CHANGED = "run_workflow_changed";
+
 // Resolves to {state: "queued", prompt_id} | {state: "refused", code, problems?} |
 // {state: "unconfirmed"} | {state: "busy"} | {state: "unsupported", code}.
 // `cutoff`: a mounted tab's request's `{submission}` (Phase 1b.3), joined at the post.
-export async function runBranch(target, { receipt = "", hostId = "", cutoff = null } = {}) {
+// `shown`: whether the asking Editor's workflow is on screen. ComfyUI queues the
+// workflow on screen, and may build or hold the prompt after it was asked, so it is
+// read here and again right before the post.
+export async function runBranch(target, { receipt = "", hostId = "", cutoff = null, shown = () => true } = {}) {
     if (!installed) return { state: "unsupported", code: "not_installed" };
     const allowed = await branchCapability();
     if (!allowed.ok) return { state: "unsupported", code: allowed.reason || "unsupported" };
@@ -313,13 +318,14 @@ export async function runBranch(target, { receipt = "", hostId = "", cutoff = nu
     } catch (_error) {
         return { state: "refused", code: "prompt_build_failed" };
     }
+    if (!shown()) return { state: "refused", code: WORKFLOW_CHANGED };
     const node = output?.[target];
     if (!node) return { state: "refused", code: "branch_not_in_prompt" };
     if (node.class_type === RELAY_CLASS || !isOutputNode(node.class_type)) return { state: "refused", code: "branch_not_output" };
     if (pendingIntent) return { state: "busy" };
     return new Promise((resolve) => {
         const intent = {
-            target, receipt: String(receipt || ""), hostId: String(hostId || ""), seen: false, settled: false, timer: null,
+            target, receipt: String(receipt || ""), hostId: String(hostId || ""), shown, seen: false, settled: false, timer: null,
             cutoff: cutoff?.submission ? { submission: String(cutoff.submission) } : null,
             settle(value) {
                 if (intent.settled) return;
@@ -405,6 +411,10 @@ export function installRunRegistration({
         const intent = pendingIntent && !pendingIntent.seen && !pendingIntent.settled && sameTargets(targets, pendingIntent)
             ? pendingIntent : null;
         if (intent) intent.seen = true;
+        if (intent && !intent.shown()) {
+            intent.settle({ state: "refused", code: WORKFLOW_CHANGED });
+            return Promise.reject(new Error("The workflow changed while the run waited, so it did not start."));
+        }
         let sealed;
         try {
             const hostFor = editorHostFor(app?.graph || app?.rootGraph);

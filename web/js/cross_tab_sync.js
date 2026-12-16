@@ -173,8 +173,10 @@ export function connectProjectSync(projectId, handlers = {}, options = {}) {
     connect();
 
     return {
+        /** Returns whether the server was told that a canvas host leaves. */
         close() {
             closed = true;
+            let told = false;
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
             stopHostHeartbeat();
@@ -183,11 +185,13 @@ export function connectProjectSync(projectId, handlers = {}, options = {}) {
                 // loss keeps it until its TTL, so pending Controls survive an outage.
                 if (options.role === "canvas_host" && ws?.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({ type: "unregister_host" }));
+                    told = true;
                 }
                 ws?.close();
             } catch (_err) {}
             ws = null;
             emitState("closed");
+            return told;
         },
         /** Subscribe again on the open socket: a re-homed tab's new host id. */
         resubscribe() {

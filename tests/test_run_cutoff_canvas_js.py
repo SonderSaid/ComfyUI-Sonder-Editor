@@ -57,6 +57,7 @@ class Controller {
     }
     _projectId() { return 'proj'; }
     _hostId() { return 'host-1'; }
+    _nodeInShownGraph() { return this.shown !== false; }
     _sourceNodeId() { return '7'; }
     _recordDiagEvent() {}
     _applyRemoteWidgetState(values, source) { this.log.push(['apply', source, values]); }
@@ -169,3 +170,43 @@ out.log = c.log.map(e => e[0]);
 out.rev = c._widgetRevFor();
 """)
     assert out["log"] == ["run"] and out["rev"] == 8
+
+
+def test_an_editor_off_screen_claims_nothing_until_it_is_back():
+    out = _run("""
+const c = new Controller();
+c.shown = false;
+await c._drainRunRequests();
+out.away = [claims.length, c._runRequestsHeld];
+c.shown = true;
+answers = [{ ok: true, requests: [{ request_id: 'R', target: '4' }] }];
+await c._drainRunRequests();
+out.back = [claims.length, c._runRequestsHeld, reports.length];
+""")
+    assert out["away"] == [0, True]
+    assert out["back"] == [2, False, 1]
+
+
+def test_a_claim_held_over_a_switch_reports_as_itself_and_the_new_connection_is_served():
+    """Away and back while the server holds a claim: the old loop reports the request
+    it claimed with the session that claimed it, then the new session claims its own."""
+    out = _run("""
+const c = new Controller();
+let open;
+const held = new Promise(resolve => { open = resolve; });
+const run = c.runBranch.bind(c);
+c.runBranch = async (...args) => { await held; return run(...args); };
+answers = [{ ok: true, requests: [{ request_id: 'OLD', target: '4' }] },
+           { ok: true, requests: [{ request_id: 'NEW', target: '4' }] }];
+const draining = c._drainRunRequests();
+for (let i = 0; i < 5; i++) await Promise.resolve();
+c._editorSessionId = 'canvas-session-2';       // disconnected and connected again
+await c._drainRunRequests();                   // the new connection's request
+open();
+await draining;
+for (let i = 0; i < 40; i++) await Promise.resolve();
+out.claims = claims.map(x => x.body.session_id);
+out.reports = reports.map(r => [r.requestId, r.sessionId]);
+""")
+    assert out["claims"] == ["canvas-session", "canvas-session-2", "canvas-session-2"]
+    assert out["reports"] == [["OLD", "canvas-session"], ["NEW", "canvas-session-2"]]

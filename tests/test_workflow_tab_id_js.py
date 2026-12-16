@@ -53,26 +53,30 @@ const workflow = (path, instanceId) => ({ path, instanceId });
     out.in_use = { first: first === idA, second_differs: second !== first };
 }
 
-// The settle gate: a controller created during a load waits for it to settle.
+// The settle gate: an Editor asks at every settle, and a load in between is closed.
 {
     const store = { openWorkflows: [], activeWorkflow: null };
     const ids = m.createWorkflowTabIds({ storage: memoryStorage(), mint, workflowStore: () => store });
     ids.start();
     const log = [];
+    ids.onSettle(() => { throw new Error("one Editor's failure"); });
+    const stop = ids.onSettle(() => log.push(ids.settledWorkflow()?.path));
+    const warn = console.warn; let warned = 0; console.warn = () => { warned++; };
     ids.close();
-    ids.settled().then(w => log.push(["first", w?.path]));
     store.activeWorkflow = workflow("workflows/x.json", "ix");
-    await settle();
-    const whileLoading = [...log];
     ids.settleIfIdle();  // setup during a running load: the load's hook settles it
-    await settle();
-    const afterIdle = [...log];
+    ids.opened();        // the store's own action, inside the same load
+    const whileLoading = [...log];
     ids.settle();
-    await settle();
-    const afterSettle = [...log];
-    ids.settled().then(w => log.push(["open", w?.path]));
-    await settle();
-    out.gate = { whileLoading, afterIdle, afterSettle, log, settled: ids.isSettled() };
+    const first = [log.length, ids.isSettled()];
+    ids.close();
+    const closedAgain = ids.isSettled();
+    store.activeWorkflow = workflow("workflows/y.json", "iy");
+    ids.settle();
+    stop();
+    ids.close(); ids.settle();
+    console.warn = warn;
+    out.gate = { whileLoading, first, closedAgain, log, warned };
 
     // Setup's fallback: a load that ran before the hooks were registered.
     const late = m.createWorkflowTabIds({ storage: memoryStorage(), mint,
@@ -83,14 +87,76 @@ const workflow = (path, instanceId) => ({ path, instanceId });
     out.gate_setup = { before, after: late.isSettled() };
 }
 
-// A load that ends with no hook (another extension's hook threw) opens the gate
-// after the fallback; a newer load's own timer is the one that counts.
+// Without load hooks (frontend 1.53.4 and older): a configure closes the gate and the
+// store's action opens it, for every workflow, with that workflow.
+{
+    const store = { openWorkflows: [], activeWorkflow: null };
+    const ids = m.createWorkflowTabIds({ storage: memoryStorage(), mint, workflowStore: () => store });
+    ids.start();
+    const log = [];
+    ids.onSettle(() => log.push(ids.shownId(null) && ids.settledWorkflow().path));
+    for (const path of ["a", "b"]) {
+        ids.configuring();
+        log.push(ids.isSettled());
+        store.activeWorkflow = workflow(path);
+        ids.opened();
+    }
+    // An API-format import on 1.53.6: no load hook, the store's action ends it.
+    ids.close(); ids.settle();
+    store.activeWorkflow = workflow("api");
+    ids.opened();
+    // Once load hooks were seen, a configure on its own closes nothing (a background Undo).
+    ids.configuring();
+    out.no_hooks = { log, open: ids.isSettled() };
+}
+
+// Overlapping loads: only the last to end opens the gate, and a replaced load
+// reported twice (1.57.4) never leaves the count below zero.
+{
+    const store = { openWorkflows: [], activeWorkflow: workflow("a", "a") };
+    const ids = m.createWorkflowTabIds({ storage: memoryStorage(), mint, workflowStore: () => store });
+    ids.start();
+    let settles = 0;
+    ids.onSettle(() => { settles++; });
+    ids.close(); ids.close();
+    ids.settle();
+    const afterFirst = [settles, ids.isSettled()];
+    ids.failed();
+    const afterBoth = [settles, ids.isSettled()];
+    ids.failed(); ids.failed();
+    ids.close();
+    out.overlap = { afterFirst, afterBoth, closed: !ids.isSettled() };
+}
+
+// Which workflow is on screen can be unclear: none active, or a load that did not
+// finish left a graph the active workflow doesn't own.
+{
+    const store = { openWorkflows: [], activeWorkflow: null };
+    const ids = m.createWorkflowTabIds({ storage: memoryStorage(), mint, workflowStore: () => store });
+    ids.start();
+    const graph = {}, other = {};
+    ids.close(); ids.settle();
+    const none = ids.shownId(graph);
+    store.activeWorkflow = { path: "a", instanceId: "a", graph };
+    ids.close(); ids.failed();
+    const foreign = ids.shownId(other), own = ids.shownId(graph);
+    ids.close(); ids.settle();
+    out.unclear = { none, foreign, own: !!own, finished: ids.shownId(other) === own };
+    const storeless = m.createWorkflowTabIds({ storage: memoryStorage(), mint });
+    storeless.start(); storeless.close(); storeless.settle();
+    out.unclear.storeless = storeless.shownId(graph);
+}
+
+// A load that never reports its end is over after the fallback; a newer load's own
+// timer is the one that counts, and a load that settled is not reopened by its timer.
 {
     const store = { openWorkflows: [], activeWorkflow: null };
     const timers = [];
     const ids = m.createWorkflowTabIds({ storage: memoryStorage(), mint, workflowStore: () => store,
         setTimer: (fn, ms) => timers.push({ fn, ms }) });
     ids.start();
+    let path = "";
+    ids.onSettle(() => { path = ids.settledWorkflow()?.path; });
     ids.close();
     const first = timers.length;
     ids.close();
@@ -99,9 +165,6 @@ const workflow = (path, instanceId) => ({ path, instanceId });
     const staleTimer = ids.isSettled();
     timers[1].fn();
     const fallback = ids.isSettled();
-    let path = "";
-    await ids.settled().then(w => { path = w?.path; });
-    // A load that settled through its hook is not reopened by its old timer.
     ids.close();
     ids.settle();
     ids.close();
@@ -139,7 +202,7 @@ const workflow = (path, instanceId) => ({ path, instanceId });
     copy.settle();
     const waiting = copy.isSettled();
     let copySettled = false;
-    copy.settled().then(() => { copySettled = true; });
+    copy.onSettle(() => { copySettled = true; });
     await settle();
     flushTimers();
     await settle();
@@ -178,29 +241,74 @@ const workflow = (path, instanceId) => ({ path, instanceId });
     out.save_as_in_place = ids.idFor(temp) === tid;
 }
 
-// The store hooks: rename and close rewrite the map; Save As passes the id on.
+// The store hooks: what each action tells the ids, keys read before it runs.
 {
     const actions = [];
     const store = { openWorkflows: [], $onAction: fn => actions.push(fn) };
     const calls = [];
-    const fake = { rewriteMap: () => calls.push("rewrite"), afterSaveAs: (a, b) => calls.push(["saveAs", a, b]) };
+    const fake = { keyOf: w => w.path, opened: () => calls.push(["opened"]), afterSaveAs: (a, b) => calls.push(["saveAs", a.path, b]),
+        renamed: (w, key) => calls.push(["renamed", w.path, key]), closed: (key, temporary) => calls.push(["closed", key, temporary]) };
     const installed = m.installWorkflowTabIdStoreHooks(fake, store);
-    const fire = (name, args, result) => actions[0]({ name, args, after: fn => fn(result) });
-    fire("renameWorkflow", ["w"]);
-    fire("saveAs", ["orig", "name"], "copy");
-    fire("closeWorkflow", ["w"]);
-    fire("openWorkflow", ["w"]);
+    const w = { path: "w", isTemporary: true };
+    const fire = (name, args, result, during = () => {}) => {
+        const afters = [];
+        actions[0]({ name, args, after: fn => afters.push(fn) });
+        during();
+        afters.forEach(fn => fn(result));
+    };
+    fire("openWorkflow", [w]);
+    fire("renameWorkflow", [w, "new"], undefined, () => { w.path = "new"; });
+    fire("saveAs", [w, "name"], "copy");
+    fire("closeWorkflow", [w], undefined, () => { w.isTemporary = false; });
     out.hooks = { installed, calls, missing: m.installWorkflowTabIdStoreHooks(fake, {}) };
+}
 
-    // A closed workflow leaves the reload map.
-    const a = workflow("workflows/a.json", "a"), b = workflow("workflows/b.json", "b");
-    const live = { openWorkflows: [a, b] };
+// No `instanceId` (before frontend 1.55): the id is keyed by path, so a rename moves
+// it and the next unsaved workflow, or one after a closed unsaved one, gets its own.
+{
+    const live = { openWorkflows: [] };
     const storage = memoryStorage();
     const ids = m.createWorkflowTabIds({ storage, mint, workflowStore: () => live });
-    ids.idFor(a); ids.idFor(b);
+    const a = workflow("Unsaved Workflow.json");
     live.openWorkflows = [a];
+    const idA = ids.idFor(a);
+    a.path = "workflows/a.json";
+    ids.renamed(a, "Unsaved Workflow.json");
+    const next = workflow("Unsaved Workflow.json");
+    live.openWorkflows = [a, next];
+    const idNext = ids.idFor(next);
+    live.openWorkflows = [a];
+    ids.closed("Unsaved Workflow.json", true);
+    const third = workflow("Unsaved Workflow.json");
+    live.openWorkflows = [a, third];
+    const idThird = ids.idFor(third);
+    out.by_path = { kept: ids.idFor(a) === idA, distinct: new Set([idA, idNext, idThird]).size };
+
+    // A saved workflow that closes keeps its id for the next time it opens here, and
+    // leaves the reload map.
+    live.openWorkflows = [third];
+    ids.closed("workflows/a.json", false);
+    out.closed = { reopened: ids.idFor(a) === idA, map: null };
+    live.openWorkflows = [third];
     ids.rewriteMap();
-    out.closed = Object.keys(JSON.parse(storage.getItem(m.WORKFLOW_TAB_MAP_STORAGE_KEY)));
+    out.closed.map = Object.keys(JSON.parse(storage.getItem(m.WORKFLOW_TAB_MAP_STORAGE_KEY)));
+}
+
+// On screen: the shown root's own nodes, and Editors inside its live subgraphs only.
+{
+    const graph = (extra = {}) => ({ nodes: [], subgraphs: new Map(), getNodeById(id) { return this.nodes.find(n => n.id === id) ?? null; }, ...extra });
+    const put = (g, id) => { const n = { id, graph: g }; g.nodes.push(n); return n; };
+    const root = graph({ id: "root" }), other = graph({ id: "other" });
+    const inner = graph({ id: "sub", rootGraph: root });
+    root.subgraphs.set("sub", inner);
+    const top = put(root, 1), nested = put(inner, 2), elsewhere = put(other, 1);
+    const shown = [top, nested, elsewhere, { id: 9, graph: null }, null].map(n => m.isNodeShown(n, root));
+    // Up to 1.52.7 a switch reuses the root and drops its subgraphs; the old Editor
+    // in one lives on. Another workflow with the same subgraph id brings its own.
+    root.subgraphs.clear();
+    const abandoned = m.isNodeShown(nested, root);
+    root.subgraphs.set("sub", graph({ id: "sub", rootGraph: root }));
+    out.shown = { shown, abandoned, replaced: m.isNodeShown(nested, root) };
 }
 
 // Blocked storage never throws.
@@ -239,12 +347,26 @@ def test_a_reload_restores_ids_by_path_and_never_twice(results):
     assert results["in_use"] == {"first": True, "second_differs": True}
 
 
-def test_a_controller_waits_for_the_load_to_settle(results):
-    gate = results["gate"]
-    assert gate["whileLoading"] == [] and gate["afterIdle"] == []
-    assert gate["afterSettle"] == [["first", "workflows/x.json"]]
-    assert gate["log"][-1] == ["open", "workflows/x.json"] and gate["settled"] is True
+def test_editors_are_asked_at_every_settle(results):
+    assert results["gate"] == {"whileLoading": [], "first": [1, True], "closedAgain": False,
+                               "log": ["workflows/x.json", "workflows/y.json"], "warned": 3}
     assert results["gate_setup"] == {"before": False, "after": True}
+
+
+def test_the_store_opens_the_gate_where_there_are_no_load_hooks(results):
+    assert results["no_hooks"] == {"log": [False, "a", False, "b", "b", "api"], "open": True}
+
+
+def test_overlapping_loads_open_the_gate_once_the_last_ends(results):
+    assert results["overlap"] == {"afterFirst": [0, False], "afterBoth": [1, True], "closed": True}
+
+
+def test_an_unclear_workflow_has_no_id(results):
+    assert results["unclear"] == {"none": "", "foreign": "", "own": True, "finished": True, "storeless": "w"}
+
+
+def test_an_editor_is_on_screen_only_in_the_shown_graph(results):
+    assert results["shown"] == {"shown": [True, True, False, False, False], "abandoned": False, "replaced": False}
 
 
 def test_a_load_without_a_closing_hook_opens_the_gate_after_the_fallback(results):
@@ -264,24 +386,28 @@ def test_save_as_passes_the_id_to_the_copy(results):
     assert results["save_as_in_place"] is True
 
 
-def test_the_store_hooks_keep_the_map_current(results):
+def test_the_store_hooks_tell_the_ids_with_the_old_key(results):
     hooks = results["hooks"]
     assert hooks["installed"] is True and hooks["missing"] is False
-    assert hooks["calls"] == ["rewrite", ["saveAs", "orig", "copy"], "rewrite"]
-    assert results["closed"] == ["workflows/a.json"]
+    assert hooks["calls"] == [["opened"], ["renamed", "new", "w"], ["saveAs", "new", "copy"], ["closed", "new", True]]
+
+
+def test_a_path_used_again_never_brings_an_id_back(results):
+    assert results["by_path"] == {"kept": True, "distinct": 3}
+    assert results["closed"] == {"reopened": True, "map": ["Unsaved Workflow.json"]}
 
 
 def test_blocked_storage_never_throws(results):
     assert results["blocked"] == {"page": True, "id": True}
 
 
-def test_the_canvas_page_wires_the_hooks_and_the_controller_waits():
+def test_the_canvas_page_wires_the_hooks():
     ext = (JS / "extension.js").read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "setWorkflowStoreSource(() => app.extensionManager?.workflow ?? null);" in ext
-    for hook in ("beforeLoadGraph() {", "afterLoadGraph() {", "onGraphLoadError() {"):
+    for hook in ("beforeLoadGraph() {", "beforeConfigureGraph() {", "afterLoadGraph() {", "onGraphLoadError() {"):
         assert hook in ext, hook
     assert "installWorkflowTabIdStoreHooks(workflowTabIds(), app.extensionManager?.workflow);" in ext
     controller = (JS / "editor_node_controller.js").read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "if (!this._workflowTabId) return \"\";" in controller
     assert "`${this._canvasInstanceId}:${this._workflowTabId}:${sourceNodeId}`" in controller
-    assert "if (!(await this._whenWorkflowTabReady())) return;" in controller
+    assert "workflowTabIds().onSettle(() => this._reconcileWorkflow())" in controller

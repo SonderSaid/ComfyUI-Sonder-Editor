@@ -6,16 +6,23 @@
 // random id here, kept for the page's lifetime and across a reload of the same
 // browser tab through a `{path: id}` map in sessionStorage.
 //
-// The settle gate: a controller cannot read its workflow while a graph
-// configures (`activeWorkflow` is set only afterwards), so it waits for the load
-// to finish (`afterLoadGraph`), a load error or a replaced load
-// (`onGraphLoadError`), or, if a load ran before the hooks were registered, for
-// setup. On a page's first settle the gate also waits for the duplicated-tab probe:
-// a duplicated browser tab copies sessionStorage, page id included, and re-mints it.
-// The gate needs the frontend's `beforeLoadGraph`, `afterLoadGraph` and
-// `onGraphLoadError` hooks (checked on 1.59.15 and 1.60.3). A load that ends with
-// neither (a hook of another extension throwing out of the load) opens the gate
-// after LOAD_SETTLE_FALLBACK_MS, so Editors never wait for good.
+// The settle gate: an Editor cannot read its workflow while a graph loads
+// (`activeWorkflow` is set only afterwards). The gate closes when a load begins and
+// opens when the last running one ends; every time it opens, each Editor checks
+// again which workflow it sits in (`onSettle`), so a wrong answer never lasts. On a
+// page's first settle the gate also waits for the duplicated-tab probe: a duplicated
+// browser tab copies sessionStorage, page id included, and re-mints it.
+//
+// What begins and ends a load:
+// - `beforeLoadGraph`, then `afterLoadGraph` or `onGraphLoadError` (a failed or
+//   replaced load);
+// - without those hooks (frontend 1.53.4 and older), `beforeConfigureGraph`, then
+//   the workflow store's `openWorkflow`, which also ends an API-format import that
+//   fires no load hook (until 1.54.1). This path can go once the oldest supported
+//   frontend is 1.54.1;
+// - a load that never reports its end is taken as over after LOAD_SETTLE_FALLBACK_MS,
+//   so Editors never wait for good.
+// Checked on frontends 1.45.20 to 1.61.21.
 //
 // DOM-free: storage, the workflow store, the channel and timers are injected.
 
@@ -52,10 +59,12 @@ export function createWorkflowTabIds({
     let probe = null;          // the first settle's probe, a promise
     let gateOpen = false;
     let settledWorkflow = null;
-    let waiters = [];
+    let certain = false;       // the settle came from a load that finished
+    const listeners = new Set();
     let started = false;
-    let loading = false;       // a load hook closed the gate and none settled it yet
-    let loadGeneration = 0;    // which close() a fallback timer belongs to
+    let hooked = false;        // this frontend fires `beforeLoadGraph`
+    let running = 0;           // loads begun and not ended yet
+    let loadGeneration = 0;    // which begun load a fallback timer belongs to
 
     const keyOf = workflow => (workflow && (workflow.instanceId || workflow.path)) || "";
 
@@ -134,9 +143,34 @@ export function createWorkflowTabIds({
 
     const release = () => {
         if (!gateOpen || (probe && !probe.done)) return;
-        const pending = waiters;
-        waiters = [];
-        for (const resolve of pending) resolve(settledWorkflow);
+        for (const listener of [...listeners]) {
+            // One Editor's failure never keeps the others waiting.
+            try { listener(); } catch (error) { console.warn("[Sonder] A workflow check failed:", error); }
+        }
+    };
+
+    const begin = () => {
+        gateOpen = false;
+        running += 1;
+        const generation = ++loadGeneration;
+        setTimer(() => {
+            if (running && generation === loadGeneration) open(false);
+        }, loadFallbackMs);
+    };
+
+    const open = (finished) => {
+        running = 0;
+        settledWorkflow = workflowStore()?.activeWorkflow || null;
+        certain = finished;
+        gateOpen = true;
+        rewriteMap();
+        release();
+    };
+
+    // Loads can overlap until frontend 1.57: only the last one to end opens the gate.
+    const end = (finished) => {
+        running = Math.max(0, running - 1);
+        if (!running) open(finished);
     };
 
     /**
@@ -182,33 +216,67 @@ export function createWorkflowTabIds({
             started = true;
             startProbe();
         },
-        /** `beforeLoadGraph`: controllers created from here wait. */
+        /** `beforeLoadGraph`: Editors created from here wait. */
         close() {
-            gateOpen = false;
-            loading = true;
-            const generation = ++loadGeneration;
-            setTimer(() => {
-                if (loading && generation === loadGeneration) this.settle();
-            }, loadFallbackMs);
+            hooked = true;
+            begin();
         },
-        /** `afterLoadGraph`, `onGraphLoadError`, or setup: the active workflow is known. */
+        /** `beforeConfigureGraph`, on a frontend without `beforeLoadGraph`. With it, a
+         *  graph can also configure with no closing hook (a background Undo). */
+        configuring() {
+            if (!hooked) begin();
+        },
+        /** `afterLoadGraph`: the active workflow is the one on screen. */
         settle() {
-            settledWorkflow = workflowStore()?.activeWorkflow || null;
-            gateOpen = true;
-            loading = false;
-            rewriteMap();
-            release();
+            end(true);
+        },
+        /** `onGraphLoadError`: a failed or replaced load. */
+        failed() {
+            end(false);
+        },
+        /** The store opened a workflow. A running load's own hooks say when it ends. */
+        opened() {
+            if (!(hooked && running)) end(true);
         },
         isSettled: () => gateOpen && !(probe && !probe.done),
         /** Setup's fallback: a load that ran before the hooks were registered. Never
-         *  while one is running, whose own hook settles it. */
+         *  while one is running, whose own end settles it. */
         settleIfIdle() {
-            if (!loading && !gateOpen && workflowStore()?.activeWorkflow) this.settle();
+            if (!running && !gateOpen && workflowStore()?.activeWorkflow) open(true);
         },
-        /** Resolves with the workflow active when the gate opened. */
-        settled() {
-            if (gateOpen && !(probe && !probe.done)) return Promise.resolve(settledWorkflow);
-            return new Promise(resolve => waiters.push(resolve));
+        /** Calls `listener` each time the gate opens. Returns its unsubscribe. */
+        onSettle(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        },
+        /** The workflow active when the gate opened. */
+        settledWorkflow: () => settledWorkflow,
+        /**
+         * The tab id of the workflow on screen, or "" while ComfyUI can't say which
+         * one that is: none is active yet, or a load that did not finish left a graph
+         * the active workflow doesn't own (frontend 1.61 names the owner).
+         */
+        shownId(rootGraph) {
+            if (!settledWorkflow) return workflowStore() ? "" : FALLBACK_WORKFLOW_TAB_ID;
+            const owned = settledWorkflow.graph;
+            if (!certain && owned && rootGraph && owned !== rootGraph) return "";
+            return idFor(settledWorkflow);
+        },
+        keyOf,
+        /** A rename: ids keyed by path (no `instanceId` before frontend 1.55) follow it. */
+        renamed(workflow, oldKey) {
+            const key = keyOf(workflow);
+            const id = ids.get(oldKey);
+            if (id && key && key !== oldKey) {
+                ids.delete(oldKey);
+                ids.set(key, id);
+            }
+            rewriteMap();
+        },
+        /** A closed unsaved workflow's path is used again by the next one. */
+        closed(key, temporary) {
+            if (temporary) ids.delete(key);
+            rewriteMap();
         },
         /**
          * The store's `saveAs` opens a copy beside the original and loads it: the
@@ -257,17 +325,37 @@ export function setWorkflowStoreSource(source) {
 }
 
 /**
- * The store hooks the ids need: a rename keeps the reload map current, Save As
- * passes the id to the copy, a closed workflow leaves the map. Without
- * `$onAction` (another store shape) the ids still work, and a renamed workflow's
- * reload re-homes its tab instead. Returns whether the hooks were installed.
+ * The node sits in the graph on screen. An Editor inside a subgraph counts while its
+ * subgraph is one of that graph's: up to frontend 1.52.7 a workflow switch leaves
+ * such Editors alive, their old subgraph still pointing at the reused root graph.
+ */
+export function isNodeShown(node, shownRoot) {
+    const graph = node?.graph;
+    if (!graph || graph.getNodeById?.(node.id) !== node) return false;
+    const root = graph.rootGraph || graph;
+    if (shownRoot && root !== shownRoot) return false;
+    return graph === root || root.subgraphs?.get?.(graph.id) === graph;
+}
+
+/**
+ * The store hooks the ids need: an opened workflow ends a load that has no hooks of
+ * its own, a rename moves the id and keeps the reload map current, Save As passes the
+ * id to the copy, a closed workflow leaves the map. Without `$onAction` (another
+ * store shape) the ids still work, and a renamed workflow's reload re-homes its tab
+ * instead. Returns whether the hooks were installed.
  */
 export function installWorkflowTabIdStoreHooks(ids, store) {
     if (typeof store?.$onAction !== "function") return false;
     store.$onAction(({ name, args, after }) => {
-        if (name === "renameWorkflow") after(() => ids.rewriteMap());
-        else if (name === "saveAs") after((copy) => ids.afterSaveAs(args?.[0], copy));
-        else if (name === "closeWorkflow") after(() => ids.rewriteMap());
+        const workflow = args?.[0];
+        if (name === "openWorkflow") after(() => ids.opened());
+        else if (name === "saveAs") after((copy) => ids.afterSaveAs(workflow, copy));
+        else if (name === "renameWorkflow" || name === "closeWorkflow") {
+            // Read before the action changes them.
+            const key = ids.keyOf(workflow);
+            const temporary = !!workflow?.isTemporary;
+            after(() => (name === "renameWorkflow" ? ids.renamed(workflow, key) : ids.closed(key, temporary)));
+        }
     });
     return true;
 }

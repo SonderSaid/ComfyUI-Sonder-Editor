@@ -444,7 +444,7 @@ def test_bridge_tracking_lifecycle_is_wired_to_extension_and_controller():
     destroy_start = controller.index("    destroy()")
     destroy_end = controller.index("    getElement()", destroy_start)
     assert '_resetBridgeAssetTracking({ clearKnown: true })' in controller[destroy_start:destroy_end]
-    assert controller.count('_resetBridgeAssetTracking({ clearKnown: true })') == 3
+    assert controller.count('_resetBridgeAssetTracking({ clearKnown: true })') == 4
 
 
 def test_queue_only_settlement_refreshes_summary_without_assets():

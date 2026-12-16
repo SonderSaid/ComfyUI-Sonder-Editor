@@ -260,10 +260,10 @@ adapters, grouped under the `Sonder`, `Sonder/IO`, `Sonder/Logic`, and
 ## Requirements
 
 - **ComfyUI** — 0.10.0 was validated on ComfyUI **0.47.0** with frontend
-  **1.60.3**. That is what this release was tested against, not a minimum;
-  other versions are expected to work. The V3 nodes listed under Nodes load
-  only on builds that provide `comfy_api`. A View pane's **Run** needs ComfyUI
-  0.42.0 or newer; on older builds it doesn't show.
+  **1.60.3**. The oldest version tested is ComfyUI **0.36.0** with frontend
+  **1.52.7**. The V3 nodes listed under Nodes load only on builds that provide
+  `comfy_api`. A View pane's **Run** needs ComfyUI 0.42.0 or newer; on older
+  builds it doesn't show.
 - **Python 3.10+** (matching your ComfyUI environment; validated on 3.12).
 - **FFmpeg 7.0+** — required for video/audio decode, encode, and export. The
   `imageio-ffmpeg` dependency (0.6.0 or newer) bundles one. A system `ffmpeg`
