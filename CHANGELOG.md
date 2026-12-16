@@ -11,6 +11,8 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-16
+
 ### Fixed
 - The node card no longer stays on **Workflow still loading** on older ComfyUI versions, or when another workflow opens over yours.
 - On ComfyUI 0.48 and newer, a **Mount in Tab** tab pauses while another workflow is on screen. Before, its **Run** and **Controls** could act on that other workflow.
