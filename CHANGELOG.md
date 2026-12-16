@@ -11,6 +11,8 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-15
+
 ### Added
 - A notice when another window changes the prompts of the scene you have open, or when Writing **Apply** replaces changes made there.
 - A notice when a run includes changes saved after you pressed **Run**.
