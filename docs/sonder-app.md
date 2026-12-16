@@ -119,12 +119,8 @@ To install the node packs and model files a workflow needs, follow
    then click **Generate**. **+ Queue** adds the job to the Render Queue
    instead.
 
-You can click **Generate** right after an edit, even while a field still has
-focus: the take uses the edit.
-
-**Exit** waits for your edits to save. **Leave anyway** closes at once and
-cancels a Generate still waiting for them; the Launcher then names any edit
-that may not have saved.
+If you [leave before your edits are saved](editor-basics.md#fullscreen), a
+**Generate** still waiting for them is canceled.
 
 Start with a short selection. For a personal workflow, check that the
 result returns to the project and that its picture, sound and dimensions

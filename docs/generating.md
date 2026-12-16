@@ -405,6 +405,13 @@ The queue panel docks at the bottom of the Assets sidebar.
 Queuing takes a **snapshot**. Knowing what's inside it tells you which later
 edits affect a queued job and which don't.
 
+A run uses the project as it was when you pressed **Run** (or **Generate**).
+You can keep editing while it waits or renders; those edits go into the next
+run. Takes that land before it starts are included.
+
+If the **Sonder Editor**'s `project` comes from a link, wait until the run
+starts before you edit: it reads the project then.
+
 ### Frozen into the job at queue time
 
 | Snapshotted | Detail |
@@ -421,14 +428,16 @@ edits affect a queued job and which don't.
 | **Take placement mode** | trimmed/untrimmed, per job |
 | **Keep take padding** | on/off, per job |
 
+<a id="still-live-at-execution-time"></a>
+
 ### Still live after queueing
 
 | Live | Consequence |
 |---|---|
 | **Render clips & audio tracks** | trims, moves, mutes, and lane hides apply as they are when you press **Run** |
 | **Newly placed takes** | with context, later batch chunks read earlier chunks' takes through the normal compositor |
-| **Guides Bridge per-guide settings** | read when the job runs, not when it was queued |
-| **Take link/mute settings** | resolved from live Settings when the take is placed |
+| **Guides Bridge per-guide settings** | used as they are when you press **Run** |
+| **Take link/mute settings** | used as they are when you press **Run** |
 | **Asset gallery state** | folders, favorites, renames never affect queued jobs |
 
 Rules of thumb:
@@ -437,9 +446,7 @@ Rules of thumb:
   *before* queueing — those are locked per job.
 - Clips and audio are read when you press **Run**, not when you queue the job.
   Until then, muting, moving or trimming content inside its window changes what
-  it receives. See
-  [Which takes should start muted](assets-and-gallery.md#which-takes-should-start-muted)
-  for what a run that is already waiting uses.
+  it receives.
 - The queue row always shows the frozen range/context/mask.
 
 ## Output Views
@@ -490,7 +497,7 @@ The text beside the source button says what is happening:
 | **Didn't run:** and the reason | **Run** couldn't start, for example because another output is waiting for ComfyUI. |
 | **This View is no longer in the workflow** | Its node was deleted. Pick another source, or delete the View in **Manage**. |
 | **Disconnected** | In a mounted tab: the canvas page is closed or reloading. |
-| **Waiting for the canvas** | In a mounted tab: the canvas hasn't started this run yet. With another workflow on the canvas, the pane names the one to open. **Cancel** stops it. |
+| **Waiting for the canvas** | In a mounted tab: the ComfyUI page hasn't started this run yet. **Cancel** stops it. |
 
 ### Following the timeline
 

@@ -135,9 +135,9 @@ source of the next render over that range.
   extension continue from the take before them.
 - **Either:** at full denoise the source picture is regenerated anyway.
 
-A run waiting in the queue uses the project as it was when you pressed **Run**,
-plus the takes that land before it starts. If the **Sonder Editor**'s `project`
-comes from a link, it uses the project as it is when the run starts.
+Mute or unmute existing takes before you press **Run**: a run already waiting
+doesn't pick up the change
+([What's frozen vs. what stays live](generating.md#whats-frozen-vs-what-stays-live)).
 
 For sound, keep **place_audio_on_timeline** on **Sonder Save Video** when you
 generate new sound and want later takes to continue from it. When the sound is
@@ -163,9 +163,7 @@ trashed ones.
 ## The inspect overlay
 
 Double-click a gallery asset for fullscreen inspection. **Inspect** on a
-[View pane](generating.md#the-view-pane) opens its result here too. In the
-editor, opening Inspect pauses the timeline on the frame shown; press **Play**
-to continue after you close it.
+[View pane](generating.md#the-view-pane) opens its result here too.
 
 - **Images** — wheel zoom pivots toward the cursor, up to **16×**; left-drag
   pans.
@@ -309,7 +307,7 @@ export in its target player or editor.
 | Key | Action |
 |---|---|
 | Arrow keys | Move asset focus (inspector follows) |
-| Space | Open the inspect overlay (node card only; in the editor, Space plays the timeline) |
+| Space | On the node card: open the inspect overlay. In the editor: play or pause the timeline |
 | Ctrl+A | Select all visible |
 | S | Favorite / unfavorite |
 | Delete | Trash (or permanently delete a trashed selection) |

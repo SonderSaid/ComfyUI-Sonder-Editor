@@ -30,6 +30,9 @@ leaving the graph.
 Click **Open Editor** on the card. The editor covers the browser window, and
 the card shows a placeholder until you click **✕ Exit** at the top right.
 
+If edits are still saving, the editor closes when they finish. **Leave anyway**
+closes it at once, and those edits may be lost.
+
 ### Mount in Tab
 
 **Mount in Tab**, at the top right of the editor, moves the editor into a
@@ -39,23 +42,10 @@ graph, and pauses run controls when the canvas is gone. On the canvas, the
 card's button reads **Open Mounted Editor** and brings that tab forward. If the
 tab was closed without exiting, click **Force Release** on the card.
 
-The tab belongs to the workflow you opened it from. With the canvas on another
-workflow, the tab names the one to open. If you close the ComfyUI tab, opening
-ComfyUI again with that workflow reconnects the editor tab. When the card can't
-tell which editor tab is its own, it offers **Reconnect it**, or **Reconnect**
-and the workflow's name for each of several tabs.
-
-A Run on the canvas uses what you changed in the tab before you pressed it: the
-Sonder Editor node waits for those edits to save. If the tab is frozen, the run
-stops after 30 seconds with an error naming it.
-
-A View pane's **Run** in the tab works the same way: it uses what you changed
-in the tab before you pressed it, including Controls and the scene. It waits
-for the canvas with no time limit; until the canvas starts it, **Cancel**
-stops it.
-
-After **Force Release** on the card, the mounted tab stops editing; close it.
-A View pane **Run** still waiting for the canvas then does not run.
+The tab works with the workflow you opened it from, so keep that workflow open
+on the ComfyUI page. If you closed the page, open ComfyUI again with that
+workflow and the tab reconnects. If it doesn't, click **Reconnect it** on the
+card.
 
 Reloading the tab keeps your scene and any run in progress.
 

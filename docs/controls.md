@@ -30,10 +30,6 @@ Click a value and change it. A seed shows its mode beside it. To read what a
 setting does, hold the
 pointer over its name: the node's own help appears under it.
 
-You can press Run right after a change, even while the field still has focus:
-the run waits for the change and uses it. If that takes a moment, a notice
-reads **Waiting for a Controls change to apply**, with **Cancel Run**.
-
 A small line near the top of the Controls tab, under the search box (and
 under the **Modes** table when the workflow has one), hides what you don't
 need:

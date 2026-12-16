@@ -12,85 +12,49 @@ a fresh `[Unreleased]` block.
 ## [Unreleased]
 
 ### Added
-- A notice when another editor changes the prompts of the scene you have open, naming the sections and what changed (text, chips, mute, exceptions, timing).
-- Writing **Apply**, and applying a prompt template or history entry, now names the changes made in another window that it replaced, so you can find them and Undo. Apply still replaces the sections as before.
-- A notice when a run includes, or may include, changes saved after you pressed **Run** (or **Generate**). It says whether they came from another window, the Sonder App, another program, a project repair or your own later edit. Only the page you pressed it on shows the notice.
+- A notice when another window changes the prompts of the scene you have open, or when Writing **Apply** replaces changes made there.
+- A notice when a run includes changes saved after you pressed **Run**.
 
 ### Fixed
-- Exit and Force Release now wait for **Add Frame to Guides** to finish, so the guide reaches your next Run.
-- **Exit** now says what it is waiting for on every surface (canvas, mounted tab and Sonder App): after half a second, *Saving N edit(s) before closing…* with **Leave anyway**, instead of a silent wait that a save that never answers could make endless. An edit left that way and then not saved is reported once.
-- An editor that is still loading its scene now says so: the scene name reads *Loading…*, the viewer *Loading scene…* and the gallery *Loading assets…*, and the timeline, its toolbar, the scene switcher and **+ Scene** wait, dimmed, until the scene arrives. Before, the fields showed default values for several seconds on a slow disk (Frames 241, for example), and an edit typed there was silently dropped. Keys pressed in that time no longer reach the ComfyUI graph behind the editor. If the scene can't be read, the editor tries twice more, then shows *Could not load the scene.* with **Retry**; Exit works throughout.
-- Leaving a clip, audio or Reference **Start** field saves its value. Guide **Frame** and **Strength** save together. Replacing another guide requires Enter or Apply.
-- **Attach** keeps the selected prompt section when another window inserts a section or makes an unrelated edit. Renaming different prompt identities in separate windows also works in older projects.
-- A save refused because the project changed in another window now says *The project changed elsewhere before this could be saved. Try again.* Before, some notices showed the code `project_version_conflict`, as the notice or as its detail.
-- A Run (or **Generate**) waiting for edits to save now says what it waits for, for example *Waiting for the media sync to save* while a project is still opening, or *Waiting for 2 prompt edits to save*.
-- The Editor node on the canvas no longer shows a line while a Run waits for edits to save, which clipped the node and left a blank area. The run notification shows the wait instead, including while it waits for a mounted editor tab and while the run keeps its copy of the project.
-- A Mount in Tab tab released while its Run still waited for the canvas now says *The Run you pressed here was not started.* A Run the canvas had already started still renders, and its tab does not say this.
-- After a run whose Save Bridge saved to a new folder, the Target Folder list of every Save Bridge on that project shows the folder the first time you open it.
-- A trim that doesn't save puts the edge back where the project has it, for a clip, an audio track, a prompt section or a Reference item. Before, the edge stayed where you dragged it until the editor next read the project. With no connection, the first trim returns once the editor has checked whether it saved (up to 15 seconds), and later ones at once. A trim refused for a reason, such as a lane another window locked, says that reason once.
-- Edits made one after another with no connection (a trim, a scene's duration) each go back as they fail, instead of staying on screen until the connection returns.
-- A run waiting in ComfyUI's queue now keeps its own copy of your project, taken as soon as the edits made before you pressed Run have saved, and renders that copy plus the takes that landed since. Before, edits made while it waited (a prompt changed, a clip moved) ended up in its render. This covers the canvas and the Sonder App when the Sonder Editor's project is chosen in its menu; a project that comes from a link is copied when the run starts. If Sonder can't keep the run's copy, the run stops with an error saying so instead of rendering the project as it is now.
-- An edit made right after pressing Run (or **Generate** in the Sonder App) is no longer in that run's render. Before, an edit made while edits from before the click were still saving could save first and end up in the run. Such an edit now stays on screen as saving until the run has kept its copy of the project, usually a few hundredths of a second and at most a minute, then saves as usual. Closing or reloading the page while one waits asks first.
-- **+ Queue**, **+ Batch** and queuing prompt sections now add exactly what the editor showed when you clicked. Before, an edit still saving at the click (a prompt typed, a resolution or Reference threshold changed) could be missing from the job, and an edit made right after the click could end up in it. The row appears at once and the job is stored once the earlier edits have saved; edits made after the click save right after it. If an earlier edit is not saved, nothing is queued and a notice names it, for example *Not queued: Scene resolution was not saved*. Deleting a row that is still waiting cancels it.
-- A workflow with two Sonder Editor nodes taking Render Queue jobs from the same project now renders two different jobs. Before, the second Editor took back the job the first had just started, so one job rendered twice and the next stayed pending.
-- A Run pressed right after an edit in the Sonder Editor now renders that edit. Before, a prompt typed, a clip moved or any other edit still saving when you pressed Run (or Ctrl+Enter) could be missing from the render. The job is queued at once (unless a Controls change is still applying, see below); the Sonder Editor node waits for the edits made before the click to save, showing *Waiting for N edits to save*, and reads none made after. An edit that fails to save stops the run with an error naming it, instead of rendering without it. This covers the canvas: the fullscreen editor, the node card and View pane runs.
-- A Run pressed right after changing a Controls value, seed or Mode now uses the new value. Before, a change still applying when you pressed Run could be missing from the run. If the change takes a moment, a notice says *Waiting for a Controls change to apply* and offers **Cancel Run**; a change that can't be applied stops the run and says so. Seeds advance exactly as ComfyUI's own *control before/after generate* setting says.
-- In the Sonder App, **Generate** clicked right after an edit now uses it: a prompt typed, a clip moved, a Controls value or a Mode. Before, an edit still saving when you clicked could be missing from the take. Generate is now sent at once and waits for the edits made before the click, showing *Waiting for N edits to save*; **Cancel all** stops it before anything is queued, and an edit that can't be saved stops it and says which. **Exit** waits the same way, with *Saving N edits before closing…* and **Leave anyway**; after Leave anyway the Launcher names any edit that may not have saved.
-- A Mount in Tab tab stops editing once it is released, by **Force Release** on the card or after 30 minutes without a connection. Before, its editor stayed live behind the notice and could still change the project.
-- A Mount in Tab tab stays with the workflow it was opened from. Before, two workflows opened from the same file shared one editor tab, so the tab could drive the wrong workflow and its values could end up in the other one's Run.
-- Closing the ComfyUI tab and opening ComfyUI again reconnects a Mount in Tab tab by itself. Before, the tab stayed *Canvas not connected* until it was closed. When the card can't tell which tab is its own, it offers **Reconnect it**, or **Reconnect** and the workflow's name for each of several tabs.
-- A Run on the ComfyUI page now uses the edits made in its Mount in Tab tab before you pressed it. Before, a prompt typed or a clip moved in the tab and still saving could be missing from the render.
-- In a Mount in Tab tab, a View pane's **Run** now uses the edits, Controls changes and scene made in the tab before you pressed it. It waits for the canvas with no time limit, says what it is waiting for, and can be canceled until the canvas starts it.
-- Reloading the ComfyUI page while a Mount in Tab tab is open keeps the tab's scene, selection and other editor values on the canvas, so the next Run uses them. Before, the reloaded workflow's saved values could replace them.
-- Two quick changes to a scene's duration or resolution that both fail no longer leave the timeline showing a value the project does not have.
-- A refused Writing Apply, role change or prompt edit puts the timeline back to what the project holds, even with no connection, or refreshes from the project when another change to it is still saving. When the editor can't tell whether a scene duration, resolution, role change or Writing Apply saved, it says so and checks the project.
-- Editing, renaming or deleting a prompt identity, or undoing that, no longer drops changes another window made to other identities in the meantime.
-- **Empty Trash** deletes only the assets you confirmed. If another window trashed something after you confirmed, it asks again instead of deleting that too. The confirmation now counts assets the gallery filter hides, and Empty Trash no longer refuses to run while a filter hides some of Trash.
-- Deleting a folder moves only the assets the dialog showed to Trash, and asks again if the folder gained assets in the meantime. A folder delete that crossed a save from another window no longer silently does nothing: it tries again, and says so if it still can't.
-- The automatic Trash cleanup that runs when the gallery refreshes deletes an asset's file only after the project has saved its removal. An asset restored at the same moment keeps its file, instead of coming back with its media gone.
-- Deleting a Reference or one of its members no longer removes member changes, placements or Subject sources added in another window after you confirmed. The delete is refused and the Library and timeline refresh, so you can delete again with what's there now.
-- Deleting or renaming one of two identical saved selections acts on the one you clicked, or is refused if the list changed in the meantime. A rename that fails now says so.
-- A project whose `project.json` has no saved version (edited by hand or by another tool) can be edited again: the first change gives it a version. Before, its edits were refused or saved without checking for changes made elsewhere.
-- Favorites, names, folders, Trash and Restore, new scenes, saved selections and project settings no longer drop a change saved at the same moment by another window, another ComfyUI server or a tool, such as a take landing. In 0.9.4 they still could.
-- Restoring an asset that another window already restored leaves it where it is now, instead of moving it out of its folder to Root.
-- Moving a selection that includes assets in Trash to a folder keeps those assets in Trash and makes **Restore** put them in that folder. Before, the move was lost when they were restored.
-- **Add Frame to Guides** no longer leaves an image in Media that the gallery doesn't list when it fails, and no longer adds the frame twice when the first attempt fails while the gallery refreshes: it says the frame was not added, so you can try again.
-- A window still open on a project's old model template no longer writes that template's frame, size or audio grid back after another window switches the template.
-- Opening a project that uses a custom model template from another browser no longer clears the project's frame and size grids.
-- The editor now shows a change made in another window, in the Mount in Tab page or by another Editor node for the same project, even when it had just read the project itself. Before, such a change could stay hidden until you reloaded.
-- A slow save of your own no longer reloads the whole editor when it finishes. A favorite set just before Exit now shows when you open the editor again.
-- Lane edits made while another window, or a take that just landed, had changed the lanes no longer act on the wrong lane. A drop, a drag to another lane, **Add Lane**, a lane delete, **Consolidate** or **Move to New Lane** aimed at a lane that has changed is refused with a notice, and the timeline shows the lanes as they are now. Before, it landed on, moved items to, or deleted whichever lane had taken that number.
-- **Delete Lane and Items** deletes only the items its confirmation counted. If another window added an item to the lane meanwhile, nothing is deleted.
-- A ruler drop that failed while the connection was down no longer leaves extra lanes on the timeline after the connection returns, and the next drop can no longer save them.
-- Edits made right after another window's change no longer fail or vanish without a word. This covers creating a scene, saving a selection, moving assets or creating and renaming folders, **Add Frame to Guides**, and favorites, Trash, Restore and folders in the canvas gallery. Before, some of these did nothing and others said they failed.
-- **Delete Permanently** no longer deletes an asset that another window restored meanwhile. It is kept, and the gallery says so. An asset now used somewhere the confirmation did not show is kept too, even if it is used in as many places as before: the gallery names the new uses and asks once more.
-- An asset in Trash from a folder you then renamed restores into the renamed folder, instead of bringing back the old name.
-- A run's notification now says what its save did. A run that only added files to the Asset Gallery (a Save Bridge, Save Video in Video mode, a PNG sequence) reads **Saved to Asset Gallery** instead of **Take landed on the timeline**. A run that placed a take and also saved files beside it adds *Also saved N to the Asset Gallery*. A View pane's **Run** that places a take now reads **Take landed on the timeline** instead of **Output ready**. The Sonder App reads the same way.
-- **Mount in Tab** no longer warns that the editor tab did not claim the session when the tab is simply slow to open: the tab takes over before it loads the project, and the canvas waits as long as the tab can still take over (30 s). If you close the tab before it takes over, the button comes back at once, without the warning. The mounted tab and the Sonder App also open sooner.
-- Editing a clip you just dropped, before its save finishes, no longer fails with *Clip not found*. A dropped video and its audio are linked from the moment they appear.
-- A selected prompt section stays selected when sections before it are added or removed, including by Undo or another window, so a mute, delete, move or split acts on the section you chose. If that section was deleted meanwhile, the edit is not sent and the editor says so.
-- Muting or moving half of a linked clip you just split now mutes or moves its partner too.
-- Editing a prompt's text, Context or attached References no longer fails because another window changed its timing.
-- Attaching a Reference to a prompt section lands on the section you picked, even if another window adds or removes a section while the dialog is open.
-- Dropping a video whose audio can't be used (shorter than one frame, or gone from the file) places the video alone and says so, instead of leaving an empty audio lane. Dropping only such a video's audio is refused with a message instead of an error.
-- A drop or take restore that fails no longer leaves an extracted audio file in Media for the next media sync to turn into an asset. A WAV already in Media under a video's name is no longer taken for that video's audio: the audio is extracted again under a new name.
-- A timeline edit whose reply is lost, for example to a dropped connection, keeps its Undo step when it saved. When the editor can't tell whether it saved (for example after a server restart), it says so once and refreshes the timeline from the project.
-- Undo after creating a prompt format removes only that format. Before, it also removed formats created in another window since. When such an Undo is refused, for example because a scene now uses the format, pressing Undo again skips it.
-- Switching scenes (**‹ ›** or the scene list), creating a scene, duplicating or deleting the scene you are on, or changing the prompt format or attaching in Prompt Management while an Undo, Redo or save is still running now waits and runs when it finishes, in the order you pressed, instead of asking you to try again. A notice says what is waiting; **Stay here** cancels a waiting switch, and a switch still waiting after a minute is cancelled with a notice. Delete still asks for confirmation when you click it. A format change or Attach whose scene changed before it could run, including one confirmed in a dialog opened on the previous scene, is cancelled with a notice instead of applying to the scene now shown.
-- Loading a workflow with several Save Bridge nodes no longer sends a flood of folder-list requests, which on a large project could stall the editor, a Run and ComfyUI's own requests for minutes. All Save Bridges on a project now share one request.
+- Running:
+  - **Run** and **Generate** include the edits you made just before pressing, in the editor, in Controls or in a Mount in Tab tab. Before, they could be missing from the render.
+  - Edits made after you press **Run** no longer end up in a run still waiting in the queue ([What's frozen vs. what stays live](docs/generating.md#whats-frozen-vs-what-stays-live)).
+  - **+ Queue** and **+ Batch** add what the editor showed when you clicked.
+  - Two Sonder Editor nodes on the same project no longer render the same queue job twice.
+  - Workflows with several Save Bridge nodes no longer stall ComfyUI when they load a large project.
+- Opening and closing:
+  - The editor takes edits only once its scene has loaded. Before, it showed default values and dropped what you typed.
+  - **Exit** shows that it is saving, and **Leave anyway** closes at once. Before, it could wait forever without a word.
+- Mount in Tab:
+  - A tab stays with the workflow you opened it from. Before, two workflows opened from the same file shared one tab.
+  - The tab reconnects when you reopen ComfyUI, and keeps its scene and selection when you reload the page.
+  - A released tab can no longer change the project.
+- Two windows on one project:
+  - Changes made in one window show in the other without a reload.
+  - Favorites, names, folders, saved selections and project settings no longer undo a change saved at the same moment elsewhere.
+  - Lane edits no longer land on the wrong lane after the lanes changed elsewhere.
+  - **Empty Trash**, **Delete Permanently** and deleting a folder remove only what you confirmed.
+  - Opening a project with a custom model template in another browser no longer clears its frame and size grids.
+- Timeline and prompts:
+  - An edit that fails to save no longer stays on the timeline as if it had.
+  - Switching scenes during an Undo, Redo or save waits for it instead of asking you to try again.
+  - Undo after creating a prompt format removes only that format.
+  - You can edit a clip right after dropping it, and half of a linked clip you just split mutes and moves with its partner.
+  - Leaving a **Start** field saves its value.
+- Assets:
+  - An asset restored from Trash goes to its folder's new name if you renamed the folder.
+  - **Empty Trash** works while a filter hides some of Trash.
 
 ### Changed
-- In **Manage** → **Modes**, the choice or category you are editing is highlighted, each Control ticked **In this choice** is shaded as you tick it, and the choice's details sit on their own panel.
-- Opening Inspect, from the gallery, a Reference or a View pane, pauses timeline playback on the frame it was showing, instead of letting it play and sound underneath.
-- An editor page left open across a pack update is told to reload before its next lane, guide or prompt-section edit, instead of sending an edit the server can no longer check.
-- Moving several assets to a folder shows them there at once, without *Refreshing assets…*.
-- The canvas gallery saves favorites, names, folders, Trash and Restore without reloading its whole list after each one, so a second favorite right after the first is no longer held up.
-- Permanent deletes through the REST API now need the uses their confirmation showed, by key (`confirmed_usage_keys`, each usage row's `usage_key`; an empty list for an unused asset). A request without them is refused and deletes nothing.
+- Opening Inspect pauses the timeline.
+- The canvas gallery no longer reloads after every favorite, rename or move.
+- REST API: permanent deletes need `confirmed_usage_keys`, the `usage_key` of each use of the asset.
 
 ### Removed
-- The per-item REST routes for updating and splitting clips and audio tracks, adding and updating guides and prompt sections, and updating a scene, and the server-path form of asset import and replace. The editor never used them; use the scene mutations endpoint, which checks the target's identity, and the multipart upload.
-- The scene mutations endpoint's whole-array lane settings operation (`update_lane_configs`) and lane counts in a scene update. The editor never sent them; lane settings are written one lane at a time and lanes are added with `set_lane_count`.
-- The `DELETE /queue` and `DELETE /queue/{job_id}` routes. Use the queue mutations endpoint's `clear_completed`, `clear_all` and `delete_job` operations, as the editor now does everywhere.
+- REST API routes the editor doesn't use:
+  - Per-item clip, audio, guide, prompt section and scene updates, `update_lane_configs`, and lane counts in a scene update. Use the scene mutations endpoint.
+  - Asset import and replace by server path. Use the multipart upload.
+  - `DELETE /queue` and `DELETE /queue/{job_id}`. Use the queue mutations endpoint.
 
 ## [0.9.4] - 2026-11-26
 
