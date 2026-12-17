@@ -72,9 +72,14 @@ take anyway, check these in order:
 4. A bridge sits behind a **Sonder Switch** or **Sonder Cluster** whose
    `select` comes from a node other than a **Sonder Selector**, `has_driver` or
    `has_reference`, or behind a **Sonder Gate** whose `when` comes from a node
-   other than a **Sonder Selector** or a primitive. Set the value on the node
-   itself, or take it from a **Sonder Selector**.
-5. The ComfyUI console shows `Sonder cache pipeline is unavailable on this
+   other than a **Sonder Selector**, a primitive, `has_driver` or
+   `has_reference`. Set the value on the node itself, or take it from a
+   **Sonder Selector**.
+5. The workflow has a loop node, or a node from another pack that reads the
+   workflow while it runs. The console names it as *a node that edits the
+   graph while it runs*. Remove it, or expect the nodes after the Editor to
+   run on every take.
+6. The ComfyUI console shows `Sonder cache pipeline is unavailable on this
    ComfyUI` or `Editor media cannot be carried by content on this ComfyUI`.
    Update ComfyUI and Sonder Editor.
 
@@ -88,10 +93,19 @@ These nodes always run, and that is expected:
 - a node that takes the Editor's `project`, or anything made from it;
 - a node fed by a **Sonder Masks Bridge** mask, or by a **Sonder Guides
   Bridge** after its first guide;
-- a node that gets a value through an any-type (`*`) input, or through a
-  **Sonder Switch**, **Sonder Cluster** or **Sonder Gate** whose other branch
-  comes from a Sonder bridge or from the Editor's `project`;
+- a node from another pack that gets an Editor or bridge value through an
+  any-type (`*`) input;
+- a node that gets a value through a **Sonder Switch**, **Sonder Cluster** or
+  **Sonder Gate** whose other branch comes from a Sonder bridge or from the
+  Editor's `project`;
 - a node fed by bridge media files that add up to more than 512 MB.
+
+### Generate Text fails with "The model state was released" after wiring its `model_state`
+
+ComfyUI reuses **Generate Text**'s last result, also after the **Sonder
+Editor**. A result made while `model_state` was not connected holds no model
+state. Change one of **Generate Text**'s inputs, or use **Unload Models and
+Execution Cache**, then run again.
 
 ### The Sonder Editor renders again with nothing changed
 

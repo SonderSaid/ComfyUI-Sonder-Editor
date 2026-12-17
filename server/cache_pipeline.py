@@ -25,7 +25,10 @@ Editor's text and number outputs without touching that guard:
 5. A pure planner (``plan_substitutions``) replaces each consumer's link to an
    ``EXACT`` output of the Editor or a prepared bridge with the literal value
    (M1), when the consumer's declared input type is exactly the output's literal
-   type.
+   type, or when the consumer is a Sonder router (it declares ``LAZY_REQUESTS``
+   and its fingerprint is marked as keying literal types) and the input is a wildcard (``*``, or the V3 match type): a router passes
+   its input through unchanged, and its fingerprint keys the literal's Python
+   type, which ComfyUI's key alone does not tell apart (``24`` and ``24.0``).
 6. Overrides go through ``DynamicPrompt.override_node``, which feeds key
    construction and input resolution while hidden ``PROMPT``, history and display
    ids keep the submitted graph.
@@ -328,8 +331,28 @@ def _hidden_names(class_def: Any) -> set[str]:
 # --- The pure M1 planner ---------------------------------------------------------
 
 
-def consumer_rejects(input_type_of: Callable[[str, str], Any], node_id: str, name: str, socket: Any) -> str | None:
-    """Why input ``name`` of ``node_id`` cannot take a literal of socket type ``socket``, or None."""
+# Wildcard input types a Sonder router takes a literal on: V1's any type, and the
+# type ComfyUI reports for a V3 MatchType input (the Switch's branches).
+ROUTER_WILDCARDS = ("*", "COMFY_MATCHTYPE_V3")
+
+
+def _is_router_wildcard(consumer_type: str, consumer_class: Any) -> bool:
+    """A wildcard input of a Sonder router: it passes the literal on as it came.
+
+    Only a router whose effective ``fingerprint_inputs`` keys each literal's
+    Python type (``cache_policy.takes_router_literals``; ``nodes/lazy_switches.py``),
+    so two literals ComfyUI keys alike never share an entry; a subclass that
+    overrides the fingerprint without the mark keeps its links, as do other
+    any-type consumers, whose keying is unknown.
+    """
+    return (cache_policy.takes_router_literals(consumer_class)
+            and any(str.__eq__(consumer_type, wildcard) is True for wildcard in ROUTER_WILDCARDS))
+
+
+def consumer_rejects(input_type_of: Callable[[str, str], Any], node_id: str, name: str, socket: Any,
+                     consumer_class: Any) -> str | None:
+    """Why input ``name`` of ``node_id`` (of class ``consumer_class``) cannot take a literal
+    of socket type ``socket``, or None."""
     if cache_policy.LITERAL_TYPES.get(socket) is None:
         return "socket_type"
     try:
@@ -343,20 +366,24 @@ def consumer_rejects(input_type_of: Callable[[str, str], Any], node_id: str, nam
         return "raw_link"
     # Base str equality: ComfyUI's IO.ANY ("*") overrides != to match any type,
     # which would hand a wildcard consumer a literal.
-    if not isinstance(consumer_type, str) or str.__eq__(consumer_type, socket) is not True:
+    if not isinstance(consumer_type, str):
         return "consumer_type"
-    return None
+    if str.__eq__(consumer_type, socket) is True or _is_router_wildcard(consumer_type, consumer_class):
+        return None
+    return "consumer_type"
 
 
 def plan_substitutions(nodes_view: dict[str, dict], producers: dict[str, Producer],
-                       input_type_of: Callable[[str, str], Any]) -> tuple[dict[str, dict], list[dict]]:
+                       input_type_of: Callable[[str, str], Any],
+                       class_of: Callable[[Any], Any]) -> tuple[dict[str, dict], list[dict]]:
     """``(overrides, skips)``: literal replacements for links to ``EXACT`` outputs of ``producers``.
 
     ``producers`` maps a prepared node (the Editor, prepared bridges) to its
     result. A link is replaced only when the consumer declares the input's type
     exactly as the slot's literal type (``STRING``/``INT``/``FLOAT``/``BOOLEAN``),
-    the value's ``type`` is exactly that Python type, and a float is finite.
-    ``rawLink`` inputs, wildcard, COMBO and unknown consumers are skipped;
+    or the consumer (``class_of`` its class type) is a Sonder router and the input
+    a wildcard; the value's ``type`` is exactly that Python type, and a float is
+    finite. ``rawLink`` inputs, other wildcard, COMBO and unknown consumers are skipped;
     ``HANDLE``, ``PER_RUN`` and ``INHERITS`` slots are never substituted. All
     substitutions for one node, from any producer, merge into one deep copy of its
     current node. Pure: reads only its arguments and raises only on a broken argument.
@@ -387,7 +414,7 @@ def plan_substitutions(nodes_view: dict[str, dict], producers: dict[str, Produce
                 continue  # declared otherwise: nothing to substitute, nothing skipped
             socket = producer.slot_type(slot)
             expected = cache_policy.LITERAL_TYPES.get(socket)
-            reason = consumer_rejects(input_type_of, node_id, name, socket)
+            reason = consumer_rejects(input_type_of, node_id, name, socket, class_of(node.get("class_type")))
             if reason is not None:
                 skip(reason)
                 continue
@@ -454,7 +481,7 @@ def shape_reason(runtime: ExecutorRuntime, class_def: Any) -> str | None:
 
 
 def _has_literal_consumer(nodes_view: dict[str, dict], producer_id: str, class_def: Any,
-                          input_type_of: Callable[[str, str], Any]) -> bool:
+                          input_type_of: Callable[[str, str], Any], class_of: Callable[[Any], Any]) -> bool:
     """Whether some consumer would take one of the producer's ``EXACT`` outputs (a dry run of the planner)."""
     for node_id, node in nodes_view.items():
         if node_id == producer_id or not isinstance(node, dict):
@@ -466,7 +493,8 @@ def _has_literal_consumer(nodes_view: dict[str, dict], producer_id: str, class_d
             if (slot is None or slot >= len(class_def.RETURN_TYPES)
                     or cache_policy.slot_policy(class_def, slot) != cache_policy.EXACT):
                 continue
-            if consumer_rejects(input_type_of, node_id, name, class_def.RETURN_TYPES[slot]) is None:
+            if consumer_rejects(input_type_of, node_id, name, class_def.RETURN_TYPES[slot],
+                                class_of(node.get("class_type"))) is None:
                 return True
     return False
 
@@ -531,7 +559,7 @@ def select_bridges(nodes_view: dict[str, dict], closure: set[str], editor_id: st
                 reasons[node_id] = "producer_failed"
                 changed = True
     useful = {node_id for node_id in needs
-              if _has_literal_consumer(nodes_view, node_id, candidates[node_id], input_type_of)
+              if _has_literal_consumer(nodes_view, node_id, candidates[node_id], input_type_of, class_of)
               or (feeds_identity is not None and feeds_identity(node_id))}
     changed = True
     while changed:
@@ -663,7 +691,8 @@ def _bridge_rounds(runtime: ExecutorRuntime, prompt_id: str, dynprompt: Any, nod
                 continue
             sources[node_id] = values
             producers[node_id] = producer_for(class_def, values)
-        view_overrides, _skips = plan_substitutions(nodes_view, {**editor_producer, **producers}, input_type_of)
+        view_overrides, _skips = plan_substitutions(nodes_view, {**editor_producer, **producers}, input_type_of,
+                                                    mappings.get)
     # The closure the identity pass reads: every router decided by every value prepared.
     closure = certain_closure(roots, dynprompt.get_node, is_lazy, requested_by(view_overrides))
     final = {node_id: reason for node_id, reason in reasons.items() if node_id not in producers}
@@ -1350,7 +1379,7 @@ def prepare(runtime: ExecutorRuntime, prompt_id: str, dynprompt: Any, media: Med
             return (consumer_type if isinstance(consumer_type, str) else None), (extra or {})
 
         editor_producer = {editor_id: producer_for(editor_class, result)}
-        overrides, skips = plan_substitutions(nodes_view, editor_producer, input_type_of)
+        overrides, skips = plan_substitutions(nodes_view, editor_producer, input_type_of, mappings.get)
         timings["plan"] = _ms(step)
 
         # The bridge pass is isolated: a fault in it keeps the Editor's plan, so
@@ -1363,7 +1392,8 @@ def prepare(runtime: ExecutorRuntime, prompt_id: str, dynprompt: Any, media: Med
                 mappings, input_type_of, is_lazy, requested_by, overrides, record,
                 identity_feeds(nodes_view, mappings.get) if runtime.identity else None)
             if producers:
-                overrides, skips = plan_substitutions(nodes_view, {**editor_producer, **producers}, input_type_of)
+                overrides, skips = plan_substitutions(nodes_view, {**editor_producer, **producers}, input_type_of,
+                                                      mappings.get)
         except runtime.interrupt_type:
             raise
         except Exception as exc:

@@ -301,6 +301,10 @@ for node_id in sorted(mapping):
         fail(node_id, "SONDER_CACHE_LAZY is not a LAZY_REQUESTS declaration")
     if lazy is not None:
         out["lazy"].append(node_id)
+        # A router takes the pipeline's literals on its wildcard inputs only while
+        # its fingerprint keys each literal's type (cache-gaps plan, D2).
+        if not policy.takes_router_literals(cls):
+            fail(node_id, "a LAZY_REQUESTS router's fingerprint_inputs is not marked keys_literal_types")
         if not callable(getattr(cls, lazy.method, None)):
             fail(node_id, f"LAZY_REQUESTS method {lazy.method!r} is not callable")
         if not lazy.deciding or any(name not in declared_inputs for name in lazy.deciding):

@@ -14,6 +14,8 @@ a fresh `[Unreleased]` block.
 ### Fixed
 - On ComfyUI 0.48 and newer, nodes after the **Sonder Editor** reuse unchanged results again instead of running every time.
 - Cancelling a run while the **Sonder Editor** prepares it no longer stalls ComfyUI's queue or lets the cancelled take finish when certain custom nodes are in the workflow.
+- Workflows with ComfyUI's **Generate Text** or **Chat Input**, or its Tripo, Meshy, Kling or ByteDance nodes, reuse unchanged results after the **Sonder Editor**.
+- The **Sonder Editor**'s prompt and numbers passed through a **Sonder Switch**, **Sonder Cluster** or **Sonder Gate** no longer make the nodes after it run on every take.
 
 ## [0.10.1] - 2026-12-16
 

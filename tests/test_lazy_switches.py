@@ -280,3 +280,49 @@ def test_a_branch_the_pipeline_follows_is_never_one_the_sonder_app_cuts():
         assert not set(followed) & set(cut), (cls.__name__, deciding, followed, cut)
         compared += 1
     assert compared > 50
+
+
+# --- Router fingerprints key each literal's type (cache-gaps plan, D2) -------------------------
+
+
+def _fingerprints(lazy, **inputs):
+    """Each router's fingerprint with ``value`` on its pass-through input; links arrive as None."""
+    value = inputs["value"]
+    return {
+        "switch": lazy.SonderLazySwitch.fingerprint_inputs(select=0, branches={"item0": value, "item1": None}),
+        "cluster": lazy.SonderLazyCluster.fingerprint_inputs(select=0, branches=2, lanes=1, b0_l0=value, b1_l0=None),
+        "gate": lazy.SonderGate.fingerprint_inputs(when_A=True, value_A=value),
+    }
+
+
+@pytest.mark.parametrize("left, right", [(24, 24.0), (True, 1), (False, 0), (1.0, True), ("24", 24)])
+def test_each_router_fingerprints_literals_comfyui_keys_alike_apart(left, right):
+    lazy = _import_lazy_switches()
+    a, b = _fingerprints(lazy, value=left), _fingerprints(lazy, value=right)
+    for name in a:
+        assert a[name] != b[name], name
+
+
+def test_a_router_fingerprint_is_stable_and_unchanged_by_values_of_one_type():
+    lazy = _import_lazy_switches()
+    assert _fingerprints(lazy, value=24) == _fingerprints(lazy, value=24)
+    # The value itself is ComfyUI's to key: one type, two values, one fingerprint.
+    assert _fingerprints(lazy, value="a") == _fingerprints(lazy, value="b")
+
+
+def test_an_all_links_router_fingerprint_has_no_literal_types():
+    lazy = _import_lazy_switches()
+    switch = lazy.SonderLazySwitch.fingerprint_inputs(select=None, branches={"item0": None, "item1": None})
+    assert switch == ("sonder_lazy_switch", "linked", "__linked_input__", lazy.MAX_BRANCHES, ())
+    cluster = lazy.SonderLazyCluster.fingerprint_inputs(select=None, branches=2, lanes=1, b0_l0=None, b1_l0=None)
+    assert cluster[-1] == () and cluster[:-1] == (
+        "sonder_lazy_cluster", "linked", "__linked_input__", 2, 1, lazy.MAX_BRANCHES, lazy.MAX_LANES)
+    assert lazy.SonderGate.fingerprint_inputs(when_A=None, value_A=None) == ("sonder_gate", ())
+
+
+def test_literal_types_walk_nested_inputs_by_path():
+    lazy = _import_lazy_switches()
+    found = lazy._literal_types({"select": 1, "branches": {"item0": 24.0, "item1": None, "item2": "x"},
+                                 "when_A": True})
+    assert found == (("branches.item0", "builtins.float"), ("branches.item2", "builtins.str"),
+                     ("select", "builtins.int"), ("when_A", "builtins.bool"))

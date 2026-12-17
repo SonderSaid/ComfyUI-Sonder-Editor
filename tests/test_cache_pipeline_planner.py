@@ -40,7 +40,7 @@ def _clean():
     run_scope.reset_for_tests({name: False for name in (
         "SonderEditor", "Encode", "Sampler", "Save", "Switch", "Combo", "Wild", "Raw", "Out",
         "Relay", "Masks", "Selector", "PromptB", "ImageB", "LazyB", "Num", "Router", "AnyGate",
-        "SonderSelector", "PrimitiveInt", "MediaB", "Consumer")})
+        "SonderSelector", "PrimitiveInt", "MediaB", "Consumer", "ThirdGate")})
     yield
     sdk_runs.reset_for_tests()
     run_scope.reset_for_tests()
@@ -167,6 +167,11 @@ class Router:
 
     SONDER_CACHE_LAZY = policy.LAZY_REQUESTS(method="requested_lazy_inputs", deciding=("select",))
     asked: list = []
+
+    @classmethod
+    @policy.keys_literal_types
+    def fingerprint_inputs(cls, **kwargs):
+        return ()
 
     @classmethod
     def requested_lazy_inputs(cls, deciding, connected):
@@ -417,14 +422,16 @@ def test_closure_follows_non_lazy_links_only():
 # --- The M1 planner -------------------------------------------------------------------
 
 
-def _plan(nodes_view, result, consumers=CONSUMERS):
+def _plan(nodes_view, result, consumers=CONSUMERS, classes=None):
     def input_type_of(node_id, name):
         spec = consumers.get(nodes_view[node_id]["class_type"], {}).get(name)
         if spec is None:
             return None
         return (spec[0] if isinstance(spec[0], str) else None), spec[1]
 
-    return pipeline.plan_substitutions(nodes_view, {"1": pipeline.producer_for(FakeEditor, result)}, input_type_of)
+    class_of = dict(BRIDGES, **(classes or {})).get
+    return pipeline.plan_substitutions(nodes_view, {"1": pipeline.producer_for(FakeEditor, result)}, input_type_of,
+                                       class_of)
 
 
 @pytest.mark.parametrize("slot, value, substituted, reason", [
@@ -490,6 +497,118 @@ def test_a_wildcard_type_that_compares_equal_to_everything_is_still_skipped():
     overrides, skips = _plan({"5": {"class_type": "Wild", "inputs": {"value": ["1", 1]}}}, FakeEditor.outcome,
                              consumers)
     assert overrides == {} and [item["reason"] for item in skips] == ["consumer_type"]
+
+
+class AnyType(str):
+    """ComfyUI's IO.ANY in miniature: a str whose comparisons always match."""
+
+    def __ne__(self, other):
+        return False
+
+    def __eq__(self, other):
+        return True
+
+    __hash__ = str.__hash__
+
+
+class NotARouter:
+    """A third-party any-type pass-through: it does not declare Sonder's lazy rule."""
+
+    requested_lazy_inputs = Router.requested_lazy_inputs
+
+
+class UnmarkedRouter(Router):
+    """Another pack's subclass of a Sonder router whose fingerprint does not key literal types."""
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs):
+        return ("mine",)
+
+
+class InheritingRouter(Router):
+    """A subclass that keeps the router's own fingerprint."""
+
+
+class FakeLazyRule:
+    """A router attribute that is not a ``LAZY_REQUESTS`` declaration."""
+
+    SONDER_CACHE_LAZY = {"method": "requested_lazy_inputs", "deciding": ("select",)}
+
+
+def test_a_sonder_router_takes_literals_on_its_wildcard_inputs():
+    consumers = dict(CONSUMERS, Matched={"value": ("COMFY_MATCHTYPE_V3", {"lazy": True})},
+                     AnyRouter={"a": (AnyType("*"), {"lazy": True})})
+    classes = {"Matched": Router, "AnyRouter": Router}
+    nodes_view = {
+        "4": {"class_type": "Router", "inputs": {"select": ["1", 2], "a": ["1", 1], "b": ["1", 3]}},
+        "5": {"class_type": "AnyGate", "inputs": {"when": ["1", 5], "value": ["1", 1]}},
+        "6": {"class_type": "Matched", "inputs": {"value": ["1", 2]}},
+        "7": {"class_type": "AnyRouter", "inputs": {"a": ["1", 3]}},
+    }
+    overrides, skips = _plan(nodes_view, FakeEditor.outcome, consumers, classes)
+    assert skips == []
+    assert overrides["4"]["inputs"] == {"select": 1280, "a": "a prompt", "b": 24.0}
+    assert overrides["5"]["inputs"] == {"when": True, "value": "a prompt"}
+    assert overrides["6"]["inputs"] == {"value": 1280} and overrides["7"]["inputs"] == {"a": 24.0}
+
+
+def test_a_router_still_refuses_what_no_consumer_may_take():
+    consumers = dict(CONSUMERS, RawRouter={"a": ("*", {"rawLink": True})})
+    result = list(FakeEditor.outcome)
+    result[3] = float("nan")
+    nodes_view = {
+        "4": {"class_type": "RawRouter", "inputs": {"a": ["1", 1]}},          # rawLink
+        "5": {"class_type": "Router", "inputs": {"a": ["1", 3]}},             # non-finite float
+        "6": {"class_type": "Router", "inputs": {"a": ["1", 0], "b": ["1", 4]}},  # PER_RUN and media slots
+    }
+    overrides, skips = _plan(nodes_view, tuple(result), consumers, {"RawRouter": Router})
+    assert overrides == {}
+    assert sorted((item["node"], item["reason"]) for item in skips) == [("4", "raw_link"), ("5", "non_finite")]
+
+
+@pytest.mark.parametrize("class_type, classes", [
+    ("Wild", {}),                                # no class at all
+    ("Wild", {"Wild": NotARouter}),              # a pass-through without Sonder's rule
+    ("Wild", {"Wild": FakeLazyRule}),            # a rule that is not a LAZY_REQUESTS declaration
+    ("Wild", {"Wild": UnmarkedRouter}),          # a router subclass whose fingerprint drops the types
+])
+def test_other_wildcard_consumers_keep_their_links(class_type, classes):
+    for wildcard in ("*", AnyType("*"), "COMFY_MATCHTYPE_V3"):
+        consumers = dict(CONSUMERS, Wild={"value": (wildcard, {})})
+        overrides, skips = _plan({"5": {"class_type": class_type, "inputs": {"value": ["1", 1]}}},
+                                 FakeEditor.outcome, consumers, classes)
+        assert overrides == {} and [item["reason"] for item in skips] == ["consumer_type"], wildcard
+
+
+def test_a_router_subclass_takes_literals_only_while_its_fingerprint_keys_their_types():
+    nodes_view = {"4": {"class_type": "Inheriting", "inputs": {"a": ["1", 1]}},
+                  "5": {"class_type": "Unmarked", "inputs": {"a": ["1", 1]}}}
+    consumers = dict(CONSUMERS, Inheriting=CONSUMERS["Router"], Unmarked=CONSUMERS["Router"])
+    overrides, skips = _plan(nodes_view, FakeEditor.outcome, consumers,
+                             {"Inheriting": InheritingRouter, "Unmarked": UnmarkedRouter})
+    assert overrides["4"]["inputs"] == {"a": "a prompt"} and "5" not in overrides
+    assert [(item["node"], item["reason"]) for item in skips] == [("5", "consumer_type")]
+
+
+def test_a_router_input_of_another_concrete_type_is_still_exact():
+    consumers = dict(CONSUMERS, Router={"select": ("INT", {}), "a": ("STRING", {"lazy": True}),
+                                        "b": ("IMAGE", {"lazy": True})})
+    nodes_view = {"4": {"class_type": "Router", "inputs": {"select": ["1", 3], "a": ["1", 2], "b": ["1", 1]}}}
+    overrides, skips = _plan(nodes_view, FakeEditor.outcome, consumers)
+    assert overrides == {}
+    assert {item["input"]: item["reason"] for item in skips} == {
+        "select": "consumer_type", "a": "consumer_type", "b": "consumer_type"}
+
+
+def test_a_graph_readers_node_only_has_its_links_replaced():
+    # A listed reader (Generate Text) is an ordinary typed consumer: its typed
+    # prompt takes the Editor's text, and nothing is added to its inputs.
+    consumers = dict(CONSUMERS, TextGenerateV2={"prompt": ("STRING", {}), "clip": ("CLIP", {}),
+                                                "max_length": ("INT", {})})
+    node = {"class_type": "TextGenerateV2", "inputs": {"prompt": ["1", 1], "clip": ["9", 0], "max_length": 64}}
+    overrides, skips = _plan({"2": node}, FakeEditor.outcome, consumers)
+    assert skips == [] and overrides["2"]["inputs"] == {"prompt": "a prompt", "clip": ["9", 0], "max_length": 64}
+    assert set(overrides["2"]) == set(node) and node["inputs"]["prompt"] == ["1", 1]
 
 
 def test_substitutions_merge_into_one_copy_of_the_current_node():
@@ -963,21 +1082,41 @@ def test_a_bridge_behind_a_router_decided_by_a_prepared_value_is_prepared_in_a_l
     assert all(connected <= {"a", "b"} for _deciding, connected in Router.asked)
 
 
-def test_a_wildcard_deciding_input_is_never_substituted_so_it_is_never_followed():
-    _reset_bridges()
-    graph = _bridge_graph(**{
+def _gate_graph(gate_class):
+    return _bridge_graph(**{
         "10": {"class_type": "Selector", "inputs": {"project": ["1", 0], "lanes": "0"}},
-        "21": {"class_type": "Num", "inputs": {"value": 1.0, "flag": ["10", 1]}},  # makes the Selector useful
-        "20": {"class_type": "AnyGate", "inputs": {"when": ["10", 1], "value": ["5", 0]}},
+        "20": {"class_type": gate_class, "inputs": {"when": ["10", 1], "value": ["5", 0]}},
         "4": {"class_type": "Relay", "inputs": {"project": ["1", 0]}},
         "5": {"class_type": "Out", "inputs": {"value": ["4", 0]}},
         "30": {"class_type": "Out", "inputs": {"value": ["20", 0]}},
     })
-    dynprompt = _open(graph, roots=("3", "30", "21"))
+
+
+def test_a_bridge_feeding_only_a_gates_when_is_prepared_and_the_gate_is_followed():
+    # The Selector's only consumer is the Gate's any-type ``when``: a router takes
+    # its literal, so the Selector is worth preparing, the Gate decides on the
+    # value, and the Relay behind the open lane becomes certain.
+    _reset_bridges()
+    dynprompt = _open(_gate_graph("AnyGate"), roots=("3", "30"))
     record = pipeline.prepare(_runtime(), "p1", dynprompt)
-    assert [name for name, _ in _Bridge.calls] == ["Selector"]
-    assert "20" not in dynprompt.node_overrides
-    assert record["bridge_reasons"].get("not_certain") == 1 and record["lazy_followed"] == 0
+    assert [name for name, _ in _Bridge.calls] == ["Selector", "Relay"]
+    assert dynprompt.node_overrides["20"]["inputs"] == {"when": 1, "value": ["5", 0]}
+    assert dynprompt.node_overrides["5"]["inputs"] == {"value": "relay text"}
+    assert record["lazy_followed"] >= 1 and record["bridges"]["prepared"] == 2
+
+
+def test_a_third_party_any_type_when_is_never_substituted_so_it_is_never_followed():
+    _reset_bridges()
+    consumers = dict(CONSUMERS, ThirdGate=CONSUMERS["AnyGate"])
+
+    def input_info(dynprompt, node_id, name):
+        spec = consumers.get(dynprompt.get_node(node_id)["class_type"], {}).get(name)
+        return (None, None, None) if spec is None else (spec[0], "required", spec[1])
+
+    dynprompt = _open(_gate_graph("ThirdGate"), roots=("3", "30"))
+    record = pipeline.prepare(_runtime(input_info=input_info, mappings={"ThirdGate": NotARouter}), "p1", dynprompt)
+    assert _Bridge.calls == []  # the Selector has no consumer to gain; the Relay is behind an unknown gate
+    assert "20" not in dynprompt.node_overrides and record["lazy_followed"] == 0
 
 
 # --- Phase 3, Part B: media identity --------------------------------------------------------

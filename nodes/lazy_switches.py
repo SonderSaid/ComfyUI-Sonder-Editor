@@ -16,7 +16,7 @@ except ImportError as exc:  # pragma: no cover - depends on installed ComfyUI ve
         raise
     from comfy_api.latest import io
 
-from .cache_policy import LAZY_REQUESTS
+from .cache_policy import LAZY_REQUESTS, keys_literal_types
 
 # Each router's ``requested_lazy_inputs`` is the one rule for which lazy inputs it
 # asks for: ``check_lazy_status`` calls it when the scheduler asks, and the cache
@@ -38,6 +38,30 @@ def _validate_count(name: str, value: int, lo: int, hi: int) -> bool | str:
 
 def _fingerprint_value(value: Any) -> Any:
     return "__linked_input__" if value is None else value
+
+
+def _literal_types(values: dict) -> tuple[tuple[str, str], ...]:
+    """The Python type of every literal input, by input path, sorted.
+
+    A router passes a literal on as it came, but ComfyUI keys ``24`` and
+    ``24.0``, and ``True`` and ``1``, alike. The cache pipeline substitutes the
+    Editor's and the bridges' literals into a router's wildcard inputs, so a
+    router's fingerprint must tell them apart, or a branch rewired from an INT
+    to an equal FLOAT would replay the INT. Linked inputs reach a fingerprint
+    as None and are left out; nested inputs (an Autogrow's) get dotted paths.
+    """
+    found: list[tuple[str, str]] = []
+
+    def walk(path: str, value: Any) -> None:
+        if isinstance(value, dict):
+            for name, inner in value.items():
+                walk(f"{path}.{name}" if path else str(name), inner)
+        elif value is not None:
+            kind = type(value)
+            found.append((path, f"{kind.__module__}.{kind.__qualname__}"))
+
+    walk("", values)
+    return tuple(sorted(found))
 
 
 _DEFAULT_MAX_BRANCHES = int(os.environ.get("SONDER_LAZY_MAX_BRANCHES", "32"))
@@ -136,11 +160,13 @@ class SonderLazySwitch(io.ComfyNode, _LazySelectionMixin):
         return f"{cls._AUTOGROW_ID}.{inner}"
 
     @classmethod
+    @keys_literal_types
     def fingerprint_inputs(cls, select: int | None = None, **kwargs):
         return (
             "sonder_lazy_switch",
             *cls._selection_fingerprint(select=select),
             MAX_BRANCHES,
+            _literal_types({"select": select, **kwargs}),
         )
 
     SONDER_CACHE_LAZY = LAZY_REQUESTS(method="requested_lazy_inputs", deciding=("select",))
@@ -307,6 +333,7 @@ class SonderLazyCluster(io.ComfyNode, _LazySelectionMixin):
         return True
 
     @classmethod
+    @keys_literal_types
     def fingerprint_inputs(cls, select: int | None = None, branches: int = 2, lanes: int = 2, **kwargs):
         return (
             "sonder_lazy_cluster",
@@ -315,6 +342,7 @@ class SonderLazyCluster(io.ComfyNode, _LazySelectionMixin):
             int(lanes),
             MAX_BRANCHES,
             MAX_LANES,
+            _literal_types({"select": select, **kwargs}),
         )
 
     SONDER_CACHE_LAZY = LAZY_REQUESTS(method="requested_lazy_inputs", deciding=("select", "branches", "lanes"))
@@ -469,6 +497,12 @@ class SonderGate(io.ComfyNode):
     @classmethod
     def _lane_open(cls, lane_idx: int, kwargs: dict[str, Any]) -> bool:
         return _gate_open(kwargs.get(cls._when_name(lane_idx), _UNWIRED))
+
+    @classmethod
+    @keys_literal_types
+    def fingerprint_inputs(cls, **kwargs):
+        # The lane values are ComfyUI's to key; this adds each literal's type (24 is not 24.0).
+        return ("sonder_gate", _literal_types(kwargs))
 
     @classmethod
     def requested_lazy_inputs(cls, deciding: dict, connected: frozenset) -> list[str]:

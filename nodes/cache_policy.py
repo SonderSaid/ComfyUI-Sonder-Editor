@@ -221,6 +221,26 @@ def lazy_policy(class_def: Any) -> LazyRequests | None:
     return declared if isinstance(declared, LazyRequests) else None
 
 
+# Set on a router's ``fingerprint_inputs`` (``keys_literal_types``) when it keys
+# each literal input's Python type. The cache pipeline substitutes literals into a
+# router's wildcard inputs only then: ComfyUI keys 24 and 24.0 alike, so a
+# subclass that overrides the fingerprint without the types could false-hit.
+LITERAL_TYPES_MARK = "sonder_keys_literal_types"
+
+
+def keys_literal_types(function: Any) -> Any:
+    """Mark a ``fingerprint_inputs`` function that keys every literal's type (apply under ``@classmethod``)."""
+    setattr(function, LITERAL_TYPES_MARK, True)
+    return function
+
+
+def takes_router_literals(class_def: Any) -> bool:
+    """A router the cache pipeline may hand literals on its wildcard inputs: it declares
+    ``LAZY_REQUESTS`` and its effective ``fingerprint_inputs`` carries the mark."""
+    fingerprint = getattr(class_def, "fingerprint_inputs", None)
+    return lazy_policy(class_def) is not None and getattr(fingerprint, LITERAL_TYPES_MARK, False) is True
+
+
 def identity_policy(class_def: Any) -> Identifies | None:
     declared = getattr(class_def, IDENTITY_ATTRIBUTE, None)
     return declared if isinstance(declared, Identifies) else None

@@ -642,8 +642,28 @@ def production_ram_args():
     return {"ram": min(10.0, max(2.0, total * 0.10 / 1024 ** 3)), "ram_inactive": min(128.0, total / 1024 ** 3)}
 
 
+# A case may raise LRU mode's capacity, so its reuse checks also run under LRU.
+LRU_CAP = {"size": None}
+
+
+def lru_capacity(size):
+    """Run a case with LRU mode's capacity at ``size`` (other modes are unchanged)."""
+    def wrap(case):
+        async def run_case():
+            LRU_CAP["size"] = size
+            try:
+                return await case()
+            finally:
+                LRU_CAP["size"] = None
+        run_case.__name__ = case.__name__
+        return run_case
+    return wrap
+
+
 def new_executor():
     cache_type, args = CACHE
+    if MODE == "lru" and LRU_CAP["size"] is not None:
+        args = {"lru": LRU_CAP["size"]}
     base = {"ram": 0, "ram_inactive": 0}
     if MODE == "ram" and os.environ.get("SONDER_CACHE_PIPELINE_RAM_HEADROOM") == "production":
         base = production_ram_args()  # the early release then frees inactive entries, as in production
@@ -3764,6 +3784,327 @@ async def case_workflow_limit():
 
 
 NOTES_OUT = {}
+# --- Cache gaps Phase 1: graph readers and router literals -------------------------------------
+
+from comfy_extras import nodes_textgen  # noqa: E402
+
+run_scope_mod = sonder("server.run_scope")
+
+
+class CPClip:
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "run"
+    CATEGORY = "CPH"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    def run(self):
+        return (FakeClip(),)
+
+
+class FakeClip:
+    """Enough of a CLIP for Generate Text's real ``execute``: tokens encode the prompt and images."""
+
+    def tokenize(self, prompt, images=None, **kwargs):
+        import hashlib
+        digest = hashlib.sha256(prompt.encode())
+        for image in images or []:
+            digest.update(image.detach().cpu().contiguous().numpy().tobytes())
+        return list(digest.digest()[:8])
+
+    def decode(self, ids):
+        return ""
+
+
+class CPReaderV3(io.ComfyNode):
+    """A graph reader that is not ComfyUI's own: it keeps the scope unknown."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="CPReaderV3", display_name="CP reader", category="CPH",
+                         inputs=[io.String.Input("text", force_input=True)], outputs=[io.String.Output()],
+                         hidden=[io.Hidden.dynprompt])
+
+    @classmethod
+    def execute(cls, text):
+        count("reader", "-")
+        return io.NodeOutput(text)
+
+
+GENERATED = []
+
+
+def fake_generate_text(clip, tokens, node_id, **sampling):
+    # Only the model is stubbed: Generate Text's real execute runs, its dynamic prompt
+    # walk over Sonder's overrides and carriers included. The text depends on the tokens.
+    count("generate", node_id)
+    GENERATED.append(node_id)
+    return "caption " + bytes(tokens).hex()
+
+
+nodes.NODE_CLASS_MAPPINGS.update({"TextGenerateV2": nodes_textgen.TextGenerateV2, "CPClip": CPClip,
+                                  "CPReaderV3": CPReaderV3})
+
+
+def normalised_history(row):
+    """History UI outputs per node: text as it is, file names and run metadata dropped."""
+    history = json.loads(row["history_json"] or "{}")
+    out = {}
+    for node_id, ui in (history.get("outputs") or {}).items():
+        out[node_id] = {key: (value if key == "text" else len(value) if isinstance(value, list) else "-")
+                        for key, value in (ui or {}).items()}
+    return out
+
+
+def reader_graph(fx, targets_only=False):
+    return {
+        "1": editor(fx), "c": n("CPClip"),
+        "rs": n("SonderReferenceSelector", project=["1", 0], reference_lanes="0"),
+        "ri": n("SonderReferenceImageBridge", reference_set=["rs", 0], unused_slots="nothing"),
+        # The Editor's prompt is an EXACT literal for Generate Text's typed prompt; its guide
+        # images and a Reference image are carried media.
+        "tg": n("TextGenerateV2", clip=["c", 0], prompt=["1", 5], max_length=64, sampling_mode="off",
+                **{"images.image1": ["1", 2], "images.image2": ["ri", 0]}),
+        "sel": n("SonderSelector", choice="On", choice_list="On\nOff"),
+        "sw": n("SonderLazySwitch", select=["sel", 1], **{"branches.item0": ["tg", 0], "branches.item1": "off"}),
+        "pv": n("PreviewAny", source=["sw", 0]),
+        "4": n("CPImage", text=["tg", 0], width=64, seed=1),
+        "7": save(["1", 0], ["4", 0], mode="Take"),
+    }
+
+
+async def reader_sequence(enabled, label, targets):
+    set_pipeline(enabled)
+    fx = bridge_fixture(f"{label}-{int(enabled)}", 8, guides=[0])
+    executor = new_executor()
+    rows = []
+    for _ in range(3):
+        GENERATED.clear()
+        row = await run(executor, reader_graph(fx), targets=targets)
+        dynprompt = CURRENT.get("dynprompt")
+        submitted = reader_graph(fx)["tg"]["inputs"]
+        seen = dynprompt.get_node("tg")["inputs"] if dynprompt is not None else submitted
+        # Substituted or rewired inputs only: the same names, and the typed literals as submitted.
+        row["reader_inputs_kept"] = (set(seen) == set(submitted)
+                                     and all(seen[name] == value for name, value in submitted.items()
+                                             if not pipeline.is_link(value)))
+        row["generated"] = len(GENERATED)
+        row["pending"] = sum(1 for job in jobs_of(fx).values() if job["status"] == "pending")
+        rows.append(row)
+    return rows
+
+
+@lru_capacity(100)
+async def case_graph_reader():
+    """D1: ComfyUI's Generate Text reads the graph and no longer makes the scope unknown."""
+    case = "graph_reader"
+    real_generate = nodes_textgen._generate_text
+    nodes_textgen._generate_text = fake_generate_text
+    run_scope_mod.reset_for_tests()
+    try:
+        for label, targets in (("preview", ["pv"]), ("full", None)):
+            rows = await reader_sequence(True, f"reader-{label}", targets)
+            stock = await reader_sequence(False, f"reader-{label}", targets)
+            for index, (row, base) in enumerate(zip(rows, stock), start=1):
+                step = f"{label} run {index}"
+                check(case, f"{step}: both arms succeed", row.get("success") and base.get("success"),
+                      {"pipeline": row.get("error") or row.get("invalid"), "stock": base.get("error") or base.get("invalid")})
+                check(case, f"{step}: every output equals stock", row["outputs"] == base["outputs"],
+                      _diff(row["outputs"], base["outputs"]))
+                check(case, f"{step}: normalised history equals stock",
+                      normalised_history(row) == normalised_history(base),
+                      _diff(normalised_history(row), normalised_history(base)))
+                if MODE == "none":
+                    check(case, f"{step}: --cache-none bypasses the pipeline", not row["preparations"], prep(row))
+                    continue
+                check(case, f"{step}: the scope is known and the Editor prepared",
+                      prep(row).get("outcome") == "prepared", {"prep": prep(row)})
+                check(case, f"{step}: stock generates every run", base["generated"] == 1, base["generated"])
+                expected = 1 if index == 1 else 0
+                check(case, f"{step}: Generate Text runs only on the first run",
+                      row["generated"] == expected, {"generated": row["generated"], "executing": row["executing"]})
+                if targets:
+                    check(case, f"{step}: a partial run beside a marked save peeks and claims no job",
+                          row["claims"] == 0 and row["pending"] == 8, {"claims": row["claims"], "pending": row["pending"]})
+                else:
+                    check(case, f"{step}: a full run claims its job", row["claims"] == 1, row["claims"])
+                    if index > 1:
+                        check(case, f"{step}: everything after the Editor is reused",
+                              not ({"tg", "4", "sw", "pv"} & executed_nodes(row)), row["executing"])
+            check(case, f"{label}: the reader is never given an input (Sonder adds nothing to its key)",
+                  all(row["reader_inputs_kept"] for row in rows), [row["reader_inputs_kept"] for row in rows])
+        # Not a test of D1 (with the scope unknown the reader is untouched too): a guard
+        # that Sonder leaves a reader fed by no Sonder output as submitted, and that an
+        # identical second run reuses it on both arms.
+        if MODE != "none":
+            seen = {}
+            for enabled in (True, False):
+                set_pipeline(enabled)
+                fx = bridge_fixture(f"reader-key-{int(enabled)}", 3, guides=[0])
+                executor = new_executor()
+                graph = reader_graph(fx)
+                graph["tg"] = n("TextGenerateV2", clip=["c", 0], prompt="a fixed prompt", max_length=64,
+                                sampling_mode="off")
+                first = await run(executor, graph)
+                dynprompt = CURRENT.get("dynprompt")
+                untouched = dynprompt is None or "tg" not in dynprompt.node_overrides
+                second = await run(executor, graph)
+                seen[enabled] = {"success": bool(first.get("success") and second.get("success")),
+                                 "untouched": untouched, "second_runs_tg": "tg" in executed_nodes(second),
+                                 "outputs": second["outputs"]}
+            check(case, "guard: a reader fed by no Sonder output is left as submitted and reused",
+                  seen[True]["success"] and seen[True]["untouched"] and not seen[True]["second_runs_tg"]
+                  and not seen[False]["second_runs_tg"] and seen[True]["outputs"] == seen[False]["outputs"], seen)
+        # Negative control: a reader that is not ComfyUI's own keeps the scope unknown.
+        set_pipeline(True)
+        fx = bridge_fixture("reader-negative", 3, guides=[0])
+        graph = reader_graph(fx)
+        graph["rd"] = n("CPReaderV3", text=["1", 5])
+        graph["rdp"] = n("PreviewAny", source=["rd", 0])
+        row = await run(new_executor(), graph)
+        if MODE != "none":
+            check(case, "negative control: an unlisted reader keeps the scope unknown",
+                  row.get("success") and prep(row).get("reason") == "scope_unknown", prep(row))
+    finally:
+        nodes_textgen._generate_text = real_generate
+        run_scope_mod.reset_for_tests()
+
+
+ROUTER_CONSUMERS = {"swt", "clt", "cli", "gtt"}
+
+
+def router_graph(fx, choice="On"):
+    return {
+        "1": editor(fx),
+        "sel": n("SonderSelector", choice=choice, choice_list="On\nOff"),
+        "sw": n("SonderLazySwitch", select=["sel", 1], **{"branches.item0": ["1", 5], "branches.item1": "off"}),
+        "swt": n("CPText", value=["sw", 0]), "swp": n("PreviewAny", source=["swt", 0]),
+        "cl": n("SonderLazyCluster", select=["sel", 1], branches=2, lanes=2, b0_l0=["1", 5], b0_l1=["1", 8],
+                b1_l0="off", b1_l1=7),
+        "clt": n("CPText", value=["cl", 0]), "clp": n("PreviewAny", source=["clt", 0]),
+        "cli": n("CPInt", value=["cl", 1]), "clip": n("PreviewAny", source=["cli", 0]),
+        "ds": n("SonderDriverSelector", project=["1", 0], driver_lane_index=0, driver_selector_overrides_json="{}"),
+        "gt": n("SonderGate", when_A=["ds", 1], value_A=["1", 5]),
+        "gtt": n("CPText", value=["gt", 0]), "gtp": n("PreviewAny", source=["gtt", 0]),
+        "7": save(["1", 0], ["1", 1], mode="Take"),
+    }
+
+
+ROUTER_STEPS = ("base", "identical", "prompt changed", "selector Off")
+ROUTER_EXPECTED = {"identical": set(), "prompt changed": {"swt", "clt", "cli", "gtt"},  # one Cluster key
+                   "selector Off": {"swt", "clt", "cli"}}
+
+
+async def router_sequence(enabled, label):
+    set_pipeline(enabled)
+    fx = bridge_fixture(f"{label}-{int(enabled)}", len(ROUTER_STEPS) + 1, driver=True, reference=False)
+    executor = new_executor()
+    rows = []
+    choice = "On"
+    for name in ROUTER_STEPS:
+        if name == "prompt changed":
+            def _change(project, scene):
+                for job in project.generation_queue:
+                    if job.status == "pending":
+                        job.prompt = "changed style"
+            edit_project(fx, _change)
+        elif name == "selector Off":
+            choice = "Off"
+        rows.append((name, await run(executor, router_graph(fx, choice))))
+    return rows
+
+
+def number_graph(item_a, item_b=None):
+    graph = {"1": n("SonderEditor", project="+ Create New", project_name="Unused", fps=24.0, width=64, height=64),
+             "swa": n("SonderLazySwitch", select=0, **{"branches.item0": ["1", item_a], "branches.item1": "x"}),
+             "swap": n("PreviewAny", source=["swa", 0])}
+    if item_b is not None:
+        graph["swb"] = n("SonderLazySwitch", select=0, **{"branches.item0": ["1", item_b], "branches.item1": "x"})
+        graph["swbp"] = n("PreviewAny", source=["swb", 0])
+    return graph
+
+
+async def number_sequence(enabled):
+    """frame_count 24 and fps 24.0 through two Switches, then one Switch rewired from 24 to 24.0."""
+    set_pipeline(enabled)
+    SonderEditor._execute_once = stub_execute_once
+    STUB.clear()
+    STUB.update({6: 24, 7: 24.0})
+    try:
+        first = await run(new_executor(), number_graph(6, 7))
+        executor = new_executor()
+        single = await run(executor, number_graph(6))
+        rewired = await run(executor, number_graph(7))
+    finally:
+        SonderEditor._execute_once = instrumented_execute_once
+        STUB.clear()
+    return first, single, rewired
+
+
+@lru_capacity(100)
+async def case_router_literals():
+    """D2: the routers take Editor and bridge literals, keyed by the literal's type."""
+    case = "router_literals"
+    pipeline_rows = await router_sequence(True, "routers")
+    stock_rows = await router_sequence(False, "routers")
+    for (label, row), (_, stock) in zip(pipeline_rows, stock_rows):
+        check(case, f"{label}: both arms succeed", row.get("success") and stock.get("success"),
+              {"pipeline": row.get("error") or row.get("invalid"), "stock": stock.get("error") or stock.get("invalid")})
+        check(case, f"{label}: every output equals stock", row["outputs"] == stock["outputs"],
+              _diff(row["outputs"], stock["outputs"]))
+        check(case, f"{label}: normalised history equals stock", normalised_history(row) == normalised_history(stock),
+              _diff(normalised_history(row), normalised_history(stock)))
+        if MODE == "none":
+            check(case, f"{label}: --cache-none bypasses the pipeline", not row["preparations"], prep(row))
+            continue
+        check(case, f"{label}: stock reruns every router consumer", ROUTER_CONSUMERS <= executed_nodes(stock),
+              stock["executing"])
+        if label in ROUTER_EXPECTED:
+            reran = executed_nodes(row) & ROUTER_CONSUMERS
+            check(case, f"{label}: exactly the consumers of what changed rerun", reran == ROUTER_EXPECTED[label],
+                  {"ran": sorted(reran), "expected": sorted(ROUTER_EXPECTED[label])})
+    if MODE != "none":
+        base = pipeline_rows[0][1]
+        check(case, "the Editor's prompt, an INT and has_driver were substituted into the routers",
+              prep(base).get("substituted", 0) >= 3 and prep(base).get("outcome") == "prepared", prep(base))
+        changed = pipeline_rows[2][1]
+        texts = {node: changed["outputs"].get(node) for node in ("swp", "clp", "gtp")}
+        check(case, "a changed prompt reaches every router consumer",
+              len(set(texts.values())) == 1 and "changed style" in str(texts["swp"])
+              and texts["swp"] != base["outputs"].get("swp"), {"changed": texts, "base": base["outputs"]})
+
+    # 24 and 24.0: ComfyUI keys them alike; the routers' fingerprints tell them apart.
+    first, single, rewired = await number_sequence(True)
+    stock_first, stock_single, stock_rewired = await number_sequence(False)
+    every = (first, single, rewired, stock_first, stock_single, stock_rewired)
+    check(case, "numbers: both arms succeed", all(row.get("success") for row in every),
+          [row.get("error") or row.get("invalid") for row in every])
+    check(case, "numbers: two routers carrying 24 and 24.0 in one prompt show each its own",
+          first["outputs"].get("swap") == "24" and first["outputs"].get("swbp") == "24.0"
+          and first["outputs"] == stock_first["outputs"], {"pipeline": first["outputs"], "stock": stock_first["outputs"]})
+    check(case, "numbers: a branch rewired from frame_count 24 to fps 24.0 shows 24.0",
+          single["outputs"].get("swap") == "24" and rewired["outputs"].get("swap") == "24.0"
+          and rewired["outputs"] == stock_rewired["outputs"],
+          {"pipeline": [single["outputs"], rewired["outputs"]], "stock": stock_rewired["outputs"]})
+    if MODE != "none":
+        check(case, "numbers: the literals were substituted (the Editor's numbers reach the Switches)",
+              prep(first).get("outcome") == "prepared" and prep(first).get("substituted", 0) >= 2, prep(first))
+        check(case, "numbers: the rewired Switch reruns", "swa" in executed_nodes(rewired), rewired["executing"])
+        # Negative control: without the type names the fingerprint keys 24 and 24.0 alike.
+        real = lazy._literal_types
+        lazy._literal_types = lambda values: ()
+        try:
+            broken_first, _broken_single, broken_rewired = await number_sequence(True)
+        finally:
+            lazy._literal_types = real
+        check(case, "negative control: without types, one prompt's two routers collide",
+              broken_first["outputs"].get("swap") == broken_first["outputs"].get("swbp"), broken_first["outputs"])
+        check(case, "negative control: without types, the rewired branch is a false hit",
+              broken_rewired["outputs"].get("swap") == "24", broken_rewired["outputs"])
+
+
 CASES = {"acceptance": case_acceptance, "fail_open": case_fail_open, "tokens": case_tokens, "cancel": case_cancel,
          "errors": case_errors, "shapes": case_shapes, "lazy": case_lazy, "ram": case_ram, "misc": case_misc,
          "bridges": case_bridges, "bridges_real": case_bridges_real, "bridges_shapes": case_bridges_shapes,
@@ -3775,20 +4116,23 @@ CASES = {"acceptance": case_acceptance, "fail_open": case_fail_open, "tokens": c
          "content_safety": case_content_safety, "deferred": case_deferred,
          "deferred_shapes": case_deferred_shapes, "deferred_safety": case_deferred_safety,
          "deferred_memory": case_deferred_memory, "cancel_once": case_cancel_once,
-         "cancel_keying": case_cancel_keying, "cancel_other": case_cancel_other, "workflow_limit": case_workflow_limit}
+         "cancel_keying": case_cancel_keying, "cancel_other": case_cancel_other, "workflow_limit": case_workflow_limit,
+         "graph_reader": case_graph_reader, "router_literals": case_router_literals}
 BY_MODE = {
     "classic": ["acceptance", "fail_open", "tokens", "cancel", "errors", "shapes", "lazy", "misc",
                 "bridges", "bridges_real", "bridges_snapshot", "bridges_shapes", "bridges_safety", "bridges_negative",
                 "identity", "identity_lazy", "identity_safety", "identity_shapes",
                 "content", "content_negative", "content_shapes", "content_safety",
                 "deferred", "deferred_shapes", "deferred_safety", "deferred_memory",
-                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
+                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals"],
     "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory",
-            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
+            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals"],
     "ram": ["acceptance", "cancel", "errors", "ram", "bridges", "bridges_real", "bridges_snapshot", "bridges_ram",
             "identity", "identity_ram", "content", "content_safety", "deferred", "deferred_safety",
-            "deferred_memory", "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
-    "none": ["acceptance", "bridges", "identity", "content", "deferred", "workflow_limit"],
+            "deferred_memory", "cancel_once", "cancel_keying", "cancel_other", "workflow_limit",
+            "graph_reader", "router_literals"],
+    "none": ["acceptance", "bridges", "identity", "content", "deferred", "workflow_limit", "graph_reader",
+             "router_literals"],
 }
 
 
