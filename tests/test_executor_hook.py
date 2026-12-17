@@ -121,6 +121,26 @@ mutants = {
 }
 out["gate_mutants"] = {name: hook.check_shape(module) for name, module in mutants.items()}
 
+no_get = from_source("no_get", """
+    class IsChangedCache:
+        def __init__(self, prompt_id, dynprompt, outputs_cache):
+            self.is_changed = {}
+            self.dynprompt = dynprompt
+        async def get(self, node_id, extra=None):
+            pass
+""")
+no_fields = from_source("no_fields", """
+    class IsChangedCache:
+        def __init__(self, prompt_id, dynprompt, outputs_cache):
+            self.memo = {}
+            self.dynprompt = dynprompt
+        async def get(self, node_id):
+            pass
+""")
+for name, module in (("get", no_get), ("is_changed_fields", no_fields)):
+    module.IsChangedCache.__module__ = "execution"
+    out["gate_mutants"][name] = hook.check_shape(fake(IsChangedCache=module.IsChangedCache))
+
 # The V3 call gate: passes on the installed source, names each mutation, and only
 # a passing gate hands bridge preparation the V3 call.
 out["v3_gate_installed"] = hook.check_v3_call(execution)
@@ -678,6 +698,85 @@ if live is not None:
     live_args.max_concurrent_workflows = 2
     out["single_workflow_live"] = [first_answer, live()]
 
+# --- A pending cancel is kept out of IS_CHANGED: the override, over a stand-in with stock's shape.
+import asyncio
+
+
+class Stand:
+    def __init__(self, prompt_id, dynprompt, outputs_cache):
+        self.dynprompt = dynprompt
+        self.is_changed = {}
+
+    async def get(self, node_id):
+        if node_id in self.is_changed:
+            return self.is_changed[node_id]
+        if node_id == "outside":
+            BEHAVIOUR()  # past the code that turns a raise into a missing 'is_changed'
+        node = self.dynprompt.get_node(node_id)
+        try:
+            node["is_changed"] = BEHAVIOUR()
+        except Exception:
+            if node_id == "passes":
+                raise
+            node["is_changed"] = "failed"
+        finally:
+            self.is_changed[node_id] = node["is_changed"]
+        return self.is_changed[node_id]
+
+
+def interrupting():
+    mm.interrupt_current_processing(True)
+    mm.throw_exception_if_processing_interrupted()
+
+
+def raising(error):
+    def behaviour():
+        raise error
+    return behaviour
+
+
+def missing_key_while_interrupted():
+    try:
+        interrupting()
+    except BaseException:
+        raise KeyError("other")
+
+
+hook._INSTALLED["execution"] = execution  # no runtime: the constructor prepares nothing
+touched = []
+real_set, real_read = mm.interrupt_current_processing, mm.processing_interrupted
+out["get"] = {}
+for name, pending, behaviour, node in (
+        ("hidden", True, lambda: mm.processing_interrupted(), "a"),
+        ("not pending", False, lambda: mm.processing_interrupted(), "a"),
+        ("node error", True, raising(ValueError("x")), "a"),
+        ("stock error", True, raising(LookupError("x")), "passes"),
+        ("exits", True, raising(KeyboardInterrupt()), "a"),
+        ("arrives inside", False, interrupting, "a"),
+        ("missing for another reason", False, missing_key_while_interrupted, "passes"),
+        ("another missing key", False, missing_key_while_interrupted, "outside"),
+        ("remembered", True, raising(AssertionError("evaluated")), "kept")):
+    BEHAVIOUR = behaviour
+    node_dict = {}
+    instance = hook._make_subclass(Stand)("p", types.SimpleNamespace(get_node=lambda node_id: node_dict), None)
+    instance.is_changed["kept"] = 7
+    mm.interrupt_current_processing(pending)
+    touched.clear()
+    if name in ("remembered", "not pending"):
+        mm.interrupt_current_processing = lambda value=True: touched.append(value) or real_set(value)
+    try:
+        answer = ["value", asyncio.run(instance.get(node))]
+    except BaseException as exc:
+        answer = ["raised", type(exc).__name__, [str(arg) for arg in exc.args]]
+    finally:
+        mm.interrupt_current_processing = real_set
+    if answer[0] == "value" and answer[1] != answer[1]:
+        answer[1] = "nan"
+        assert instance.is_changed[node] != instance.is_changed[node] and node_dict["is_changed"] != node_dict["is_changed"]
+    out["get"][name] = answer + [mm.processing_interrupted(), list(touched)]
+mm.interrupt_current_processing(False)
+hook._INSTALLED.clear()
+
 # Per-prompt preconditions: the outputs cache must be a stock type, unarmed, with the carrier registered.
 import nodes as comfy_nodes
 carrier_runtime = hook._carrier_runtime(execution, stock)
@@ -808,6 +907,8 @@ def test_the_gate_names_each_mutation(result):
         "override_node": "DynamicPrompt.override_node",
         "context": "CurrentNodeContext signature",
         "null_cache": "NullCache",
+        "get": "IsChangedCache.get signature",
+        "is_changed_fields": "IsChangedCache.__init__ fields",
     }
 
 
@@ -882,6 +983,23 @@ def test_the_workflow_limit_is_read_per_prompt(result):
     assert result["single_workflow"] == {"1": True, "2": False, "0": False, "-1": False, "missing": False,
                                          "text": False, "none": False}
     assert result["single_workflow_live"] == [True, False]
+
+
+def test_a_pending_cancel_is_kept_out_of_is_changed(result):
+    """(answer), ComfyUI's flag afterwards, and the writes to it where they were counted."""
+    assert result["get"] == {
+        "hidden": ["value", False, True, []],
+        "not pending": ["value", False, False, []],
+        "node error": ["value", "failed", True, []],
+        "stock error": ["raised", "KeyError", ["is_changed"], True, []],
+        "exits": ["raised", "KeyError", ["is_changed"], True, []],
+        # The interrupt raised inside becomes a miss and a pending cancel.
+        "arrives inside": ["value", "nan", True, []],
+        # Not the cancel: the right key without the interrupt behind it, and the reverse.
+        "missing for another reason": ["raised", "KeyError", ["is_changed"], False, []],
+        "another missing key": ["raised", "KeyError", ["other"], False, []],
+        "remembered": ["value", 7, True, []],
+    }
 
 
 def test_the_identity_gate_passes_installed_and_fails_on_another_context(result):

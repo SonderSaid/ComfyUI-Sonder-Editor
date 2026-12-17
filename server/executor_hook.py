@@ -29,6 +29,10 @@ Narrow by construction, in the ``kj_preview_adapter`` pattern:
   interrupt is re-armed so the first scheduled node stops. Other
   ``BaseException``s propagate as in stock. Bypassed under ``--cache-none``
   (``NullCache``), so the opt-out is exactly today's path.
+- **A pending cancel stays out of ``IS_CHANGED``** (``SonderIsChangedCache.get``):
+  ComfyUI evaluates every node's ``IS_CHANGED`` between the re-arm and the first
+  scheduled node. Each single evaluation runs with the flag down and the flag is
+  set again after it. This holds for every prompt the hook sees, prepared or not.
 
 - **Carriers** (``check_carrier``, a fourth gate): when the pipeline hands the
   Editor's media to ephemeral carriers, the hook arms a one-shot instance
@@ -203,6 +207,11 @@ def check_shape(execution: Any) -> str | None:
                 return "foreign IsChangedCache"
             if _params(current.__init__) != ["self", "prompt_id", "dynprompt", "outputs_cache"]:
                 return "IsChangedCache.__init__ signature"
+            if _params(current.get) != ["self", "node_id"]:
+                return "IsChangedCache.get signature"
+            init = _source(current.__init__)
+            if "self.is_changed = {}" not in init or "self.dynprompt = dynprompt" not in init:
+                return "IsChangedCache.__init__ fields"
         if "IsChangedCache(prompt_id, dynamic_prompt, self.caches.outputs)" not in source:
             return "execute_async IsChangedCache arguments"
 
@@ -955,6 +964,37 @@ def _make_subclass(stock: type) -> type:
             if len(args) == 3 and not kwargs:
                 _guarded_prepare(*args)
             super().__init__(*args, **kwargs)
+
+        async def get(self, node_id):
+            """Stock's ``get``, with a pending cancel kept off ComfyUI's flag while it runs.
+
+            An ``IS_CHANGED`` that checks for a cancel (a progress bar does) raises
+            an interrupt that stock's ``finally`` turns into ``KeyError: 'is_changed'``,
+            which ends the prompt worker; one that clears the flag loses the cancel.
+            ComfyUI checks for a cancel before every node body and lazy check, so this
+            is the only node code that can see or clear a pending one. Expiry: remove
+            when every supported ComfyUI keeps a pending cancel through ``IS_CHANGED``.
+            """
+            execution = _INSTALLED.get("execution")
+            if node_id in self.is_changed or execution is None:
+                return await super().get(node_id)
+            flag = execution.comfy.model_management
+            cancelled = flag.processing_interrupted()
+            if cancelled:
+                flag.interrupt_current_processing(False)
+            try:
+                return await super().get(node_id)
+            except KeyError as exc:
+                # The cancel arrived inside this evaluation. Anything else is not ours.
+                if exc.args != ("is_changed",) or not isinstance(exc.__context__, flag.InterruptProcessingException):
+                    raise
+                cancelled = True
+                value = float("nan")  # a miss: the run is being cancelled
+                self.dynprompt.get_node(node_id)["is_changed"] = self.is_changed[node_id] = value
+                return value
+            finally:
+                if cancelled:
+                    flag.interrupt_current_processing(True)
 
     setattr(SonderIsChangedCache, MARKER, True)
     SonderIsChangedCache.__module__ = __name__

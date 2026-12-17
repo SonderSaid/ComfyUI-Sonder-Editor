@@ -7,7 +7,7 @@ mode (the helper's ``BY_MODE``):
 
 - classic: generated acceptance and the differential oracle for every EXACT
   slot, fail-open reasons, SDK tokens, a mid-render cancel, pipeline faults and
-  Editor errors, graph shapes, real lazy nodes, no client id, a swallowed
+  Editor errors, graph shapes, real lazy nodes, no client id, a cleared
   interrupt, inference mode, provenance, a non-Sonder prompt;
 - lru: acceptance and cancel; ram: acceptance, cancel, errors, eviction;
 - none: acceptance, which asserts the pipeline is bypassed.
@@ -48,7 +48,12 @@ hit and after a mask offset change (classic); a render raise and a cancel while
 settling, a source changed after its hash, and pipeline faults that end in the
 carrier's or the scheduled Editor's net (classic, ram).
 
-``workflow_limit`` covers ``--max-concurrent-workflows`` above 1 (ComfyUI 0.48 and newer).
+A cancel between preparation and the first node (``cancel_*`` cases, every caching
+mode): one cancel at each moment of the preparation beside nodes whose
+``IS_CHANGED`` checks for it or clears it, one arriving during keying or during the
+keying a rollback repeats, skipped and Editor-free prompts, other packs' wrappers,
+a fully cached run, and no stale result after a retry. ``workflow_limit`` covers
+``--max-concurrent-workflows`` above 1 (ComfyUI 0.48 and newer).
 
 Run it on both executor forms while the pack supports ComfyUI before 0.48
 (``server/executor_hook.py``, ``_executor_form``).
@@ -73,12 +78,12 @@ CASES_BY_MODE = {
                 "identity", "identity_lazy", "identity_safety", "identity_shapes",
                 "content", "content_negative", "content_shapes", "content_safety",
                 "deferred", "deferred_shapes", "deferred_safety", "deferred_memory",
-                "workflow_limit"],
+                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
     "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory",
-            "workflow_limit"],
+            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
     "ram": ["acceptance", "cancel", "errors", "ram", "bridges", "bridges_real", "bridges_snapshot", "bridges_ram",
             "identity", "identity_ram", "content", "content_safety", "deferred", "deferred_safety",
-            "deferred_memory", "workflow_limit"],
+            "deferred_memory", "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
     # RAM with main.py's default headroom (the harness default is 0), so the early release
     # frees inactive entries in these cases as it does in production.
     "ram-production": ["cancel", "errors", "content_safety", "deferred", "deferred_safety"],

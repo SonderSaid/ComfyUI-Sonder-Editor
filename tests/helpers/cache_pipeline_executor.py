@@ -15,6 +15,7 @@ Every case appends ``{case, check, ok, detail}`` rows; the test asserts that no
 row failed. A case that raises records one failed row with its traceback.
 """
 import asyncio
+import contextlib
 import copy
 import importlib
 import json
@@ -87,6 +88,7 @@ hook = sonder("server.executor_hook")
 pipeline = sonder("server.cache_pipeline")
 sdk_runs = sonder("server.sdk_runs")
 media_carrier = sonder("nodes.media_carrier")
+run_control = sonder("server.run_control")
 manager = sonder("server.project_manager")
 timeline = sonder("server.timeline_state")
 from comfy_extras.nodes_preview_any import PreviewAny  # noqa: E402
@@ -302,32 +304,56 @@ class CPMark:
         return {"ui": {"text": (text,)}, "result": (text,)}
 
 
-class CPSwallow:
-    """A badly behaved node that clears ComfyUI's interrupt flag.
+class CPChanged:
+    """An output node whose IS_CHANGED acts on a cancel, as a third-party node may.
 
-    Its IS_CHANGED runs in set_prompt, right after the hook re-armed a cancel and
-    before any node body: once it clears the flag, only the stored cancellation
-    stops the scheduled Editor from running its body (and claiming) again.
+    ``act`` lists steps: ``cancel`` (a cancel arrives now), ``check`` (look for one, as
+    a progress bar does), ``clear`` (reset ComfyUI's flag), ``fail`` (an unrelated error).
+    ``step:2`` acts on the second evaluation only. Every evaluation is recorded with
+    ComfyUI's flag as it found it.
     """
     RETURN_TYPES = ("STRING",)
     FUNCTION = "run"
     CATEGORY = "CPH"
     OUTPUT_NODE = True
+    SEEN = {}
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"text": ("STRING", {})}, "hidden": {"unique_id": "UNIQUE_ID"}}
+        return {"required": {"act": ("STRING", {})}, "hidden": {"unique_id": "UNIQUE_ID"}}
 
     @classmethod
-    def IS_CHANGED(cls, **kwargs):
-        if mm.processing_interrupted():
-            mm.interrupt_current_processing(False)
-            NOTES.append({"swallowed": True})
+    def IS_CHANGED(cls, act, unique_id=None, **kwargs):
+        seen = CPChanged.SEEN[unique_id] = CPChanged.SEEN.get(unique_id, 0) + 1
+        NOTES.append({"evaluated": unique_id, "flag": mm.processing_interrupted()})
+        for step in act.split():
+            step, _, at = step.partition(":")
+            if at and int(at) != seen:
+                continue
+            if step == "cancel":
+                cancel_running()
+            elif step == "check":
+                nodes.before_node_execution()
+            elif step == "clear":
+                mm.interrupt_current_processing(False)
+            else:
+                try:
+                    raise mm.InterruptProcessingException()
+                except BaseException:
+                    raise ValueError("CPChanged: deliberate unrelated failure")
         return float("nan")
 
-    def run(self, text, unique_id=None):
-        count("swallow", unique_id)
-        return {"ui": {"text": (text,)}, "result": (text,)}
+    def run(self, act, unique_id=None, frames=None):
+        count("changed", unique_id)
+        return {"ui": {"text": (act,)}, "result": (act,)}
+
+
+class CPChangedFrames(CPChanged):
+    """The same, fed by the Editor's frames: ComfyUI evaluates it again after a carrier rollback."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"act": ("STRING", {}), "frames": ("IMAGE",)}, "hidden": {"unique_id": "UNIQUE_ID"}}
 
 
 class CPEvict:
@@ -440,7 +466,7 @@ nodes.NODE_CLASS_MAPPINGS.update({
     "SonderGuidesBridgeStart": bridges.SonderGuidesBridgeStart, "SonderGuidesBridgeEnd": bridges.SonderGuidesBridgeEnd,
     "PreviewAny": PreviewAny, "StringConcatenate": StringConcatenate,
     "CPText": CPText, "CPInt": CPInt, "CPFloat": CPFloat, "CPImage": CPImage, "CPImageTap": CPImageTap,
-    "CPFail": CPFail, "CPMark": CPMark, "CPSwallow": CPSwallow, "CPEvict": CPEvict, "CPProjectTap": CPProjectTap,
+    "CPFail": CPFail, "CPMark": CPMark, "CPChanged": CPChanged, "CPChangedFrames": CPChangedFrames, "CPEvict": CPEvict, "CPProjectTap": CPProjectTap,
     "CPDyn": CPDyn, "CPGuideBody": CPGuideBody, "CPIdV3": CPIdV3, "CPAfter": CPAfter,
     "CPMediaDigest": CPMediaDigest,
     # Registered by the pack's __init__ in ComfyUI; the hook plans no carrier without it.
@@ -733,7 +759,7 @@ def core(fx, seed=17, ed="1", tap=False, **editor_extra):
 
 # --- Running prompts -----------------------------------------------------------------------------
 
-async def run(executor, graph, targets=None, client=True, trusted=True, extra=None):
+async def run(executor, graph, targets=None, client=True, trusted=True, extra=None, cancel_on_take=False):
     prompt = copy.deepcopy(graph)
     submitted = copy.deepcopy(graph)
     prompt_id = str(uuid.uuid4())
@@ -753,6 +779,9 @@ async def run(executor, graph, targets=None, client=True, trusted=True, extra=No
     if trusted:
         SERVER.prompt_queue.put((0, prompt_id, prompt, extra_data, valid[2], {}))
         item, item_id = SERVER.prompt_queue.get(timeout=1)
+        if cancel_on_take:
+            # Before ComfyUI resets its flag: execution_start applies the cancel again.
+            run_control.cancel_prompt(prompt_id, SERVER.prompt_queue)
         ran = await compat.execute(execution, executor, item[2], item[1], item[3], item[4], SERVER.prompt_queue)
         SERVER.prompt_queue.task_done(item_id, ran.history_result, status=execution.PromptQueue.ExecutionStatus(
             status_str="success" if ran.success else "error", completed=ran.success,
@@ -1247,36 +1276,69 @@ async def case_misc():
           and row["last_node_id"] is None and prep(row).get("outcome") == "prepared", {"events": row["events"],
                                                                                          "last": row["last_node_id"]})
 
-    # A third-party node swallows the re-armed interrupt: the scheduled Editor
-    # replays the cancellation and never re-runs its body or claims again.
-    # The render runs in the early run here (deferral off): only then is the cancel
-    # re-armed before set_prompt, where this node's IS_CHANGED clears it.
-    fx = fixture("swallow", [{"text": "Swallow A", "end": 6}] * 2, frames=8, clip=True)
-    graph = core(fx, tap=True, selection_end=6)
-    graph["sw"] = n("CPSwallow", text="swallow")
-    INJECT["interrupt_at"] = 2
+    # A third-party node clears ComfyUI's flag in IS_CHANGED, after a cancel in the early
+    # run (deferral off) was re-armed: it never sees the cancel, so it cannot lose it.
+    def early_cancel(label):
+        fx = fixture(label, [{"text": "Swallow A", "end": 6}] * 2, frames=8, clip=True)
+        graph = core(fx, tap=True, selection_end=6)
+        graph["sw"] = n("CPChanged", act="clear")
+        INJECT["interrupt_at"] = 2
+        editor_media_module.deferral_requested = lambda unique_id: False
+        return fx, graph
+
     real_requested = editor_media_module.deferral_requested
-    editor_media_module.deferral_requested = lambda unique_id: False
+    fx, graph = early_cancel("swallow")
     try:
         row = await run(new_executor(), graph)
     finally:
         editor_media_module.deferral_requested = real_requested
     reset_injections()
-    check(case, "swallowed interrupt: a node really cleared the re-armed flag",
-          any(note.get("swallowed") for note in row["notes"]), row["notes"])
-    check(case, "swallowed interrupt: the Editor body and claim ran once", not row["editor_runs"]
-          and row["claims"] == 1 and prep(row).get("outcome") == "cancelled",
-          {"runs": row["editor_runs"], "claims": row["claims"], "prep": prep(row), "calls": row["calls"]})
-    check(case, "swallowed interrupt: the scheduled Editor replays the cancellation", row["error"]
-          and row["error"]["event"] == "execution_interrupted" and row["error"]["node"] == "1", row["error"])
-    check(case, "swallowed interrupt: the job returned to pending", jobs_of(fx)["swallow-1"]["status"] == "pending",
+    evaluated = [note for note in row["notes"] if "evaluated" in note]
+    check(case, "cleared flag: the clearing node was evaluated and never saw the cancel",
+          evaluated and not any(note["flag"] for note in evaluated), row["notes"])
+    check(case, "cleared flag: the Editor body and claim ran once", not row["editor_runs"]
+          and row["claims"] == 1 and prep(row).get("outcome") == "cancelled" and cancels_ok(row),
+          {"runs": row["editor_runs"], "claims": row["claims"], "prep": prep(row), "calls": row["calls"],
+           "cancels": row["cancels"]})
+    check(case, "cleared flag: the run stops at the first node", row["error"]
+          and row["error"]["event"] == "execution_interrupted" and not row["calls"],
+          {"error": row["error"], "calls": row["calls"]})
+    check(case, "cleared flag: the job returned to pending", jobs_of(fx)["swallow-1"]["status"] == "pending",
           jobs_of(fx))
+    # The flag really cleared, by hand, once every key is built: the scheduled Editor replays
+    # the stored cancellation and never re-runs its body or claims again.
+    fx, graph = early_cancel("replay")
+    executor = new_executor()
+    outputs_type, cleared = type(executor.caches.outputs), []
+    real_clean = outputs_type.clean_unused
+
+    def clearing_clean(self):
+        if not cleared:
+            cleared.append(mm.processing_interrupted())
+            mm.interrupt_current_processing(False)
+        return real_clean(self)
+
+    # On this cache object only: a class attribute left behind would read as another pack's change.
+    executor.caches.outputs.clean_unused = lambda: clearing_clean(executor.caches.outputs)
+    try:
+        row = await run(executor, graph)
+    finally:
+        executor.caches.outputs.__dict__.pop("clean_unused", None)
+        editor_media_module.deferral_requested = real_requested
+    reset_injections()
+    check(case, "replay: the cancel was pending after keying, then cleared", cleared == [True], cleared)
+    check(case, "replay: the Editor body and claim ran once", not row["editor_runs"]
+          and row["claims"] == 1 and prep(row).get("outcome") == "cancelled",
+          {"runs": row["editor_runs"], "claims": row["claims"], "prep": prep(row)})
+    check(case, "replay: the scheduled Editor replays the cancellation", row["error"]
+          and row["error"]["event"] == "execution_interrupted" and row["error"]["node"] == "1", row["error"])
+    check(case, "replay: the job returned to pending", jobs_of(fx)["replay-1"]["status"] == "pending", jobs_of(fx))
     # Deferred (Phase 4b): the cancel lands while settling, after every key (and this
     # node's IS_CHANGED); the stored cancellation and the re-armed flag stop the run,
     # and the Editor body and claim ran once.
     fx = fixture("swallowd", [{"text": "Swallow D", "end": 6}] * 2, frames=8, clip=True)
     graph = core(fx, tap=True, selection_end=6)
-    graph["sw"] = n("CPSwallow", text="swallow")
+    graph["sw"] = n("CPChanged", act="clear")
     INJECT["interrupt_at"] = 2
     row = await run(new_executor(), graph)
     reset_injections()
@@ -3386,6 +3448,281 @@ async def case_deferred_memory():
         FRAME_WATCH.update(on=False, refs=[], alive_at_start=[])
 
 
+# --- A cancel between the Editor's preparation and the first scheduled node ----------------------
+
+CANCEL_MOMENTS = ("early run", "hashing", "bridge", "deferred render", "after preparation")
+CANCEL_NODES = {"no extra node": None, "a node that checks": ("CPChanged", "check"),
+                "a frames node that checks": ("CPChangedFrames", "check"), "a node that clears": ("CPChanged", "clear")}
+
+
+def changed(class_type, act):
+    return n(class_type, act=act, **({"frames": ["1", 1]} if class_type == "CPChangedFrames" else {}))
+
+
+@contextlib.contextmanager
+def cancel_landing(moment):
+    """One cancel at ``moment`` of the next run."""
+    media = sonder("nodes.editor_media")
+    digest, requested, prepare = content_mod.digest, media.deferral_requested, pipeline.prepare
+
+    def hashing(socket, value, check_interrupt=None):
+        cancel_running()
+        return digest(socket, value, check_interrupt)
+
+    def prepared(*args, **kwargs):
+        try:
+            return prepare(*args, **kwargs)
+        finally:
+            cancel_running()
+
+    if moment == "hashing":
+        content_mod.digest = hashing
+    elif moment == "early run":
+        media.deferral_requested = lambda unique_id: False
+        INJECT["interrupt_at"] = 1
+    elif moment == "deferred render":
+        INJECT["interrupt_at"] = 1
+    elif moment == "bridge":
+        INJECT["interrupt_in"] = "driver"
+    elif moment == "after preparation":
+        pipeline.prepare = prepared
+    try:
+        yield
+    finally:
+        content_mod.digest, media.deferral_requested, pipeline.prepare = digest, requested, prepare
+        reset_injections()
+
+
+def saved_assets(fx):
+    return sorted(asset.asset_id for asset in manager.load_project(fx["dir"]).assets)
+
+
+async def cancelled_run(case, label, fx, graph, moment=None, executor=None, status="pending", claims=1,
+                        event="execution_interrupted", evaluated=None, retry=None, cancels=True, **options):
+    """A run cancelled as described, then the next one; returns both rows.
+
+    ``status`` is what the claimed job must read after it; ``evaluated`` how often the
+    extra node ``x`` was evaluated; ``retry`` the next run's graph.
+    """
+    executor = executor or new_executor()
+    CPChanged.SEEN.clear()
+    job, assets, releases = next_job(fx), saved_assets(fx), sdk_runs.open_release_count()
+    try:
+        with cancel_landing(moment):
+            row = await run(executor, graph, **options)
+    except BaseException as exc:  # noqa: BLE001 - what must never happen: it ends ComfyUI's worker
+        SERVER.prompt_queue.currently_running.clear()
+        check(case, f"{label}: nothing escapes the executor", False, f"{type(exc).__name__}: {exc}")
+        return None, None
+    seen = [note for note in row["notes"] if "evaluated" in note]
+    evaluations = CPChanged.SEEN.get("x")
+    check(case, f"{label}: interrupted, the job is {status}, nothing saved", not row["success"]
+          and (row["error"] or {}).get("event") == event and row["claims"] == claims
+          and jobs_of(fx)[job]["status"] == status and "7" not in executed_nodes(row) and saved_assets(fx) == assets,
+          {"error": row["error"], "claims": row["claims"], "jobs": jobs_of(fx), "executing": row["executing"],
+           "prep": prep(row)})
+    check(case, f"{label}: the cancel arrived, and no IS_CHANGED saw it pending",
+          (not cancels or cancels_ok(row)) and not any(note["flag"] for note in seen)
+          and (evaluated is None or evaluations == evaluated), {"cancels": row["cancels"], "evaluated": seen})
+    check(case, f"{label}: no release or lease left open", sdk_runs.open_release_count() == releases
+          and not sdk_runs.lease_holder(fx["dir"], job),
+          [sdk_runs.open_release_count(), releases, sdk_runs.lease_holder(fx["dir"], job)])
+    following = job if status == "pending" else next_job(fx)
+    after = await run(executor, retry or graph)
+    ran_job = [entry["job_ref_id"] for entry in after.get("editor_runs", [])]
+    check(case, f"{label}: the next run completes " + ("the same job" if status == "pending" else "the next job"),
+          after.get("success") and ran_job == [following] and jobs_of(fx)[following]["status"] == "completed",
+          {"error": after.get("error") or after.get("invalid"), "ran": ran_job, "expected": following, "jobs": jobs_of(fx)})
+    return row, after
+
+
+async def case_cancel_once():
+    """One cancel at each moment of the preparation, beside each kind of node."""
+    set_pipeline(True)
+    for moment in CANCEL_MOMENTS:
+        for label, extra in CANCEL_NODES.items():
+            if moment == "bridge":
+                fx, build = bridge_fixture("cbridge", 3, driver=True, guides=[0]), identity_graph
+            else:
+                fx, build = content_fixture("conce", 3), content_graph
+            graph = build(fx)
+            if extra:
+                graph["x"] = changed(*extra)
+            # A cancel that stops the deferred render rolls the carriers back, and ComfyUI
+            # evaluates a node they feed again. One pending after preparation stops it too.
+            again = moment in ("deferred render", "after preparation") and extra and extra[0] == "CPChangedFrames"
+            await cancelled_run("cancel_once", f"{moment}, {label}", fx, graph, moment,
+                                evaluated=(2 if again else 1) if extra else None)
+
+
+async def case_cancel_keying():
+    """A cancel that arrives while ComfyUI builds its cache keys, and what else can meet it there."""
+    case = "cancel_keying"
+    set_pipeline(True)
+
+    # It arrives in one IS_CHANGED; with media carriers and with none.
+    for media in (True, False):
+        for name, first, second in (("in a node that checks", "cancel:1 check", None),
+                                    ("then a node that checks", "cancel:1", "check"),
+                                    ("then a node that clears", "cancel:1", "clear")):
+            label = f"a cancel during IS_CHANGED {name}, {'carriers' if media else 'no carriers'}"
+            fx = content_fixture("ckey", 3) if media else fixture("ckey", [{"text": "Key"}] * 3)
+            graph = {"x": changed("CPChanged", first), **({"y": changed("CPChanged", second)} if second else {}),
+                     **(content_graph(fx) if media else core(fx))}
+            row, _ = await cancelled_run(case, label, fx, graph, evaluated=1)
+            if row is not None:
+                check(case, f"{label}: the media path and the order are the ones meant",
+                      bool(prep(row).get("content", {}).get("carried")) is media
+                      and [note["evaluated"] for note in row["notes"] if "evaluated" in note] == (
+                          ["x", "y"] if second else ["x"]), {"prep": prep(row), "notes": row["notes"]})
+
+    # A cancel during preparation, and another one while keys are built.
+    fx = content_fixture("ckeya", 3)
+    await cancelled_run(case, "a cancel while hashing, another during keying", fx,
+                        {**content_graph(fx), "x": changed("CPChanged", "cancel:1 check")}, "hashing", evaluated=1)
+    fx = content_fixture("ckeyb", 3)
+    await cancelled_run(case, "a cancel while settling, another during the second keying", fx,
+                        {**content_graph(fx), "x": changed("CPChangedFrames", "cancel:2 check")}, "deferred render",
+                        evaluated=2)
+
+    # The deferred render fails, then a first cancel arrives during the second keying.
+    fx = content_fixture("ckeyc", 3)
+    INJECT["render_error"] = True
+    await cancelled_run(case, "a failed render, a cancel during the second keying", fx,
+                        {**content_graph(fx), "x": changed("CPChangedFrames", "cancel:2 check")},
+                        status="failed", evaluated=2)
+
+    # Carrier keying fails once, then the same.
+    from comfy_execution.caching import CacheKeySetInputSignature
+    real_add_keys, failed = CacheKeySetInputSignature.add_keys, []
+
+    async def failing_add_keys(self, node_ids):
+        await real_add_keys(self, node_ids)
+        if not failed:
+            failed.append(True)
+            raise LookupError("injected keying failure")
+
+    fx = content_fixture("ckeyd", 3)
+    CacheKeySetInputSignature.add_keys = failing_add_keys
+    try:
+        await cancelled_run(case, "a keying failure, a cancel during the second keying", fx,
+                            {**content_graph(fx), "x": changed("CPChangedFrames", "cancel:2 check")}, evaluated=2)
+    finally:
+        CacheKeySetInputSignature.add_keys = real_add_keys
+    check(case, "a keying failure, a cancel during the second keying: keying failed once", failed == [True], failed)
+
+
+async def case_cancel_other():
+    """Prompts the pipeline does not prepare, other packs' changes, and cancels with nothing to stop."""
+    case = "cancel_other"
+    set_pipeline(True)
+
+    # Cancelled as ComfyUI takes the prompt: skipped (two Editors), and without an Editor.
+    fx = fixture("cskip", [{"text": "Skip"}] * 2)
+    two = {"x": changed("CPChanged", "check"), **core(fx), "9": editor(fx), "9c": n("CPText", value=["9", 5]),
+           "9p": n("PreviewAny", source=["9c", 0])}
+    row, _ = await cancelled_run(case, "a skipped prompt cancelled as it starts", fx, two, claims=0, evaluated=1,
+                                 retry=core(fx), cancels=False, cancel_on_take=True)
+    check(case, "a skipped prompt cancelled as it starts: it was skipped", row is not None
+          and prep(row).get("reason") == "editor_count", row and prep(row))
+    CPChanged.SEEN.clear()
+    executor, plain = new_executor(), {"x": changed("CPChanged", "check"), "m": n("CPMark", text="plain")}
+    row = await run(executor, plain, cancel_on_take=True)
+    check(case, "a workflow without an Editor cancelled as it starts: interrupted, its IS_CHANGED saw nothing",
+          (row["error"] or {}).get("event") == "execution_interrupted" and not row["calls"]
+          and [note["flag"] for note in row["notes"] if "evaluated" in note] == [False],
+          {"error": row["error"], "calls": row["calls"], "notes": row["notes"]})
+    row = await run(executor, plain)
+    check(case, "a workflow without an Editor: the next run succeeds", row["success"], row["error"])
+
+    # An unrelated error in IS_CHANGED stays ComfyUI's: it runs the node, and nothing is cancelled.
+    fx = content_fixture("cfail", 2)
+    row = await run(new_executor(), {**content_graph(fx), "x": changed("CPChanged", "fail")})
+    check(case, "an unrelated error in IS_CHANGED cancels nothing", row["success"] and not row["cancels"], row["error"])
+
+    # Another pack wrapped this cache's set_prompt: no carriers, and the cancel still holds.
+    fx = content_fixture("cforeign", 3)
+    executor = new_executor()
+    outputs = executor.caches.outputs
+    stock_set_prompt, foreign_calls = type(outputs).set_prompt, []
+
+    async def foreign_set_prompt(*args, **kwargs):
+        foreign_calls.append(True)
+        return await stock_set_prompt(outputs, *args, **kwargs)
+
+    outputs.set_prompt = foreign_set_prompt
+    try:
+        await cancelled_run(case, "another pack's set_prompt, a cancel after preparation", fx,
+                            {**content_graph(fx), "x": changed("CPChanged", "check")}, "after preparation", executor,
+                            evaluated=1)
+    finally:
+        outputs.__dict__.pop("set_prompt", None)
+    check(case, "another pack's set_prompt ran for both prompts", len(foreign_calls) == 2, foreign_calls)
+
+    # Another pack's before_node_execution raises an ordinary error: reported as one, as without Sonder.
+    fx = content_fixture("cwrap", 3)
+    real_before = nodes.before_node_execution
+
+    def raising():
+        raise RuntimeError("another pack")
+
+    async def broken_run(executor, enabled):
+        set_pipeline(enabled)
+        nodes.before_node_execution = raising
+        try:
+            return await run(executor, content_graph(fx))
+        finally:
+            nodes.before_node_execution = real_before
+            set_pipeline(True)
+
+    executor = new_executor()
+    row, stock = await broken_run(executor, True), await broken_run(new_executor(), False)
+    check(case, "another pack's before_node_execution raising is an ordinary error, as stock",
+          [(entry["error"] or {}).get("event") for entry in (row, stock)] == ["execution_error"] * 2
+          and "another pack" in row["error"]["message"], [row["error"], stock["error"]])
+    job = next_job(fx)
+    row = await run(executor, content_graph(fx))
+    check(case, "the run after another pack's error succeeds", row["success"]
+          and jobs_of(fx)[job]["status"] == "completed", {"error": row["error"], "jobs": jobs_of(fx)})
+
+    # Nothing left to run: every output is cached, so ComfyUI reaches no check. The run
+    # succeeds, claims nothing, and the cancel does not reach the next prompt.
+    fx = fixture("cdone", [{"text": "Done"}] * 2)
+    executor = new_executor()
+    graph = {"1": editor(fx, render_queue_active=False), "2": n("CPText", value=["1", 5]),
+             "2p": n("PreviewAny", source=["2", 0])}
+    warm = await run(executor, graph)
+    before = jobs_of(fx)
+    with cancel_landing("after preparation"):
+        row = await run(executor, graph)
+    check(case, "a fully cached run succeeds despite a cancel and claims nothing", warm["success"] and row["success"]
+          and not row["calls"] and not row["claims"] and cancels_ok(row) and jobs_of(fx) == before,
+          {"error": row["error"], "calls": row["calls"], "claims": row["claims"], "cancels": row["cancels"]})
+    row = await run(executor, {**graph, "m": n("CPMark", text="after")})
+    check(case, "the prompt after a fully cached cancelled run is not cancelled", row["success"]
+          and ran(row, "mark", "m"), row["error"])
+
+    # Nothing stale: an edit, a cancelled run, then the retry equals a run with the pipeline off.
+    for moment in ("deferred render", "hashing"):
+        fx = content_fixture("cstale", 5)
+        executor = new_executor()
+        first = await run(executor, content_graph(fx))
+        edit_project(fx, lambda project, scene: setattr(scene.clips[0], "opacity", 0.3))
+        _, retried = await cancelled_run(case, f"an edit, then a cancel ({moment})", fx, content_graph(fx), moment,
+                                         executor)
+        identical = await run(executor, content_graph(fx))
+        set_pipeline(False)
+        stock = await run(new_executor(), content_graph(fx))
+        set_pipeline(True)
+        check(case, f"after a cancel ({moment}) the retry equals a run with the pipeline off, and not the old timeline",
+              retried is not None and retried["outputs"] == stock["outputs"] == identical["outputs"]
+              and retried["outputs"]["fdp"] != first["outputs"]["fdp"],
+              {"diff": _diff((retried or {}).get("outputs"), stock["outputs"])})
+        check(case, f"after a cancel ({moment}) one more identical run renders nothing",
+              identical["work"] == {"render": 0, "mix": 0} and not (MEDIA & executed_nodes(identical)),
+              identical["work"])
+
+
 async def case_workflow_limit():
     """``--max-concurrent-workflows`` above 1: nothing is prepared, the result is stock's; back at 1 it caches again."""
     case = "workflow_limit"
@@ -3437,19 +3774,20 @@ CASES = {"acceptance": case_acceptance, "fail_open": case_fail_open, "tokens": c
          "content": case_content, "content_negative": case_content_negative, "content_shapes": case_content_shapes,
          "content_safety": case_content_safety, "deferred": case_deferred,
          "deferred_shapes": case_deferred_shapes, "deferred_safety": case_deferred_safety,
-         "deferred_memory": case_deferred_memory, "workflow_limit": case_workflow_limit}
+         "deferred_memory": case_deferred_memory, "cancel_once": case_cancel_once,
+         "cancel_keying": case_cancel_keying, "cancel_other": case_cancel_other, "workflow_limit": case_workflow_limit}
 BY_MODE = {
     "classic": ["acceptance", "fail_open", "tokens", "cancel", "errors", "shapes", "lazy", "misc",
                 "bridges", "bridges_real", "bridges_snapshot", "bridges_shapes", "bridges_safety", "bridges_negative",
                 "identity", "identity_lazy", "identity_safety", "identity_shapes",
                 "content", "content_negative", "content_shapes", "content_safety",
                 "deferred", "deferred_shapes", "deferred_safety", "deferred_memory",
-                "workflow_limit"],
+                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
     "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory",
-            "workflow_limit"],
+            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
     "ram": ["acceptance", "cancel", "errors", "ram", "bridges", "bridges_real", "bridges_snapshot", "bridges_ram",
             "identity", "identity_ram", "content", "content_safety", "deferred", "deferred_safety",
-            "deferred_memory", "workflow_limit"],
+            "deferred_memory", "cancel_once", "cancel_keying", "cancel_other", "workflow_limit"],
     "none": ["acceptance", "bridges", "identity", "content", "deferred", "workflow_limit"],
 }
 

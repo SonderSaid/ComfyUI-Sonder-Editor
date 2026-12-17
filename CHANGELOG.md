@@ -13,6 +13,7 @@ a fresh `[Unreleased]` block.
 
 ### Fixed
 - On ComfyUI 0.48 and newer, nodes after the **Sonder Editor** reuse unchanged results again instead of running every time.
+- Cancelling a run while the **Sonder Editor** prepares it no longer stalls ComfyUI's queue or lets the cancelled take finish when certain custom nodes are in the workflow.
 
 ## [0.10.1] - 2026-12-16
 
