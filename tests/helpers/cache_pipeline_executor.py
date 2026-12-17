@@ -495,6 +495,17 @@ INJECT = {"conflicts": 0, "render_error": False, "interrupt_at": None, "ram_rele
 
 CANCELS = []
 ROUTED = []
+# What each armed set_prompt kept (cache gaps Phase 2), recorded even for a run without a key.
+RETAINED = []
+_real_note_retention = hook._note_retention
+
+
+def recording_note_retention(key, fields):
+    RETAINED.append(dict(fields))
+    return _real_note_retention(key, fields)
+
+
+hook._note_retention = recording_note_retention
 if compat.has_turns(execution):
     _real_interrupt = execution.PromptExecutor.interrupt
 
@@ -784,7 +795,7 @@ async def run(executor, graph, targets=None, client=True, trusted=True, extra=No
     submitted = copy.deepcopy(graph)
     prompt_id = str(uuid.uuid4())
     CURRENT.update(dynprompt=None, prompt_id=prompt_id, executor=executor)
-    for store in (PREPARATIONS, EDITOR_RUNS, CLAIMS, NOTES, PROGRESS_CALLS, CANCELS):
+    for store in (PREPARATIONS, EDITOR_RUNS, CLAIMS, NOTES, PROGRESS_CALLS, CANCELS, RETAINED):
         store.clear()
     CALLS.clear()
     RESOLVER_CALLS.clear()
@@ -829,6 +840,7 @@ async def run(executor, graph, targets=None, client=True, trusted=True, extra=No
                              if event == "executing" and data.get("node")}),
         "work": dict(WORK), "cancels": list(CANCELS),
         "settled": (sdk_runs_settled.get("value") or {}),
+        "retained": list(RETAINED),
     }
 
 
@@ -3781,6 +3793,22 @@ async def case_workflow_limit():
           all(prep(row).get("outcome") == "prepared" for row in rows) and not (MEDIA & executed_nodes(rows[1]))
           and rows[1]["work"] == {"render": 0, "mix": 0} and rows[1]["outputs"] == arms[False][0]["outputs"],
           {"prep": [prep(row) for row in rows], "executing": rows[1]["executing"], "work": rows[1]["work"]})
+    # Retention (cache gaps Phase 2): a skip cheaper than the limit check (no Editor) on a prompt
+    # that shares remembered ids asks for retention at limit 1 and never above it.
+    no_editor = {"ind": n("CPInt", value=4), "fdp": n("PreviewAny", source=["ind", 0])}
+    retained = {}
+    for limit in (1, 2):
+        execution.args.max_concurrent_workflows = limit
+        try:
+            row = await run(executors[True], no_editor)
+        finally:
+            execution.args.max_concurrent_workflows = 1
+        retained[limit] = {"reason": prep(row).get("reason"), "retention": prep(row).get("retention"),
+                           "notes": row["retained"]}
+    check(case, "a cheap skip asks for retention at limit 1 and never above it",
+          retained[1]["reason"] == retained[2]["reason"] == "no_editor"
+          and (retained[1]["retention"] or {}).get("path") == "no_editor"
+          and retained[2]["retention"] is None and retained[2]["notes"] == [], retained)
 
 
 NOTES_OUT = {}
@@ -4105,6 +4133,339 @@ async def case_router_literals():
               broken_rewired["outputs"].get("swap") == "24", broken_rewired["outputs"])
 
 
+# --- Cache gaps Phase 2: a partial run keeps the rest of the workflow -----------------------------
+
+retention_mod = sonder("server.cache_retention")
+
+
+class CPFramesUI:
+    """An intermediate output on the Editor's frames. ComfyUI replays its cached UI into history
+    when it is not executed, so a node id holding a key it was not given shows stale frames."""
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "run"
+    CATEGORY = "CPH"
+    HAS_INTERMEDIATE_OUTPUT = True
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"frames": ("IMAGE",)}, "hidden": {"unique_id": "UNIQUE_ID"}}
+
+    def run(self, frames, unique_id=None):
+        import hashlib
+        count("frames_ui", unique_id)
+        tensor = frames.detach().cpu().contiguous()
+        digest = f"{list(tensor.shape)}:{hashlib.sha256(tensor.numpy().tobytes()).hexdigest()[:16]}"
+        return {"ui": {"text": [digest]}, "result": (digest,)}
+
+
+class CPExpand:
+    """A V1 expander: one StringConcatenate under ``node_id``, its first string from ``link`` (a node id) or the step."""
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "run"
+    CATEGORY = "CPH"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"step": ("INT", {"min": 0, "max": 1000}), "node_id": ("STRING", {}),
+                             "link": ("STRING", {})},
+                "hidden": {"unique_id": "UNIQUE_ID"}}
+
+    def run(self, step, node_id, link, unique_id=None):
+        count("expand", unique_id)
+        first = [link, 0] if link else f"step {step}"
+        return {"result": ([node_id, 0],), "expand": {node_id: {
+            "class_type": "StringConcatenate", "inputs": {"string_a": first, "string_b": f"step {step}",
+                                                          "delimiter": " "}}}}
+
+
+nodes.NODE_CLASS_MAPPINGS.update({"CPFramesUI": CPFramesUI, "CPExpand": CPExpand})
+
+PARTIAL_CONSUMERS = {"t", "fd", "ui", "ad"}
+
+
+def partial_graph(fx, expand=None, lazy_branch=False):
+    """Editor consumers of its prompt, frames (one an intermediate output) and audio, and an
+    output that needs no Editor; ``expand`` = (step, node id, link) adds a V1 expander."""
+    graph = {
+        "1": editor(fx, selection_end=4, take_placement_muted=True),
+        "t": n("CPText", value=["1", 5]), "tp": n("PreviewAny", source=["t", 0]),
+        "fd": n("CPMediaDigest", frames=["1", 1]), "fdp": n("PreviewAny", source=["fd", 0]),
+        "ui": n("CPFramesUI", frames=["1", 1]),
+        "ad": n("CPAudioDigest", audio=["1", 10]), "adp": n("PreviewAny", source=["ad", 0]),
+        "ind": n("CPInt", value=5), "indp": n("PreviewAny", source=["ind", 0]),
+        # The saver depends on every consumer, so a full run runs them all.
+        "after": n("CPAfter", image=["1", 1], a=["t", 0], b=["fd", 0], c=["ad", 0], d=["ui", 0]),
+        "7": save(["1", 0], ["after", 0], mode="Take"),
+    }
+    if expand is not None:
+        step, node_id, link = expand
+        graph["ex"] = n("CPExpand", step=step, node_id=node_id, link=link)
+        graph["exp"] = n("PreviewAny", source=["ex", 0])
+    if lazy_branch:
+        # The selected branch needs no Editor; the other one is the Editor's prompt consumer.
+        graph.update({"sel": n("SonderSelector", choice="On", choice_list="On\nOff"), "k": n("CPInt", value=3),
+                      "sw": n("SonderLazySwitch", select=["sel", 1],
+                              **{"branches.item0": ["k", 0], "branches.item1": ["t", 0]}),
+                      "swp": n("PreviewAny", source=["sw", 0])})
+    return graph
+
+
+PARTIAL_STEPS = (
+    ("full", None), ("full again", None),
+    ("partial, an Editor value only", ["tp"]), ("full after an Editor value", None),
+    ("partial, no Editor", ["indp"]), ("full after no Editor", None),
+    ("partial, Editor frames", ["fdp"]), ("full after Editor frames", None),
+    ("change, then partial, no Editor", ["indp"]), ("full after the change", None),
+)
+
+
+def loses_unkept_entries():
+    """Whether this mode releases an entry nothing keeps: Classic, LRU at capacity 1, RAM at production headroom."""
+    return MODE in ("classic", "lru") or (
+        MODE == "ram" and os.environ.get("SONDER_CACHE_PIPELINE_RAM_HEADROOM") == "production")
+
+
+def change_clip_and_prompt(project, scene):
+    scene.clips[0].opacity = 0.5
+    for job in project.generation_queue:  # the Editor's prompt output is the pending job's text
+        if job.status == "pending":
+            job.prompt = "Changed job"
+
+
+async def partial_sequence(enabled, label, steps=PARTIAL_STEPS, build=partial_graph, retain=None,
+                           make_fixture=None):
+    """Run ``steps`` ((name, targets or None for a full run, optional graph arguments)) on one executor."""
+    set_pipeline(enabled)
+    real_retain = hook._retain
+    if enabled and retain == "off":
+        hook._INSTALLED["retention"] = None
+    elif enabled and retain is not None:
+        hook._retain = retain
+    fx = (make_fixture or (lambda name: content_fixture(name, 14)))(f"{label}-{int(enabled)}")
+    executor = new_executor()
+    rows = []
+    try:
+        for step in steps:
+            name, targets, arguments = (*step, {})[:3]
+            if name.startswith("change"):
+                edit_project(fx, change_clip_and_prompt)
+            sdk_runs_settled.clear()
+            row = await run(executor, build(fx, **arguments), targets=targets)
+            row["pending"] = sum(1 for job in jobs_of(fx).values() if job["status"] == "pending")
+            rows.append((name, row))
+    finally:
+        hook._retain = real_retain
+    return rows
+
+
+def _remembered_in_store(state, outputs_cache):
+    prompt = state.dynprompt.get_original_prompt()
+    with retention_mod._LOCK:
+        if not retention_mod._bind(outputs_cache, clear_other=False):
+            return {}
+        same = retention_mod._unchanged(prompt)
+        return {node_id: retention_mod._NODES[node_id][1] for node_id in same}
+
+
+def _retained_by_id(name_of):
+    """A negative control: retention through a node id (``name_of(node id)``), as the plan's
+    revisions 1 (the real id) and 2 (a synthetic id) did."""
+    def retain(state, outputs_cache):
+        if state.path is None or state.retention is None:
+            return None
+        key_set = outputs_cache.cache_key_set
+        for node_id, key in _remembered_in_store(state, outputs_cache).items():
+            if key is None or key not in outputs_cache.cache or key in key_set.keys.values():
+                continue
+            key_set.keys[name_of(node_id)] = key
+            if hasattr(outputs_cache, "used_generation"):
+                outputs_cache.used_generation[key] = outputs_cache.generation
+        return None
+    return retain
+
+
+def oracle_checks(case, label, row, stock):
+    check(case, f"{label}: both arms succeed", row.get("success") and stock.get("success"),
+          {"pipeline": row.get("error") or row.get("invalid"), "stock": stock.get("error") or stock.get("invalid")})
+    check(case, f"{label}: every output equals stock", row["outputs"] == stock["outputs"],
+          _diff(row["outputs"], stock["outputs"]))
+    check(case, f"{label}: normalised history equals stock", normalised_history(row) == normalised_history(stock),
+          _diff(normalised_history(row), normalised_history(stock)))
+
+
+def kept_count(row):
+    return sum(int(item.get("kept", 0)) for item in row["retained"])
+
+
+@lru_capacity(1)
+async def case_partial_runs():
+    """D3: after any partial run, the next full run reuses what did not change (LRU at capacity 1, so an
+    entry nothing keeps is really released)."""
+    case = "partial_runs"
+    pipeline_rows = await partial_sequence(True, "partial")
+    stock_rows = await partial_sequence(False, "partial")
+    for (label, row), (_, stock) in zip(pipeline_rows, stock_rows):
+        oracle_checks(case, label, row, stock)
+        if MODE == "none":
+            check(case, f"{label}: --cache-none bypasses the pipeline and keeps nothing",
+                  not row["preparations"] and not row["retained"], {"prep": prep(row), "retained": row["retained"]})
+            continue
+        if label.startswith("partial") or label.startswith("change"):
+            check(case, f"{label}: a partial run peeks and claims no job", row["claims"] == 0, row["claims"])
+            check(case, f"{label}: retention armed and kept earlier entries",
+                  "reason" not in (prep(row).get("retention") or {"reason": "absent"}) and kept_count(row) > 0,
+                  {"prep": prep(row).get("retention"), "retained": row["retained"]})
+        if label.startswith("full after") and label != "full after the change":
+            reran = executed_nodes(row) & PARTIAL_CONSUMERS
+            check(case, f"{label}: no consumer reruns", not reran, {"ran": sorted(reran), "executing": row["executing"]})
+            check(case, f"{label}: the Editor neither renders nor mixes", row["work"] == {"render": 0, "mix": 0},
+                  {"work": row["work"], "settled": row["settled"]})
+        if label == "full after the change":
+            reran = executed_nodes(row) & PARTIAL_CONSUMERS
+            check(case, f"{label}: exactly the changed consumers rerun", reran == {"t", "fd", "ui"},
+                  {"ran": sorted(reran)})
+    if MODE == "none":
+        return
+    base, changed = pipeline_rows[0][1], pipeline_rows[-1][1]
+    check(case, "the intermediate output's history shows the new frames after the change",
+          normalised_history(changed).get("ui") != normalised_history(base).get("ui")
+          and "ui" in normalised_history(changed), {"base": normalised_history(base).get("ui"),
+                                                    "changed": normalised_history(changed).get("ui")})
+    check(case, "the prompt change reached its consumer", changed["outputs"].get("tp") != base["outputs"].get("tp"),
+          {"base": base["outputs"].get("tp"), "changed": changed["outputs"].get("tp")})
+    prepared_partial = pipeline_rows[2][1]
+    check(case, "a prepared partial run records its retention path", (prep(prepared_partial).get("retention") or {})
+          .get("path") == "prepared", prep(prepared_partial).get("retention"))
+    skipped_partial = pipeline_rows[4][1]
+    check(case, "a partial run without the Editor keeps entries on the skipped path",
+          (prep(skipped_partial).get("reason"), (prep(skipped_partial).get("retention") or {}).get("path"))
+          == ("not_certain", "not_certain"), prep(skipped_partial))
+    if MODE in ("lru", "ram"):
+        await synthetic_id_control(case)
+    if not loses_unkept_entries():
+        return  # plain RAM keeps every entry anyway (no headroom): the controls would show nothing
+    # Negative control 1: without retention the full run after a partial run recomputes.
+    off_rows = await partial_sequence(True, "partial-off", retain="off")
+    lost = {label: sorted(executed_nodes(row) & PARTIAL_CONSUMERS) for label, row in off_rows
+            if label.startswith("full after") and label != "full after the change"}
+    check(case, "negative control: retention off, a full run after a partial run reruns consumers",
+          all(lost.values()), lost)
+    # Negative control 2: retention through the real node id replays the intermediate output's
+    # cached UI where stock has none (and its old frames after the change).
+    real_id_rows = await partial_sequence(True, "partial-real-id", retain=_retained_by_id(lambda node_id: node_id))
+    differs = [label for (label, row), (_, stock) in zip(real_id_rows, stock_rows)
+               if normalised_history(row) != normalised_history(stock)]
+    check(case, "negative control: retention under the real node id is caught by the history oracle",
+          any(label.startswith(("partial", "change")) for label in differs), differs)
+
+
+EXPAND_STEPS = (("full", None, {"expand": (0, "retained:t", "")}), ("full again", None, {"expand": (0, "retained:t", "")}),
+                ("partial, the expander's input changed", ["exp"], {"expand": (1, "retained:t", "")}))
+
+
+async def synthetic_id_control(case):
+    """Negative control 3 (LRU and RAM key an expansion in the prompt's own key set): retention
+    under a synthetic id is served to an expansion that adds that id; real retention is not."""
+    pipeline_rows = await partial_sequence(True, "partial-expand", steps=EXPAND_STEPS)
+    stock_rows = await partial_sequence(False, "partial-expand", steps=EXPAND_STEPS)
+    synthetic_rows = await partial_sequence(True, "partial-synthetic", steps=EXPAND_STEPS,
+                                            retain=_retained_by_id(lambda node_id: f"retained:{node_id}"))
+    for (label, row), (_, stock) in zip(pipeline_rows, stock_rows):
+        oracle_checks(case, f"expander named like a retained id, {label}", row, stock)
+    last, stock_last, synthetic_last = pipeline_rows[-1][1], stock_rows[-1][1], synthetic_rows[-1][1]
+    check(case, "the expander reruns and shows its new step", "ex" in executed_nodes(last)
+          and last["outputs"].get("exp") == "step 1 step 1", {"outputs": last["outputs"], "ran": last["executing"]})
+    check(case, "negative control: retention under a synthetic id is served to an expansion with that id",
+          synthetic_last["outputs"].get("exp") != stock_last["outputs"].get("exp"),
+          {"synthetic": synthetic_last["outputs"].get("exp"), "stock": stock_last["outputs"].get("exp")})
+
+
+async def case_partial_shapes():
+    """A lazy branch in scope, a V1 expander that links to an Editor consumer, and the bridges."""
+    case = "partial_shapes"
+    lazy_steps = (("full", None, {"lazy_branch": True}), ("full again", None, {"lazy_branch": True}),
+                  ("partial through a Switch's Editor-free branch", ["swp"], {"lazy_branch": True}),
+                  ("full after the lazy branch", None, {"lazy_branch": True}))
+    expand_steps = (("full", None, {"expand": (0, "xs", "t")}), ("full again", None, {"expand": (0, "xs", "t")}),
+                    ("partial, the expander links to an Editor consumer", ["exp"], {"expand": (1, "xs", "t")}),
+                    ("full after the expander", None, {"expand": (1, "xs", "t")}))
+    for name, steps in (("lazy", lazy_steps), ("expand", expand_steps)):
+        rows = await partial_sequence(True, f"pshape-{name}", steps=steps)
+        stock = await partial_sequence(False, f"pshape-{name}", steps=steps)
+        for (label, row), (_, base) in zip(rows, stock):
+            oracle_checks(case, f"{name}, {label}", row, base)
+        if MODE == "none":
+            continue
+        if name == "lazy":
+            partial, full = rows[2][1], rows[3][1]
+            check(case, "lazy: the partial run keeps the unselected Editor branch's entries",
+                  kept_count(partial) > 0,
+                  {"prep": prep(partial), "retained": partial["retained"]})
+            check(case, "lazy: the full run afterwards reruns nothing after the Editor",
+                  not (executed_nodes(full) & PARTIAL_CONSUMERS) and full["work"] == {"render": 0, "mix": 0},
+                  {"executing": full["executing"], "work": full["work"]})
+        else:
+            partial = rows[2][1]
+            check(case, "expand: the expander reruns on its new input", "ex" in executed_nodes(partial),
+                  partial["executing"])
+    # Bridges: a partial run on one chain, then a full run that reuses every consumer.
+    for name, build, make_fixture, target, consumers in (
+            ("identity", identity_graph, lambda label: bridge_fixture(label, 8, driver=True, guides=[0]), "rdp",
+             MEDIA_CONSUMERS),
+            ("real bridges", real_bridge_graph, lambda label: bridge_fixture(label, 8), "gp", REAL_CONSUMERS)):
+        steps = (("full", None), ("full again", None), (f"partial on {target}", [target]), ("full after", None))
+        rows = await partial_sequence(True, f"pshape-{name}", steps=steps, build=lambda fx: build(fx),
+                                      make_fixture=make_fixture)
+        stock = await partial_sequence(False, f"pshape-{name}", steps=steps, build=lambda fx: build(fx),
+                                       make_fixture=make_fixture)
+        for (label, row), (_, base) in zip(rows, stock):
+            oracle_checks(case, f"{name}, {label}", row, base)
+        if MODE != "none":
+            full = rows[-1][1]
+            check(case, f"{name}: the full run after a partial run reruns no consumer",
+                  not (executed_nodes(full) & consumers), {"ran": sorted(executed_nodes(full) & consumers)})
+
+
+@lru_capacity(1)
+async def case_partial_memory():
+    """Ten partial runs, another workflow and an executor reset: the store stays bounded and follows the cache."""
+    case = "partial_memory"
+    set_pipeline(True)
+    fx = content_fixture("pmem", 20)
+    executor = new_executor()
+    graph_size = len(partial_graph(fx))
+    await run(executor, partial_graph(fx))
+    sizes = []
+    for index in range(10):
+        await run(executor, partial_graph(fx), targets=["tp"] if index % 2 == 0 else ["fdp"])
+        sizes.append(list(retention_mod.size()))
+    check(case, "ten partial runs on alternating branches: the store holds one graph",
+          all(size == sizes[0] for size in sizes) and sizes[0][0] == graph_size and 0 < sizes[0][1] <= 3, sizes)
+    full = await run(executor, partial_graph(fx))
+    check(case, "after ten partial runs a full run reruns no consumer",
+          not (executed_nodes(full) & PARTIAL_CONSUMERS) and full["work"] == {"render": 0, "mix": 0},
+          {"executing": full["executing"], "work": full["work"]})
+    # Another workflow whose ids overlap (same "1", "fd", "fdp", "7"): its Editor differs, so nothing
+    # remembered for the first workflow is kept for it.
+    other = content_fixture("pmem-other", 4)
+    row = await run(executor, content_graph(other), targets=["fdp"])
+    check(case, "another workflow keeps none of the first workflow's entries", row.get("success")
+          and kept_count(row) == 0, {"retained": row["retained"], "error": row.get("error")})
+    back = await run(executor, partial_graph(fx))
+    if loses_unkept_entries():
+        check(case, "back on the first workflow: its entries were released like stock's",
+              PARTIAL_CONSUMERS <= executed_nodes(back), back["executing"])
+    # ComfyUI's reset replaces the caches: nothing is kept from before, and the store follows the new cache.
+    executor.reset()
+    skipped = await run(executor, partial_graph(fx), targets=["indp"])
+    check(case, "after a reset a skipped partial run arms nothing",
+          (prep(skipped).get("retention") or {}).get("reason") == "nothing_remembered" and not skipped["retained"],
+          {"prep": prep(skipped).get("retention"), "retained": skipped["retained"]})
+    await run(executor, partial_graph(fx))
+    check(case, "after a reset the store holds the new cache's run only", retention_mod.size()[0] == graph_size,
+          retention_mod.size())
+
+
 CASES = {"acceptance": case_acceptance, "fail_open": case_fail_open, "tokens": case_tokens, "cancel": case_cancel,
          "errors": case_errors, "shapes": case_shapes, "lazy": case_lazy, "ram": case_ram, "misc": case_misc,
          "bridges": case_bridges, "bridges_real": case_bridges_real, "bridges_shapes": case_bridges_shapes,
@@ -4117,22 +4478,26 @@ CASES = {"acceptance": case_acceptance, "fail_open": case_fail_open, "tokens": c
          "deferred_shapes": case_deferred_shapes, "deferred_safety": case_deferred_safety,
          "deferred_memory": case_deferred_memory, "cancel_once": case_cancel_once,
          "cancel_keying": case_cancel_keying, "cancel_other": case_cancel_other, "workflow_limit": case_workflow_limit,
-         "graph_reader": case_graph_reader, "router_literals": case_router_literals}
+         "graph_reader": case_graph_reader, "router_literals": case_router_literals,
+         "partial_runs": case_partial_runs, "partial_shapes": case_partial_shapes,
+         "partial_memory": case_partial_memory}
 BY_MODE = {
     "classic": ["acceptance", "fail_open", "tokens", "cancel", "errors", "shapes", "lazy", "misc",
                 "bridges", "bridges_real", "bridges_snapshot", "bridges_shapes", "bridges_safety", "bridges_negative",
                 "identity", "identity_lazy", "identity_safety", "identity_shapes",
                 "content", "content_negative", "content_shapes", "content_safety",
                 "deferred", "deferred_shapes", "deferred_safety", "deferred_memory",
-                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals"],
+                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals",
+                "partial_runs", "partial_shapes", "partial_memory"],
     "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory",
-            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals"],
+            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals",
+            "partial_runs", "partial_memory"],
     "ram": ["acceptance", "cancel", "errors", "ram", "bridges", "bridges_real", "bridges_snapshot", "bridges_ram",
             "identity", "identity_ram", "content", "content_safety", "deferred", "deferred_safety",
             "deferred_memory", "cancel_once", "cancel_keying", "cancel_other", "workflow_limit",
-            "graph_reader", "router_literals"],
+            "graph_reader", "router_literals", "partial_runs"],
     "none": ["acceptance", "bridges", "identity", "content", "deferred", "workflow_limit", "graph_reader",
-             "router_literals"],
+             "router_literals", "partial_runs"],
 }
 
 

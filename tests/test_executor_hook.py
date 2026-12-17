@@ -799,6 +799,270 @@ preconditions["foreign_class"] = hook._carrier_precondition(carrier_runtime, cla
 comfy_nodes.NODE_CLASS_MAPPINGS.pop("SonderMediaCarrier", None)
 out["carrier_preconditions"] = preconditions
 
+# --- Retention (cache gaps Phase 2): the gate of the installed form, a mutant per token,
+# the per-prompt preconditions, and the armed set_prompt against the real caches.
+import copy
+retention = importlib.import_module("sonder_hook_pkg.server.cache_retention")
+
+
+def retention_gate():
+    return hook.check_retention(execution)
+
+
+def spaced(token):
+    """The token, still valid Python, no longer found: one extra space (or one before its call)."""
+    token = token.strip()
+    return token.replace(" ", "  ", 1) if " " in token else token.replace("(", " (", 1)
+
+
+def retention_patched(owner, name, value):
+    had = name in owner.__dict__
+    original = owner.__dict__.get(name, None)
+    setattr(owner, name, value)
+    try:
+        return retention_gate()
+    finally:
+        if had:
+            setattr(owner, name, original)
+        else:
+            delattr(owner, name)
+
+
+out["retention_gate_installed"] = retention_gate()
+token_mutants = {}
+for owner, name, tokens in ((Basic, "_clean_cache", hook._RETENTION_CLEAN_CACHE[out["form"]]),
+                            (Lru, "set_prompt", hook._RETENTION_LRU_SET_PROMPT[out["form"]]),
+                            (Lru, "clean_unused", hook._RETENTION_LRU_CLEAN[out["form"]]),
+                            (Ram, "ram_release", hook._RETENTION_RAM_RELEASE[out["form"]]),
+                            (Basic, "set_prompt", hook._SET_PROMPT_ORDER[out["form"]])):
+    for token in tokens:
+        token_mutants[f"{owner.__name__}.{name}: {token.strip()}"] = cache_mutant(
+            retention_gate, owner, name, (token.strip(), spaced(token), 1))
+out["retention_token_mutants"] = token_mutants
+retention_more = from_source("retention_mutants", """
+    class PromptExecutor:
+        async def execute_async(self, prompt, prompt_id, extra_data={}, execute_outputs=[]):
+            for cache in self.caches.all:
+                cache.clean_unused()
+                await cache.set_prompt(dynamic_prompt, prompt.keys(), is_changed_cache)
+
+    def get_used_keys_none(self):
+        return ()
+
+    def clean_cache_elsewhere(self):
+        pass
+
+    def ram_clean_all(self):
+        self._clean_cache()
+        self._clean_subcaches()
+""")
+real_source = hook._source
+
+
+def source_with_caller(target):
+    text = real_source(target)
+    return text + "\nkeep = key_set.get_used_keys()\n" if target is caching else text
+
+
+hook._source = source_with_caller
+try:
+    callers = retention_gate()
+finally:
+    hook._source = real_source
+retention_mutants = {
+    "order": hook.check_retention(fake(PromptExecutor=retention_more.PromptExecutor)),
+    "used_keys": cache_mutant(retention_gate, caching.CacheKeySet, "get_used_keys",
+                              ("return self.keys.values()", "return list(self.keys)", 1)),
+    "used_keys_override": retention_patched(caching.CacheKeySetInputSignature, "get_used_keys",
+                                            retention_more.get_used_keys_none),
+    "basic_clean": cache_mutant(retention_gate, Basic, "clean_unused", ("self._clean_cache()", "pass", 1)),
+    "hierarchical_clean": retention_patched(caching.HierarchicalCache, "_clean_cache",
+                                            retention_more.clean_cache_elsewhere),
+    "hierarchical_set_prompt": retention_patched(caching.HierarchicalCache, "set_prompt", more.own_set_prompt),
+    "set_prompt_signature": retention_patched(Basic, "set_prompt", more.set_prompt_extra),
+    "get_data_key": retention_patched(caching.CacheKeySet, "get_data_key", more.get_data_key_other),
+    "lru_init": cache_mutant(retention_gate, Lru, "__init__",
+                             ("self.used_generation = {}", "self.used_generation = dict()", 1)),
+    "lru_mark": cache_mutant(retention_gate, Lru, "_mark_used",
+                             ("self.used_generation[cache_key] = self.generation", "self.used_generation[cache_key] = 0", 1)),
+    "ram_set_prompt": retention_patched(Ram, "set_prompt", more.ram_without_super),
+    "ram_clean": retention_patched(Ram, "clean_unused", retention_more.ram_clean_all),
+    "callers": callers,
+}
+if out["form"] == "turns":
+    retention_mutants["cache_key_set"] = cache_mutant(retention_gate, Basic, "cache_key_set",
+                                                      ("current_prompt_id.get()", "None", 1))
+out["retention_mutants"] = retention_mutants
+
+# A failed retention gate disables only retention.
+retention_runtime = hook._retention_runtime(execution)
+out["retention_on"] = retention_runtime is not None
+original_mark = Lru.__dict__["_mark_used"]
+Lru._mark_used = mutated(original_mark, ("self.used_generation[cache_key] = self.generation", "pass", 1))
+try:
+    out["retention_off"] = [hook._retention_runtime(execution) is None,
+                            hook._carrier_runtime(execution, stock) is not None]
+finally:
+    Lru._mark_used = original_mark
+
+# Per-prompt preconditions, checked by every arm itself.
+prompt_r = {"a": {"class_type": "EmptyImage", "inputs": {"width": 8, "height": 8, "batch_size": 1, "color": 0}},
+            "b": {"class_type": "ImageInvert", "inputs": {"image": ["a", 0]}},
+            "c": {"class_type": "EmptyImage", "inputs": {"width": 16, "height": 8, "batch_size": 1, "color": 0}}}
+dyn_r = DynamicPrompt(copy.deepcopy(prompt_r))
+key_class = execution.CacheKeySetInputSignature
+rp = {"classic": hook._retention_precondition(retention_runtime, classic, dyn_r),
+      "lru": hook._retention_precondition(retention_runtime, execution.LRUCache(key_class, 4), dyn_r),
+      "ram": hook._retention_precondition(retention_runtime, caching.RAMPressureCache(key_class), dyn_r),
+      "id_keys": hook._retention_precondition(retention_runtime, execution.HierarchicalCache(caching.CacheKeySetID), dyn_r),
+      "subclass": hook._retention_precondition(retention_runtime, subclass(key_class), dyn_r),
+      "armed": hook._retention_precondition(retention_runtime, armed, dyn_r),
+      "no_gate": hook._retention_precondition(None, classic, dyn_r)}
+own = execution.HierarchicalCache(key_class)
+hook._armed_for(own, dyn_r)
+rp["own_arm"] = hook._retention_precondition(retention_runtime, own, dyn_r)
+rp["another_prompts_arm"] = hook._retention_precondition(retention_runtime, own, DynamicPrompt({}))
+for owner, name in ((Lru, "clean_unused"), (Ram, "ram_release"), (caching.HierarchicalCache, "_clean_cache")):
+    had, original = name in owner.__dict__, owner.__dict__.get(name)
+    setattr(owner, name, lambda self, *args, **kwargs: None)
+    try:
+        target = {Lru: execution.LRUCache(key_class, 4), Ram: caching.RAMPressureCache(key_class)}.get(
+            owner, execution.HierarchicalCache(key_class))
+        rp[f"replaced {owner.__name__}.{name}"] = hook._retention_precondition(retention_runtime, target, dyn_r)
+    finally:
+        if had:
+            setattr(owner, name, original)
+        else:
+            delattr(owner, name)
+foreign_wrapped = execution.HierarchicalCache(key_class)
+foreign_set_prompt = lambda *args: None  # noqa: E731
+foreign_wrapped.set_prompt = foreign_set_prompt
+rp["foreign_arm_refused"] = [hook._arm_retention(retention_runtime, foreign_wrapped, dyn_r, "prepared", ""),
+                             foreign_wrapped.__dict__["set_prompt"] is foreign_set_prompt]
+retention.reset_for_tests()
+nothing = execution.HierarchicalCache(key_class)
+rp["skipped_with_nothing_remembered"] = [hook._arm_retention(retention_runtime, nothing, dyn_r, "not_certain", ""),
+                                         "set_prompt" in nothing.__dict__]
+out["retention_preconditions"] = rp
+
+# The armed set_prompt on the real caches: a prepared run is remembered; a later run that keys
+# "a" with a NaN (as a partial run keys the Editor) keeps "a" and "b"'s earlier entries alive
+# through each cache's own decision, and no node id holds them.
+try:
+    from comfy_execution.utils import current_prompt_id
+except ImportError:
+    current_prompt_id = None
+
+
+class Changed:
+    def __init__(self, nan=()):
+        self.nan, self.is_changed = set(nan), {}
+
+    async def get(self, node_id):
+        return float("nan") if node_id in self.nan else False
+
+
+def new_cache(kind):
+    if kind == "classic":
+        return execution.HierarchicalCache(key_class)
+    if kind == "lru":
+        return execution.LRUCache(key_class, 0)
+    return caching.RAMPressureCache(key_class)
+
+
+def release(cache, kind):
+    cache.clean_unused()
+    if kind == "ram":
+        cache.ram_release(10 ** 18)  # more than any machine has: everything inactive goes
+
+
+def carrier_plan(dyn, keyed, settle=None):
+    plan = pipeline.CarrierPlan(key="", editor_id="a", carrier_ids=["sonder-media:a:0"], carriers={
+        "sonder-media:a:0": {"class_type": "SonderMediaCarrier", "inputs": {"token": "t"}}},
+        overrides={}, restore={}, payloads={}, deferred={"sonder-media:a:0": 0} if settle else {}, settle=settle)
+    if keyed:
+        pipeline.apply_carriers(dyn, plan)
+    return plan
+
+
+async def retention_round(kind, arm=True, fault=None):
+    retention.reset_for_tests()
+    cache = new_cache(kind)
+    outcome = {}
+
+    async def in_prompt(prompt_id, body):
+        token = current_prompt_id.set(prompt_id) if current_prompt_id is not None else None
+        try:
+            return await body()
+        finally:
+            if token is not None:
+                current_prompt_id.reset(token)
+
+    dyn1 = DynamicPrompt(copy.deepcopy(prompt_r))
+
+    async def first():
+        if arm:
+            hook._arm_retention(retention_runtime, cache, dyn1, "prepared", "")
+        await cache.set_prompt(dyn1, list(prompt_r), Changed())
+        for node_id in prompt_r:
+            cache.set_local(node_id, execution.CacheEntry(ui=None, outputs=[[node_id]]))
+        outcome["old"] = {node_id: cache.cache_key_set.get_data_key(node_id) for node_id in prompt_r}
+        if hasattr(cache, "end_prompt"):
+            cache.end_prompt()
+
+    await in_prompt("p1", first)
+    outcome["remembered"] = list(retention.size())
+    dyn2 = DynamicPrompt(copy.deepcopy(prompt_r))
+
+    async def second():
+        path = "prepared" if fault in ("keying", "settle", "settle_fault", "settled") else "not_certain"
+        outcome["armed"] = hook._arm_retention(retention_runtime, cache, dyn2, path, "") if arm else "off"
+        comfy_nodes.NODE_CLASS_MAPPINGS["SonderMediaCarrier"] = carrier_module.SonderMediaCarrier
+        real_select = retention.select
+        try:
+            if fault == "keying":  # the carrier is not in the graph: it gets no key, keying rolls back
+                hook._arm_carriers(carrier_runtime, cache, dyn2, carrier_plan(dyn2, keyed=False))
+            elif fault == "settle":  # a render failure or a cancel while settling
+                hook._arm_carriers(carrier_runtime, cache, dyn2,
+                                   carrier_plan(dyn2, keyed=True, settle=lambda *args: "rollback"))
+            elif fault in ("settle_fault", "settled"):  # a pipeline fault while settling, and a clean settle
+                outcome_of_settle = "fault" if fault == "settle_fault" else ""
+                hook._arm_carriers(carrier_runtime, cache, dyn2,
+                                   carrier_plan(dyn2, keyed=True, settle=lambda *args: outcome_of_settle))
+            elif fault == "retention":
+                def broken(*args):
+                    raise RuntimeError("retention bug")
+                retention.select = broken
+            remembered_before = list(retention.size())
+            await cache.set_prompt(dyn2, list(prompt_r), Changed(nan={"a"}))
+            outcome["memory_unchanged"] = list(retention.size()) == remembered_before
+        finally:
+            retention.select = real_select
+            comfy_nodes.NODE_CLASS_MAPPINGS.pop("SonderMediaCarrier", None)
+        key_set = cache.cache_key_set
+        outcome["own_keys_only"] = "get_used_keys" not in key_set.__dict__
+        outcome["ids_hold_old_keys"] = sorted(node_id for node_id, key in key_set.keys.items()
+                                              if key in (outcome["old"]["a"], outcome["old"]["b"]))
+        if kind != "classic":
+            outcome["old_marked_current"] = sorted(
+                node_id for node_id in "ab" if cache.used_generation.get(outcome["old"][node_id]) == cache.generation)
+        release(cache, kind)
+        outcome["kept"] = sorted(node_id for node_id, key in outcome["old"].items() if key in cache.cache)
+
+    await in_prompt("p2", second)
+    del outcome["old"]
+    return outcome
+
+
+arm_rounds = {}
+for kind in ("classic", "lru", "ram"):
+    arm_rounds[kind] = asyncio.run(retention_round(kind))
+    arm_rounds[kind + " stock"] = asyncio.run(retention_round(kind, arm=False))
+    for fault in ("keying", "settle", "retention", "settle_fault", "settled"):
+        arm_rounds[f"{kind} {fault}"] = asyncio.run(retention_round(kind, fault=fault))
+retention.reset_for_tests()
+out["retention_rounds"] = arm_rounds
+
 # Install: idempotent, not stacked.
 first = hook.install(execution)
 hooked = execution.IsChangedCache
@@ -1128,6 +1392,87 @@ def test_carriers_are_planned_only_on_a_stock_unarmed_cache_with_the_carrier_reg
         "subclass": "cache_type", "armed": "set_prompt_armed", "no_gate": "carrier_gate",
         "foreign_class": "carrier_class_missing",
     }
+
+
+def test_the_retention_gate_passes_installed_and_names_each_token_of_the_installed_form(result):
+    assert result["retention_gate_installed"] is None
+    owners = {"BasicCache._clean_cache": "retention BasicCache._clean_cache",
+              "LRUCache.set_prompt": "retention LRUCache.set_prompt",
+              "LRUCache.clean_unused": "retention LRUCache.clean_unused",
+              "RAMPressureCache.ram_release": "retention RAMPressureCache.ram_release",
+              "BasicCache.set_prompt": "retention BasicCache.set_prompt keys"}
+    mutants = result["retention_token_mutants"]
+    assert len(mutants) >= 11  # 11 tokens on the single form, 15 on turns
+    for name, reason in mutants.items():
+        assert reason == owners[name.split(":")[0]], name
+
+
+def test_the_retention_gate_names_each_other_mutation(result):
+    expected = {
+        "order": "retention execute_async order",
+        "used_keys": "retention CacheKeySet.get_used_keys",
+        "used_keys_override": "retention CacheKeySetInputSignature.get_used_keys overridden",
+        "basic_clean": "retention BasicCache.clean_unused",
+        "hierarchical_clean": "retention HierarchicalCache._clean_cache overridden",
+        "hierarchical_set_prompt": "retention HierarchicalCache.set_prompt overridden",
+        "set_prompt_signature": "retention BasicCache.set_prompt signature",
+        "get_data_key": "retention CacheKeySet.get_data_key",
+        "lru_init": "retention LRUCache.used_generation",
+        "lru_mark": "retention LRUCache._mark_used",
+        "ram_set_prompt": "retention RAMPressureCache.set_prompt",
+        "ram_clean": "retention RAMPressureCache.clean_unused",
+        "callers": "retention get_used_keys callers",
+    }
+    if result["form"] == "turns":
+        expected["cache_key_set"] = "retention BasicCache.cache_key_set"
+    assert result["retention_mutants"] == expected
+
+
+def test_a_failed_retention_gate_disables_only_retention(result):
+    assert result["retention_on"] is True
+    assert result["retention_off"] == [True, True]
+
+
+def test_retention_arms_only_on_a_stock_cache_nothing_else_wrapped(result):
+    assert result["retention_preconditions"] == {
+        "classic": "", "lru": "", "ram": "", "id_keys": "cache_type", "subclass": "cache_type",
+        "armed": "set_prompt_armed", "no_gate": "retention_gate", "own_arm": "",
+        "another_prompts_arm": "set_prompt_armed",
+        "replaced LRUCache.clean_unused": "cache_type", "replaced RAMPressureCache.ram_release": "cache_type",
+        "replaced HierarchicalCache._clean_cache": "cache_type",
+        # A foreign wrapper is never replaced; a skipped run with nothing remembered arms nothing.
+        "foreign_arm_refused": ["set_prompt_armed", True],
+        "skipped_with_nothing_remembered": ["nothing_remembered", False],
+    }
+
+
+def test_retention_keeps_earlier_entries_by_key_and_every_fault_leaves_stock(result):
+    rounds = result["retention_rounds"]
+    for kind in ("classic", "lru", "ram"):
+        kept = rounds[kind]
+        # Remembered from the prepared run; "a" and "b" (keyed with the NaN now) are kept, and
+        # no node id holds their keys.
+        assert kept["remembered"] == [3, 0] and kept["armed"] == ""
+        assert kept["kept"] == ["a", "b", "c"] and kept["ids_hold_old_keys"] == [], (kind, kept)
+        if kind == "classic":
+            assert kept["own_keys_only"] is False  # the keep set answers the kept keys too
+        else:
+            assert kept["own_keys_only"] is True and kept["old_marked_current"] == ["a", "b"], (kind, kept)
+        # Stock (no arm), and each fault: only "c", which holds its own key, stays; the key set
+        # and the generation marks are stock's, and the memory is as before.
+        for name in ("stock", "keying", "settle", "retention"):
+            row = rounds[f"{kind} {name}"]
+            assert row["kept"] == ["c"] and row["own_keys_only"] is True and row["ids_hold_old_keys"] == [], (
+                kind, name, row)
+            assert row["memory_unchanged"] is True, (kind, name, row)
+            if kind != "classic":
+                assert row["old_marked_current"] == [], (kind, name, row)
+        # A pipeline fault while settling: what was kept stays kept (harmless), but nothing
+        # is remembered. A clean settle remembers the carrier too (the control).
+        faulted, settled = rounds[f"{kind} settle_fault"], rounds[f"{kind} settled"]
+        assert faulted["kept"] == ["a", "b", "c"] and faulted["ids_hold_old_keys"] == [], (kind, faulted)
+        assert faulted["memory_unchanged"] is True, (kind, faulted)
+        assert settled["kept"] == ["a", "b", "c"] and settled["memory_unchanged"] is False, (kind, settled)
 
 
 def test_install_is_idempotent_and_subclasses_the_stock_class(result):

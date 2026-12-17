@@ -222,8 +222,11 @@ def test_the_launcher_check_is_reused_while_unchanged_and_survives_a_failed_attr
     real = sdk_templates._check_template
     monkeypatch.setattr(sdk_templates, "_check_template", lambda *a, **kw: calls.append(1) or real(*a, **kw))
     lookup = lambda name: None if name in world.missing_classes else CLASSES.get(name, object)  # noqa: E731
-    first = sdk_templates.check_template(world.template_id, class_lookup=CLASSES.get, describe=describe, node_lookup=lookup)
-    again = sdk_templates.check_template(world.template_id, class_lookup=CLASSES.get, describe=describe, node_lookup=lookup)
+    # One bound method: the reuse key holds the lookups' ids, and a fresh ``CLASSES.get``
+    # per call matches only when the allocator happens to reuse the freed address.
+    classes = CLASSES.get
+    first = sdk_templates.check_template(world.template_id, class_lookup=classes, describe=describe, node_lookup=lookup)
+    again = sdk_templates.check_template(world.template_id, class_lookup=classes, describe=describe, node_lookup=lookup)
     assert first == again and len(calls) == 1
     choose(world, "clean")  # new values: computed again
     sdk_templates.check_template(world.template_id, class_lookup=CLASSES.get, describe=describe, node_lookup=lookup)

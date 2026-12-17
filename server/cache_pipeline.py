@@ -42,6 +42,11 @@ Editor's text and number outputs without touching that guard:
    from ComfyUI's cache on a hit, by rendering on a miss, before any node runs.
    A deferred slot without an identity or a gaining consumer is rendered here.
    The media pass is isolated like the bridge and identity passes.
+8. **Retention** (cache gaps Phase 2): a prepared run, and a skipped one
+   (except ``concurrent_workflows``), asks the hook (``MediaHost.retain``) to
+   keep the entries earlier prepared runs stored for nodes this prompt does not
+   hold, so a partial run does not release the rest of the workflow
+   (``server/cache_retention.py``). It changes no key and nothing a node reads.
 
 Fail-open: anything this module cannot prove leaves the prompt exactly as
 submitted. **A miss is acceptable; a false hit never is.** Only an exception
@@ -161,6 +166,10 @@ class MediaHost:
     # Phase 4b: the hook's deferral gate passed, so the Editor may leave its render
     # and mix for ``set_prompt`` to settle.
     defer: bool = False
+    # Cache gaps Phase 2: ``retain(path, key)`` arms this prompt's ``set_prompt`` to keep
+    # the entries earlier prepared runs stored for nodes it does not hold; "" when
+    # armed, else why not. None when the hook's retention gate failed.
+    retain: Callable[[str, str], str] | None = None
 
 
 @dataclass
@@ -1276,6 +1285,41 @@ def rollback_carriers(dynprompt: Any, plan: CarrierPlan) -> None:
         dynprompt.__dict__["get_real_node_id"] = plan.previous_real
 
 
+# --- Retention (cache gaps Phase 2) ------------------------------------------------
+
+# Skips that keep nothing: with several workflows in flight the caches' protection of the
+# current prompt is not one prompt's, so nothing is kept for it either. The cheaper skips
+# run before that check, so a skip asks only while one workflow can be in flight.
+_NO_RETENTION = frozenset({"concurrent_workflows"})
+
+
+def _one_workflow(runtime: ExecutorRuntime) -> bool:
+    """Whether only one workflow can be in flight now (always, on the ``single`` form). Never raises."""
+    try:
+        return runtime.single_workflow is None or bool(runtime.single_workflow())
+    except Exception:
+        return False
+
+
+def _request_retention(media: MediaHost | None, key: str, path: str, record: dict[str, Any]) -> None:
+    """Ask the hook to keep earlier entries in this prompt's keying. Never raises.
+
+    ``path`` is ``PREPARED`` (the hook also remembers this run once its keys
+    settle) or the reason preparation skipped. Retention changes no node's key
+    and nothing a node reads; it only keeps entries alive that a later run's own
+    keys may equal (``server/cache_retention.py``).
+    """
+    if media is None or media.retain is None:
+        return
+    try:
+        reason = media.retain(path, key)
+    except Exception as exc:
+        reason = "retention_error"
+        record["retention_error"] = type(exc).__name__
+        logger.debug("Sonder cache pipeline: retention was not armed", exc_info=True)
+    record["retention"] = {"path": path, "kept": 0, **({"reason": reason} if reason else {})}
+
+
 # --- Preparation -------------------------------------------------------------------
 
 
@@ -1493,10 +1537,13 @@ def prepare(runtime: ExecutorRuntime, prompt_id: str, dynprompt: Any, media: Med
         record.update(outcome=PREPARED, substituted=substituted, skipped=len(skips))
         for item in skips:
             record["skip_reasons"][item["reason"]] = record["skip_reasons"].get(item["reason"], 0) + 1
+        _request_retention(media, key, PREPARED, record)
         return record
     except _Skip as skip:
         record.update(outcome=SKIPPED, reason=skip.reason)
         _note_reason(skip.reason)
+        if skip.reason not in _NO_RETENTION and _one_workflow(runtime):
+            _request_retention(media, key, skip.reason, record)
         return record
     except BaseException as exc:
         # The hook's guard decides what happens; the record says what it was.

@@ -53,6 +53,14 @@ Narrow by construction, in the ``kj_preview_adapter`` pattern:
   previous prompt's unused entries are not resident during the render. The
   executor is read from the awaiting ``execute_async`` frame. A failed gate
   disables only the early release.
+- **Retention** (``check_retention``, a seventh gate, cache gaps Phase 2): a
+  partial run keeps the entries an earlier prepared run stored for nodes it
+  does not run (``cache_retention``). The armed ``set_prompt`` is one per
+  prompt (``_Armed``): carriers, retention or both. After the stock keying it
+  keeps each selected key alive through the cache's own decision, never a node
+  id: Classic's keep set (this prompt's ``get_used_keys``), LRU and RAM's
+  generation mark. A rollback undoes both; a prepared run that settled is
+  remembered. A failed gate disables only retention.
 
 Expiry: retire this hook when ComfyUI offers a supported hook that runs after
 the ``DynamicPrompt`` exists and before ``set_prompt`` builds cache keys.
@@ -68,7 +76,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-from . import cache_pipeline
+from . import cache_pipeline, cache_retention
 
 logger = logging.getLogger(__name__)
 
@@ -768,6 +776,155 @@ def _carrier_precondition(carriers: dict[str, Any] | None, outputs_cache: Any) -
     return ""
 
 
+# Retention (cache gaps Phase 2) keeps an entry alive through the decision each cache type
+# makes itself, after the stock keying and before execute_async's clean_unused:
+# Classic drops every entry outside the live prompts' get_used_keys(); LRU and RAM drop or
+# release by used_generation[key] against this prompt's generation. Separate tokens per
+# form (``single``: 0.47 and older; ``turns``: 0.48 and newer).
+_RETENTION_CLEAN_CACHE = {
+    SINGLE: ("preserve_keys = set(self.cache_key_set.get_used_keys())",
+             "if key not in preserve_keys:", "del self.cache[key]"),
+    TURNS: ("for _, cache_key_set, _ in self.prompts.values():",
+            "preserve_keys.update(cache_key_set.get_used_keys())",
+            "if key not in preserve_keys:", "del self.cache[key]"),
+}
+_RETENTION_LRU_SET_PROMPT = {
+    SINGLE: ("await super().set_prompt(dynprompt, node_ids, is_changed_cache)", "self.generation += 1",
+             "self._mark_used(node_id)"),
+    TURNS: ("await super().set_prompt(dynprompt, node_ids, is_changed_cache)", "self.generation += 1",
+            "self.bound_generation[current_prompt_id.get()] = self.generation", "self._mark_used(node_id)"),
+}
+_RETENTION_LRU_CLEAN = {
+    SINGLE: ("self.min_generation < self.generation", "self.used_generation[key] < self.min_generation"),
+    TURNS: ("self.min_generation < self.active_generation()", "self.used_generation[key] < self.min_generation"),
+}
+_RETENTION_RAM_RELEASE = {
+    SINGLE: ("if not free_active and self.used_generation[key] == self.generation:",),
+    TURNS: ("active_generation = self.active_generation()",
+            "if not free_active and self.used_generation[key] >= active_generation:"),
+}
+_RETENTION_EXECUTE_ASYNC_ORDER = (
+    "await cache.set_prompt(dynamic_prompt, prompt.keys(), is_changed_cache)",
+    "cache.clean_unused()",
+)
+
+
+def _ordered(function: Any, tokens: tuple[str, ...]) -> bool:
+    return _out_of_order(_source(function), tokens) is None
+
+
+def check_retention(execution: Any) -> str | None:
+    """None when a prompt's keep decisions can be extended by key, as ``_retain`` does, else the reason.
+
+    Separate from the other gates: a mismatch only stops retention; a partial
+    run then releases the entries of the nodes it does not run, as before.
+    """
+    try:
+        caching = sys.modules.get("comfy_execution.caching")
+        if caching is None:
+            from comfy_execution import caching
+        form = _executor_form(execution)
+        basic, hierarchical = caching.BasicCache, caching.HierarchicalCache
+        lru, ram = caching.LRUCache, caching.RAMPressureCache
+        if not _ordered(execution.PromptExecutor.execute_async, _RETENTION_EXECUTE_ASYNC_ORDER):
+            return "retention execute_async order"
+        # The keys this prompt builds are its own key set, read back after keying.
+        if _params(basic.set_prompt) != ["self", "dynprompt", "node_ids", "is_changed_cache"]:
+            return "retention BasicCache.set_prompt signature"
+        if not _ordered(basic.set_prompt, _SET_PROMPT_ORDER[form]):
+            return "retention BasicCache.set_prompt keys"
+        if form == TURNS:
+            key_set = vars(basic).get("cache_key_set")
+            if not isinstance(key_set, property) or (
+                    "return self.prompts[current_prompt_id.get()][1]" not in _source(key_set.fget)):
+                return "retention BasicCache.cache_key_set"
+        if "set_prompt" in vars(hierarchical):
+            return "retention HierarchicalCache.set_prompt overridden"
+        if "return self.keys.get(node_id, None)" not in _source(caching.CacheKeySet.get_data_key):
+            return "retention CacheKeySet.get_data_key"
+        # Classic: the keep set is get_used_keys, which nothing else reads and no key class overrides.
+        if "return self.keys.values()" not in _source(caching.CacheKeySet.get_used_keys):
+            return "retention CacheKeySet.get_used_keys"
+        if "get_used_keys" in vars(caching.CacheKeySetInputSignature):
+            return "retention CacheKeySetInputSignature.get_used_keys overridden"
+        if not _ordered(basic._clean_cache, _RETENTION_CLEAN_CACHE[form]):
+            return "retention BasicCache._clean_cache"
+        if "self._clean_cache()" not in _source(basic.clean_unused):
+            return "retention BasicCache.clean_unused"
+        for name in ("_clean_cache", "clean_unused"):
+            if name in vars(hierarchical):
+                return f"retention HierarchicalCache.{name} overridden"
+        if _source(caching).count("get_used_keys(") != 2 or "get_used_keys" in _source(execution):
+            return "retention get_used_keys callers"
+        # LRU and RAM: an entry is dropped by its generation mark, set as _mark_used sets it.
+        if "self.used_generation = {}" not in _source(lru.__init__):
+            return "retention LRUCache.used_generation"
+        if "self.used_generation[cache_key] = self.generation" not in _source(lru._mark_used):
+            return "retention LRUCache._mark_used"
+        if not _ordered(lru.set_prompt, _RETENTION_LRU_SET_PROMPT[form]):
+            return "retention LRUCache.set_prompt"
+        if not _ordered(lru.clean_unused, _RETENTION_LRU_CLEAN[form]):
+            return "retention LRUCache.clean_unused"
+        if "await super().set_prompt(dynprompt, node_ids, is_changed_cache)" not in _source(ram.set_prompt):
+            return "retention RAMPressureCache.set_prompt"
+        ram_clean = _source(ram.clean_unused)
+        if "_clean_cache" in ram_clean or "used_generation" in ram_clean:
+            return "retention RAMPressureCache.clean_unused"
+        if not _ordered(ram.ram_release, _RETENTION_RAM_RELEASE[form]):
+            return "retention RAMPressureCache.ram_release"
+        return None
+    except Exception as exc:
+        return f"retention gate error: {type(exc).__name__}"
+
+
+def _retention_runtime(execution: Any) -> dict[str, Any] | None:
+    """What the hook needs to retain entries, or None (logged once) when the gate fails."""
+    reason = check_retention(execution)
+    if reason is None:
+        try:
+            from comfy_execution import caching
+            types_ = {getattr(caching, name): getattr(caching, name).set_prompt for name in _CARRIER_CACHE_TYPES}
+            # The methods the gate read, per cache type: one replaced after install refuses the arm.
+            decides = {caching.HierarchicalCache: ("_clean_cache", "clean_unused"),
+                       caching.LRUCache: ("clean_unused",),
+                       caching.RAMPressureCache: ("clean_unused", "ram_release")}
+            return {
+                "cache_types": types_,
+                "decides": {cache_type: {name: getattr(cache_type, name) for name in names}
+                            for cache_type, names in decides.items()},
+                "key_class": caching.CacheKeySetInputSignature,
+                "lru": caching.LRUCache,
+            }
+        except Exception as exc:
+            reason = f"retention runtime: {type(exc).__name__}"
+    logger.info("Sonder cache pipeline: after running one output or group, the next full run recomputes "
+                "nodes after the Sonder Editor on this ComfyUI (%s).", reason)
+    return None
+
+
+def _retention_precondition(retention: dict[str, Any] | None, outputs_cache: Any, dynprompt: Any) -> str:
+    """Empty when this prompt's outputs cache can retain entries, else the reason code.
+
+    Checked by every arm itself: a stock cache type whose keying and keep
+    decisions are the ones the gate read, and a ``set_prompt`` nothing else wraps
+    (this prompt's own armed one is fine).
+    """
+    if retention is None:
+        return "retention_gate"
+    cache_type = type(outputs_cache)
+    if cache_type not in retention["cache_types"] or getattr(outputs_cache, "key_class", None) is not retention["key_class"]:
+        return "cache_type"
+    if cache_type.set_prompt is not retention["cache_types"][cache_type]:
+        return "cache_type"
+    if any(getattr(cache_type, name, None) is not method
+           for name, method in retention["decides"].get(cache_type, {}).items()):
+        return "cache_type"
+    current = getattr(outputs_cache, "__dict__", {}).get("set_prompt")
+    if current is not None and getattr(getattr(current, "_sonder_armed", None), "dynprompt", None) is not dynprompt:
+        return "set_prompt_armed"
+    return ""
+
+
 def _note_rollback(key: str, exc: BaseException | None, reason: str = "keying_rolled_back") -> None:
     """Merge a carrier rollback into the run's preparation record (note_preparation replaces it)."""
     try:
@@ -785,34 +942,189 @@ def _note_rollback(key: str, exc: BaseException | None, reason: str = "keying_ro
         logger.debug("Sonder cache pipeline could not record a carrier rollback", exc_info=True)
 
 
+class _Armed:
+    """This prompt's one armed ``set_prompt`` (cache gaps D4): carriers, retention, or both.
+
+    Each arm sets its part; the ``set_prompt`` reads them when ComfyUI calls it,
+    so the order of the arms does not matter.
+    """
+
+    def __init__(self, dynprompt: Any):
+        self.dynprompt = dynprompt
+        self.carriers: dict[str, Any] | None = None  # the carrier runtime, with a plan
+        self.plan: Any = None
+        self.retention: dict[str, Any] | None = None  # the retention runtime, with a path
+        self.path: str | None = None  # "prepared", or the reason preparation skipped
+        self.key = ""  # the run's key, for its record
+
+
+def _armed_for(outputs_cache: Any, dynprompt: Any) -> _Armed:
+    """This prompt's armed state on ``outputs_cache``, installing the one-shot ``set_prompt`` once."""
+    current = outputs_cache.__dict__.get("set_prompt")
+    state = getattr(current, "_sonder_armed", None)
+    if isinstance(state, _Armed) and state.dynprompt is dynprompt:
+        return state
+    state = _Armed(dynprompt)
+    function = _armed_set_prompt(state, outputs_cache)
+    function._sonder_armed = state
+    outputs_cache.set_prompt = function
+    return state
+
+
 def _arm_carriers(carriers: dict[str, Any], outputs_cache: Any, dynprompt: Any, plan: Any) -> None:
     """Arm this prompt's outputs cache to key ``plan``'s carriers in its next ``set_prompt``.
 
-    A one-shot instance attribute: it removes itself when called, and passes any
-    other prompt straight to the stock method. The stock method runs with the
-    carrier ids appended, so carriers are keyed like any node (and LRU and RAM
-    mark them used); then each carrier's entry is stored, holding the same
-    object as the Editor's memo. If keying fails, the graph is rolled back with
-    dictionary operations, while no key is being built, and the stock method runs
-    again with the submitted ids: every consumer then misses on its own inputs.
+    The stock method runs with the carrier ids appended, so carriers are keyed
+    like any node (and LRU and RAM mark them used); then each carrier's entry is
+    stored, holding the same object as the Editor's memo. If keying fails, the
+    graph is rolled back with dictionary operations, while no key is being
+    built, and the stock method runs again with the submitted ids: every
+    consumer then misses on its own inputs.
     """
-    stock = type(outputs_cache).set_prompt
-    entry = carriers["entry"]
-    early = carriers.get("early_release")
-    carrier_ids = list(plan.carrier_ids)
+    state = _armed_for(outputs_cache, dynprompt)
+    state.carriers, state.plan = carriers, plan
 
-    def roll_back(is_changed_cache) -> None:
-        cache_pipeline.rollback_carriers(dynprompt, plan)
-        memo = getattr(is_changed_cache, "is_changed", None)
-        if isinstance(memo, dict):
-            for node_id in (*carrier_ids, *plan.restore):
-                memo.pop(node_id, None)
-        plan.payloads.clear()
+
+def _arm_retention(retention: dict[str, Any] | None, outputs_cache: Any, dynprompt: Any, path: str,
+                   key: str) -> str:
+    """Arm this prompt's outputs cache to keep earlier entries alive; "" when armed, else why not.
+
+    ``path`` is ``"prepared"`` (the run is then remembered once its keys
+    settle) or the reason preparation skipped. A skipped run arms only when
+    something it could keep is remembered for this cache.
+    """
+    reason = _retention_precondition(retention, outputs_cache, dynprompt)
+    if reason:
+        return reason
+    if path != cache_pipeline.PREPARED and not cache_retention.worth_arming(
+            outputs_cache, dynprompt.get_original_prompt()):
+        return "nothing_remembered"
+    state = _armed_for(outputs_cache, dynprompt)
+    state.retention, state.path, state.key = retention, path, key
+    return ""
+
+
+_ABSENT = object()
+
+
+def _note_retention(key: str, fields: dict[str, Any]) -> None:
+    """Merge what ``set_prompt`` kept into the run's preparation record (tests, kits). Never raises."""
+    if not key:
+        return
+    try:
+        from . import sdk_runs
+        record = sdk_runs.preparation(key) or {}
+        retention = dict(record.get("retention") or {})
+        retention.update(fields)
+        record["retention"] = retention
+        sdk_runs.note_preparation(key, record)
+    except Exception:
+        logger.debug("Sonder cache pipeline could not record retention", exc_info=True)
+
+
+def _retain(state: _Armed, outputs_cache: Any) -> dict[str, Any] | None:
+    """Keep the remembered entries this prompt does not hold, after the stock keying. Never raises.
+
+    Classic: this prompt's key set answers ``get_used_keys`` with its own keys
+    and the kept ones (``_clean_cache``'s keep set). LRU and RAM: each kept key
+    is marked used in this prompt's generation, as ``_mark_used`` marks a node's.
+    Nothing enters the key set's ``keys``, so no node id holds a kept key. The
+    undo record, or None when nothing was applied.
+    """
+    if state.path is None or state.retention is None:
+        return None
+    undo: dict[str, Any] = {"key_set": None, "marks": {}}
+    try:
+        key_set = outputs_cache.cache_key_set
+        prompt = state.dynprompt.get_original_prompt()
+        keys = cache_retention.select(outputs_cache, prompt, key_set.get_used_keys(), outputs_cache.cache,
+                                      key_set.get_data_key)
+        if keys:
+            if isinstance(outputs_cache, state.retention["lru"]):
+                generation, marks = outputs_cache.generation, outputs_cache.used_generation
+                for key in keys:
+                    undo["marks"][key] = marks.get(key, _ABSENT)
+                    marks[key] = generation
+            else:
+                # The stock body (gated: ``return self.keys.values()``) over the dict, not the
+                # key set: a closure on the key set would make it a reference cycle.
+                own, kept = key_set.keys, tuple(keys)
+
+                def get_used_keys():
+                    return [*own.values(), *kept]
+
+                undo["key_set"] = key_set
+                key_set.get_used_keys = get_used_keys
+        _note_retention(state.key, {"kept": len(keys)})
+        logger.debug("Sonder cache pipeline: kept %d earlier entries (%s)", len(keys), state.path)
+        return undo
+    except Exception as exc:
+        _unretain(outputs_cache, undo)
+        _note_retention(state.key, {"kept": 0, "reason": "retention_error", "error": type(exc).__name__})
+        logger.debug("Sonder cache pipeline: retention failed; earlier entries are released as before",
+                     exc_info=True)
+        return None
+
+
+def _unretain(outputs_cache: Any, undo: dict[str, Any] | None) -> None:
+    """Undo ``_retain``: the key set's own ``get_used_keys`` and the generation marks it set."""
+    if not undo:
+        return
+    key_set = undo.get("key_set")
+    if key_set is not None:
+        key_set.__dict__.pop("get_used_keys", None)
+    marks = getattr(outputs_cache, "used_generation", None)
+    for key, previous in undo.get("marks", {}).items():
+        if previous is _ABSENT:
+            marks.pop(key, None)
+        else:
+            marks[key] = previous
+
+
+def _remember(state: _Armed, outputs_cache: Any, plan: Any) -> None:
+    """After a prepared run's keys settled: what it submitted and the keys it got. Never raises."""
+    if state.path != cache_pipeline.PREPARED or state.retention is None:
+        return
+    try:
+        key_set = outputs_cache.cache_key_set
+        prompt = state.dynprompt.get_original_prompt()
+        keys = {node_id: key_set.get_data_key(node_id) for node_id in prompt}
+        carriers = {carrier_id: (plan.editor_id, key_set.get_data_key(carrier_id))
+                    for carrier_id in (plan.carrier_ids if plan is not None else ())}
+        cache_retention.remember(outputs_cache, prompt, keys, carriers)
+    except Exception:
+        logger.debug("Sonder cache pipeline: this run's keys were not remembered", exc_info=True)
+
+
+def _armed_set_prompt(state: _Armed, outputs_cache: Any) -> Any:
+    """The one-shot ``set_prompt``: it removes itself when called, and passes any other prompt
+    straight to the stock method."""
+    stock = type(outputs_cache).set_prompt
+    dynprompt = state.dynprompt
 
     async def set_prompt(prompt_dynprompt, node_ids, is_changed_cache):
         outputs_cache.__dict__.pop("set_prompt", None)
         if prompt_dynprompt is not dynprompt:
             return await stock(outputs_cache, prompt_dynprompt, node_ids, is_changed_cache)
+        plan, carriers = state.plan, state.carriers
+        submitted = list(node_ids)
+        if plan is None or carriers is None:
+            await stock(outputs_cache, prompt_dynprompt, submitted, is_changed_cache)
+            _retain(state, outputs_cache)
+            _remember(state, outputs_cache, None)
+            return None
+        entry = carriers["entry"]
+        early = carriers.get("early_release")
+        carrier_ids = list(plan.carrier_ids)
+
+        def roll_back(is_changed_cache) -> None:
+            cache_pipeline.rollback_carriers(dynprompt, plan)
+            memo = getattr(is_changed_cache, "is_changed", None)
+            if isinstance(memo, dict):
+                for node_id in (*carrier_ids, *plan.restore):
+                    memo.pop(node_id, None)
+            plan.payloads.clear()
+
         # execute_async awaits this directly: its frame names the executor (the RAM headroom).
         # Early release only; expiry with it (see _EARLY_RELEASE_EXECUTE_ASYNC_ORDER).
         executor = None
@@ -823,7 +1135,6 @@ def _arm_carriers(carriers: dict[str, Any], outputs_cache: Any, dynprompt: Any, 
                 frame = None
             executor = _awaiting_executor(early, frame, outputs_cache)
             del frame
-        submitted = list(node_ids)
         try:
             await stock(outputs_cache, prompt_dynprompt, submitted + carrier_ids, is_changed_cache)
             key_set = outputs_cache.cache_key_set
@@ -834,6 +1145,8 @@ def _arm_carriers(carriers: dict[str, Any], outputs_cache: Any, dynprompt: Any, 
             logger.debug("Sonder cache pipeline: carrier keying failed; Editor media runs uncached", exc_info=True)
             _note_rollback(plan.key, exc)
             return await stock(outputs_cache, prompt_dynprompt, submitted, is_changed_cache)
+        # Retention before anything can release: the settle's early release calls clean_unused.
+        retained = _retain(state, outputs_cache)
         # An optimisation: a carrier whose entry is stored never executes. Each
         # carrier on its own, so one that fails (or is deferred) never stops another.
         for carrier_id, payload in list(plan.payloads.items()):
@@ -851,7 +1164,11 @@ def _arm_carriers(carriers: dict[str, Any], outputs_cache: Any, dynprompt: Any, 
             release = None
             if early is not None:
                 release = lambda: _release_obsolete(early, outputs_cache, executor)  # noqa: E731
-            if settle(outputs_cache, entry, release) == "rollback":
+            settled = settle(outputs_cache, entry, release)
+            if settled == "rollback":
+                _unretain(outputs_cache, retained)
+                if retained is not None:
+                    _note_retention(state.key, {"kept": 0, "reason": "settle_rolled_back"})
                 roll_back(is_changed_cache)
                 # The Editor failed (stored for replay): its value substitutions go too, so
                 # every consumer waits for the scheduled Editor, as after a failed early run.
@@ -862,8 +1179,12 @@ def _arm_carriers(carriers: dict[str, Any], outputs_cache: Any, dynprompt: Any, 
                         memo.pop(node_id, None)
                 _note_rollback(plan.key, None, "settle_rolled_back")
                 return await stock(outputs_cache, prompt_dynprompt, submitted, is_changed_cache)
+            if settled:
+                return None  # a fault: the safety nets settle the slots; nothing is remembered
+        _remember(state, outputs_cache, plan)
+        return None
 
-    outputs_cache.set_prompt = set_prompt
+    return set_prompt
 
 
 def _single_workflow(execution: Any) -> Any:
@@ -925,6 +1246,7 @@ def _guarded_prepare(prompt_id: Any, dynprompt: Any, outputs_cache: Any) -> None
         runtime = _INSTALLED.get("runtime")
         null_cache = _INSTALLED.get("null_cache")
         carriers = _INSTALLED.get("carriers")
+        retention = _INSTALLED.get("retention")
     if runtime is None:
         return
     started = time.perf_counter()
@@ -934,7 +1256,9 @@ def _guarded_prepare(prompt_id: Any, dynprompt: Any, outputs_cache: Any) -> None
         media = cache_pipeline.MediaHost(
             reason=_carrier_precondition(carriers, outputs_cache),
             arm=lambda plan: _arm_carriers(carriers, outputs_cache, dynprompt, plan),
-            defer=bool(carriers and carriers.get("defer")))
+            defer=bool(carriers and carriers.get("defer")),
+            retain=(lambda path, key: _arm_retention(retention, outputs_cache, dynprompt, path, key))
+            if retention is not None else None)
         cache_pipeline.prepare(runtime, str(prompt_id), dynprompt, media)
     except runtime.interrupt_type:
         # Raising cleared ComfyUI's flag: set it again so the first scheduled node stops.
@@ -1022,9 +1346,10 @@ def install(execution: Any = None, prompt_server: Any = None) -> dict[str, Any]:
         with _LOCK:
             runtime = _build_runtime(execution, _INSTALLED.get("prompt_server"))
             carriers = _carrier_runtime(execution, current)
+            retention = _retention_runtime(execution)
             hooked = _make_subclass(current)
             _INSTALLED.update(execution=execution, stock=current, hooked=hooked, runtime=runtime,
-                              null_cache=execution.NullCache, carriers=carriers)
+                              null_cache=execution.NullCache, carriers=carriers, retention=retention)
             execution.IsChangedCache = hooked
         return _set(STATE_OK)
     except Exception:
@@ -1060,6 +1385,7 @@ def uninstall_for_tests() -> None:
         _STATUS["state"] = STATE_ABSENT
         _FAULT_LOGGED = False
         _EARLY_RELEASE_SKIP_LOGGED = False
+    cache_retention.reset_for_tests()
 
 
 def reset_for_tests() -> None:

@@ -78,19 +78,21 @@ CASES_BY_MODE = {
                 "identity", "identity_lazy", "identity_safety", "identity_shapes",
                 "content", "content_negative", "content_shapes", "content_safety",
                 "deferred", "deferred_shapes", "deferred_safety", "deferred_memory",
-                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals"],
+                "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals",
+                "partial_runs", "partial_shapes", "partial_memory"],
     "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory",
-            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals"],
+            "cancel_once", "cancel_keying", "cancel_other", "workflow_limit", "graph_reader", "router_literals",
+            "partial_runs", "partial_memory"],
     "ram": ["acceptance", "cancel", "errors", "ram", "bridges", "bridges_real", "bridges_snapshot", "bridges_ram",
             "identity", "identity_ram", "content", "content_safety", "deferred", "deferred_safety",
             "deferred_memory", "cancel_once", "cancel_keying", "cancel_other", "workflow_limit",
-            "graph_reader", "router_literals"],
+            "graph_reader", "router_literals", "partial_runs"],
     # RAM with main.py's default headroom (the harness default is 0), so the early release
     # frees inactive entries in these cases as it does in production.
     "ram-production": ["cancel", "errors", "content_safety", "deferred", "deferred_safety", "graph_reader",
-                       "router_literals"],
+                       "router_literals", "partial_runs"],
     "none": ["acceptance", "bridges", "identity", "content", "deferred", "workflow_limit", "graph_reader",
-             "router_literals"],
+             "router_literals", "partial_runs"],
 }
 # A pytest arm -> (the helper's cache mode, extra environment).
 HELPER_MODE = {"ram-production": ("ram", {"SONDER_CACHE_PIPELINE_RAM_HEADROOM": "production"})}
