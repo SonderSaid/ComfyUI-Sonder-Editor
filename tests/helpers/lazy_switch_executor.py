@@ -11,8 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 comfy, repo = sys.argv[1:]
-sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy)
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat
+compat.use_cpu()
 
 import execution
 import nodes
@@ -157,7 +159,7 @@ async def run_case(name, prompt, expected_sources=(), expected_outputs=None, err
     sunk.clear()
     sdk_runs.reset_for_tests()
     valid, validation_error, outputs, node_errors = await execution.validate_prompt(name, prompt, None)
-    executor = None
+    ran = None
     if valid and queue_key:
         # What the prompt-queue hook does when ComfyUI takes the prompt off its queue.
         sdk_runs.open_release(queue_key, name, prompt)
@@ -166,8 +168,8 @@ async def run_case(name, prompt, expected_sources=(), expected_outputs=None, err
             SimpleNamespace(client_id=None, send_sync=Mock(), last_node_id=None),
             cache_type=execution.CacheType.NONE, cache_args={"ram": 0, "ram_inactive": 0},
         )
-        await executor.execute_async(prompt, name, execute_outputs=outputs)
-    messages = executor.status_messages if executor else []
+        ran = await compat.execute(execution, executor, prompt, name, outputs=outputs)
+    messages = ran.status_messages if ran else []
     outcome = {"name": name, "valid": valid, "sources": sorted(executed), "outputs": dict(sunk)}
     try:
         if error == "validation":
@@ -175,7 +177,7 @@ async def run_case(name, prompt, expected_sources=(), expected_outputs=None, err
             assert "subject" in node_errors, node_errors
             assert not executed and not sunk
         elif error == "execution":
-            assert valid and executor is not None and not executor.success, (validation_error, messages)
+            assert valid and ran is not None and not ran.success, (validation_error, messages)
             failures = [detail for kind, detail in messages if kind == "execution_error"]
             assert failures and failures[0]["node_id"] == "subject", messages
             assert "Selected branch" in failures[0]["exception_message"], failures
@@ -183,7 +185,7 @@ async def run_case(name, prompt, expected_sources=(), expected_outputs=None, err
             if requires_lazy:
                 assert not executed, executed
         else:
-            assert valid and executor is not None and executor.success, (validation_error, node_errors, messages)
+            assert valid and ran is not None and ran.success, (validation_error, node_errors, messages)
             assert sunk == expected_outputs, (sunk, expected_outputs)
             if requires_lazy or not switch:
                 assert sorted(executed) == sorted(expected_sources), (executed, expected_sources)
@@ -240,8 +242,8 @@ async def prediction_cases():
                 run = copy.deepcopy({key: value for key, value in prompt.items() if with_eager or key != "eager"})
                 valid, error, outputs, node_errors = await execution.validate_prompt(f"{name}-{attempt}", run, None)
                 assert valid, (error, node_errors)
-                await executor.execute_async(run, f"{name}-{attempt}", execute_outputs=outputs)
-                assert executor.success, executor.status_messages
+                result = await compat.execute(execution, executor, run, f"{name}-{attempt}", outputs=outputs)
+                assert result.success, result.status_messages
                 ran = sorted(set(executed))
                 wanted = sorted(set(expected) | ({0} if with_eager else set()))
                 assert ran == wanted, (attempt, ran, wanted)

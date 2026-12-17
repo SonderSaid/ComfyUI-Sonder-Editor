@@ -26,8 +26,10 @@ import time
 import types
 
 comfy_root, repo, kj_dir = sys.argv[1:]
-sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy_root)
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat  # noqa: E402
+compat.use_cpu()
 
 import torch  # noqa: E402
 
@@ -37,7 +39,7 @@ import comfy.utils  # noqa: E402
 import latent_preview  # noqa: E402
 from comfy_api import feature_flags  # noqa: E402
 from comfy_execution.graph import DynamicPrompt  # noqa: E402
-from comfy_execution.progress import add_progress_handler, get_progress_state, reset_progress_state, WebUIProgressHandler  # noqa: E402
+from comfy_execution.progress import add_progress_handler, get_progress_state, WebUIProgressHandler  # noqa: E402
 from comfy_execution.utils import CurrentNodeContext, get_executing_context  # noqa: E402
 from protocol import BinaryEventTypes  # noqa: E402
 import execution  # noqa: E402
@@ -141,7 +143,7 @@ def native_run(prompt_id, receipt, client, method):
     latent_preview.set_preview_method(method)
     prompt = bind(prompt_id, receipt, kj_keys=())
     SERVER.client_id = client
-    reset_progress_state(prompt_id, DynamicPrompt(prompt))
+    compat.start_progress(prompt_id, DynamicPrompt(prompt), client)
     add_progress_handler(WebUIProgressHandler(SERVER))
     sent.clear()
     with CurrentNodeContext(prompt_id, "s"):
@@ -181,7 +183,7 @@ async def main():
         # The sampler's own native callback, as ComfyUI hands it to the wrapper:
         # KJ suppresses native previews while it samples, so none may arrive.
         latent_preview.set_preview_method("latent2rgb")
-        reset_progress_state(prompt_id, DynamicPrompt(sdk_runs.bound_prompt(prompt_id)))
+        compat.start_progress(prompt_id, DynamicPrompt(sdk_runs.bound_prompt(prompt_id)), METADATA_CLIENT)
         add_progress_handler(WebUIProgressHandler(SERVER))
         SERVER.client_id = METADATA_CLIENT
         native_callback = latent_preview.prepare_callback(StubPatcher(latent_format), 4)
@@ -261,7 +263,7 @@ async def main():
         SERVER.send_sync("progress", {"value": 1, "max": 2, "prompt_id": "unbound", "node": "s"}, None)
     other_us = (time.perf_counter() - started) / count * 1e6
     registry = get_progress_state()
-    reset_progress_state("n2", DynamicPrompt(sdk_runs.bound_prompt("n2") or {"s": {"class_type": "KSampler", "inputs": {}}}))
+    compat.start_progress("n2", DynamicPrompt(sdk_runs.bound_prompt("n2") or {"s": {"class_type": "KSampler", "inputs": {}}}))
     started = time.perf_counter()
     with CurrentNodeContext("n2", "s"):
         for _ in range(count):

@@ -48,6 +48,11 @@ hit and after a mask offset change (classic); a render raise and a cancel while
 settling, a source changed after its hash, and pipeline faults that end in the
 carrier's or the scheduled Editor's net (classic, ram).
 
+``workflow_limit`` covers ``--max-concurrent-workflows`` above 1 (ComfyUI 0.48 and newer).
+
+Run it on both executor forms while the pack supports ComfyUI before 0.48
+(``server/executor_hook.py``, ``_executor_form``).
+
 Skips without a ComfyUI install (``SONDER_COMFYUI_ROOT`` or the test install's venv).
 """
 
@@ -67,15 +72,17 @@ CASES_BY_MODE = {
                 "bridges", "bridges_real", "bridges_snapshot", "bridges_shapes", "bridges_safety", "bridges_negative",
                 "identity", "identity_lazy", "identity_safety", "identity_shapes",
                 "content", "content_negative", "content_shapes", "content_safety",
-                "deferred", "deferred_shapes", "deferred_safety", "deferred_memory"],
-    "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory"],
+                "deferred", "deferred_shapes", "deferred_safety", "deferred_memory",
+                "workflow_limit"],
+    "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory",
+            "workflow_limit"],
     "ram": ["acceptance", "cancel", "errors", "ram", "bridges", "bridges_real", "bridges_snapshot", "bridges_ram",
             "identity", "identity_ram", "content", "content_safety", "deferred", "deferred_safety",
-            "deferred_memory"],
+            "deferred_memory", "workflow_limit"],
     # RAM with main.py's default headroom (the harness default is 0), so the early release
     # frees inactive entries in these cases as it does in production.
     "ram-production": ["cancel", "errors", "content_safety", "deferred", "deferred_safety"],
-    "none": ["acceptance", "bridges", "identity", "content", "deferred"],
+    "none": ["acceptance", "bridges", "identity", "content", "deferred", "workflow_limit"],
 }
 # A pytest arm -> (the helper's cache mode, extra environment).
 HELPER_MODE = {"ram-production": ("ram", {"SONDER_CACHE_PIPELINE_RAM_HEADROOM": "production"})}

@@ -623,6 +623,27 @@ def test_an_ineligibility_reason_is_logged_once_per_process(caplog):
     assert len([r for r in caplog.records if r.levelname == "INFO"]) == 1  # no_editor is quiet
 
 
+@pytest.mark.parametrize("single_workflow, reason", [(None, ""), (lambda: True, ""),
+                                                     (lambda: False, "concurrent_workflows")])
+def test_a_prompt_is_prepared_only_while_one_workflow_can_be_in_flight(caplog, single_workflow, reason):
+    caplog.set_level("INFO", logger=pipeline.logger.name)
+    for _ in range(2):
+        sdk_runs.reset_for_tests()
+        _reset_editor()
+        dynprompt = _open(_graph(), roots=("2", "3"))
+        record = pipeline.prepare(_runtime(single_workflow=single_workflow), "p1", dynprompt)
+        assert (record["outcome"], record["reason"]) == ("skipped" if reason else "prepared", reason)
+        assert len(FakeEditor.calls) == (0 if reason else 1) and bool(dynprompt.node_overrides) is not bool(reason)
+        assert sdk_runs.preparation("k1")["reason"] == reason
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+    assert len(messages) == (1 if reason else 0) and all("--max-concurrent-workflows" in m for m in messages)
+    # Without an Editor there is nothing to say.
+    caplog.clear()
+    quiet = pipeline.prepare(_runtime(single_workflow=single_workflow), "p2",
+                             FakeDynPrompt({"2": {"class_type": "Encode", "inputs": {}}}))
+    assert quiet["reason"] == "no_editor" and not caplog.records
+
+
 # --- Phase 2: bridges ------------------------------------------------------------------------
 
 

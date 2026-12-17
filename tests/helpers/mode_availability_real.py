@@ -16,8 +16,10 @@ import time
 import types
 
 comfy, repo = sys.argv[1:]
-sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy)
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat
+compat.use_cpu()
 
 import folder_paths
 import nodes

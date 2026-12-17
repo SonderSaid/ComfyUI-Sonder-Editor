@@ -94,6 +94,8 @@ import importlib, json, os, sys, types
 repo, comfy_root, vae_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy_root)
+import comfy.options
+comfy.options.enable_args_parsing()  # without it ComfyUI ignores --cpu
 import torch
 import comfy.sd, comfy.utils, comfy.model_management
 

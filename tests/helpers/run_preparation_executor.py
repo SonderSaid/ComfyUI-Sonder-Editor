@@ -17,8 +17,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 comfy, repo = sys.argv[1:]
-sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy)
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat
+compat.use_cpu()
 
 import execution
 import folder_paths
@@ -132,8 +134,7 @@ async def judge(name, prompt, run):
         executor = execution.PromptExecutor(
             SimpleNamespace(client_id=None, send_sync=Mock(), last_node_id=None),
             cache_type=execution.CacheType.NONE, cache_args={"ram": 0, "ram_inactive": 0})
-        await executor.execute_async(prompt, name, execute_outputs=outputs)
-        success = executor.success
+        success = (await compat.execute(execution, executor, prompt, name, outputs=outputs)).success
     return {"valid": bool(valid), "errors": sorted(node_errors), "success": success,
             "outputs": dict(sunk), "executed": sorted(map(str, executed))}
 

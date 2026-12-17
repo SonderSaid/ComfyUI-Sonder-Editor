@@ -29,8 +29,10 @@ import uuid
 
 comfy_root, repo, MODE, out_path = sys.argv[1:5]
 ONLY = set(sys.argv[5].split(",")) if len(sys.argv) > 5 and sys.argv[5] else None
-sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy_root)
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat  # noqa: E402
+compat.use_cpu()
 
 import execution  # noqa: E402
 import folder_paths  # noqa: E402
@@ -38,7 +40,6 @@ import nodes  # noqa: E402
 import comfy.model_management as mm  # noqa: E402
 from comfy_api.latest import io  # noqa: E402
 from comfy_execution import progress as comfy_progress  # noqa: E402
-from comfy_execution.progress import get_progress_state  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="sonder-cache-pipeline-"))
 for name, setter in (("output", folder_paths.set_output_directory), ("temp", folder_paths.set_temp_directory),
@@ -456,7 +457,7 @@ CPIdV3.GET_SCHEMA()
 PREPARATIONS = []
 EDITOR_RUNS = []
 CLAIMS = []
-CURRENT = {"executor": None}
+CURRENT = {"executor": None, "prompt_id": None}
 _real_prepare = pipeline.prepare
 _real_execute_once = SonderEditor._execute_once
 _real_consume = SonderEditor._consume_queue_job
@@ -464,6 +465,39 @@ _real_render = SonderEditor._render_scene_frames
 _real_save_project = editor_node.save_project
 INJECT = {"conflicts": 0, "render_error": False, "interrupt_at": None, "ram_release_in_render": False,
           "plan_fault": False, "resolver_fault": None, "interrupt_in": None, "bridge_pass_fault": False}
+
+
+CANCELS = []
+ROUTED = []
+if compat.has_turns(execution):
+    _real_interrupt = execution.PromptExecutor.interrupt
+
+    def recording_interrupt(self, prompt_id=None):
+        ROUTED.append(prompt_id)
+        return _real_interrupt(self, prompt_id)
+
+    execution.PromptExecutor.interrupt = recording_interrupt
+
+
+def cancel_running():
+    """Cancel the running prompt through the queue, as ComfyUI's ``/interrupt`` route does.
+
+    From 0.48 the queue must reach ``PromptExecutor.interrupt``. Its built-in fallback sets
+    the flag too, so the routing and the run's own mark are recorded here, at the call:
+    the turn's next release overwrites the mark.
+    """
+    prompt_id = CURRENT["prompt_id"]
+    ROUTED.clear()
+    record = {"accepted": SERVER.prompt_queue.interrupt_if_running(prompt_id), "flag": mm.processing_interrupted()}
+    if compat.has_turns(execution):
+        record["routed"] = ROUTED == [prompt_id]
+        record["marked"] = [run.prompt_id for run in CURRENT["executor"].runs if run.interrupted] == [prompt_id]
+    CANCELS.append(record)
+
+
+def cancels_ok(row):
+    """At least one cancel landed, and each one arrived the way this build delivers it."""
+    return bool(row["cancels"]) and all(all(record.values()) for record in row["cancels"])
 
 
 def recording_prepare(runtime, prompt_id, dynprompt, *args):
@@ -508,7 +542,7 @@ def instrumented_render(self, proj, scene, start, end, **kwargs):
         def interrupting(done, total):
             if done >= INJECT["interrupt_at"] and not mm.processing_interrupted():
                 NOTES.append({"interrupt_at": done, "total": total})
-                mm.interrupt_current_processing(True)
+                cancel_running()
             return progress(done, total)
         kwargs["progress"] = interrupting
     if INJECT["ram_release_in_render"]:
@@ -659,6 +693,11 @@ def jobs_of(fx):
     return {job.job_id: {"status": job.status, "error": (job.error or "")[:200]} for job in project.generation_queue}
 
 
+def next_job(fx):
+    """The job the next run must claim: the first pending one."""
+    return next(job_id for job_id, job in jobs_of(fx).items() if job["status"] == "pending")
+
+
 def n(class_type, **inputs):
     return {"class_type": class_type, "inputs": inputs}
 
@@ -698,8 +737,8 @@ async def run(executor, graph, targets=None, client=True, trusted=True, extra=No
     prompt = copy.deepcopy(graph)
     submitted = copy.deepcopy(graph)
     prompt_id = str(uuid.uuid4())
-    CURRENT["dynprompt"] = None
-    for store in (PREPARATIONS, EDITOR_RUNS, CLAIMS, NOTES, PROGRESS_CALLS):
+    CURRENT.update(dynprompt=None, prompt_id=prompt_id, executor=executor)
+    for store in (PREPARATIONS, EDITOR_RUNS, CLAIMS, NOTES, PROGRESS_CALLS, CANCELS):
         store.clear()
     CALLS.clear()
     RESOLVER_CALLS.clear()
@@ -714,34 +753,32 @@ async def run(executor, graph, targets=None, client=True, trusted=True, extra=No
     if trusted:
         SERVER.prompt_queue.put((0, prompt_id, prompt, extra_data, valid[2], {}))
         item, item_id = SERVER.prompt_queue.get(timeout=1)
-        await executor.execute_async(item[2], item[1], item[3], item[4])
-        SERVER.prompt_queue.task_done(item_id, executor.history_result, status=execution.PromptQueue.ExecutionStatus(
-            status_str="success" if executor.success else "error", completed=executor.success,
-            messages=executor.status_messages))
+        ran = await compat.execute(execution, executor, item[2], item[1], item[3], item[4], SERVER.prompt_queue)
+        SERVER.prompt_queue.task_done(item_id, ran.history_result, status=execution.PromptQueue.ExecutionStatus(
+            status_str="success" if ran.success else "error", completed=ran.success,
+            messages=ran.status_messages))
     else:
-        await executor.execute_async(prompt, prompt_id, extra_data, valid[2])
-    messages = executor.status_messages
+        ran = await compat.execute(execution, executor, prompt, prompt_id, extra_data, valid[2], SERVER.prompt_queue)
+    messages = ran.status_messages
     cached = next((data["nodes"] for event, data in messages if event == "execution_cached"), [])
     error = next(({"event": event, "node": data.get("node_id"), "type": data.get("exception_type", ""),
                    "message": (data.get("exception_message") or "")[:300]}
                   for event, data in messages if event in ("execution_error", "execution_interrupted")), None)
     executing = [data.get("node") for event, data, _ in SERVER.events if event == "executing" and data.get("node")]
     outputs = {node_id: info.get("text", [None])[0] if isinstance(info, dict) else None
-               for node_id, info in (executor.history_result or {}).get("outputs", {}).items()}
+               for node_id, info in (ran.history_result or {}).get("outputs", {}).items()}
     return {
-        "prompt_id": prompt_id, "success": executor.success, "error": error, "cached": sorted(cached),
+        "prompt_id": prompt_id, "success": ran.success, "error": error, "cached": sorted(cached),
         "executing": executing, "outputs": outputs, "calls": dict(CALLS), "preparations": list(PREPARATIONS),
         "editor_runs": list(EDITOR_RUNS), "claims": len(CLAIMS), "notes": list(NOTES),
         "progress_calls": list(PROGRESS_CALLS), "resolver_calls": dict(RESOLVER_CALLS),
         "prompt_unchanged": prompt == submitted or _without_is_changed(prompt) == submitted,
         "last_node_id": SERVER.last_node_id, "events": [event for event, _, _ in SERVER.events],
-        "progress_state": {node_id: str(state.get("state")) for node_id, state in
-                           (getattr(get_progress_state(), "nodes", {}) or {}).items()},
-        "history_json": json.dumps(executor.history_result or {}, default=str),
+        "history_json": json.dumps(ran.history_result or {}, default=str),
         "node_errors": json.dumps(valid[3] if len(valid) > 3 else {}, default=str)[:4000],
         "displayed": sorted({str(data.get("display_node")) for event, data, _ in SERVER.events
                              if event == "executing" and data.get("node")}),
-        "work": dict(WORK),
+        "work": dict(WORK), "cancels": list(CANCELS),
         "settled": (sdk_runs_settled.get("value") or {}),
     }
 
@@ -995,6 +1032,7 @@ async def case_cancel():
           interrupt_note)
     check(case, "the prompt reports an interrupt", row["error"] and row["error"]["event"] == "execution_interrupted",
           row["error"])
+    check(case, "the cancel went the way this ComfyUI delivers it", cancels_ok(row), row["cancels"])
     check(case, "no other node ran after the cancel", not any(key.split(":")[0] in ("mark", "text", "int", "generation")
                                                             for key in row["calls"]), row["calls"])
     check(case, "the claimed job returned to pending", jobs_of(fx)[f"cancel-1"]["status"] == "pending", jobs_of(fx))
@@ -1409,7 +1447,7 @@ def _counted_resolver(key):
         if INJECT.get("resolver_fault") == key:
             raise RuntimeError(f"Injected {key} resolver failure")
         if INJECT.get("interrupt_in") == key:
-            mm.interrupt_current_processing(True)  # a cancel arriving while this bridge resolves
+            cancel_running()  # while this bridge resolves
         return (STUBS[key] if BRIDGE_STUB["on"] else real)(*args, **kwargs)
 
     return resolver
@@ -2374,7 +2412,7 @@ async def case_identity_safety():
 
     def cancelled(path, check_interrupt=None):
         if path.endswith("subject.png"):
-            mm.interrupt_current_processing(True)
+            cancel_running()
 
             def counted():
                 checks_inside.append(path)
@@ -2394,10 +2432,12 @@ async def case_identity_safety():
           not row.get("success") and (row.get("error") or {}).get("event") == "execution_interrupted"
           and len(checks_inside) == 1 and not ((IDENTIFIED | MEDIA_CONSUMERS) & executed_nodes(row)),
           {"error": row.get("error"), "checks_inside": len(checks_inside), "executing": row["executing"]})
-    check(case, "the cancelled job returns to pending", any(job["status"] == "pending" for job in jobs_of(fx).values()),
-          jobs_of(fx))
+    check(case, "the cancelled job returns to pending", row["claims"] == 1 and cancels_ok(row)
+          and jobs_of(fx)["cancel-1"]["status"] == "pending", {"jobs": jobs_of(fx), "cancels": row["cancels"]})
     row = await run(new_executor(), identity_graph(fx))
-    check(case, "the next run after a cancel succeeds", row.get("success"), row.get("error"))
+    check(case, "the next run after a cancel completes the same job", row.get("success")
+          and jobs_of(fx)["cancel-1"]["status"] == "completed" and next_job(fx) == "cancel-2",
+          {"error": row.get("error"), "jobs": jobs_of(fx)})
 
 
 async def case_identity_ram():
@@ -2704,7 +2744,7 @@ async def case_content_safety():
     for failure in ("raise", "cancel"):
         def failing_media_for(prompt_id, token, failure=failure):
             if failure == "cancel":
-                mm.interrupt_current_processing(True)
+                cancel_running()
                 mm.throw_exception_if_processing_interrupted()
             raise RuntimeError("injected carrier failure")
 
@@ -2755,11 +2795,12 @@ async def case_content_safety():
     real_digest = content_mod.digest
 
     def cancelling(socket, value, check_interrupt=None):
-        mm.interrupt_current_processing(True)
+        cancel_running()
         return real_digest(socket, value, check_interrupt)
 
     edit_project(fx, lambda project, scene: setattr(scene.clips[0], "opacity", 0.55))
     content_mod.digest = cancelling
+    cancelled_job = next_job(fx)
     try:
         row = await run(executor, content_graph(fx))
     finally:
@@ -2768,8 +2809,11 @@ async def case_content_safety():
     check(case, "a cancel during hashing interrupts the run before any consumer",
           not row.get("success") and (row.get("error") or {}).get("event") == "execution_interrupted"
           and not (MEDIA & executed_nodes(row)), {"error": row.get("error"), "executing": row["executing"]})
+    check(case, "the job cancelled during hashing returned to pending", row["claims"] == 1 and cancels_ok(row)
+          and jobs_of(fx)[cancelled_job]["status"] == "pending", {"jobs": jobs_of(fx), "cancels": row["cancels"]})
     row = await run(executor, content_graph(fx))
-    check(case, "the next run after a cancel during hashing succeeds", row.get("success"), row.get("error"))
+    check(case, "the next run after a cancel during hashing completes the same job", row.get("success")
+          and jobs_of(fx)[cancelled_job]["status"] == "completed", {"error": row.get("error"), "jobs": jobs_of(fx)})
 
 
 # --- Phase 4b: the Editor's render and mix deferred to set_prompt ---------------------------------
@@ -3153,7 +3197,9 @@ def memory_arms():
 
 
 async def run_isolated(executor, graph):
-    """One event loop per prompt, as ComfyUI's prompt_worker (PromptExecutor.execute -> asyncio.run)."""
+    """The loop ComfyUI's worker gives a prompt: its own before 0.48, one shared loop (a task each) from 0.48."""
+    if compat.has_turns(execution):
+        return await run(executor, graph)
     return await asyncio.to_thread(asyncio.run, run(executor, graph))
 
 
@@ -3301,7 +3347,7 @@ async def case_deferred_memory():
             if MODE == "ram":
                 # A cancel already pending when the release runs: clean_unused only, no ram_release.
                 def cancel_then_release(early, outputs_cache, executor):
-                    mm.interrupt_current_processing(True)
+                    cancel_running()
                     return recording_release_obsolete(early, outputs_cache, executor)
 
                 edit_project(fx, lambda project, scene: setattr(scene.clips[0], "opacity", 0.45))
@@ -3340,6 +3386,46 @@ async def case_deferred_memory():
         FRAME_WATCH.update(on=False, refs=[], alive_at_start=[])
 
 
+async def case_workflow_limit():
+    """``--max-concurrent-workflows`` above 1: nothing is prepared, the result is stock's; back at 1 it caches again."""
+    case = "workflow_limit"
+    set_pipeline(True)
+    if not compat.has_turns(execution):
+        check(case, "this ComfyUI runs one workflow at a time: the pipeline does not ask",
+              hook._INSTALLED["runtime"].single_workflow is None)
+        return
+    arms, projects, executors = {}, {}, {}
+    execution.args.max_concurrent_workflows = 2
+    try:
+        for enabled in (True, False):
+            set_pipeline(enabled)
+            projects[enabled], executors[enabled] = content_fixture(f"climit-{int(enabled)}", 5), new_executor()
+            arms[enabled] = [await run(executors[enabled], content_graph(projects[enabled])) for _ in range(2)]
+    finally:
+        execution.args.max_concurrent_workflows = 1
+        set_pipeline(True)
+    for index, (row, stock) in enumerate(zip(arms[True], arms[False])):
+        label = ("first", "second")[index]
+        check(case, f"limit 2, {label} run: equals stock", row.get("success") and row["outputs"] == stock["outputs"],
+              {"error": row.get("error"), "diff": _diff(row["outputs"], stock["outputs"])})
+        check(case, f"limit 2, {label} run: the Editor ran once and completed its job", len(row["editor_runs"]) == 1
+              and row["claims"] == 1 and jobs_of(projects[True])[f"climit-1-{index + 1}"]["status"] == "completed",
+              {"runs": row["editor_runs"], "claims": row["claims"], "jobs": jobs_of(projects[True])})
+        if MODE != "none":  # there the hook prepares nothing at all
+            check(case, f"limit 2, {label} run: skipped, nothing substituted or carried, every consumer ran",
+                  (prep(row).get("outcome"), prep(row).get("reason")) == ("skipped", "concurrent_workflows")
+                  and not prep(row).get("substituted") and not prep(row).get("content")
+                  and not any("sonder-media" in str(node) for node in row["executing"])
+                  and MEDIA <= executed_nodes(row), {"prep": prep(row), "executing": row["executing"]})
+    if MODE == "none":
+        return
+    rows = [await run(executors[True], content_graph(projects[True])) for _ in range(2)]
+    check(case, "back at 1: prepared, and an identical run reuses the media consumers",
+          all(prep(row).get("outcome") == "prepared" for row in rows) and not (MEDIA & executed_nodes(rows[1]))
+          and rows[1]["work"] == {"render": 0, "mix": 0} and rows[1]["outputs"] == arms[False][0]["outputs"],
+          {"prep": [prep(row) for row in rows], "executing": rows[1]["executing"], "work": rows[1]["work"]})
+
+
 NOTES_OUT = {}
 CASES = {"acceptance": case_acceptance, "fail_open": case_fail_open, "tokens": case_tokens, "cancel": case_cancel,
          "errors": case_errors, "shapes": case_shapes, "lazy": case_lazy, "ram": case_ram, "misc": case_misc,
@@ -3351,18 +3437,20 @@ CASES = {"acceptance": case_acceptance, "fail_open": case_fail_open, "tokens": c
          "content": case_content, "content_negative": case_content_negative, "content_shapes": case_content_shapes,
          "content_safety": case_content_safety, "deferred": case_deferred,
          "deferred_shapes": case_deferred_shapes, "deferred_safety": case_deferred_safety,
-         "deferred_memory": case_deferred_memory}
+         "deferred_memory": case_deferred_memory, "workflow_limit": case_workflow_limit}
 BY_MODE = {
     "classic": ["acceptance", "fail_open", "tokens", "cancel", "errors", "shapes", "lazy", "misc",
                 "bridges", "bridges_real", "bridges_snapshot", "bridges_shapes", "bridges_safety", "bridges_negative",
                 "identity", "identity_lazy", "identity_safety", "identity_shapes",
                 "content", "content_negative", "content_shapes", "content_safety",
-                "deferred", "deferred_shapes", "deferred_safety", "deferred_memory"],
-    "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory"],
+                "deferred", "deferred_shapes", "deferred_safety", "deferred_memory",
+                "workflow_limit"],
+    "lru": ["acceptance", "cancel", "bridges", "identity", "content", "deferred", "deferred_memory",
+            "workflow_limit"],
     "ram": ["acceptance", "cancel", "errors", "ram", "bridges", "bridges_real", "bridges_snapshot", "bridges_ram",
             "identity", "identity_ram", "content", "content_safety", "deferred", "deferred_safety",
-            "deferred_memory"],
-    "none": ["acceptance", "bridges", "identity", "content", "deferred"],
+            "deferred_memory", "workflow_limit"],
+    "none": ["acceptance", "bridges", "identity", "content", "deferred", "workflow_limit"],
 }
 
 

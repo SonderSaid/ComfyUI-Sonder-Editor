@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 repo, comfy = map(Path, sys.argv[1:])
 sys.path.insert(0, str(comfy))
-sys.argv = ["spatial-mask-tests", "--cpu"]
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat
+compat.use_cpu()
 
 import torch
 import nodes

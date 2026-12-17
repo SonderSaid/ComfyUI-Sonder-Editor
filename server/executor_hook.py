@@ -2,7 +2,7 @@
 
 ComfyUI offers no hook between creating a prompt's ``DynamicPrompt`` and building
 its cache keys. ``PromptExecutor.execute_async`` constructs ``IsChangedCache``
-in exactly that window, after it reset the interrupt flag, set ``client_id`` and
+in exactly that window, after it set the interrupt flag, set ``client_id`` and
 registered the web progress handler, and it looks the class up in module globals
 when it runs. This module replaces ``execution.IsChangedCache`` with a subclass
 whose constructor calls ``cache_pipeline.prepare`` under a guard, then the stock
@@ -15,6 +15,12 @@ Narrow by construction, in the ``kj_preview_adapter`` pattern:
   executor name the hook and the pipeline call, never a version pin. One
   function serves the runtime and ``tests/test_executor_hook.py``. A failing
   gate leaves ComfyUI untouched and logs once at INFO.
+- **Two executor forms** (``_executor_form``): ``single`` (ComfyUI 0.47 and older)
+  runs one prompt at a time; ``turns`` (0.48 and newer) can have several in flight
+  and hands a turn between them. The form is read from ``PromptExecutor``; every
+  gate then requires that whole form, so a build that mixes them is refused. On
+  ``turns`` nothing may suspend between taking the turn and building the keys, and
+  a prompt is prepared only while one workflow can be in flight (``_single_workflow``).
 - **Never stacks**: a foreign ``IsChangedCache`` replacement is unsupported, and
   ``status`` reports ``degraded`` when something later restored or replaced ours.
 - **Guard**: catches ``Exception`` and ComfyUI's ``InterruptProcessingException``
@@ -65,13 +71,44 @@ logger = logging.getLogger(__name__)
 MARKER = "_sonder_cache_pipeline"
 STATE_OK, STATE_DEGRADED, STATE_UNSUPPORTED, STATE_ABSENT = "ok", "degraded", "unsupported", "absent"
 
+# The executor's two forms. Expiry: everything here for ``single`` goes when the pack's
+# oldest supported ComfyUI is 0.48.
+SINGLE, TURNS = "single", "turns"
+
 # execute_async must do these in this order (Phase 0 qualified the window).
-_EXECUTE_ASYNC_ORDER = (
-    "interrupt_processing(False)",
-    "self.server.client_id = ",
-    "add_progress_handler(",
-    "IsChangedCache(",
-    ".set_prompt(",
+_EXECUTE_ASYNC_ORDER = {
+    SINGLE: (
+        "interrupt_processing(False)",
+        "self.server.client_id = ",
+        "add_progress_handler(",
+        "IsChangedCache(",
+        ".set_prompt(",
+    ),
+    TURNS: (
+        "current_prompt_id.set(prompt_id)",
+        "reset_progress_state(prompt_id, dynamic_prompt, run.client_id)",
+        "add_progress_handler(",
+        "await self.acquire_turn(run)",
+        "IsChangedCache(",
+        ".set_prompt(",
+        # After the keys: the turn is handed over only between nodes, and the cache
+        # keeps this prompt's entries until it ends.
+        "cache.clean_unused()",
+        "await self.release_turn(run, blocked=",
+        "await self.acquire_turn(run)",
+        "cache.end_prompt()",
+    ),
+}
+# Between taking the turn and building the keys, nothing may let another prompt in, reset
+# the cancel or change whose prompt this is.
+_WINDOW = ("await self.acquire_turn(run)", "await cache.set_prompt(")
+_WINDOW_FORBIDDEN = ("await", "async ", "interrupt_processing(", "current_prompt_id.set(")
+# Taking the turn does what ``single`` does at the start of execute_async.
+_ACQUIRE_TURN_ORDER = (
+    "self.turn_holder = run",
+    "nodes.interrupt_processing(run.interrupted)",
+    "activate_progress_state(run.prompt_id)",
+    "self.server.client_id = run.client_id",
 )
 
 _LOCK = threading.Lock()
@@ -106,6 +143,41 @@ def _source(function: Any) -> str:
     return inspect.getsource(function)
 
 
+def _out_of_order(source: str, tokens: tuple[str, ...]) -> str | None:
+    """The first of ``tokens`` that ``source`` does not hold after the one before it, else None."""
+    at = 0
+    for token in tokens:
+        found = source.find(token, at)
+        if found < 0:
+            return token
+        at = found + len(token)
+    return None
+
+
+def _executor_form(execution: Any) -> str:
+    """``turns`` when the executor hands turns between prompts (ComfyUI 0.48), else ``single``."""
+    return TURNS if hasattr(getattr(execution, "PromptExecutor", None), "acquire_turn") else SINGLE
+
+
+def _check_turns(execution: Any, source: str) -> str | None:
+    """None when the executor hands over the turn the way the hook's window relies on, else the reason."""
+    start, end = _WINDOW
+    opened = source.index(start) + len(start)
+    window = source[opened:source.index(end, opened)]
+    for token in _WINDOW_FORBIDDEN:
+        if token in window:
+            return f"execute_async window: {token.strip()}"
+    executor = execution.PromptExecutor
+    missing = _out_of_order(_source(executor.acquire_turn), _ACQUIRE_TURN_ORDER)
+    if missing is not None:
+        return f"acquire_turn order: {missing}"
+    if "run.interrupted = comfy.model_management.processing_interrupted()" not in _source(executor.release_turn):
+        return "release_turn keeps no cancel"
+    if type(getattr(getattr(execution, "args", None), "max_concurrent_workflows", None)) is not int:
+        return "args.max_concurrent_workflows"
+    return None
+
+
 def check_shape(execution: Any) -> str | None:
     """None when ``execution`` has the shape this hook was written for, else the reason."""
     try:
@@ -114,12 +186,14 @@ def check_shape(execution: Any) -> str | None:
         if execute_async is None:
             return "PromptExecutor.execute_async missing"
         source = _source(execute_async)
-        last = -1
-        for token in _EXECUTE_ASYNC_ORDER:
-            at = source.find(token, last + 1)
-            if at < 0:
-                return f"execute_async order: {token}"
-            last = at
+        form = _executor_form(execution)
+        missing = _out_of_order(source, _EXECUTE_ASYNC_ORDER[form])
+        if missing is not None:
+            return f"execute_async order: {missing}"
+        if form == TURNS:
+            reason = _check_turns(execution, source)
+            if reason is not None:
+                return reason
 
         current = getattr(execution, "IsChangedCache", None)
         if not inspect.isclass(current):
@@ -311,6 +385,19 @@ _CARRIER_EXECUTE_ASYNC_ORDER = (
     "await cache.set_prompt(dynamic_prompt, prompt.keys(), is_changed_cache)",
 )
 _CARRIER_CACHE_TYPES = ("HierarchicalCache", "LRUCache", "RAMPressureCache")
+# BasicCache.set_prompt builds the key set, then awaits its keys (``turns``: and only then
+# publishes it for this prompt).
+_SET_PROMPT_ORDER = {
+    SINGLE: (
+        "self.cache_key_set = self.key_class(dynprompt, node_ids, is_changed_cache)",
+        "await self.cache_key_set.add_keys(node_ids)",
+    ),
+    TURNS: (
+        " cache_key_set = self.key_class(dynprompt, node_ids, is_changed_cache)",
+        "await cache_key_set.add_keys(node_ids)",
+        "self.prompts[current_prompt_id.get()] = (dynprompt, cache_key_set, is_changed_cache)",
+    ),
+}
 
 
 def check_carrier(execution: Any, stock_is_changed: Any = None) -> str | None:
@@ -335,11 +422,15 @@ def check_carrier(execution: Any, stock_is_changed: Any = None) -> str | None:
         basic = caching.BasicCache
         if _params(basic.set_prompt) != ["self", "dynprompt", "node_ids", "is_changed_cache"]:
             return "BasicCache.set_prompt signature"
-        basic_source = _source(basic.set_prompt)
-        assign = basic_source.find("self.cache_key_set = self.key_class(dynprompt, node_ids, is_changed_cache)")
-        keyed = basic_source.find("await self.cache_key_set.add_keys(node_ids)")
-        if assign < 0 or keyed < assign:
+        form = _executor_form(execution)
+        if _out_of_order(_source(basic.set_prompt), _SET_PROMPT_ORDER[form]) is not None:
             return "BasicCache.set_prompt keys"
+        if form == TURNS:
+            # Keys belong to a prompt: the carrier lookup after keying must read this prompt's.
+            key_set = vars(basic).get("cache_key_set")
+            if not isinstance(key_set, property) or (
+                    "return self.prompts[current_prompt_id.get()][1]" not in _source(key_set.fget)):
+                return "BasicCache.cache_key_set"
         if "set_prompt" in vars(caching.HierarchicalCache):
             return "HierarchicalCache.set_prompt overridden"
         for name in ("LRUCache", "RAMPressureCache"):
@@ -449,6 +540,32 @@ _EARLY_RELEASE_EXECUTE_ASYNC_ORDER = (
 )
 
 
+def _check_turns_release(execution: Any, caching: Any) -> str | None:
+    """``turns``: None when the caches keep only the entries of prompts in flight, else the reason.
+
+    With one workflow at a time that is the current prompt, as on ``single``. A
+    prompt that never ended would keep its entries, so the end is checked too.
+    """
+    basic, lru, ram = caching.BasicCache, caching.LRUCache, caching.RAMPressureCache
+    for name, function, tokens in (
+            ("BasicCache._clean_cache", basic._clean_cache, ("in self.prompts.values():",)),
+            ("BasicCache.set_prompt", basic.set_prompt,
+             ("for prompt_id in self.ended:", "self.prompts.pop(prompt_id, None)", "self.ended.clear()")),
+            ("BasicCache.end_prompt", basic.end_prompt, ("self.ended.add(current_prompt_id.get())",)),
+            ("PromptExecutor.execute_async", execution.PromptExecutor.execute_async, ("cache.end_prompt()",)),
+            ("LRUCache.clean_unused", lru.clean_unused, ("self.min_generation < self.active_generation()",)),
+            ("LRUCache.set_prompt", lru.set_prompt,
+             ("self.bound_generation[current_prompt_id.get()] = self.generation",)),
+            ("LRUCache.active_generation", lru.active_generation,
+             ("if prompt_id not in self.ended", "default=self.generation")),
+            ("RAMPressureCache.ram_release keeps the current generation", ram.ram_release,
+             ("active_generation = self.active_generation()",
+              "if not free_active and self.used_generation[key] >= active_generation:"))):
+        if _out_of_order(_source(function), tokens) is not None:
+            return name
+    return None
+
+
 def check_early_release(execution: Any) -> str | None:
     """None when releasing obsolete entries before a deferred render does what ComfyUI does next.
 
@@ -481,8 +598,6 @@ def check_early_release(execution: Any) -> str | None:
         if "clean_unused" in vars(caching.HierarchicalCache):
             return "HierarchicalCache.clean_unused overridden"
         lru = caching.LRUCache
-        if "self.min_generation < self.generation" not in _source(lru.clean_unused):
-            return "LRUCache.clean_unused"
         lru_keys = _source(lru.set_prompt)
         if "self.generation += 1" not in lru_keys or "self._mark_used(node_id)" not in lru_keys:
             return "LRUCache.set_prompt"
@@ -497,8 +612,15 @@ def check_early_release(execution: Any) -> str | None:
         # RAM keys through LRUCache.set_prompt, which marks this prompt's entries current.
         if "await super().set_prompt(dynprompt, node_ids, is_changed_cache)" not in _source(ram.set_prompt):
             return "RAMPressureCache.set_prompt"
-        if "if not free_active and self.used_generation[key] == self.generation:" not in _source(ram.ram_release):
-            return "RAMPressureCache.ram_release keeps the current generation"
+        if _executor_form(execution) == TURNS:
+            reason = _check_turns_release(execution, caching)
+            if reason is not None:
+                return reason
+        else:
+            if "self.min_generation < self.generation" not in _source(lru.clean_unused):
+                return "LRUCache.clean_unused"
+            if "if not free_active and self.used_generation[key] == self.generation:" not in _source(ram.ram_release):
+                return "RAMPressureCache.ram_release keeps the current generation"
         if not hasattr(getattr(execution, "CacheType", None), "RAM_PRESSURE"):
             return "CacheType.RAM_PRESSURE"
         if not callable(getattr(execution.comfy.model_management, "processing_interrupted", None)):
@@ -735,6 +857,22 @@ def _arm_carriers(carriers: dict[str, Any], outputs_cache: Any, dynprompt: Any, 
     outputs_cache.set_prompt = set_prompt
 
 
+def _single_workflow(execution: Any) -> Any:
+    """Whether only one workflow can be in flight, read per prompt; None on ``single``, where that is given.
+
+    Expiry: goes when overlapping workflows are verified with the pipeline on. A claim
+    and its lease, and the caches' protection of the current prompt, assume one at a time.
+    """
+    if _executor_form(execution) == SINGLE:
+        return None
+
+    def single_workflow() -> bool:
+        limit = getattr(getattr(execution, "args", None), "max_concurrent_workflows", None)
+        return type(limit) is int and limit == 1  # never below: a later build may mean "no limit" by 0
+
+    return single_workflow
+
+
 def _build_runtime(execution: Any, prompt_server: Any) -> cache_pipeline.ExecutorRuntime:
     # Every name is looked up when called, as the executor itself does, so a pack
     # that wraps one after Sonder loads is seen by the early run too.
@@ -765,6 +903,7 @@ def _build_runtime(execution: Any, prompt_server: Any) -> cache_pipeline.Executo
         interrupt_type=model_management.InterruptProcessingException,
         rearm_interrupt=lambda: model_management.interrupt_current_processing(True),
         inference_mode=inference_mode,
+        single_workflow=_single_workflow(execution),
         **_v3_runtime(execution),
         **_identity_runtime(execution),
     )

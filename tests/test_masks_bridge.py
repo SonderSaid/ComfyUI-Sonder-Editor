@@ -952,6 +952,8 @@ import importlib.util, json, os, sys, types
 comfy_root, kj_root, cases = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy_root)
+import comfy.options
+comfy.options.enable_args_parsing()  # without it ComfyUI ignores --cpu
 import torch
 import server
 # The module registers preview routes at import; no server runs here.

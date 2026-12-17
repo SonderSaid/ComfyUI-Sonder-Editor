@@ -11,6 +11,9 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+### Fixed
+- On ComfyUI 0.48 and newer, nodes after the **Sonder Editor** reuse unchanged results again instead of running every time.
+
 ## [0.10.1] - 2026-12-16
 
 ### Fixed

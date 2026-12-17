@@ -35,7 +35,9 @@ def _comfy_root() -> Path | None:
 SCRIPT = r'''
 import importlib, json, sys, tempfile, textwrap, types
 repo, comfy_root = sys.argv[1], sys.argv[2]
-sys.path.insert(0, comfy_root)
+sys.path[:0] = [comfy_root, repo + "/tests/helpers"]
+import executor_compat
+executor_compat.use_cpu()
 import execution
 import comfy.model_management as mm
 from comfy_execution.graph import DynamicPrompt
@@ -58,8 +60,11 @@ def fake(**overrides):
     return module
 
 
+SCRATCH = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # kept to the end: the gates read these files
+
+
 def from_source(name, source):
-    path = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, dir=tempfile.gettempdir())
+    path = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, dir=SCRATCH.name)
     path.write(textwrap.dedent(source))
     path.close()
     spec = importlib.util.spec_from_file_location(f"mutant_{name}", path.name)
@@ -526,6 +531,153 @@ out["awaiting_executor"] = {
     "no_self": hook._awaiting_executor(early, types.SimpleNamespace(f_code=early["code"], f_locals={}), classic_cache),
 }
 
+# --- The two executor forms. Each mutant is one change to the INSTALLED source, asserted to have
+# changed it, so every build tests the form it has.
+out["form"] = hook._executor_form(execution)
+
+
+def mutated(function, *changes):
+    """``function`` recompiled with ``changes`` (old, new, count) made in its installed source.
+
+    The gates only read these functions; they never run.
+    """
+    inner = function.fget if isinstance(function, property) else function
+    source = textwrap.dedent(hook._source(inner))
+    for old, new, count in changes:
+        assert old in source, (inner.__qualname__, old)
+        source = source.replace(old, new, count)
+    path = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, dir=SCRATCH.name, encoding="utf-8")
+    path.write(source)
+    path.close()
+    namespace = {}
+    exec(compile(source, path.name, "exec"), dict(inner.__globals__), namespace)
+    return namespace[inner.__name__]  # a property's source carries its decorator
+
+
+def executor_mutant(name, *changes):
+    """A subclass: the mutant keeps every other method, and with them its form."""
+    function = mutated(getattr(execution.PromptExecutor, name), *changes)
+    return fake(PromptExecutor=type("PromptExecutor", (execution.PromptExecutor,), {name: function}))
+
+
+def cache_mutant(gate, owner, name, *changes, value=None):
+    original = owner.__dict__[name]
+    setattr(owner, name, value if value is not None else mutated(original, *changes))
+    try:
+        return gate()
+    finally:
+        setattr(owner, name, original)
+
+
+def carrier_gate():
+    return hook.check_carrier(execution, stock)
+
+
+def early_gate():
+    return hook.check_early_release(execution)
+
+
+def renamed(token):
+    return token.replace("(", "_renamed(", 1) if "(" in token else token.replace("client_id", "renamed_id")
+
+
+# Every occurrence goes, so a later one cannot stand in for the one that is missing.
+out["order_tokens"] = list(dict.fromkeys(hook._EXECUTE_ASYNC_ORDER[out["form"]]))
+out["order_mutants"] = [hook.check_shape(executor_mutant("execute_async", (token, renamed(token), -1)))
+                        for token in out["order_tokens"]]
+form_mutants = {}
+Basic, Lru, Ram = caching.BasicCache, caching.LRUCache, caching.RAMPressureCache
+if out["form"] == "turns":
+    lines = textwrap.dedent(hook._source(execution.PromptExecutor.execute_async)).splitlines()
+    registry = next(line for line in lines if "add_progress_handler(" in line)
+    turn = next(line for line in lines if "await self.acquire_turn(run)" in line)
+    opening = next(line for line in lines if "IsChangedCache(" in line)
+    keys = next(line for line in lines if "await cache.set_prompt(" in line)
+
+    def before(line, added):
+        indent = line[:len(line) - len(line.lstrip())]
+        return hook.check_shape(executor_mutant("execute_async", (line, f"{indent}{added}\n{line}", 1)))
+
+    for token in hook._ACQUIRE_TURN_ORDER:
+        form_mutants["acquire_turn: " + token] = hook.check_shape(executor_mutant("acquire_turn", (token, "pass", 1)))
+    form_mutants["release_turn keeps no cancel"] = hook.check_shape(executor_mutant("release_turn", (
+        "run.interrupted = comfy.model_management.processing_interrupted()", "pass", 1)))
+    # Order alone: these still hold every token.
+    form_mutants["turn taken before the registry"] = hook.check_shape(executor_mutant(
+        "execute_async", (registry + "\n", "", 1),
+        (turn + "\n", f"{turn}\n{turn[:len(turn) - len(turn.lstrip())]}{registry.strip()}\n", 1)))
+    form_mutants["prompt ended before the settle"] = hook.check_shape(executor_mutant(
+        "execute_async", ("cache.end_prompt()", "pass", 1), (keys.strip(), f"cache.end_prompt(); {keys.strip()}", 1)))
+    # Something let into the window, at its start and right before the keys.
+    for name, line in (("await", "await asyncio.sleep(0)"), ("async with", "async with self.turn_changed: pass"),
+                       ("async for", "async for _ in self.runs: pass"),
+                       ("flag reset", "nodes.interrupt_processing(False)"),
+                       ("prompt id", "current_prompt_id.set(None)")):
+        form_mutants[f"window, {name}"] = [before(opening, line), before(keys, line)]
+    for name, args in (("missing", types.SimpleNamespace()),
+                       ("text", types.SimpleNamespace(max_concurrent_workflows="1")),
+                       ("bool", types.SimpleNamespace(max_concurrent_workflows=True))):
+        form_mutants["limit " + name] = hook.check_shape(fake(args=args))
+    for token in hook._SET_PROMPT_ORDER["turns"]:
+        form_mutants["BasicCache.set_prompt: " + token.strip()] = cache_mutant(
+            carrier_gate, Basic, "set_prompt", (token.strip(), "pass", 1))
+    form_mutants["BasicCache.cache_key_set"] = cache_mutant(
+        carrier_gate, Basic, "cache_key_set", ("current_prompt_id.get()", "None", 1))
+    for owner, name, old, new in (
+            (Basic, "_clean_cache", "self.prompts.values()", "list(self.prompts.values())[-1:]"),
+            (Basic, "set_prompt", "for prompt_id in self.ended:", "for prompt_id in ():"),
+            (Basic, "set_prompt", "self.prompts.pop(prompt_id, None)", "pass"),
+            (Basic, "set_prompt", "self.ended.clear()", "pass"),
+            (Basic, "end_prompt", "self.ended.add(current_prompt_id.get())", "pass"),
+            (Lru, "clean_unused", "self.min_generation < self.active_generation()", "self.min_generation < self.generation"),
+            (Lru, "set_prompt", "self.bound_generation[current_prompt_id.get()] = self.generation", "pass"),
+            (Lru, "active_generation", "if prompt_id not in self.ended", ""),
+            (Lru, "active_generation", "default=self.generation", "default=0"),
+            (Ram, "ram_release", "active_generation = self.active_generation()", "active_generation = self.generation"),
+            (Ram, "ram_release", "if not free_active and self.used_generation[key] >= active_generation:",
+             "if not free_active:")):
+        form_mutants[f"early {owner.__name__}.{name}: {old}"] = cache_mutant(early_gate, owner, name, (old, new, 1))
+    form_mutants["early execute_async: cache.end_prompt()"] = hook.check_early_release(
+        executor_mutant("execute_async", ("cache.end_prompt()", "pass", 1)))
+    # A build that mixes the forms: an executor with turns over 0.47's caches, and the reverse.
+    old = from_source("old_caches", """
+        async def set_prompt(self, dynprompt, node_ids, is_changed_cache):
+            self.cache_key_set = self.key_class(dynprompt, node_ids, is_changed_cache)
+            await self.cache_key_set.add_keys(node_ids)
+            self.is_changed_cache = is_changed_cache
+            self.initialized = True
+
+        def clean_unused(self):
+            while len(self.cache) > self.max_size and self.min_generation < self.generation:
+                self.min_generation += 1
+            self._clean_subcaches()
+    """)
+    without_turns = fake(PromptExecutor=type("PromptExecutor", (), {
+        key: value for key, value in vars(execution.PromptExecutor).items() if key != "acquire_turn"}))
+    form_mutants["mixed: turns, old set_prompt"] = cache_mutant(carrier_gate, Basic, "set_prompt", value=old.set_prompt)
+    form_mutants["mixed: turns, old clean_unused"] = cache_mutant(early_gate, Lru, "clean_unused", value=old.clean_unused)
+    form_mutants["mixed: no turns, new caches"] = [
+        hook.check_shape(without_turns), hook.check_carrier(without_turns, stock), hook.check_early_release(without_turns)]
+else:
+    with_turns = fake(PromptExecutor=type("PromptExecutor", (execution.PromptExecutor,), {"acquire_turn": None}))
+    form_mutants["mixed: turns, old caches"] = [
+        hook.check_shape(with_turns), hook.check_carrier(with_turns, stock), hook.check_early_release(with_turns)]
+out["form_mutants"] = form_mutants
+
+# What the pipeline is told per prompt about overlapping workflows.
+out["single_workflow"] = {}
+for name, args in (("1", {"max_concurrent_workflows": 1}), ("2", {"max_concurrent_workflows": 2}),
+                   ("0", {"max_concurrent_workflows": 0}), ("-1", {"max_concurrent_workflows": -1}), ("missing", {}),
+                   ("text", {"max_concurrent_workflows": "1"}), ("none", {"max_concurrent_workflows": None})):
+    asked = hook._single_workflow(fake(args=types.SimpleNamespace(**args)))
+    out["single_workflow"][name] = asked() if asked is not None else "not asked"
+live_args = types.SimpleNamespace(max_concurrent_workflows=1)
+live = hook._single_workflow(fake(args=live_args))
+if live is not None:
+    first_answer = live()
+    live_args.max_concurrent_workflows = 2
+    out["single_workflow_live"] = [first_answer, live()]
+
 # Per-prompt preconditions: the outputs cache must be a stock type, unarmed, with the carrier registered.
 import nodes as comfy_nodes
 carrier_runtime = hook._carrier_runtime(execution, stock)
@@ -631,7 +783,8 @@ def result():
     if comfy_root is None:
         pytest.skip("needs a ComfyUI install (SONDER_COMFYUI_ROOT or the test install's venv)")
     completed = subprocess.run(
-        [sys.executable, "-c", SCRIPT, str(REPO_ROOT), str(comfy_root)],
+        # By stdin: Windows caps a command line at 32,767 characters.
+        [sys.executable, "-", str(REPO_ROOT), str(comfy_root)], input=SCRIPT,
         cwd=str(comfy_root), capture_output=True, text=True, timeout=300,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
@@ -656,6 +809,79 @@ def test_the_gate_names_each_mutation(result):
         "context": "CurrentNodeContext signature",
         "null_cache": "NullCache",
     }
+
+
+def test_the_gate_names_each_missing_execute_async_token_of_the_installed_form(result):
+    assert len(result["order_tokens"]) == {"single": 5, "turns": 9}[result["form"]]
+    assert result["order_mutants"] == [f"execute_async order: {token}" for token in result["order_tokens"]]
+
+
+def test_the_gate_for_executors_with_turns_names_each_mutation(result):
+    """ComfyUI 0.48 and newer. Expiry of the skip: with the ``single`` form."""
+    if result["form"] != "turns":
+        pytest.skip("this ComfyUI's executor has no turns: there is nothing to mutate")
+    assert result["form_mutants"] == {
+        "acquire_turn: self.turn_holder = run": "acquire_turn order: self.turn_holder = run",
+        "acquire_turn: nodes.interrupt_processing(run.interrupted)":
+            "acquire_turn order: nodes.interrupt_processing(run.interrupted)",
+        "acquire_turn: activate_progress_state(run.prompt_id)": "acquire_turn order: activate_progress_state(run.prompt_id)",
+        "acquire_turn: self.server.client_id = run.client_id": "acquire_turn order: self.server.client_id = run.client_id",
+        "release_turn keeps no cancel": "release_turn keeps no cancel",
+        # The per-node acquire_turn stands in for the moved one, so nothing is constructed after it.
+        "turn taken before the registry": "execute_async order: IsChangedCache(",
+        "prompt ended before the settle": "execute_async order: cache.end_prompt()",
+        "window, await": ["execute_async window: await"] * 2,
+        "window, async with": ["execute_async window: async"] * 2,
+        "window, async for": ["execute_async window: async"] * 2,
+        "window, flag reset": ["execute_async window: interrupt_processing("] * 2,
+        "window, prompt id": ["execute_async window: current_prompt_id.set("] * 2,
+        "limit missing": "args.max_concurrent_workflows",
+        "limit text": "args.max_concurrent_workflows",
+        "limit bool": "args.max_concurrent_workflows",
+        "BasicCache.set_prompt: cache_key_set = self.key_class(dynprompt, node_ids, is_changed_cache)":
+            "BasicCache.set_prompt keys",
+        "BasicCache.set_prompt: await cache_key_set.add_keys(node_ids)": "BasicCache.set_prompt keys",
+        "BasicCache.set_prompt: self.prompts[current_prompt_id.get()] = (dynprompt, cache_key_set, is_changed_cache)":
+            "BasicCache.set_prompt keys",
+        "BasicCache.cache_key_set": "BasicCache.cache_key_set",
+        "early BasicCache._clean_cache: self.prompts.values()": "BasicCache._clean_cache",
+        "early BasicCache.set_prompt: for prompt_id in self.ended:": "BasicCache.set_prompt",
+        "early BasicCache.set_prompt: self.prompts.pop(prompt_id, None)": "BasicCache.set_prompt",
+        "early BasicCache.set_prompt: self.ended.clear()": "BasicCache.set_prompt",
+        "early BasicCache.end_prompt: self.ended.add(current_prompt_id.get())": "BasicCache.end_prompt",
+        "early LRUCache.clean_unused: self.min_generation < self.active_generation()": "LRUCache.clean_unused",
+        "early LRUCache.set_prompt: self.bound_generation[current_prompt_id.get()] = self.generation":
+            "LRUCache.set_prompt",
+        "early LRUCache.active_generation: if prompt_id not in self.ended": "LRUCache.active_generation",
+        "early LRUCache.active_generation: default=self.generation": "LRUCache.active_generation",
+        "early RAMPressureCache.ram_release: active_generation = self.active_generation()":
+            "RAMPressureCache.ram_release keeps the current generation",
+        "early RAMPressureCache.ram_release: if not free_active and self.used_generation[key] >= active_generation:":
+            "RAMPressureCache.ram_release keeps the current generation",
+        "early execute_async: cache.end_prompt()": "PromptExecutor.execute_async",
+        # Half of one build and half of the other is refused, never adapted.
+        "mixed: turns, old set_prompt": "BasicCache.set_prompt keys",
+        "mixed: turns, old clean_unused": "LRUCache.clean_unused",
+        "mixed: no turns, new caches": ["execute_async order: interrupt_processing(False)",
+                                        "BasicCache.set_prompt keys", "LRUCache.clean_unused"],
+    }
+
+
+def test_an_executor_with_turns_over_the_old_caches_is_refused(result):
+    if result["form"] != "single":
+        pytest.skip("this ComfyUI's executor has turns: the old form is not installed")
+    assert result["form_mutants"] == {"mixed: turns, old caches": [
+        "execute_async order: current_prompt_id.set(prompt_id)", "BasicCache.set_prompt keys",
+        "early release gate error: AttributeError"]}
+
+
+def test_the_workflow_limit_is_read_per_prompt(result):
+    if result["form"] == "single":
+        assert set(result["single_workflow"].values()) == {"not asked"}
+        return
+    assert result["single_workflow"] == {"1": True, "2": False, "0": False, "-1": False, "missing": False,
+                                         "text": False, "none": False}
+    assert result["single_workflow_live"] == [True, False]
 
 
 def test_the_identity_gate_passes_installed_and_fails_on_another_context(result):

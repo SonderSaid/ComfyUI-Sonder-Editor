@@ -6,8 +6,9 @@ ancestor's signature into a node's cache key, so everything downstream of the
 Editor reruns on every prompt. This module restores native caching for the
 Editor's text and number outputs without touching that guard:
 
-1. ``executor_hook`` calls ``prepare`` once per prompt, after ComfyUI reset its
-   interrupt flag and registered the progress handler, before ``set_prompt``.
+1. ``executor_hook`` calls ``prepare`` once per prompt, after ComfyUI set its
+   interrupt flag and registered the progress handler (0.48 and newer: while the
+   prompt holds the executor's turn), before ``set_prompt``.
 2. Cheap eligibility checks, then the certain-to-execute closure: the Editor runs
    early only when stock ComfyUI would certainly run it.
 3. The real ``SonderEditor.execute`` runs through its existing memo
@@ -95,6 +96,7 @@ REASON_TEXT = {
     "prompt_identity": "the Sonder Editor's prompt could not be matched to its run",
     "call_key": "the Sonder Editor's run could not be identified",
     "result_shape": "the Sonder Editor returned an unexpected result",
+    "concurrent_workflows": "ComfyUI runs with --max-concurrent-workflows above 1",
     # Editor media (CONTENT): why no carrier was planned.
     "cache_type": "ComfyUI's output cache is not one Sonder can carry Editor media through",
     "set_prompt_armed": "another extension changed ComfyUI's output cache for this run",
@@ -128,6 +130,9 @@ class ExecutorRuntime:
     # Media identity (Phase 3): True only when the gate vouched that a bridge can
     # find its run through the executing context (executor_hook.check_identity_context).
     identity: bool = False
+    # ComfyUI 0.48 and newer: whether only one workflow can be in flight, read per prompt.
+    # None where the executor runs one prompt at a time by itself.
+    single_workflow: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -1269,6 +1274,8 @@ def prepare(runtime: ExecutorRuntime, prompt_id: str, dynprompt: Any, media: Med
         step = time.perf_counter()
         editor_id, key, roots = _cheap_exits(prompt)
         record["editor"] = editor_id
+        if runtime.single_workflow is not None and not runtime.single_workflow():
+            raise _Skip("concurrent_workflows")
         if run_scope.for_prompt(prompt) is None:
             raise _Skip("scope_unknown")
         timings["eligibility"] = _ms(step)

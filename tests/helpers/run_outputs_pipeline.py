@@ -14,8 +14,10 @@ import sys
 import types
 
 comfy, repo = sys.argv[1:]
-sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy)
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat
+compat.use_cpu()
 
 import execution
 import nodes
@@ -123,11 +125,11 @@ async def run(prompt_id, prompt, targets=None, register_first=True):
         run_outputs.announce(prompt_id)
     item, item_id = SERVER.prompt_queue.get(timeout=1)
     SERVER.client_id = item[3]["client_id"]
-    await executor.execute_async(item[2], item[1], item[3], item[4])
-    SERVER.prompt_queue.task_done(item_id, executor.history_result, status=execution.PromptQueue.ExecutionStatus(
-        status_str="success" if executor.success else "error", completed=executor.success,
-        messages=executor.status_messages))
-    assert executor.success, executor.status_messages
+    ran = await compat.execute(execution, executor, item[2], item[1], item[3], item[4], SERVER.prompt_queue)
+    SERVER.prompt_queue.task_done(item_id, ran.history_result, status=execution.PromptQueue.ExecutionStatus(
+        status_str="success" if ran.success else "error", completed=ran.success,
+        messages=ran.status_messages))
+    assert ran.success, ran.status_messages
 
 
 def view(result):

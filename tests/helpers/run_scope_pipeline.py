@@ -15,8 +15,10 @@ import sys
 import types
 
 comfy, repo, cache_name = sys.argv[1:]
-sys.argv = [sys.argv[0], "--cpu"]
 sys.path.insert(0, comfy)
+sys.path.append(str(Path(__file__).parent))  # "python -I" leaves the script's folder out
+import executor_compat as compat
+compat.use_cpu()
 
 import execution
 import nodes
@@ -173,14 +175,14 @@ async def run(prompt_id, prompt, targets=None, cancel_after_get=False):
         # interrupt lands now, the reset clears it, execution_start re-applies it.
         cancel = run_control.cancel_prompt(prompt_id, SERVER.prompt_queue)
     SERVER.client_id = "c"
-    await executor.execute_async(item[2], item[1], item[3], item[4])
-    SERVER.prompt_queue.task_done(item_id, executor.history_result, status=execution.PromptQueue.ExecutionStatus(
-        status_str="success" if executor.success else "error", completed=executor.success,
-        messages=executor.status_messages))
+    ran = await compat.execute(execution, executor, item[2], item[1], item[3], item[4], SERVER.prompt_queue)
+    SERVER.prompt_queue.task_done(item_id, ran.history_result, status=execution.PromptQueue.ExecutionStatus(
+        status_str="success" if ran.success else "error", completed=ran.success,
+        messages=ran.status_messages))
     if not cancel_after_get:
-        assert executor.success, executor.status_messages
-    return {"executed": sorted(executed), "decisions": list(decisions), "success": executor.success,
-            "cancel": cancel, "messages": [message[0] for message in executor.status_messages]}
+        assert ran.success, ran.status_messages
+    return {"executed": sorted(executed), "decisions": list(decisions), "success": ran.success,
+            "cancel": cancel, "messages": [message[0] for message in ran.status_messages]}
 
 
 async def main():
