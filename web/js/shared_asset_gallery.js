@@ -48,6 +48,7 @@ import { attachZoomPan as attachZoomPanCore } from "./media_zoom_pan.js";
 import { openContextMenu } from "./editor_context_menu.js";
 import { cancelProjectAssetDetails, requestProjectAssetDetails } from "./asset_refresh_coordinator.js";
 import { createDetailLoader, createSearchProjection } from "./asset_provenance_details.js";
+import { createSearchSettle, isSearchApplyKey } from "./gallery_search_settle.js";
 import {
     rememberControlsFullText, resolveTrackedFieldCopy, resolvePowerLoraRowCopies, resolvePowerLoraNamesCopy,
     trackedFieldDisplayText,
@@ -536,6 +537,24 @@ function workflowStatusMeta(asset) {
 }
 
 function parseAssetSearchQuery(rawQuery) {
+    // Search runs the parsed query over every listed asset, several times a
+    // render, so a query is parsed once per string. Callers only read the result.
+    const key = String(rawQuery || "");
+    let parsed = parsedSearchQueries.get(key);
+    if (!parsed) {
+        parsed = parseAssetSearchQueryText(key);
+        if (parsedSearchQueries.size >= PARSED_SEARCH_QUERY_LIMIT) {
+            parsedSearchQueries.delete(parsedSearchQueries.keys().next().value);
+        }
+        parsedSearchQueries.set(key, parsed);
+    }
+    return parsed;
+}
+
+const parsedSearchQueries = new Map();
+const PARSED_SEARCH_QUERY_LIMIT = 8;
+
+function parseAssetSearchQueryText(rawQuery) {
     const result = { nameTerms: [], kindTerms: [], extTerms: [], trackedTerms: [], fieldTerms: [] };
     for (const token of String(rawQuery || "").trim().split(/\s+/).filter(Boolean)) {
         const lowerToken = token.toLowerCase();
@@ -998,6 +1017,10 @@ export function mountSharedAssetGallery(container, options = {}) {
             compareRightAssetId: "",
             comparePickerQuery: "",
             comparePickerQueryB: "",
+            // Each side's typed text while its search waits for a pause; null
+            // when the box shows the applied query.
+            comparePickerDraft: null,
+            comparePickerDraftB: null,
             comparePickerSortMode: DEFAULT_SORT_MODE,
             // Per-panel scrollTop persistence so asset cycling / token toggles don't
             // jerk the metadata view back to the top. Cleared on overlay close.
@@ -1069,6 +1092,15 @@ export function mountSharedAssetGallery(container, options = {}) {
     searchInput.type = "search";
     searchInput.placeholder = "Search assets (kind:/ext:/tracked:/field:)";
     controls.appendChild(searchInput);
+    // `state.query` is the applied search: what the list shows and every reader
+    // (navigation, Inspect's scope, filters) sees. Typing reaches it after a
+    // pause, and the box keeps the typed text meanwhile.
+    const searchSettle = createSearchSettle({ apply: () => applyTypedSearch() });
+    // Each Compare picker side waits for its own pause.
+    const compareSearchSettles = {
+        A: createSearchSettle({ apply: () => applyCompareDraft("A") }),
+        B: createSearchSettle({ apply: () => applyCompareDraft("B") }),
+    };
 
     const makeLabeledSelect = (labelText, selectEl) => {
         const wrap = style(document.createElement("label"), `display:flex;align-items:center;gap:4px;color:${CHROME.textDim};font-size:10px;font-weight:700;white-space:nowrap;`);
@@ -2110,9 +2142,35 @@ export function mountSharedAssetGallery(container, options = {}) {
         return query.nameTerms.every((term) => name.includes(term));
     }
 
+    // The typed text becomes the applied query now, without painting: for a
+    // caller that paints next. True when the query changed.
+    function adoptTypedSearch() {
+        searchSettle.cancel();
+        const typed = searchInput.value || "";
+        if (typed === state.query) return false;
+        state.query = typed;
+        return true;
+    }
+
+    // The pause ended, Enter was pressed or the box was emptied. A gallery
+    // Inspect walks the listed assets, so a search that lands while it is open
+    // (typed, then a row opened within the pause) waits for it to close: it
+    // would otherwise change the list under the asset on screen.
+    function applyTypedSearch() {
+        if (state.destroyed) return;
+        if (state.overlayState.open && !isExternalOverlay()) {
+            searchSettle.cancel();
+            return;
+        }
+        if (!adoptTypedSearch()) return;
+        state.allowAutoFocus = true;
+        render();
+    }
+
     function addSearchToken(token) {
         const normalized = String(token || "").trim();
         if (!normalized) return;
+        adoptTypedSearch();
         const tokens = String(state.query || "").trim().split(/\s+/).filter(Boolean);
         if (!tokens.includes(normalized)) tokens.push(normalized);
         state.query = tokens.join(" ");
@@ -2125,9 +2183,16 @@ export function mountSharedAssetGallery(container, options = {}) {
     function removeSearchToken(token) {
         const normalized = String(token || "").trim();
         if (!normalized) return;
+        const adopted = adoptTypedSearch();
         const tokens = String(state.query || "").trim().split(/\s+/).filter(Boolean);
         const nextTokens = tokens.filter((entry) => entry !== normalized);
-        if (nextTokens.length === tokens.length) return;
+        if (nextTokens.length === tokens.length) {
+            if (adopted) {
+                state.allowAutoFocus = true;
+                render();
+            }
+            return;
+        }
         state.query = nextTokens.join(" ");
         searchInput.value = state.query;
         state.allowAutoFocus = true;
@@ -2136,6 +2201,8 @@ export function mountSharedAssetGallery(container, options = {}) {
     }
 
     function toggleSearchToken(token) {
+        // Pending typing counts: a token typed and then clicked is removed.
+        adoptTypedSearch();
         if (searchHasToken(token)) {
             removeSearchToken(token);
         } else {
@@ -2307,6 +2374,48 @@ export function mountSharedAssetGallery(container, options = {}) {
         return side === "B" ? "comparePickerQueryB" : "comparePickerQuery";
     }
 
+    function compareDraftRef(side) {
+        return side === "B" ? "comparePickerDraftB" : "comparePickerDraft";
+    }
+
+    // What a side's search box shows: its pending typing, else its applied query.
+    function compareSearchBoxText(side) {
+        const overlay = state.overlayState;
+        const draft = overlay?.[compareDraftRef(side)];
+        return typeof draft === "string" ? draft : (overlay?.[compareQueryRef(side)] || "");
+    }
+
+    // A side's pending typing becomes its applied query, without repainting.
+    // True when the query changed.
+    function adoptCompareDraft(side) {
+        compareSearchSettles[side === "B" ? "B" : "A"].cancel();
+        const overlay = state.overlayState;
+        if (!overlay) return false;
+        const draftKey = compareDraftRef(side);
+        const draft = overlay[draftKey];
+        overlay[draftKey] = null;
+        const queryKey = compareQueryRef(side);
+        if (typeof draft !== "string" || draft === (overlay[queryKey] || "")) return false;
+        overlay[queryKey] = draft;
+        return true;
+    }
+
+    // A side's pause ended, Enter was pressed or its box was emptied.
+    function applyCompareDraft(side) {
+        if (state.destroyed || !state.overlayState?.open || !adoptCompareDraft(side)) return;
+        if (typeof state.overlayCompareChoosersRefresh === "function") {
+            try { state.overlayCompareChoosersRefresh(); } catch (err) { console.warn("[gallery] compare choosers refresh failed", err); }
+        }
+    }
+
+    // Opening or closing Inspect drops both sides' pending typing.
+    function resetCompareSearchDrafts() {
+        compareSearchSettles.A.cancel();
+        compareSearchSettles.B.cancel();
+        state.overlayState.comparePickerDraft = null;
+        state.overlayState.comparePickerDraftB = null;
+    }
+
     function compareSearchTokens(side) {
         const raw = state.overlayState?.[compareQueryRef(side)] || "";
         return new Set(String(raw).trim().split(/\s+/).filter(Boolean));
@@ -2316,8 +2425,12 @@ export function mountSharedAssetGallery(container, options = {}) {
         return compareSearchTokens(side).has(String(token || "").trim());
     }
 
+    // Sets a side's query outright and drops its pending typing: a caller that
+    // builds on the current query adopts the draft first (adoptCompareDraft).
     function setCompareQuery(side, value) {
         if (!state.overlayState) return;
+        compareSearchSettles[side === "B" ? "B" : "A"].cancel();
+        state.overlayState[compareDraftRef(side)] = null;
         state.overlayState[compareQueryRef(side)] = String(value || "");
         if (typeof state.overlayCompareChoosersRefresh === "function") {
             try { state.overlayCompareChoosersRefresh(); } catch (err) { console.warn("[gallery] compare choosers refresh failed", err); }
@@ -2328,6 +2441,8 @@ export function mountSharedAssetGallery(container, options = {}) {
     function toggleCompareSearchToken(side, token) {
         const normalized = String(token || "").trim();
         if (!normalized) return;
+        // Pending typing counts, as in the main search.
+        adoptCompareDraft(side);
         const tokens = Array.from(compareSearchTokens(side));
         const idx = tokens.indexOf(normalized);
         if (idx >= 0) tokens.splice(idx, 1);
@@ -2847,6 +2962,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             state.scopeMode = "all";
             persistScopeMode();
         }
+        // Pending typing counts; the selection below paints it.
+        adoptTypedSearch();
         if (!assetMatchesCurrentFilter(asset) && state.query) {
             state.query = "";
             searchInput.value = "";
@@ -5466,6 +5583,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.overlayState.compareRightAssetId = "";
         state.overlayState.comparePickerQuery = "";
         state.overlayState.comparePickerQueryB = "";
+        resetCompareSearchDrafts();
         state.overlayState.comparePickerSortMode = DEFAULT_SORT_MODE;
         state.overlayState.metadataScrollTopSingle = 0;
         state.overlayState.metadataScrollTopA = 0;
@@ -5487,6 +5605,8 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.overlayState.overlayEl?.remove();
         state.overlayState.overlayEl = null;
         clearOverlayMediaCache();
+        // Typing held while Inspect was open applies now.
+        applyTypedSearch();
         // After the overlay is gone: the host may move focus back to a pane.
         clearExternalSession();
         if (!state.destroyed && !state.inspectorCollapsed) {
@@ -5971,6 +6091,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.overlayState.compareRightAssetId = "";
         state.overlayState.comparePickerQuery = "";
         state.overlayState.comparePickerQueryB = "";
+        resetCompareSearchDrafts();
         state.overlayState.comparePickerSortMode = DEFAULT_SORT_MODE;
         state.overlayState.dividerRatio = 0.5;
         state.overlayState.audioFocus = "none";
@@ -6252,7 +6373,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         const search = style(document.createElement("input"), `width:100%;box-sizing:border-box;${inputChromeCss()}`);
         search.type = "search";
         search.placeholder = `Search Gallery ${side} (kind:/ext:/tracked:/field:)`;
-        search.value = state.overlayState[queryRef] || "";
+        search.value = compareSearchBoxText(side);
         const sort = style(document.createElement("select"), `width:100%;box-sizing:border-box;${inputChromeCss()}`);
         for (const option of COMPARE_SORT_OPTIONS) {
             const optionEl = document.createElement("option");
@@ -6389,7 +6510,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             // rebuild the list isn't mounted yet, so fall back to the stored position. Restore after layout.
             const desiredScroll = list.isConnected ? list.scrollTop : (state.overlayState[scrollKey] || 0);
             list.innerHTML = "";
-            search.value = state.overlayState[queryRef] || "";
+            // Pending typing stays in the box through any refresh of either side.
+            search.value = compareSearchBoxText(side);
             sort.value = COMPARE_SORT_OPTIONS.some((entry) => entry.value === state.overlayState.comparePickerSortMode)
                 ? state.overlayState.comparePickerSortMode
                 : DEFAULT_SORT_MODE;
@@ -6409,9 +6531,20 @@ export function mountSharedAssetGallery(container, options = {}) {
             requestAnimationFrame(() => { list.scrollTop = desiredScroll; });
         };
 
-        search.addEventListener("input", () => {
-            state.overlayState[queryRef] = search.value || "";
-            requestRefresh();
+        const scheduleSide = () => {
+            const typed = search.value || "";
+            state.overlayState[compareDraftRef(side)] = typed;
+            if (typed) compareSearchSettles[side === "B" ? "B" : "A"].schedule();
+            else applyCompareDraft(side);
+        };
+        // While an IME composes, the draft follows but nothing applies.
+        search.addEventListener("input", (event) => {
+            if (event?.isComposing) state.overlayState[compareDraftRef(side)] = search.value || "";
+            else scheduleSide();
+        });
+        search.addEventListener("compositionend", scheduleSide);
+        search.addEventListener("keydown", (event) => {
+            if (isSearchApplyKey(event)) applyCompareDraft(side);
         });
         sort.addEventListener("change", () => {
             state.overlayState.comparePickerSortMode = sort.value || DEFAULT_SORT_MODE;
@@ -9028,10 +9161,19 @@ export function mountSharedAssetGallery(container, options = {}) {
         }
         render();
     });
-    searchInput.addEventListener("input", () => {
-        state.query = searchInput.value || "";
-        state.allowAutoFocus = true;
-        render();
+    // Emptying the box (the ✕ or the last character) applies at once; nothing
+    // applies while an IME composes.
+    const scheduleTypedSearch = () => {
+        if (searchInput.value) searchSettle.schedule();
+        else applyTypedSearch();
+    };
+    searchInput.addEventListener("input", (event) => {
+        if (event?.isComposing) searchSettle.cancel();
+        else scheduleTypedSearch();
+    });
+    searchInput.addEventListener("compositionend", scheduleTypedSearch);
+    searchInput.addEventListener("keydown", (event) => {
+        if (isSearchApplyKey(event)) applyTypedSearch();
     });
     listScroller.addEventListener("mousedown", () => {
         hideContextMenu();
@@ -9431,6 +9573,7 @@ export function mountSharedAssetGallery(container, options = {}) {
     function destroy() {
         if (state.destroyed) return;
         state.destroyed = true;
+        searchSettle.cancel();
         unsubscribeProxyStore();
         galleryKeyOff();
         document.removeEventListener("mousedown", documentMouseDownClear, true);

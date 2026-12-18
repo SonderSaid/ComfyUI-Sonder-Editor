@@ -21,7 +21,8 @@ generation in [Generating](generating.md).
 - **Search** — free text matches display names, plus token filters:
   `kind:` for an artifact's kind, `ext:` for a file extension (`ext:mov`), and
   `field:<name>=<value>` / `tracked:<text>` for tracked generation metadata
-  (see below).
+  (see below). The list updates once you pause typing, or at once when you
+  press Enter.
 
 Rows carry badges: a **Scene** marker when the active scene uses the asset,
 a **★ favorite** star, and a **Missing** placeholder when the file is gone

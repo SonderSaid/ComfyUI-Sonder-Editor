@@ -546,6 +546,7 @@ const options = { onInspectOpenChange: open => log.push(`sound:${open}`) };
 const isTrashed = () => false, shownAsset = id => data.assets.find(a => a.asset_id === id);
 const activeNavigableAssets = () => data.assets, sortAssets = a => a, sortAssetsByMode = () => { throw new Error('sorted panes'); };
 const clearOverlayMediaCache = () => {}, syncDetailDemand = () => {}, resetOverlayTransform = () => {}, renderDetail = () => {}, selectedAsset = () => null;
+const resetCompareSearchDrafts = () => {}, applyTypedSearch = () => {};
 const galleryVideoSource = () => { throw new Error('proxy read'); };
 const mediaFailedToDecode = el => !!el.broken;
 const holdVideoOverUnderlay = (layer, still) => { log.push(`hold:${!!still}`); return () => {}; };
@@ -793,6 +794,7 @@ const renderTrackedMetadataSection = a => (calls.push(`tracked:${a.asset_id}`), 
 const renderGenerationSection = a => (calls.push(`generation:${a.asset_id}`), document.createElement('div'));
 const displaySignature = list => list.map(a => a.asset_id).join();
 const syncDetailDemand = () => {}, clearOverlayMediaCache = () => {}, renderDetail = () => {}, selectedAsset = () => null, resetOverlayTransform = () => {};
+const resetCompareSearchDrafts = () => {}, applyTypedSearch = () => {};
 const ensureCompareDefaults = () => {}, invalidateOverlayMetadata = () => state.overlayMetadataRefresh?.(), handleCompareStarClick = () => {};
 const shouldCaptureOverlayShortcut = () => true, showInspectOverlayShortcutHelp = () => {}, persistInspectorSetting = () => {};
 const parseAssetSearchQuery = () => ({}), prepareMetadataSearch = () => 'ready', assetMatchesParsedQuery = () => true, sortAssetsByMode = a => a;
