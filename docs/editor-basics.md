@@ -4,7 +4,7 @@ How the Sonder Editor surface is organized and how you edit on it: the layout,
 the timeline, every item type you can place, the viewport and its panes, and
 the gestures and shortcuts that move them around.
 
-This guide covers editing. For selections, guides, Drivers, templates and the
+This page covers editing. For selections, guides, Drivers, templates and the
 render queue, see [Generating](generating.md); for prompts,
 [Prompts](prompts.md). For the asset gallery,
 inspection, and export, see [Assets & Gallery](assets-and-gallery.md).
@@ -286,8 +286,7 @@ layer, and Driver clips don't show.
 - **Playback preferences** (loop selection, auto-scroll, return-to-start,
   playback resolution) are personal and live in Settings ▸ Playback.
 - A clip your browser can't play (ProRes, Lossless FFV1 and the like) shows
-  its [proxy](assets-and-gallery.md#proxies). Until the proxy is ready, a
-  notice shows in its place.
+  its [proxy](assets-and-gallery.md#proxies).
 
 ### Panes
 

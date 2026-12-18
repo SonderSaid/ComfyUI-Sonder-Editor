@@ -15,9 +15,7 @@ reload the page.
 ### The Editor is blank or shows raw controls after installing through Manager
 
 After Manager finishes restarting ComfyUI, refresh the browser page as well
-(`F5` or `Ctrl+R`). A backend restart can leave the open page without the
-newly installed frontend extensions initialized. Refreshing the page loads
-the Editor interface.
+(`F5` or `Ctrl+R`).
 
 ### `torch` / `torchaudio` got reinstalled and GPU stopped working
 
@@ -47,7 +45,9 @@ Install FFmpeg **7.0 or newer** and make sure it's on your `PATH`, then restart
 ComfyUI. An older ffmpeg on `PATH` is used before the bundled one, so update it
 or remove it from `PATH`.
 
-## Logic nodes
+<a id="logic-nodes"></a>
+
+## Runs and caching
 
 ### Sonder Switch runs every branch or reports a selected branch unavailable
 
@@ -69,12 +69,10 @@ take anyway, check these in order:
 3. An input of the **Sonder Editor**, or a setting on a bridge (such as the
    **Sonder Masks Bridge** `edit_audio`), is wired from another node. Set it on
    the node itself.
-4. A bridge sits behind a **Sonder Switch** or **Sonder Cluster** whose
-   `select` comes from a node other than a **Sonder Selector**, `has_driver` or
-   `has_reference`, or behind a **Sonder Gate** whose `when` comes from a node
-   other than a **Sonder Selector**, a primitive, `has_driver` or
-   `has_reference`. Set the value on the node itself, or take it from a
-   **Sonder Selector**.
+4. A bridge sits behind a **Sonder Switch**, **Sonder Cluster** or **Sonder
+   Gate** whose `select` or `when` is wired from another node. Set the value on
+   the node itself, or take it from a **Sonder Selector**, `has_driver` or
+   `has_reference`. A Gate's `when` can also come from a primitive.
 5. The workflow has a loop node, or a node from another pack that reads the
    workflow while it runs. The console names it as *a node that edits the
    graph while it runs*. Remove it, or expect the nodes after the Editor to
@@ -102,10 +100,10 @@ These nodes always run, and that is expected:
 
 ### Generate Text fails with "The model state was released" after wiring its `model_state`
 
-ComfyUI reuses **Generate Text**'s last result, also after the **Sonder
-Editor**. A result made while `model_state` was not connected holds no model
-state. Change one of **Generate Text**'s inputs, or use **Unload Models and
-Execution Cache**, then run again.
+ComfyUI reuses **Generate Text**'s last result while its inputs don't change,
+and connecting `model_state` doesn't change them. A result made before you
+connected it holds no model state. Change one of **Generate Text**'s inputs, or
+use **Unload Models and Execution Cache**, then run again.
 
 ### The Sonder Editor renders again with nothing changed
 
@@ -149,8 +147,8 @@ memory`, update ComfyUI and Sonder Editor.
 
 ### An older Sonder version refuses a project saved by a newer one
 
-Update Sonder Editor to **0.6.0 or newer** to open a storage-format-3
-project. Keep the whole project folder, including `state/`, when moving it.
+Update Sonder Editor, then open the project again. Keep the whole project
+folder, including `state/`, when moving it.
 
 ### "Another ComfyUI server is saving this project"
 
@@ -183,8 +181,7 @@ links stay off.
 
 ### A project won't open, save or extract on Windows
 
-Update Sonder Editor to **0.6.0 or newer**, which uses shorter file names.
-If the error still reports a path that is too long, move the project to a
+If the error reports a path that is too long, move the project to a
 shallower folder or enable
 [Windows long-path support](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation).
 Use a third-party archive tool when Windows **Extract All** fails on long

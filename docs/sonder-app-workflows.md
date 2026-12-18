@@ -50,7 +50,7 @@ For example, to generate a video that follows the outlines of existing footage:
    Outlines**.
 3. **Choose the sound.** Select **Sound → Use Timeline Audio** and place the
    soundtrack on an **Audio** lane. Choose **Generate New Audio** instead if
-   you want new sound. See [Dropping media on the timeline](editor-basics.md#dropping-assets-onto-the-timeline)
+   you want new sound. See [Dropping assets onto the timeline](editor-basics.md#dropping-assets-onto-the-timeline)
    to place a video's picture and sound together.
 4. **Describe the result.** Double-click empty
    **[Prompt](editor-basics.md#prompt-sections)** space near the bottom of
@@ -69,8 +69,8 @@ choose **Task → Keep Existing Video** and **Sound → Generate New Audio**.
 
 ### Try timed prompts
 
-We recommend [Prompt Relay](prompts.md#prompt-relay) when you want closer
-control over when actions change. It lets different timeline **Prompt**
+Use [Prompt Relay](prompts.md#prompt-relay) for closer control over when
+actions change. It lets different timeline **Prompt**
 sections guide different parts of the same generation.
 
 In **Controls → Modes → Prompt Method**, choose **Timed Prompts (Prompt Relay)**

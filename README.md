@@ -154,8 +154,7 @@ through the Guides Bridge, separated AV latents, and the Masks Bridge writing
 latent noise masks so a window can be regenerated in place.
 Its matching project is
 [**Project Sample: MiniMax H3 References**](https://huggingface.co/datasets/SonderSaid/Sonder-Editor-Projects#project-sample-minimax-h3-references)
-on Hugging Face, the project behind the western showcase, and needs Sonder
-Editor 0.6.0 or newer.
+on Hugging Face, the project behind the western showcase.
 
 **[Sonder MiniMax H3 References & Swaps](example_workflows/sonder_minimax_h3_references_swaps.json)** —
 swap a person in existing footage for someone new, keeping the original
@@ -320,8 +319,9 @@ automatically.
   [the node packs and model files](docs/sonder-app-setup.md) each workflow
   needs.
 - **[Troubleshooting](docs/troubleshooting.md)** — installation and
-  environment problems, project storage and Windows path limits, the Sonder App,
-  and playback.
+  environment problems, the Sonder Switch and nodes that run again when nothing
+  changed, project storage and Windows path limits, the Sonder App, and
+  playback.
 
 ## Security & metadata
 
@@ -341,7 +341,8 @@ automatically.
 
 ## Troubleshooting
 
-Installation, project storage, Sonder App and playback fixes are in
+Fixes for installation, nodes that run again when nothing changed, project
+storage, the Sonder App and playback are in
 [Troubleshooting](docs/troubleshooting.md).
 
 ## License

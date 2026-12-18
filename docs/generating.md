@@ -251,73 +251,49 @@ VAE Encode (editor frames + audio)
   -> Concat AV Latent -> sampler
 ```
 
-Wire each latent, and the VAE that encoded it, back into the Masks Bridge — it
-needs **both** to build that channel's mask. The pixel-to-latent geometry comes
-from the VAE itself, so it is correct on LTX, MiniMax H3 and Wan without any
-per-model setting. What is *not* universal is composition — see the last two
-notes below.
+Wire each latent, and the VAE that encoded it, back into the Masks Bridge: it
+needs **both** to build that channel's mask. This works on LTX, MiniMax H3 and
+Wan without any per-model setting.
 
 For a spatial edit, also follow [Edit a moving region](#edit-a-moving-region).
 
-- **Freeze** emits an all-zero mask, so that channel is kept from source. This
-  is how you regenerate audio over locked picture, or the reverse. A frozen
-  channel keeps the rounded-up filler too, so if the window had to be rounded
-  to the frame rule, its last fraction of a second is editor-generated rather
-  than timeline content. Freeze is not the only way that happens - a window
-  with post-context keeps the filler on both channels - so treat the filler as
-  something the model sees, not something it replaces.
-- Wire only half a pair and that channel emits a keep-everything mask and logs
-  a warning. A latent that was not encoded from this generation window is refused
-  outright rather than masked at the wrong scale.
-- The two mask outputs are **not** interchangeable. Video is a batch with one
-  entry per latent frame; audio is a single image whose time axis differs by
-  model. Swapping them resizes silently instead of erroring.
-- Masking only one stream leaves the other fully regenerated, because **Concat
-  AV Latent** fills an absent mask with all-ones. Mask both, or Freeze the one
-  you want kept.
-- **Without spatial_mask, on LTX with guides or a start image, use
-  `LTXVAudioVideoMask` (kjnodes) instead of Set Latent Noise Mask.** A spatial
-  edit uses a different video writer, described in
-  [Edit a moving region](#edit-a-moving-region). Drive `LTXVAudioVideoMask`
-  from this node's four *time* outputs rather than the MASK outputs, and place
-  it **before** the guide chain:
+- **Freeze** keeps that channel from the source: use it to regenerate audio
+  over a locked picture, or the reverse. When the window was rounded up to the
+  frame rule, its last fraction of a second is filler made by the editor. A
+  frozen channel keeps that filler, and so does a window with post-context, on
+  both channels. The model sees the filler; it doesn't replace it.
+- Mask both channels, or Freeze the one you want kept. Otherwise the unmasked
+  channel is fully regenerated.
+- Wire both halves of a pair. With only one, that channel keeps everything and
+  the console logs a warning. A latent that wasn't encoded from this generation
+  window is refused.
+- Don't swap **video_mask** and **audio_mask**: a swapped mask is resized
+  without an error.
+- **On LTX with guides or a start image, set the video mask with LTXV Set Video
+  Latent Noise Masks (ComfyUI-LTXVideo), not Set Latent Noise Mask**, and place
+  it **before** the guide chain.
+  [Edit a moving region](#edit-a-moving-region) uses the same setter:
 
   ```
-  Separate AV Latent -> LTXVAudioVideoMask -> [guide chain] -> Concat AV Latent
-                          max_length: partial     <- NOT the default
-                          video_start/end_time, audio_start/end_time <- bridge FLOATs
+  Separate AV Latent
+    video_latent -> LTXV Set Video Latent Noise Masks (masks <- bridge video_mask) -> [guide chain]
+    audio_latent -> Set Latent Noise Mask (mask <- bridge audio_mask)
+  -> Concat AV Latent -> sampler
   ```
 
-  It writes the 5D noise mask that LTX's own nodes expect, so `LTXVAddGuide`
-  *extends* it rather than colliding with it, and the guides keep their claims.
-  Two things to get right: `max_length` defaults to `truncate`, which slices the
-  latent and destroys the guide tail — set it to `partial`; and place it before
-  the guide chain, because afterwards it either loses your context or silently
-  rewrites guide strengths.
-
-  The cost is that you retype `video_fps`, and the node is LTX-only — its 8
-  frames-per-latent and 25 audio-latents-per-second are hardcoded, so it is
-  wrong on Wan and on MiniMax H3. **Keep the MASK outputs and Set Latent Noise
-  Mask for H3 and Wan**, which have no such conflict.
-
-  What goes wrong if you use Set Latent Noise Mask anyway on LTX: those nodes
-  read the mask through one helper that expects the 5D form, while ComfyUI's
-  `SetLatentNoiseMask` stores 4D. Before `LTXVAddGuide` that raises
-  `IndexError: tuple index out of range`. Before `LTXVImgToVideoInplace` it is
-  **silent and total** — that node writes over the leading latent frames, but on
-  a 4D mask that axis has length one, so it overwrites the entire mask and
-  nothing generates at all. After the guide chain the guides are discarded when
-  your window reaches the end of the clip, or survive with a silently shifted
-  window when it does not. MiniMax H3 is exempt throughout, because its guide
-  node returns only conditioning.
-- **Without spatial_mask, a mask replaces, it never composes.** Anything that
-  already wrote a `noise_mask` upstream loses it — including start-image and continuation nodes
-  such as `WanImageToVideo`, `WanAnimateToVideo`, the Cosmos image-to-video
-  pair, HunyuanVideo's *v2 (replace)* mode and SCAIL continuation, all of which
-  pin their reference frames that way. Those pins are silently destroyed.
-- Without spatial_mask, masks are hard 0/1, so the boundary latent is fully
-  regenerated and the seam is a hard cut at latent resolution — around a third of a second for LTX
-  video, and much finer for audio.
+  With Set Latent Noise Mask on LTX video: before `LTXVAddGuide`, the run stops
+  with `IndexError: tuple index out of range`; before `LTXVImgToVideoInplace`,
+  nothing generates and no error appears; after the guide chain, the guides are
+  dropped when the window reaches the end of the clip, or the window shifts
+  when it doesn't.
+- On MiniMax H3 and Wan, use Set Latent Noise Mask for both channels.
+- **Without spatial_mask, the Bridge's mask replaces any earlier noise mask.**
+  Start-image and continuation nodes that pin their reference frames with one
+  lose those pins, with no warning: `WanImageToVideo`, `WanAnimateToVideo`, the
+  Cosmos image-to-video pair, HunyuanVideo's *v2 (replace)* mode and SCAIL
+  continuation.
+- Without spatial_mask, the edge of the edit is a hard cut: about a third of a
+  second on LTX video, much finer for audio.
 
 ### Edit a moving region
 
@@ -340,12 +316,10 @@ the expected geometry. When a boundary is off-grid, choose the matching
 [model template](#model-templates), **LTX 2.3 / 2.5** or **MiniMax H3**, in the
 toolbar's scene-geometry group.
 
-The Bridge takes the maximum mask value across each latent frame's pixel-frame
-group, then averages each latent cell: 32 pixels square on LTX and 16 on
-MiniMax H3. A cell that a region only partly covers turns grey, so the edge of
-a region is partly regenerated. To edit or protect an area completely, grow it
-upstream by one cell: 32 pixels on LTX, 16 on MiniMax H3. **Freeze** keeps video protected. Audio still
-uses its own **edit_audio** setting and **audio_mask** output.
+The edge of a region is partly regenerated. To edit or protect an area
+completely, grow the mask upstream by 32 pixels on LTX, or 16 on MiniMax H3.
+**Freeze** keeps video protected. Audio follows its own **edit_audio** setting
+and **audio_mask** output.
 
 - **LTX** — connect **video_mask** to **masks** on **LTXV Set Video Latent Noise
   Masks** from ComfyUI-LTXVideo. Connect the separated video latent to that
@@ -360,12 +334,12 @@ uses its own **edit_audio** setting and **audio_mask** output.
   to the audio latent with a second setter, then rejoin with **Concat AV Latent**.
 
 If the incoming video latent already carries protection, the spatial Bridge
-limits its result with those pins. On LTX, an existing full-size 5D mask needs
-an isolated writer branch. Feed the original latent into the Bridge. Add
+limits its result with those pins. On LTX, when the incoming latent already
+has a mask, give the setter its own copy. Feed the original latent into the Bridge. Add
 **Latent From Batch**, set **batch_index** to **0** and **length** to **1**, and
 connect the original latent to its **samples** input. Connect its copied output
-only to the LTX setter's **samples** input. This prevents the setter from
-rewriting the original pins and blocking a different region on the next run.
+only to the LTX setter's **samples** input. Otherwise the setter rewrites the
+original pins, and the next run can't edit a different region.
 An encoded latent without a stored mask can go straight to the setter.
 
 A sampler's output keeps the mask it was sampled with. If a second pass at the
@@ -373,12 +347,12 @@ same size feeds the Bridge a sampled latent, the first pass's region becomes a
 pin, and the second edit happens only where the two regions overlap. To edit a
 different region, encode the frames again for the second pass.
 
-**LTXV Set Video Latent Noise Masks** cannot expand compact pins such as
-`[1,1,T,1,1]` while writing a spatial mask, and a Latent From Batch copy keeps
-that compact shape. Apply the Bridge's mask to a branch with the same samples
-and no stored mask, while the Bridge still reads the protected original. **Set
-Latent Noise Mask** stores a 4D mask and is incompatible with LTX Guide
-consumers.
+A latent whose mask pins whole frames only, such as one from
+**LTXVImgToVideoInplace**, needs more than a Latent From Batch copy. Otherwise
+**LTXV Set Video Latent Noise Masks** stops the run with *The expanded size of
+the tensor (1) must match the existing size*. Feed the setter a branch with the
+same samples and no stored mask, and keep the protected original on the
+Bridge.
 
 ## The render queue
 
@@ -438,7 +412,6 @@ starts before you edit: it reads the project then.
 | **Newly placed takes** | with context, later batch chunks read earlier chunks' takes through the normal compositor |
 | **Guides Bridge per-guide settings** | used as they are when you press **Run** |
 | **Take link/mute settings** | used as they are when you press **Run** |
-| **Asset gallery state** | folders, favorites, renames never affect queued jobs |
 
 Rules of thumb:
 
@@ -447,7 +420,6 @@ Rules of thumb:
 - Clips and audio are read when you press **Run**, not when you queue the job.
   Until then, muting, moving or trimming content inside its window changes what
   it receives.
-- The queue row always shows the frozen range/context/mask.
 
 ## Output Views
 

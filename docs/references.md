@@ -76,7 +76,6 @@ Switch the fullscreen or mounted left sidebar from **Assets** to
 **References**.
 
 ![The References sidebar with one character expanded to its three members — two image sheets and a voice reference — each with its tags and prompt text](images/reference-library.webp)
-<!-- The tag picker in this image predates the verified family-grouped UI and remains flagged for later regeneration. -->
 
 - Create a named **character**, **location**, **prop**, or **outfit**, choose
   whether it is a **subject** or **context**, and give it a one-line
@@ -108,9 +107,8 @@ Switch the fullscreen or mounted left sidebar from **Assets** to
 Tags are how a member says what it *is* — a face close-up, a turnaround, a
 voice. They do two jobs.
 
-**They make the Library readable.** A wall of near-identical thumbnails is hard
-to scan; tags give each member a label you can search on, alongside names,
-kinds, and descriptions.
+**They make the Library searchable.** Search by tag, alongside names, kinds and
+descriptions.
 
 **They let a recipe ask for what it needs.** Each recipe carries the tags it
 works best with, and a lane whose staged members don't include one raises a

@@ -105,14 +105,12 @@ so it keeps the frames it is given and generates the rest.
 1. Encode `rendered_frames` (and `audio`) as in
    [Make a first take](#make-a-first-take).
 2. Add **Sonder Masks Bridge**, with `project` from the editor, so only the new
-   frames are generated. Two ways to use it:
-   - wire each latent and the VAE that encoded it into its `video_latent` /
-     `video_vae` (and `audio_latent` / `audio_vae`), and feed its `video_mask`
-     and `audio_mask` outputs into **Set Latent Noise Mask** on each latent;
-   - or feed its four time outputs (`video_mask_start_time` …
-     `audio_mask_end_time`) into your model's own mask node. On LTX with guides,
-     use this route; see
-     [Masking an audio-video latent](generating.md#masking-an-audio-video-latent).
+   frames are generated. Wire each latent and the VAE that encoded it into its
+   `video_latent` / `video_vae` (and `audio_latent` / `audio_vae`), and feed its
+   `video_mask` and `audio_mask` outputs into **Set Latent Noise Mask** on each
+   latent. On LTX with guides or a start image, set the video mask with **LTXV
+   Set Video Latent Noise Masks** instead; see
+   [Masking an audio-video latent](generating.md#masking-an-audio-video-latent).
 3. On **Sonder Masks Bridge**, set **edit_video** to **Edit**. To generate new
    sound too, set **edit_audio** to **Edit** and leave **Sonder Save Video**'s
    **place_audio_on_timeline** on. To keep the clip's sound, set **edit_audio**
@@ -122,8 +120,7 @@ so it keeps the frames it is given and generates the rest.
 **You'll see:** a take that starts at **In** and continues the clip's motion.
 
 **Learn more:** [Dropping assets onto the timeline](editor-basics.md#dropping-assets-onto-the-timeline) ·
-Worked example: the [LTX 2.3 Playground](../README.md#examples) wires the Masks
-Bridge times into `LTXVAudioVideoMask`.
+Worked example: the [LTX 2.3 Playground](../README.md#examples).
 
 ## Generate long-form video
 
