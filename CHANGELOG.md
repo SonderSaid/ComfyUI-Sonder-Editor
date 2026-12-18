@@ -11,6 +11,11 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-17
+
+### Changed
+- The docs now set LTX latent masks with **LTXV Set Video Latent Noise Masks** for every edit, spatial or not ([Masking an audio-video latent](docs/generating.md#masking-an-audio-video-latent)). The earlier route through the Masks Bridge's time outputs still works.
+
 ### Fixed
 - On ComfyUI 0.48 and newer, nodes after the **Sonder Editor** reuse unchanged results again instead of running every time.
 - Cancelling a run while the **Sonder Editor** prepares it no longer stalls ComfyUI's queue or lets the cancelled take finish when certain custom nodes are in the workflow.
