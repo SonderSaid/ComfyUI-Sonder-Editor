@@ -881,7 +881,7 @@ export function mountSharedAssetGallery(container, options = {}) {
     // (no provenance, or a record already carrying it) answers from itself.
     function searchEntriesFor(asset) {
         const value = searchProjection.valueFor(asset);
-        if (value !== undefined) return trackedEntriesFromValue(value);
+        if (value !== undefined) return trackedEntriesFromValue(value.tracked);
         const params = asset?.generation_params;
         return params && typeof params === "object" ? trackedEntriesFromParams(params) : [];
     }

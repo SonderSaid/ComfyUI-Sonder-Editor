@@ -30,7 +30,7 @@ const changes = [];
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const settle = async (n = 6) => {{ for (let i = 0; i < n; i += 1) await tick(); }};
 // Server state the scripted transport answers from: id -> revision (absent = deleted).
-const server = {{ version: "v1", revisions: {{}}, tracked: {{}} }};
+const server = {{ version: "v1", revisions: {{}}, tracked: {{}}, sources: {{}} }};
 const coordinator = createAssetRefreshCoordinator({{
     getLiveVersion: () => "",
     detailRequest: (demand) => new Promise((resolve, reject) => {{
@@ -45,7 +45,7 @@ const answer = (index = 0) => {{
         modifiedAt: server.version,
         revisions: Object.fromEntries(ids.map((id) => [id, server.revisions[id]])),
         values: Object.fromEntries(ids.map((id) => [id, call.demand.kind === "search"
-            ? (server.tracked[id] ?? null)
+            ? {{ tracked: server.tracked[id] ?? null, sources: server.sources[id] ?? [] }}
             : {{ prompt: `p-${{id}}`, editor_export: {{ tracked_metadata: server.tracked[id] ?? [] }} }}])),
     }});
 }};
@@ -401,8 +401,8 @@ console.log(JSON.stringify({ first, partial, done, again, calls: calls.map((c) =
     assert result["partial"] == "loading"
     assert result["done"] == "ready" and result["again"] == "ready"
     assert result["calls"] == [["search", 64], ["search", 6]]
-    assert result["value"] == [{"label": "LoRA", "fields": {"name": "x"}}]
-    assert result["empty"] is None
+    assert result["value"] == {"tracked": [{"label": "LoRA", "fields": {"name": "x"}}], "sources": []}
+    assert result["empty"] == {"tracked": None, "sources": []}
     assert result["bare"] is True  # not fetched; the gallery answers it from the record
     assert result["changesSearch"] == ["ready"]
 
@@ -412,7 +412,7 @@ def test_search_refetches_only_what_moved_and_uses_held_details():
 const list = listOf("a", "b", "c");
 serve(list);
 const projection = makeProjection((id, revision) => id === "c" && revision === "r-c"
-    ? { editor_export: { tracked_metadata: ["held"] } } : undefined);
+    ? { prompt: "held prompt", editor_export: { tracked_metadata: ["held"] } } : undefined);
 projection.ensure({ projectId: "p", assets: list, version: "v1" });
 await settle(1); await answerAll(); await settle();
 const firstCalls = calls.map((c) => c.ids);
@@ -426,8 +426,81 @@ console.log(JSON.stringify({ firstCalls, status, calls: calls.map((c) => c.ids),
     assert result["firstCalls"] == [["a", "b"]]
     assert result["status"] == "loading"
     assert result["calls"] == [["a", "b"], ["take"]]
-    assert result["held"] == ["held"]
+    # A held detail is adopted through the same reader the server mirrors.
+    assert result["held"] == {"tracked": ["held"], "sources": [{"source": "prompt", "label": "Prompt", "text": "held prompt"}]}
     assert result["final"] == "ready"
+
+
+_RANKED = PROJECTION + """
+const requested = [], withdrawn = [];
+const ranked = details.createSearchProjection({
+    ownerId: "s",
+    requestDetails: (input) => { requested.push([input.priority, input.assetIds.length]); return coordinator.requestDetails(input); },
+    cancelDetails: (input) => { withdrawn.push(input.priorities); return coordinator.cancelDetails(input); },
+    onChange: () => {},
+});
+const list = listOf(...Array.from({ length: 70 }, (_, i) => `a${i}`));
+serve(list);
+// Another owner's preload, queued while the first search batch is in flight.
+const preload = () => coordinator.requestDetails({ projectId: "p", assetIds: ["z"], priority: "prefetch", ownerId: "g" });
+"""
+
+
+def test_a_stronger_demand_re_ranks_queued_search_batches_but_never_the_one_in_flight():
+    result = _run(_RANKED + """
+ranked.ensure({ projectId: "p", assets: list, version: "v1", priority: "background" });
+await settle(1);
+preload();
+ranked.ensure({ projectId: "p", assets: list, version: "v1", priority: "background" });
+const sameDemand = requested.length;
+ranked.ensure({ projectId: "p", assets: list, version: "v1", priority: "search" });
+await settle(1);
+await answerAll(); await settle();
+console.log(JSON.stringify({ sameDemand, requested, withdrawn, calls: calls.map((c) => [c.kind, c.ids.length]),
+    status: ranked.status }));
+""")
+    assert result["sameDemand"] == 1
+    assert result["requested"] == [["background", 70], ["search", 70]]
+    assert result["withdrawn"][-1] == ["search", "background"]
+    # The in-flight 64 are joined, not read again; the remaining 6 now go before the preload.
+    assert result["calls"] == [["search", 64], ["search", 6], ["provenance", 1]]
+    assert result["status"] == "ready"
+
+
+def test_a_background_build_waits_behind_preloads_and_a_weaker_demand_never_demotes():
+    result = _run(_RANKED + """
+ranked.ensure({ projectId: "p", assets: list, version: "v1", priority: "background" });
+await settle(1);
+preload();
+await answerAll(); await settle();
+const background = calls.map((c) => [c.kind, c.ids.length]);
+calls.length = 0; requested.length = 0;
+const other = listOf(...Array.from({ length: 70 }, (_, i) => `b${i}`));
+serve(other);
+ranked.ensure({ projectId: "p", assets: other, version: "v1" });
+await settle(1);
+preload();
+ranked.ensure({ projectId: "p", assets: other, version: "v1", priority: "background" });
+await answerAll(); await settle();
+console.log(JSON.stringify({ background, requested, calls: calls.map((c) => [c.kind, c.ids.length]), status: ranked.status }));
+""")
+    assert result["background"] == [["search", 64], ["provenance", 1], ["search", 6]]
+    assert result["requested"] == [["search", 70]]
+    assert result["calls"] == [["search", 64], ["search", 6], ["provenance", 1]]
+    assert result["status"] == "ready"
+
+
+def test_idle_withdraws_a_background_builds_queued_batches():
+    result = _run(_RANKED + """
+ranked.ensure({ projectId: "p", assets: list, version: "v1", priority: "background" });
+await settle(1);
+ranked.idle();
+await answerAll(); await settle();
+console.log(JSON.stringify({ withdrawn, calls: calls.map((c) => [c.kind, c.ids.length]), status: ranked.status }));
+""")
+    assert result["withdrawn"][-1] == ["search", "background"]
+    assert result["calls"] == [["search", 64]]
+    assert result["status"] == "idle"
 
 
 def test_search_mismatch_refreshes_the_list_and_restarts_once_then_errors():

@@ -480,8 +480,8 @@ def controls_full_text(params: Any, binding_id: Any) -> str | None:
     The one reader of ``FULL_TEXT_KEY`` (JS mirror: ``gallery_copy_values.js``
     ``controlsFullText``). A later store-once text table can turn a value into a
     reference here without any caller changing (roadmap, Storage review).
-    Today only tests call it; the gallery reads through the JS mirror. Expiry:
-    remove if the text-interning design ends without a server reader.
+    The gallery's search projection reads it (``project_storage.search_sources_value``);
+    the gallery's display reads through the JS mirror.
     """
     record = params.get(FULL_TEXT_KEY) if isinstance(params, dict) else None
     values = record.get("values") if isinstance(record, dict) else None

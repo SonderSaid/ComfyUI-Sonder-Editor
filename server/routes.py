@@ -14571,7 +14571,7 @@ if routes is not None:
 
     @routes.get("/sonder-editor/project/{project_id}/assets/search-metadata")
     async def api_asset_search_metadata_batch(request: web.Request) -> web.Response:
-        """Tracked-metadata projection for complete `tracked:`/`field:` search."""
+        """Search projection: raw `tracked_metadata` plus each asset's other searchable text."""
         from .project_storage import read_asset_search_metadata_batch
         return await _asset_detail_batch_response(request, read_asset_search_metadata_batch)
 

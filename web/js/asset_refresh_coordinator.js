@@ -232,8 +232,29 @@ async function defaultDetailRequest({ projectId, kind, assetIds }) {
     return {
         modifiedAt: String(payload?.modified_at || ""),
         revisions: payload?.revisions || {},
-        values: (kind === "search" ? payload?.tracked_metadata : payload?.provenance) || {},
+        values: kind === "search" ? searchValuesFromPayload(payload) : payload?.provenance || {},
     };
+}
+
+// A search batch's per-asset value, `{ tracked, sources }`, with each source's text
+// resolved from the batch's `search_texts` table. An older server sends neither table
+// nor sources: every asset then has `sources: []`. A row whose index resolves to no
+// string is dropped.
+export function searchValuesFromPayload(payload) {
+    const tracked = payload?.tracked_metadata && typeof payload.tracked_metadata === "object"
+        ? payload.tracked_metadata : {};
+    const texts = Array.isArray(payload?.search_texts) ? payload.search_texts : [];
+    const sources = payload?.search_sources && typeof payload.search_sources === "object" ? payload.search_sources : {};
+    const values = {};
+    for (const [assetId, value] of Object.entries(tracked)) {
+        const rows = Array.isArray(sources[assetId]) ? sources[assetId] : [];
+        values[assetId] = {
+            tracked: value,
+            sources: rows.flatMap((row) => (Number.isInteger(row?.text) && typeof texts[row.text] === "string"
+                ? [{ ...row, text: texts[row.text] }] : [])),
+        };
+    }
+    return values;
 }
 
 // Lower rank dispatches first. A batch holds one kind and one rank, so a selected asset

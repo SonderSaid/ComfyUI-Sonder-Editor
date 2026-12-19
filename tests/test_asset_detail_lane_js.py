@@ -391,7 +391,10 @@ globalThis.window = { comfyAPI: { api: { api: { apiURL: (path) => `http://host${
 globalThis.fetch = async (url) => {
     seen.push(String(url));
     const search = String(url).includes("search-metadata");
-    const body = search
+    const body = search && String(url).includes("asset_id=n")
+        ? { modified_at: "v2", revisions: { n: "r" }, tracked_metadata: { n: null }, search_texts: ["a prompt"],
+            search_sources: { n: [{ source: "prompt", label: "Prompt", text: 0 }] } }
+        : search
         ? { modified_at: "v2", revisions: { a: "r" }, tracked_metadata: { a: [{ label: "L" }] } }
         : { modified_at: "v2", revisions: { a: "r" }, provenance: { a: { prompt: "p" } } };
     return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -399,7 +402,8 @@ globalThis.fetch = async (url) => {
 const local = mod.createAssetRefreshCoordinator({ getLiveVersion: () => "" });
 const p = await local.requestDetails({ projectId: "My Project", assetIds: ["a", "b"], priority: "selected" }).promise;
 const s = await local.requestDetails({ projectId: "My Project", assetIds: ["a"], kind: "search", priority: "search" }).promise;
-console.log(JSON.stringify({ seen, p: [p.get("a"), p.get("b")], s: s.get("a") }));
+const n = await local.requestDetails({ projectId: "My Project", assetIds: ["n"], kind: "search", priority: "search" }).promise;
+console.log(JSON.stringify({ seen: seen.slice(0, 2), p: [p.get("a"), p.get("b")], s: s.get("a"), n: n.get("n") }));
 """)
     assert result["seen"] == [
         "http://host/sonder-editor/project/My%20Project/assets/provenance?asset_id=a&asset_id=b",
@@ -407,4 +411,7 @@ console.log(JSON.stringify({ seen, p: [p.get("a"), p.get("b")], s: s.get("a") })
     ]
     assert result["p"][0] == {"status": "ok", "revision": "r", "value": {"prompt": "p"}, "modifiedAt": "v2", "epoch": 0}
     assert result["p"][1] == {"status": "missing", "modifiedAt": "v2", "epoch": 0}
-    assert result["s"]["value"] == [{"label": "L"}]
+    # An older server sends no text table: the value carries no sources.
+    assert result["s"]["value"] == {"tracked": [{"label": "L"}], "sources": []}
+    # A current server's text table is resolved into each asset's sources.
+    assert result["n"]["value"] == {"tracked": None, "sources": [{"source": "prompt", "label": "Prompt", "text": "a prompt"}]}

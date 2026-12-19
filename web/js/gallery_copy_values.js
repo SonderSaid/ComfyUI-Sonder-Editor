@@ -1,5 +1,7 @@
 // Pure Copy payload resolution for Asset Gallery metadata. Stored previews stay the
-// search/filter authority; these optional sources only supply complete clipboard text.
+// `field:`/`tracked:` filter authority; these optional sources supply complete
+// clipboard text, and `any:` search reads a Control's kept full text through the
+// same guard (`controlsKeptFullText`; server mirror in `project_storage.py`).
 
 export const TRUNCATED_MARKER = "... [truncated, full in raw_widget_text]";
 // Controls at run (server/controls_snapshot.py) caps long text values with this
@@ -36,17 +38,23 @@ export function controlsFullText(record, bindingId) {
 
 // The complete text behind a capped Controls preview, or null. It must extend the
 // preview (minus the marker) and be longer, so a stale or foreign record is ignored.
+// Server mirror: `project_storage._controls_kept_text` (parity-tested).
+export function controlsKeptFullText(preview, text) {
+    if (typeof preview !== "string" || !preview.endsWith(CONTROLS_TRUNCATED_MARKER) || typeof text !== "string") return null;
+    const head = preview.slice(0, -CONTROLS_TRUNCATED_MARKER.length);
+    return text.length > head.length && text.startsWith(head) ? text : null;
+}
+
 function controlsKeptText(entry, key, preview) {
     if (typeof preview !== "string" || !preview.endsWith(CONTROLS_TRUNCATED_MARKER)) return null;
     const control = Array.isArray(entry?.controls) ? entry.controls.find((item) => item?.field === key) : null;
-    const text = controlsFullText(controlsFullTextBySection.get(entry), control?.binding_id);
-    const head = preview.slice(0, -CONTROLS_TRUNCATED_MARKER.length);
-    return text !== null && text.length > head.length && text.startsWith(head) ? text : null;
+    return controlsKeptFullText(preview, controlsFullText(controlsFullTextBySection.get(entry), control?.binding_id));
 }
 
 // The cell text for a tracked field. A capped Controls preview whose full text
 // is kept says so instead of pointing at the source prompt; everything else is
-// shown as rendered. Display only: filters and search read the stored value.
+// shown as rendered. Display only: `field:`/`tracked:` read the stored value;
+// `any:` reads the kept full text (search projection).
 export function trackedFieldDisplayText(entry, fieldKey, rendered) {
     if (entry?.display_type !== "controls" || typeof rendered !== "string") return rendered;
     const key = String(fieldKey);

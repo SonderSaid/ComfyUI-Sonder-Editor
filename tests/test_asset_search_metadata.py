@@ -1,7 +1,7 @@
 """Lean `has_provenance` and the bounded tracked-metadata search route.
 
 The gallery decides whether an asset needs a detail request from the lean list alone, and
-builds a complete `tracked:`/`field:` search projection from `/assets/search-metadata`
+builds a complete search projection from `/assets/search-metadata`
 batches that it checks against the list's per-asset provenance revisions. These tests hold
 the three things that depends on: the flag never hydrates, the route's revisions are the
 list's revisions, and the route returns the raw `tracked_metadata` value — the gallery's
@@ -100,6 +100,22 @@ def test_route_returns_the_raw_value_and_the_lists_revisions(tmp_path, route_mod
     assert tracked["tracked"] == TRACKED
     assert tracked["plain"] is None and tracked["bare"] is None
     assert "provenance" not in body and "generation_params" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("cold", [True, False])
+def test_route_carries_each_assets_other_searchable_text_through_one_text_table(tmp_path, route_module, cold):
+    project = _project(tmp_path, cold=cold)
+    status, body = _call(route_module, project.project_dir, ["tracked", "plain", "bare", "gone"])
+    assert status == 200, body
+    # Every listed id has a row list; an unknown one has none, as in `revisions`.
+    assert set(body["search_sources"]) == set(body["revisions"]) == {"tracked", "plain", "bare"}
+    assert body["search_texts"] == ["no tracked section"]
+    assert body["search_sources"] == {
+        "tracked": [], "bare": [],
+        "plain": [{"source": "prompt", "label": "Prompt", "text": 0}],
+    }
+    # tracked:/field: read exactly what they read before.
+    assert body["tracked_metadata"]["tracked"] == TRACKED
 
 
 def test_unknown_ids_are_absent_rather_than_empty(tmp_path, route_module):

@@ -8,7 +8,8 @@
 // ephemeral gallery data; they never attach to the lean list records and never become a
 // write authority.
 
-import { ASSET_DETAIL_BATCH_LIMIT } from "./asset_refresh_coordinator.js";
+import { ASSET_DETAIL_BATCH_LIMIT, ASSET_DETAIL_PRIORITY } from "./asset_refresh_coordinator.js";
+import { CONTROLS_FULL_TEXT_KEY, controlsFullText, controlsKeptFullText } from "./gallery_copy_values.js";
 
 // The selected asset plus its window share one route batch.
 export const PRELOAD_FOLLOWING_LIMIT = ASSET_DETAIL_BATCH_LIMIT - 1;
@@ -433,7 +434,58 @@ export function createDetailLoader({
     };
 }
 
-// Complete `tracked:`/`field:` search needs every asset's tracked metadata at the revision
+const isPlainObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+// Blank means only ASCII whitespace, as on the server (`trim()` and Python's `strip()`
+// disagree on some Unicode characters).
+const nonblankText = (value) => (typeof value === "string" && /[^ \t\n\r\f\v]/.test(value) ? value : null);
+
+// What the gallery's search reads for one asset, from its provenance params:
+// `{ tracked, sources }`. `tracked` is the raw `editor_export.tracked_metadata` (null
+// when absent), what `tracked:`/`field:` match; `sources` the rest of its searchable
+// text for `any:`, `{ source, label, text }` (plus `key` for a Control): the prompt,
+// Prompt Relay's global text and segments, each Control's kept full text (only where
+// it extends the stored preview, `controlsKeptFullText`) and the scene name. Mirror of
+// the server's `project_storage.search_sources_value` (parity-tested). Today it serves
+// details the cache already holds; a record carrying its own `generation_params` is
+// never in the projection, and Phase 4's search reads it through this too.
+export function searchValueFromProvenance(params) {
+    const sources = [];
+    if (!isPlainObject(params)) return { tracked: null, sources };
+    const exported = isPlainObject(params.editor_export) ? params.editor_export : null;
+    const tracked = exported && hasOwn(exported, "tracked_metadata") ? exported.tracked_metadata ?? null : null;
+    const prompt = nonblankText(params.prompt);
+    if (prompt) sources.push({ source: "prompt", label: "Prompt", text: prompt });
+    if (isPlainObject(params.prompt_relay)) {
+        const relay = params.prompt_relay;
+        const global = nonblankText(relay.global);
+        if (global) sources.push({ source: "prompt_relay", label: "Prompt Relay global", text: global });
+        (Array.isArray(relay.segments) ? relay.segments : []).forEach((segment, index) => {
+            const text = isPlainObject(segment) ? nonblankText(segment.text) : null;
+            if (text) sources.push({ source: "prompt_relay", label: `Prompt Relay segment ${index + 1}`, text });
+        });
+    }
+    for (const entry of Array.isArray(tracked) ? tracked : []) {
+        if (!isPlainObject(entry) || entry.display_type !== "controls") continue;
+        const fields = isPlainObject(entry.fields) ? entry.fields : {};
+        for (const control of Array.isArray(entry.controls) ? entry.controls : []) {
+            if (!isPlainObject(control) || typeof control.field !== "string") continue;
+            const preview = hasOwn(fields, control.field) ? fields[control.field] : undefined;
+            const text = controlsKeptFullText(preview, controlsFullText(params[CONTROLS_FULL_TEXT_KEY], control.binding_id));
+            const label = typeof control.label === "string" && control.label ? control.label : control.field;
+            if (text) sources.push({ source: "controls_text", key: control.binding_id, label, text });
+        }
+    }
+    const scenes = [params.scene_name, exported?.scene_name].filter((name) => nonblankText(name));
+    for (const name of new Set(scenes)) sources.push({ source: "scene_name", label: "Scene", text: name });
+    return { tracked, sources };
+}
+
+const SEARCH_PRIORITIES = ["search", "background"];
+const searchPriority = (priority) => (priority === "background" ? "background" : "search");
+
+// Complete metadata search (`tracked:`/`field:`, and Phase 4's `any:` and plain words over
+// `sources`) needs every asset's search value at the revision
 // the gallery lists, so it is built into its own projection rather than read from the
 // detail cache: eviction there must never change a search result. Search reports
 // "loading" until every listed asset is accounted for; it never matches a partial set.
@@ -470,6 +522,8 @@ export function createSearchProjection({
     // A build nobody asks for any more (idle) keeps adopting its in-flight results, which
     // are valid for their revisions, but no longer decides the status.
     let idledBuild = -1;
+    // The rank the current build's batches were queued at.
+    let buildPriority = "search";
 
     const emitChange = ({ force = false } = {}) => {
         queueMicrotask(() => {
@@ -511,19 +565,20 @@ export function createSearchProjection({
         return true;
     };
 
-    const start = (listVersion) => {
+    const start = (listVersion, priority) => {
         build += 1;
         const buildId = build;
+        buildPriority = priority;
         // A superseded build's unstarted batches are withdrawn; its in-flight one finishes
-        // and is ignored by build id.
-        withdraw(["search"]);
+        // and is ignored by build id (this build's request for those ids joins it).
+        withdraw(SEARCH_PRIORITIES);
         const captured = generation;
         const missing = [];
         for (const [id, revision] of target) {
             if (entries.get(id)?.revision === revision) continue;
             const detail = peekDetail(id, revision);
             if (detail !== undefined) {
-                entries.set(id, { revision, value: detail?.editor_export?.tracked_metadata });
+                entries.set(id, { revision, value: searchValueFromProvenance(detail) });
                 continue;
             }
             missing.push(id);
@@ -544,7 +599,7 @@ export function createSearchProjection({
             projectId,
             kind: "search",
             assetIds: missing,
-            priority: "search",
+            priority,
             ownerId: owner,
             diagnosticRecorder,
             onResult: (assetId, result) => {
@@ -600,9 +655,14 @@ export function createSearchProjection({
     };
 
     return {
-        // Called once per render while a metadata query is active. Cheap when the listed
-        // ids and revisions are unchanged; otherwise (re)builds only what moved.
-        ensure({ projectId: nextProjectId, assets = [], version = "" }) {
+        // Called once per render while a query needs the projection. Cheap when the listed
+        // ids and revisions are unchanged; otherwise (re)builds only what moved. `priority`
+        // is the strongest demand: `search` (a metadata term) or `background` (plain words).
+        // While the listed assets are unchanged, a stronger demand re-ranks a loading
+        // build's unstarted batches and a weaker one never demotes it. A changed list
+        // starts a new build at the caller's rank, so callers pass the strongest demand
+        // of every surface (main search and both Compare pickers), not their own.
+        ensure({ projectId: nextProjectId, assets = [], version = "", priority = "search" }) {
             if (destroyed) return status;
             const normalized = String(nextProjectId || "");
             if (normalized !== projectId) resetFor(normalized);
@@ -612,8 +672,11 @@ export function createSearchProjection({
                 if (assetNeedsDetail(asset)) next.set(asset.asset_id, asset.provenance_revision);
             }
             const key = [...next].map(([id, revision]) => `${id}:${revision}`).join("|");
+            const wanted = searchPriority(priority);
+            const stronger = status === "loading"
+                && ASSET_DETAIL_PRIORITY[wanted] < ASSET_DETAIL_PRIORITY[buildPriority];
             if (key === targetKey) {
-                if (restartPending || !stale) {
+                if (restartPending || (!stale && !stronger)) {
                     reported = status;
                     return status;
                 }
@@ -627,7 +690,7 @@ export function createSearchProjection({
                 }
             }
             stale = false;
-            start(version);
+            start(version, wanted);
             reported = status;
             return status;
         },
@@ -636,7 +699,7 @@ export function createSearchProjection({
         // outranking preloads. Adopted entries stay valid for their revisions.
         idle() {
             if (destroyed || status !== "loading") return;
-            withdraw(["search"]);
+            withdraw(SEARCH_PRIORITIES);
             idledBuild = build;
             restartPending = false;
             status = "idle";
@@ -644,8 +707,9 @@ export function createSearchProjection({
             reported = status;
         },
 
-        // Raw `tracked_metadata` value for an asset that needs fetching; `undefined` when not
-        // adopted at the asset's listed revision (never the case once status is ready).
+        // `{ tracked, sources }` (`searchValueFromProvenance`) for an asset that needs
+        // fetching; `undefined` when not adopted at the asset's listed revision (never the
+        // case once status is ready).
         valueFor(asset) {
             const entry = entries.get(asset?.asset_id);
             return entry && entry.revision === asset.provenance_revision ? entry.value : undefined;

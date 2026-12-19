@@ -619,17 +619,103 @@ def tracked_metadata_value(params):
     return export.get("tracked_metadata") if isinstance(export, dict) else None
 
 
-def read_asset_search_metadata_batch(project_dir, asset_ids):
-    """Tracked-metadata search projection for one bounded batch of assets.
+# Blank means only ASCII whitespace, the same on both sides (Python's `strip()` and
+# JS's `trim()` disagree on some Unicode characters).
+_ASCII_SPACE = " \t\n\r\f\v"
 
-    Same read, lock and integrity behaviour as `read_asset_provenance_batch`, returning
-    only what `tracked:`/`field:` search matches against. An id the document no longer
-    holds is absent from `revisions`, which a caller treats as a snapshot mismatch.
+
+def _nonblank_text(value):
+    return value if isinstance(value, str) and value.strip(_ASCII_SPACE) else None
+
+
+def _controls_kept_text(preview, full):
+    """A capped Controls preview's complete text, or ``None``: it must extend the
+    preview (minus the marker) and be longer. JS mirror: ``gallery_copy_values.js``
+    ``controlsKeptFullText`` (parity-tested)."""
+    from .controls_snapshot import TRUNCATED_MARKER
+    if not isinstance(preview, str) or not preview.endswith(TRUNCATED_MARKER) or not isinstance(full, str):
+        return None
+    head = preview[:-len(TRUNCATED_MARKER)]
+    return full if len(full) > len(head) and full.startswith(head) else None
+
+
+def search_sources_value(params):
+    """What the gallery's search reads for one asset: ``{"tracked", "sources"}``.
+
+    ``tracked`` is `tracked_metadata_value` unchanged (`tracked:`/`field:` read it).
+    ``sources`` is the rest of the user-meaningful text, one ``{source, label, text}``
+    per item (plus ``key`` for a Control), for `any:` search: the Sonder prompt,
+    Prompt Relay's global text and each segment, each Control's kept full text (only
+    where the display would show it: it extends the stored preview; otherwise the
+    preview in ``tracked`` stays the text), and the scene name. A generic list, so a
+    later source needs no schema change. JS mirror: ``asset_provenance_details.js``
+    ``searchValueFromProvenance`` (parity-tested).
+    """
+    from .controls_snapshot import controls_full_text
+    tracked = tracked_metadata_value(params)
+    sources = []
+    if not isinstance(params, dict):
+        return {"tracked": tracked, "sources": sources}
+    prompt = _nonblank_text(params.get("prompt"))
+    if prompt:
+        sources.append({"source": "prompt", "label": "Prompt", "text": prompt})
+    relay = params.get("prompt_relay")
+    if isinstance(relay, dict):
+        text = _nonblank_text(relay.get("global"))
+        if text:
+            sources.append({"source": "prompt_relay", "label": "Prompt Relay global", "text": text})
+        segments = relay.get("segments")
+        for index, segment in enumerate(segments if isinstance(segments, list) else []):
+            text = _nonblank_text(segment.get("text")) if isinstance(segment, dict) else None
+            if text:
+                sources.append({"source": "prompt_relay", "label": f"Prompt Relay segment {index + 1}", "text": text})
+    for entry in tracked if isinstance(tracked, list) else []:
+        if not isinstance(entry, dict) or entry.get("display_type") != "controls":
+            continue
+        fields = entry.get("fields") if isinstance(entry.get("fields"), dict) else {}
+        controls = entry.get("controls")
+        for control in controls if isinstance(controls, list) else []:
+            if not isinstance(control, dict) or not isinstance(control.get("field"), str):
+                continue
+            binding_id = control.get("binding_id")
+            text = _controls_kept_text(fields.get(control["field"]), controls_full_text(params, binding_id))
+            if text:
+                label = control.get("label")
+                sources.append({"source": "controls_text", "key": binding_id,
+                                "label": label if isinstance(label, str) and label else control["field"], "text": text})
+    export = params.get("editor_export")
+    scenes = [params.get("scene_name"), export.get("scene_name") if isinstance(export, dict) else None]
+    for name in dict.fromkeys(name for name in scenes if _nonblank_text(name)):
+        sources.append({"source": "scene_name", "label": "Scene", "text": name})
+    return {"tracked": tracked, "sources": sources}
+
+
+def read_asset_search_metadata_batch(project_dir, asset_ids):
+    """Search projection for one bounded batch of assets.
+
+    Same read, lock and integrity behaviour as `read_asset_provenance_batch`.
+    ``tracked_metadata`` is what `tracked:`/`field:` match, unchanged. Each asset's
+    other searchable text (`search_sources_value`) rides as ``search_sources[id]``,
+    a list whose ``text`` is an index into ``search_texts``, the batch's distinct
+    strings: one prompt shared by many takes travels once. An id the document no
+    longer holds is absent from `revisions`, which a caller treats as a snapshot
+    mismatch.
     """
     result = read_asset_provenance_batch(project_dir, asset_ids)
+    tracked, sources, texts, index = {}, {}, [], {}
+    for asset_id, params in result["provenance"].items():
+        value = search_sources_value(params)
+        tracked[asset_id] = value["tracked"]
+        rows = []
+        for source in value["sources"]:
+            text = source["text"]
+            if text not in index:
+                index[text] = len(texts)
+                texts.append(text)
+            rows.append({**source, "text": index[text]})
+        sources[asset_id] = rows
     return {"modified_at": result["modified_at"], "revisions": result["revisions"],
-            "tracked_metadata": {asset_id: tracked_metadata_value(params)
-                                 for asset_id, params in result["provenance"].items()}}
+            "tracked_metadata": tracked, "search_texts": texts, "search_sources": sources}
 
 
 def stage_prompt_history(project, history):
