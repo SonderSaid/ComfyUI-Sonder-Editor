@@ -171,6 +171,10 @@ Double-click a gallery asset for fullscreen inspection. **Inspect** on a
 - **Video** — **right-drag anywhere on the video scrubs** from the current
   playhead.
 - **Audio** — click or drag on the waveform to seek.
+- **At end** — next to the play button, for video and audio: **Stop**,
+  **Loop**, or **Next**. **Next** plays the next video or audio when one
+  ends, skipping images, and goes back to the first after the last. Opened
+  from View panes, it moves to the next pane.
 
 The keys are listed under [Inspect overlay](#inspect-overlay).
 

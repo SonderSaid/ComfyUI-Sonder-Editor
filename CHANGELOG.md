@@ -11,6 +11,9 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+### Added
+- Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
+
 ### Changed
 - The gallery search, and each side's search in **Compare**, now filters once you pause typing, or at once when you press Enter, instead of on every keystroke, which made typing lag in a large project.
 

@@ -10,6 +10,7 @@ import {
     migrateLegacyGalleryProjectPrefs,
     subscribeEditorSettings,
     updateEditorSettings,
+    VALID_END_OF_MEDIA,
 } from "./editor_settings.js";
 import { register as registerKeyboardConsumer, PRIORITY as KEY_PRIORITY } from "./keyboard_ownership.js";
 import { resolveEffectiveStreamingMode } from "./media_streaming.js";
@@ -41,7 +42,8 @@ import {
     statusPillCss,
 } from "./editor_theme.js";
 import {
-    inspectHelpRows, inspectOverlayPolicy, planCompareRemoval, resolveCompareSlots, resolveInspectOverlayScope,
+    inspectHelpRows, inspectOverlayPolicy, nextPlayableOverlayItem, planCompareRemoval, resolveCompareSlots,
+    resolveInspectOverlayScope,
 } from "./inspect_overlay_scope.js";
 import { mountMediaScrubBar } from "./media_scrub_bar.js";
 import { attachZoomPan as attachZoomPanCore } from "./media_zoom_pan.js";
@@ -1001,6 +1003,13 @@ export function mountSharedAssetGallery(container, options = {}) {
             externalTextRefreshers: [],
             // Where the first render of an opened item starts ({ time, playing }).
             initialMediaState: null,
+            // At end (Stop / Loop / Next), from the browser-local setting.
+            endOfMedia: VALID_END_OF_MEDIA.has(initialInspectorSettings.endOfMedia) ? initialInspectorSettings.endOfMedia : "stop",
+            // Play next: the item Inspect opened to play ({ session, signature }),
+            // kept through rebuilds of that item until it plays or is refused.
+            pendingAutoplay: null,
+            // Applies the At end choice to the single view's live media.
+            applyEndOfMedia: null,
             zoomLevel: 1,
             panX: 0,
             panY: 0,
@@ -1914,6 +1923,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.overlayState.audioCompareWaveformLayout = inspector.audioCompareWaveformLayout || DEFAULT_INSPECTOR_SETTINGS.audioCompareWaveformLayout;
         state.overlayState.audioCompareMonitor = inspector.audioCompareMonitor || DEFAULT_INSPECTOR_SETTINGS.audioCompareMonitor;
         state.overlayState.compareCycleSide = inspector.compareCycleSide || DEFAULT_INSPECTOR_SETTINGS.compareCycleSide;
+        applyEndOfMediaSetting(nextSettings);
         updateControlState();
         if (!skipRender && !state.destroyed) {
             render();
@@ -1946,7 +1956,31 @@ export function mountSharedAssetGallery(container, options = {}) {
         setActionButtonVariant(manageBtn, state.manageMode ? "active" : "subtle");
     }
 
+    // Inspect's At end choice changes nothing the list shows, so a change of it
+    // alone applies to the overlay without the full gallery render. Any other
+    // notification renders as before, an unchanged one included: a gallery
+    // control may set its local state and rely on that render.
+    function applyEndOfMediaSetting(settings) {
+        const choice = settings?.inspector?.endOfMedia;
+        state.overlayState.endOfMedia = VALID_END_OF_MEDIA.has(choice) ? choice : "stop";
+        try { state.overlayState.applyEndOfMedia?.(); } catch (error) { console.warn("[Sonder] At end update failed:", error); }
+    }
+    const settingsWithoutEndOfMedia = (settings) => JSON.stringify({
+        ...(settings || {}),
+        inspector: { ...(settings?.inspector || {}), endOfMedia: undefined },
+    });
+    let appliedSettingsSignature = settingsWithoutEndOfMedia(initialSettings);
+    let appliedEndOfMedia = initialSettings?.inspector?.endOfMedia;
     const unsubscribeSettings = subscribeEditorSettings((settings) => {
+        const signature = settingsWithoutEndOfMedia(settings);
+        const endOfMedia = settings?.inspector?.endOfMedia;
+        const onlyEndOfMedia = signature === appliedSettingsSignature && endOfMedia !== appliedEndOfMedia;
+        appliedSettingsSignature = signature;
+        appliedEndOfMedia = endOfMedia;
+        if (onlyEndOfMedia) {
+            applyEndOfMediaSetting(settings);
+            return;
+        }
         const demandChanged = detailLoader.applySettings(settings?.gallery || {});
         applyGallerySettings(settings);
         if (demandChanged) syncDetailDemand();
@@ -5165,7 +5199,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             } catch {
                 // Some browsers reject currentTime before metadata is loaded.
             }
-            if (carried.playing) void media.play?.().catch?.(() => {});
+            // A teardown rejects a pending play(); only this restore's own refusal counts.
+            if (carried.playing) void media.play?.()?.catch?.(() => { if (!cancelled) carried.onRefused?.(); });
         };
         if (media.readyState >= 1 && Number.isFinite(media.duration) && media.duration > 0) {
             apply();
@@ -5174,6 +5209,108 @@ export function mountSharedAssetGallery(container, options = {}) {
         const onMeta = () => { media.removeEventListener("loadedmetadata", onMeta); apply(); };
         media.addEventListener("loadedmetadata", onMeta);
         return () => { cancelled = true; media.removeEventListener("loadedmetadata", onMeta); };
+    }
+
+    // ---------- At end: Stop / Loop / Next (single Inspect view) ----------
+
+    // What the single view does at the end. Compare has no At end, also when it
+    // draws the single view for want of a second candidate; nor has a live
+    // sampling preview, which keeps changing.
+    function endOfMediaChoice(asset) {
+        const overlay = state.overlayState;
+        if (overlay.compareMode || asset?.live) return "stop";
+        return VALID_END_OF_MEDIA.has(overlay.endOfMedia) ? overlay.endOfMedia : "stop";
+    }
+
+    function dropAutoplayIntent(signature) {
+        if (state.overlayState.pendingAutoplay?.signature === signature) state.overlayState.pendingAutoplay = null;
+    }
+
+    // The ended item's successor in ArrowDown order, opened and started.
+    function playNextAfterEnded(asset, media) {
+        const next = nextPlayableOverlayItem(overlayAssets(), asset.asset_id, {
+            isBlocked: videoBlocked,
+        });
+        if (!next) return;
+        if (next.asset_id === asset.asset_id) {
+            // The only playable item: again from the start, in place.
+            try { media.currentTime = 0; } catch { /* not seekable yet */ }
+            void media.play?.()?.catch?.(() => {});
+            return;
+        }
+        state.overlayState.pendingAutoplay = { session: state.overlaySession, signature: `s:${next.asset_id}` };
+        showOverlayItem(next.asset_id);
+    }
+
+    /**
+     * At end for the single view's video or audio element: applies Loop, and
+     * with Next opens the next playable item when this one ends after playing
+     * (an `ended` from a seek to the end while paused is ignored). Returns
+     * `{ el, cleanup }`: the Stop / Loop / Next control, or null where the view
+     * has no At end.
+     */
+    function attachEndOfMedia(media, asset) {
+        const overlay = state.overlayState;
+        const session = state.overlaySession;
+        const signature = `s:${asset.asset_id}`;
+        const offered = !overlay.compareMode && !asset.live;
+        let wasPlaying = false;
+        const buttons = [];
+        const apply = () => {
+            const choice = endOfMediaChoice(asset);
+            media.loop = choice === "loop";
+            for (const [btn, value] of buttons) setActionButtonVariant(btn, choice === value ? "active" : "subtle");
+        };
+        const onPlaying = () => {
+            wasPlaying = true;
+            dropAutoplayIntent(signature);
+        };
+        // At the end a playing element pauses just before `ended`; it was still playing.
+        const onPause = () => { if (!media.ended) wasPlaying = false; };
+        const onEnded = () => {
+            const played = wasPlaying;
+            wasPlaying = false;
+            if (!played || endOfMediaChoice(asset) !== "next") return;
+            if (!overlay.open || state.overlaySession !== session || overlay.mediaSignature !== signature) return;
+            playNextAfterEnded(asset, media);
+        };
+        media.addEventListener("playing", onPlaying);
+        media.addEventListener("pause", onPause);
+        media.addEventListener("ended", onEnded);
+        let el = null;
+        if (offered) {
+            el = style(document.createElement("div"), `display:flex;align-items:center;gap:4px;`);
+            const label = style(document.createElement("span"), `color:${CHROME.textDim};font-size:10px;margin-right:2px;`);
+            label.textContent = "At end";
+            el.appendChild(label);
+            for (const [text, value, title] of [
+                ["Stop", "stop", "Stop at the end"],
+                ["Loop", "loop", "Play again from the start"],
+                ["Next", "next", "Play the next video or audio in this list"],
+            ]) {
+                const btn = makeActionButton("subtle");
+                btn.textContent = text;
+                btn.title = title;
+                btn.addEventListener("click", () => {
+                    overlay.endOfMedia = value;
+                    apply();
+                    persistInspectorSetting("endOfMedia", value);
+                });
+                buttons.push([btn, value]);
+                el.appendChild(btn);
+            }
+        }
+        overlay.applyEndOfMedia = apply;
+        apply();
+        return {
+            el,
+            cleanup: () => {
+                media.removeEventListener("playing", onPlaying);
+                media.removeEventListener("pause", onPause);
+                media.removeEventListener("ended", onEnded);
+                if (overlay.applyEndOfMedia === apply) overlay.applyEndOfMedia = null;
+            },
+        };
     }
 
     // Compare-mode analog: restore through the linked transport (shared playhead) once the
@@ -5511,6 +5648,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         overlay.stepVideoSingle = null;
         overlay.videoCompareFps = 30;
         overlay.applyAudioMonitor = null;
+        overlay.applyEndOfMedia = null;
         overlay.captureMediaState = null;
         overlay.externalMedia.length = 0;
         overlay.externalRefresh = null;
@@ -5601,6 +5739,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.overlayState.applyAudioMonitor = null;
         state.overlayState.captureMediaState = null;
         state.overlayState.carriedMediaState = null;
+        state.overlayState.pendingAutoplay = null;
         state.overlayState.mediaSignature = "";
         state.overlayState.overlayEl?.remove();
         state.overlayState.overlayEl = null;
@@ -6014,7 +6153,14 @@ export function mountSharedAssetGallery(container, options = {}) {
         const currentIndex = assets.findIndex((asset) => asset.asset_id === state.overlayState.assetId);
         const safeIndex = currentIndex >= 0 ? currentIndex : 0;
         const nextIndex = (safeIndex + direction + assets.length) % assets.length;
-        state.overlayState.assetId = assets[nextIndex].asset_id;
+        showOverlayItem(assets[nextIndex].asset_id);
+    }
+
+    // How arrows and At end's Next change the single view's item. (Favorites
+    // elimination and the Trash successor set assetId themselves; a new
+    // signature drops any autoplay intent all the same.)
+    function showOverlayItem(assetId) {
+        state.overlayState.assetId = assetId;
         state.overlayState.compareMode = false;
         state.overlayState.showWaveform = false;
         resetOverlayTransform();
@@ -6082,6 +6228,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         }
         state.overlayState.open = true;
         state.overlaySession += 1;
+        state.overlayState.pendingAutoplay = null;
         state.overlayState.replacedAt = { A: 0, B: 0, single: 0 };
         state.overlayState.assetId = assetId;
         state.overlayState.origin = origin;
@@ -6161,6 +6308,8 @@ export function mountSharedAssetGallery(container, options = {}) {
         host.appendChild(content);
 
         if (assetIsMissing(asset)) {
+            // Shown without media: a later rebuild (the file back) must not start it.
+            dropAutoplayIntent(`s:${asset.asset_id}`);
             const missing = style(document.createElement("div"), `margin:auto;color:${THEME.statusFailed};font-size:13px;`);
             missing.textContent = "Missing asset preview unavailable.";
             content.appendChild(missing);
@@ -6222,6 +6371,9 @@ export function mountSharedAssetGallery(container, options = {}) {
                 if (buildNow) note.appendChild(buildNow);
                 stage.appendChild(note);
                 content.appendChild(stage);
+                // Skipped by Next, but reachable by a rebuild after Next chose it
+                // (the proxy store changed): the proxy's arrival must not start it.
+                dropAutoplayIntent(`s:${asset.asset_id}`);
                 return;
             }
             const video = style(document.createElement("video"), `width:100%;height:100%;object-fit:contain;display:block;background:#000;user-select:none;`);
@@ -6257,7 +6409,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             video.addEventListener("play", syncPlayPauseLabel);
             video.addEventListener("pause", syncPlayPauseLabel);
             video.addEventListener("ended", syncPlayPauseLabel);
-            playbackRow.append(playPauseBtn, playbackHint);
+            const endOfMedia = attachEndOfMedia(video, asset);
+            playbackRow.append(playPauseBtn, ...(endOfMedia.el ? [endOfMedia.el] : []), playbackHint);
             const scrub = mountMediaScrubBar(video, { fps: assetFps(asset) });
             stage.appendChild(video);
             content.append(stage, playbackRow, scrub.el);
@@ -6285,6 +6438,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             // This catches the same silent failure at runtime and degrades to the
             // same presentation rather than leaving a black stage.
             const downgradeToStill = ({ decode = false } = {}) => {
+                // It stops here with its notice; a later rebuild must not start it.
+                dropAutoplayIntent(`s:${asset.asset_id}`);
                 video.pause();
                 video.style.display = "none";
                 applyThumbnailPlaceholder(stage, asset);
@@ -6303,6 +6458,7 @@ export function mountSharedAssetGallery(container, options = {}) {
                 attachRightClickVideoScrub(stage, scrubTransport, [video], { fps: assetFps(asset) }),
                 scrub.cleanup,
                 blobHandle.cleanup,
+                endOfMedia.cleanup,
                 restoreOverlayMediaPlayback(video, state.overlayState.carriedMediaState),
                 () => {
                     playPauseBtn.removeEventListener("click", togglePlayback);
@@ -6344,11 +6500,15 @@ export function mountSharedAssetGallery(container, options = {}) {
             playBtn.textContent = "Play / Pause";
             playBtn.addEventListener("click", toggleAudio);
             const waveform = renderInteractiveWaveform(asset, audio, ["#7fc0ff"], { compact: true });
-            card.append(playBtn, waveform.el);
+            const endOfMedia = attachEndOfMedia(audio, asset);
+            const row = style(document.createElement("div"), `display:flex;align-items:center;gap:8px;flex-wrap:wrap;`);
+            row.append(playBtn, ...(endOfMedia.el ? [endOfMedia.el] : []));
+            card.append(row, waveform.el);
             state.overlayState.captureMediaState = () => ({ time: Number(audio.currentTime) || 0, playing: !audio.paused });
             state.overlayState.cleanupFns.push(
                 waveform.cleanup,
                 blobHandle.cleanup,
+                endOfMedia.cleanup,
                 restoreOverlayMediaPlayback(audio, state.overlayState.carriedMediaState),
                 () => {
                     playBtn.removeEventListener("click", toggleAudio);
@@ -7352,14 +7512,22 @@ export function mountSharedAssetGallery(container, options = {}) {
             // toggle keeps both slots, so the captured scrub state carries — but cycling either
             // slot or switching mode changes the signature and starts the new media fresh.
             const signature = compareStageSignature(asset.asset_type, overlay.compareLeftAssetId, overlay.compareRightAssetId);
+            overlay.pendingAutoplay = null;
             overlay.carriedMediaState = initialMediaState
                 || ((carriedMediaState && overlay.mediaSignature === signature) ? carriedMediaState : null);
             overlay.mediaSignature = signature;
             renderCompareOverlay(asset, mediaWrap, carriedCompareMedia);
         } else {
             const signature = `s:${asset.asset_id}`;
-            overlay.carriedMediaState = initialMediaState
-                || ((carriedMediaState && overlay.mediaSignature === signature) ? carriedMediaState : null);
+            // Play next opened this item to play it: from the start, playing,
+            // until it plays or is refused, whatever rebuilds it meanwhile.
+            const autoplay = overlay.pendingAutoplay;
+            const autoplayHere = autoplay?.session === state.overlaySession && autoplay?.signature === signature;
+            if (autoplay && !autoplayHere) overlay.pendingAutoplay = null;
+            overlay.carriedMediaState = autoplayHere
+                ? { time: 0, playing: true, onRefused: () => dropAutoplayIntent(signature) }
+                : initialMediaState
+                    || ((carriedMediaState && overlay.mediaSignature === signature) ? carriedMediaState : null);
             overlay.mediaSignature = signature;
             renderSingleOverlay(asset, mediaWrap, carriedImage);
         }

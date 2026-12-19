@@ -91,7 +91,36 @@ export function externalOverlayAsset(item) {
         note: item.note || "",
         status: item.status || "",
         details: item.details || [],
+        // A sampling preview, still changing: never a Play next target.
+        live: !!item.live,
     };
+}
+
+const PLAYABLE_TYPES = new Set(["video", "audio"]);
+
+function isPlayableOverlayItem(item, isBlocked) {
+    if (!item || !PLAYABLE_TYPES.has(String(item.asset_type || "")) || item.live) return false;
+    // A View pane's item names no file; its kind is all there is to judge.
+    if (!item.external && (item.trashed || item.trashed_at || item.missing || !item.path)) return false;
+    return !isBlocked(item);
+}
+
+/**
+ * The item Inspect plays when the one on screen ends with **At end: Next**:
+ * the next video or audio after `currentId`, in the order ArrowDown walks,
+ * wrapping past the last. Skips images, artifacts, missing or trashed assets,
+ * live sampling previews and whatever `isBlocked` says cannot play yet (a
+ * video that needs a proxy first). The current item itself when it is the
+ * only playable one, else null.
+ */
+export function nextPlayableOverlayItem(items = [], currentId = "", { isBlocked = () => false } = {}) {
+    const list = Array.isArray(items) ? items : [];
+    const start = list.findIndex((item) => item?.asset_id === currentId);
+    for (let step = 1; step <= list.length; step += 1) {
+        const item = list[(start + step + list.length) % list.length];
+        if (isPlayableOverlayItem(item, isBlocked)) return item;
+    }
+    return null;
 }
 
 /**

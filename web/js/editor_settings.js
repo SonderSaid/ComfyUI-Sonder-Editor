@@ -485,6 +485,9 @@ export const DEFAULT_EDITOR_SETTINGS = {
         audioCompareMonitor: "a",
         compareCycleSide: "B",
         referenceMediaViewMode: "source",
+        // What a video or audio in the single Inspect view does when it ends:
+        // stop, loop, or open the next playable item and play it.
+        endOfMedia: "stop",
     },
     // Sonder App (Settings → Sonder App): the Launcher icon beside ⚙ in every
     // editor mode. Off by default; the entry is meant to be discreet.
@@ -548,6 +551,7 @@ const VALID_AUDIO_COMPARE_WAVEFORM_LAYOUTS = new Set(["stacked", "overlay"]);
 const VALID_AUDIO_COMPARE_MONITORS = new Set(["a", "b", "both", "mute"]);
 const VALID_COMPARE_CYCLE_SIDES = new Set(["A", "B"]);
 const VALID_REFERENCE_MEDIA_VIEW_MODES = new Set(["source", "result"]);
+export const VALID_END_OF_MEDIA = new Set(["stop", "loop", "next"]);
 export const VALID_TAKE_PLACEMENT_MODES = new Set(TAKE_PLACEMENT_MODE_OPTIONS.map((entry) => entry.value));
 
 // Per-item fit modes (mirror server/media_helpers.py FIT_MODES / CROP_POSITIONS).
@@ -1657,6 +1661,9 @@ export function normalizeEditorSettings(source = null) {
             referenceMediaViewMode: VALID_REFERENCE_MEDIA_VIEW_MODES.has(stored?.inspector?.referenceMediaViewMode)
                 ? stored.inspector.referenceMediaViewMode
                 : defaults.inspector.referenceMediaViewMode,
+            endOfMedia: VALID_END_OF_MEDIA.has(stored?.inspector?.endOfMedia)
+                ? stored.inspector.endOfMedia
+                : defaults.inspector.endOfMedia,
         },
         sdk: {
             launcher: {

@@ -827,7 +827,7 @@ _RENDER_FUNCTIONS = ("isExternalOverlay", "overlayPolicy", "overlayItem", "compa
                      "overlayWatchedAssets", "overlayMediaState", "clearOverlayRuntime", "overlayScope", "overlayAssets", "currentOverlayAsset",
                      "sameTypeOverlayAssets", "clearExternalSession", "closeInspectOverlay", "openInspectOverlay", "startInspectOverlay",
                      "inspectExternal", "handleExternalEvent", "refreshCompareInPlace", "compareFilteredCandidates", "cycleCompareSlot",
-                     "cycleOverlayAsset", "makeCompareSideChip", "externalDetailsSection", "renderOverlayMetadataPanel",
+                     "cycleOverlayAsset", "showOverlayItem", "dropAutoplayIntent", "makeCompareSideChip", "externalDetailsSection", "renderOverlayMetadataPanel",
                      "handleOverlayAssetDelete", "planFavoriteRemovalInOverlay", "planFavoriteRemoval", "renderInspectOverlay")
 
 
