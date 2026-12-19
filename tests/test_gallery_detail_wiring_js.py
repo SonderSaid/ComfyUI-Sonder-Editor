@@ -33,7 +33,9 @@ def _matcher_source():
     body = source.split("const trackedEntriesMemo = new WeakMap();", 1)[1].split("function canOpenWorkflowFor", 1)[0]
     # `trackedEntriesFromParams` registers Controls full text (Hardening Phase 10).
     copy_values = (ROOT / "web" / "js" / "gallery_copy_values.js").as_uri()
+    renderers = (ROOT / "web" / "js" / "tracked_metadata_renderers.js").as_uri()
     return (f"import {{ rememberControlsFullText }} from {json.dumps(copy_values)};\n"
+            + f"import {{ formatTrackedValue }} from {json.dumps(renderers)};\n"
             + fmt + "\nconst trackedEntriesMemo = new WeakMap();" + body)
 
 

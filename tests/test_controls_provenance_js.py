@@ -226,20 +226,23 @@ const dom = renderTrackedFieldBody(entry, 'First', ctx);
 const row = dom.children[1], button = row.children[0], copy = row.children[1];
 const event = {preventDefault() {}, stopPropagation() {}};
 button.events.click(event); button.events.contextmenu(event); copy.events.click(event);
-const needle = events[0].value.toLowerCase();
+// A clicked row writes its readable value as is; the query keeps it raw and decoded.
+const needleRaw = events[0].value.toLowerCase(), needle = decodeURIComponent(needleRaw);
 const collector = {display_type:'power_loras', fields:{power_loras:[{name:filename, enabled:true, strength:'0.80'}]}};
 const wrong = structuredClone(entry); wrong.fields.First[0].strength = 0.9;
 const collision = {...entry, fields:{...entry.fields,power_loras:'a literal value'}};
 console.log(JSON.stringify({
  heading: dom.children[0].text, ownField: events.every(i=>i.entry===entry && i.fieldKey==='First' && i.filterFieldKey==='power_loras' && i.rowIndex===0),
  copy: copies[0].text, name:resolvePowerLoraRowCopies(entry,0,'First').name.text,
- match: trackedFieldMatchForEntry(entry,'power_loras',needle), cross:trackedFieldMatchForEntry(collector,'power_loras',needle),
- wrong:trackedFieldMatchForEntry(wrong,'power_loras',needle), plain:trackedFieldMatchForEntry(entry,'power_loras','模型 %'),
+ encoded: events[0].valueEncoded === true,
+ match: trackedFieldMatchForEntry(entry,'power_loras',needle,needleRaw), cross:trackedFieldMatchForEntry(collector,'power_loras',needle,needleRaw),
+ wrong:trackedFieldMatchForEntry(wrong,'power_loras',needle,needleRaw), plain:trackedFieldMatchForEntry(entry,'power_loras','模型 %'),
  collision:trackedFieldMatchForEntry(collision,'power_loras','literal'), unrelated:trackedFieldMatchForEntry(entry,'scalar','20'),
  noOther:!dom.text.includes('other'), scalarHook:renderTrackedFieldBody(entry,'Scalar',ctx), events:events.length
 }));
 """)
     assert result['ownField'] and result['match'] and result['cross'] and result['plain'] and result['collision']
+    assert result['encoded'] is True
     assert result['wrong'] is False and result['unrelated'] is None
     assert result['noOther'] and result['scalarHook'] is None and result['events'] == 2
     assert 'Adv' in result['heading'] and '2 LoRAs' in result['heading']
@@ -287,7 +290,8 @@ def test_actual_gallery_click_context_and_search_use_virtual_filter_key():
     code += between('function trackedFieldMatches(', 'function canOpenWorkflowFor(')
     code += between('function formatGenerationValue(', 'function assetExtension(')
     code += between('    function fieldSearchToken(', '    function activeSearchTokens(')
-    imports = f"import {{ trackedFieldMatchForEntry }} from {json.dumps(RENDERERS.as_uri())};\n"
+    imports = (f"import {{ formatTrackedValue, trackedFieldMatchForEntry }} from {json.dumps(RENDERERS.as_uri())};\n"
+               + f"import {{ parseGallerySearch }} from {json.dumps((RENDERERS.parent / 'gallery_search_query.js').as_uri())};\n")
     result = _run(imports + code + r"""
 const toggles=[];
 const compareModeActive=()=>true;

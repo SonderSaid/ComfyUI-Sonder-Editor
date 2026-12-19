@@ -61,7 +61,8 @@ _OVERLAY_HARNESS = """
         const prepareMetadataSearch = (query) => !queryHasMetadataTerms(query) || metadataReady ? 'ready' : 'loading';
         const assetMatchesParsedQuery = (entry, query) => !query || queryHasMetadataTerms(query)
             || entry.name.includes(query);
-        const comparePickerHasMetadataQuery = () => false;
+        const comparePickerHasProjectionDemand = () => false;
+        const queryIsStrict = queryHasMetadataTerms, plainSearchStatusLine = () => null;
         const closeInspectOverlay = () => {
             Object.assign(state.overlayState, { open: false, assetId: '', compareMode: false,
                 compareLeftAssetId: '', compareRightAssetId: '', mediaSignature: '' });

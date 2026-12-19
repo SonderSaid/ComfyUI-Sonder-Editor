@@ -301,7 +301,8 @@ console.log(JSON.stringify({ entered, clicked, emptied, closed, stray: state.ove
 def test_parse_is_memoized_per_query_string():
     source = _source()
     code = source[source.index("function parseAssetSearchQuery("):source.index("// The one authority for which")]
-    result = _run(code + """
+    query_url = (ROOT / "web" / "js" / "gallery_search_query.js").as_uri()
+    result = _run(f"import {{ parseGallerySearch }} from {json.dumps(query_url)};\n" + code + """
 const a = parseAssetSearchQuery('h3 kind:video'), b = parseAssetSearchQuery('h3 kind:video');
 const c = parseAssetSearchQuery('h3');
 for (let i = 0; i < 10; i += 1) parseAssetSearchQuery(`q${i}`);

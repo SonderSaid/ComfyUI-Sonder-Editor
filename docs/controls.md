@@ -84,7 +84,7 @@ https://github.com/user-attachments/assets/d63c740f-1e94-44c9-806f-bcbe36ec2516
 
 Each take records its Modes too: in **Assets**, click the take and look for
 **Modes at run** in its details. To find takes by Mode, search the gallery for
-a category and its choice, for example `field:task=edit`.
+a category and its choice, for example `field:task=edit` or `any: task edit`.
 
 To make Modes, see [Make Modes](#make-modes).
 

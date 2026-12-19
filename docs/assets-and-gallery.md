@@ -18,11 +18,19 @@ generation in [Generating](generating.md).
   muted, hidden, and even trashed-but-referenced assets).
 - **View** — *Folders* (collapsible groups, `Root` included) or *Flat*.
 - **Sort** — Newest, Oldest, Name, Type, Duration, Resolution.
-- **Search** — free text matches display names, plus token filters:
-  `kind:` for an artifact's kind, `ext:` for a file extension (`ext:mov`), and
-  `field:<name>=<value>` / `tracked:<text>` for tracked generation metadata
-  (see below). The list updates once you pause typing, or at once when you
-  press Enter.
+- **Search** — plain words match display names, plus LoRA, model and sampler
+  names. Name matches show at once; the others join while the gallery reads
+  the takes' details. Token filters:
+  - `any:` followed by words finds assets where one field holds every word,
+    prompts and scene names included: `any: lora cinematic 1 on` finds takes
+    with a LoRA row that reads *cinematic*, *1* and *on*. Each `any:` starts
+    another clause that must match too:
+    `any: lora cinematic any: woman in the corridor`.
+  - `kind:` for an artifact's kind, `ext:` for a file extension (`ext:mov`).
+  - `field:<name>=<value>` and `tracked:<text>` for tracked generation
+    metadata (see below).
+
+  The list updates once you pause typing, or at once when you press Enter.
 
 Rows carry badges: a **Scene** marker when the active scene uses the asset,
 a **★ favorite** star, and a **Missing** placeholder when the file is gone
@@ -70,7 +78,8 @@ raw generation dump:
 
 - **Field rows are clickable filters** — clicking toggles a
   `field:<name>=<value>` search token ("show me everything generated with this
-  seed/model/LoRA").
+  seed/model/LoRA"). A LoRA row's filter matches the same LoRA at the same
+  strength, on or off: `field:power_loras=H3\H3%20Cinematic.safetensors|strength=1|on`.
   Free-form tracked search uses `tracked:<text>`.
 - **Pins** lift fields you care about to a *Pinned Fields* card at the top
   (right-click a field or section header). Pins re-apply to any asset

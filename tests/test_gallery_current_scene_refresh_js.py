@@ -86,7 +86,7 @@ HARNESS = """
         const applySelectionState = () => {};
         const clearUsageView = () => {};
         const parseAssetSearchQuery = () => ({});
-        const queryHasMetadataTerms = () => false;
+        const queryIsStrict = () => false, queryDemand = () => null;
         const overlaySyncs = [];
         let noticeDismissals = 0;
         const dismissFavoriteRemovalNotice = () => { noticeDismissals += 1; };

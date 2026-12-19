@@ -23,9 +23,18 @@
 //   renderField(entry, fieldKey, ctx) -> HTMLElement | null
 //     Optional field-specific body for the pinned panel; null uses existing fallback.
 //
-//   matchField(entry, fieldKey, value) -> boolean | null
+//   matchField(entry, fieldKey, value, raw) -> boolean | null
 //     For the given field-name search token, returns a definitive match decision.
-//     Null/undefined means "no opinion — fall through to the generic substring matcher."
+//     `raw` is the token's lowercased value before percent-decoding (a readable LoRA
+//     row escapes its own separators). Null/undefined means "no opinion — fall
+//     through to the generic substring matcher."
+//
+//   searchLines(entry, ctx) -> [{ text, short, value? }]
+//     What `any:` searches: one line per row or field as drawn, read from the same
+//     model the body draws from. A `short` line (LoRA, model, sampler names) also
+//     answers plain words through its `value` alone (the name, not the line's
+//     labels, keys or on/off). ctx: { keptText(bindingId) }. Without it the
+//     generic lines below are used.
 //
 // ctx (gallery-provided) bag:
 //   { style, CHROME, formatGenerationValue, fieldSearchToken,
@@ -36,7 +45,21 @@
 // Inside compare, A reflects comparePickerQuery and B reflects comparePickerQueryB,
 // so the visual highlight tracks the per-side compare filters.
 
+import { CONTROLS_TRUNCATED_MARKER, TRUNCATED_MARKER } from "./gallery_copy_values.js";
+
 export const TRACKED_RENDERERS = {};
+
+// How a tracked value reads in a cell: the one formatter for drawing and search lines.
+export function formatTrackedValue(value) {
+    if (value == null || value === "") return "-";
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    if (typeof value === "string") return value;
+    try {
+        return JSON.stringify(value);
+    } catch {
+        return String(value);
+    }
+}
 
 export function registerTrackedRenderer(displayType, handler) {
     if (!displayType || !handler) return;
@@ -89,12 +112,12 @@ export function renderTrackedFieldBody(entry, fieldKey, ctx) {
     }
 }
 
-export function trackedFieldMatchForEntry(entry, fieldKey, value) {
+export function trackedFieldMatchForEntry(entry, fieldKey, value, raw = undefined) {
     const displayType = resolveDisplayType(entry);
     const handler = displayType ? TRACKED_RENDERERS[displayType] : null;
     if (!handler || typeof handler.matchField !== "function") return null;
     try {
-        const result = handler.matchField(entry, fieldKey, value);
+        const result = handler.matchField(entry, fieldKey, value, raw);
         if (typeof result === "boolean") return result;
     } catch (err) {
         console.warn("[tracked_metadata_renderers] matchField failed for", displayType, err);
@@ -115,32 +138,92 @@ function normPowerLoraStrength(value) {
     return Number.isFinite(num) ? String(num) : String(value).toLowerCase();
 }
 
-const POWER_LORA_STRENGTH_KEYS = [["strength", "s"], ["model_strength", "m"], ["clip_strength", "c"]];
+// [row key, JSON short key, readable word, drawn label]
+const POWER_LORA_STRENGTH_KEYS = [
+    ["strength", "s", "strength", "strength"],
+    ["model_strength", "m", "model", "model"],
+    ["clip_strength", "c", "clip", "clip"],
+];
+const READABLE_STRENGTH_KEYS = Object.fromEntries(POWER_LORA_STRENGTH_KEYS.map(([, short, word]) => [word, short]));
 
-// Encode a Power LoRA row into the `field:power_loras=` token value so the filter distinguishes
-// exact configs (same LoRA at the same strength + on/off), not just the name. Compact JSON survives
-// the gallery query parser's decodeURIComponent + lowercase, and encodeURIComponent keeps the token
-// whitespace-free so the query tokenizer treats it as one term. The matcher below parses the same shape.
-function encodePowerLoraFilterValue(row) {
-    const payload = { n: powerLoraRowName(row), e: row?.enabled === false ? 0 : 1 };
-    for (const [key, short] of POWER_LORA_STRENGTH_KEYS) {
-        if (row && row[key] != null && row[key] !== "") payload[short] = normPowerLoraStrength(row[key]);
+// A readable filter part: only what would break the token is escaped (whitespace
+// ends a query token, `|` separates the parts, `%` is the escape itself).
+const escapeFilterPart = (text) => String(text).replace(/[%|\s]/g, (ch) => encodeURIComponent(ch));
+const decodeFilterPart = (text) => {
+    try { return decodeURIComponent(text); } catch { return text; }
+};
+
+// The token value a clicked LoRA row writes after `field:power_loras=`: an exact
+// filter (same LoRA, same strengths, same on/off) that reads like text, e.g.
+// `H3\H3%20Cinematic.safetensors|strength=1|off`. Already escaped: the token is
+// written as is (`fieldSearchToken(key, value, { encoded: true })`).
+export function encodePowerLoraFilterValue(row) {
+    const parts = [escapeFilterPart(powerLoraRowName(row))];
+    for (const [key, , word] of POWER_LORA_STRENGTH_KEYS) {
+        if (row && row[key] != null && row[key] !== "") parts.push(`${word}=${escapeFilterPart(normPowerLoraStrength(row[key]))}`);
     }
-    return JSON.stringify(payload);
+    parts.push(row?.enabled === false ? "off" : "on");
+    return parts.join("|");
 }
 
-// Parse a structured power_loras filter value (already lowercased by the query parser). Returns the
-// decoded object, or null when the value is a plain name (manually-typed `field:power_loras=name`).
-function parsePowerLoraFilterValue(value) {
-    const raw = String(value || "").trim();
-    if (!raw.startsWith("{")) return null;
+// The readable form from the token's raw (lowercased, undecoded) value, or null.
+function parseReadablePowerLoraFilter(raw) {
+    const parts = String(raw || "").trim().split("|");
+    const state = parts[parts.length - 1];
+    if (parts.length < 2 || (state !== "on" && state !== "off") || !parts[0]) return null;
+    const parsed = { n: decodeFilterPart(parts[0]).toLowerCase(), e: state === "on" ? 1 : 0 };
+    for (const part of parts.slice(1, -1)) {
+        const eq = part.indexOf("=");
+        const short = eq > 0 ? READABLE_STRENGTH_KEYS[part.slice(0, eq)] : null;
+        if (!short) return null;
+        parsed[short] = decodeFilterPart(part.slice(eq + 1));
+    }
+    return parsed;
+}
+
+// A structured power_loras filter value: the readable form (from `raw`), or the
+// older compact JSON (`{"n":…,"e":…}`, decoded and lowercased by the query
+// parser). Null for a plain name (manually typed `field:power_loras=name`).
+// Compatibility: the JSON form is only in tokens copied before 0.11 (the box
+// starts empty on load); remove its parse in the first release after 0.11.
+function parsePowerLoraFilterValue(value, raw = undefined) {
+    const readable = parseReadablePowerLoraFilter(raw);
+    if (readable) return readable;
+    const text = String(value || "").trim();
+    if (!text.startsWith("{")) return null;
     try {
-        const parsed = JSON.parse(raw);
+        const parsed = JSON.parse(text);
         if (parsed && typeof parsed === "object" && typeof parsed.n === "string") return parsed;
     } catch (_err) {
         // not structured — fall through to legacy name matching
     }
     return null;
+}
+
+// One LoRA row as drawn and as searched: the row's title, strengths and status
+// come from here in both, so a search line says what the row shows.
+export function powerLoraRowModel(row) {
+    const enabled = row?.enabled !== false;
+    const skipped = row?.skipped === true;
+    const parts = [];
+    for (const [key, , , label] of POWER_LORA_STRENGTH_KEYS) {
+        if (row?.[key] != null && row[key] !== "") parts.push([label, formatTrackedValue(row[key])]);
+    }
+    return {
+        name: powerLoraRowName(row),
+        slot: row?.slot,
+        parts,
+        enabled,
+        skipped,
+        status: !enabled ? "Off" : skipped ? "Skipped" : "On",
+        filterValue: encodePowerLoraFilterValue(row),
+    };
+}
+
+// `lora <name> strength <s> [model <m>] [clip <c>] on|off|skipped` (the slot
+// number is left out: it would answer a strength).
+export function powerLoraSearchLine(model) {
+    return ["lora", model.name, ...model.parts.flat(), model.status.toLowerCase()].join(" ");
 }
 
 function renderPowerLoraBody(entry, ctx, heading = "Power LoRAs", fieldKey = "power_loras", counts = false) {
@@ -150,7 +233,7 @@ function renderPowerLoraBody(entry, ctx, heading = "Power LoRAs", fieldKey = "po
         : [];
     if (!rows.length && !counts) return null;
 
-    const { style, CHROME, formatGenerationValue, fieldSearchToken,
+    const { style, CHROME, fieldSearchToken,
         tokenActiveA, tokenActiveB, onFieldClick, onFieldContextMenu, rowCopy, onFieldCopy, copyOnHover } = ctx;
 
     const wrap = style(document.createElement("div"), `display:flex;flex-direction:column;gap:5px;min-width:0;`);
@@ -168,14 +251,15 @@ function renderPowerLoraBody(entry, ctx, heading = "Power LoRAs", fieldKey = "po
     wrap.appendChild(label);
 
     for (const { row, index } of rows) {
-        const name = powerLoraRowName(row);
-        const filterValue = encodePowerLoraFilterValue(row);
-        const token = fieldSearchToken("power_loras", filterValue);
+        const model = powerLoraRowModel(row);
+        const name = model.name;
+        const filterValue = model.filterValue;
+        const token = fieldSearchToken("power_loras", filterValue, { encoded: true });
         const activeA = tokenActiveA ? tokenActiveA(token) : false;
         const activeB = tokenActiveB ? tokenActiveB(token) : false;
-        const enabled = row.enabled !== false;
+        const enabled = model.enabled;
         // A native stack row the node does not apply (off or strength 0).
-        const skipped = row.skipped === true;
+        const skipped = model.skipped;
         // Two-tone in compare mode (A=blue left half, B=amber right half), single-tone otherwise.
         let bg = "rgba(255,255,255,0.03)";
         let border = CHROME.borderSoft;
@@ -203,19 +287,11 @@ function renderPowerLoraBody(entry, ctx, heading = "Power LoRAs", fieldKey = "po
         `);
         const main = style(document.createElement("div"), `min-width:0;display:flex;flex-direction:column;gap:2px;`);
         const title = style(document.createElement("div"), `font-size:10px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`);
-        title.textContent = `${row.slot != null ? `${row.slot}. ` : ""}${name}`;
+        title.textContent = `${model.slot != null ? `${model.slot}. ` : ""}${name}`;
         title.title = name;
         line.title = name;
-        const parts = [];
-        for (const [key, labelText] of [
-            ["strength", "strength"],
-            ["model_strength", "model"],
-            ["clip_strength", "clip"],
-        ]) {
-            if (row[key] != null && row[key] !== "") parts.push(`${labelText} ${formatGenerationValue(row[key])}`);
-        }
         const sub = style(document.createElement("div"), `color:${CHROME.textSecondary};font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`);
-        sub.textContent = parts.length ? parts.join(" | ") : "-";
+        sub.textContent = model.parts.length ? model.parts.map(([label, value]) => `${label} ${value}`).join(" | ") : "-";
         main.append(title, sub);
         // Coloured pill so a long stack can be scanned for what applied: green on,
         // red off, amber for a row that is on but applies nothing.
@@ -223,7 +299,7 @@ function renderPowerLoraBody(entry, ctx, heading = "Power LoRAs", fieldKey = "po
         const status = style(document.createElement("div"), `font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:0.05em;`
             + `padding:1px 5px;border-radius:3px;border:1px solid ${CHROME[`${tone}Border`]};`
             + `background:${CHROME[`${tone}Soft`]};color:${CHROME[`${tone}Text`]};`);
-        status.textContent = !enabled ? "Off" : skipped ? "Skipped" : "On";
+        status.textContent = model.status;
         line.append(main, status);
 
         const cellInfo = {
@@ -231,6 +307,7 @@ function renderPowerLoraBody(entry, ctx, heading = "Power LoRAs", fieldKey = "po
             fieldKey,
             filterFieldKey: "power_loras",
             value: filterValue,
+            valueEncoded: true,
             displayKind: "power_lora_row",
             rowMeta: row,
             rowIndex: index,
@@ -274,11 +351,11 @@ function renderPowerLoraBody(entry, ctx, heading = "Power LoRAs", fieldKey = "po
     return { dom: wrap, consumedFields: [fieldKey] };
 }
 
-function matchPowerLoraField(entry, fieldKey, value) {
+function matchPowerLoraField(entry, fieldKey, value, raw = undefined) {
     if (fieldKey !== "power_loras") return null; // generic matcher handles enabled_lora_count etc.
     const rows = entry?.fields?.power_loras;
     if (!Array.isArray(rows)) return null;
-    const structured = parsePowerLoraFilterValue(value);
+    const structured = parsePowerLoraFilterValue(value, raw);
     if (structured) {
         // Strict config match: same LoRA name, same on/off state, and every strength present in the
         // token must match. Returning false here intentionally blocks the generic fallback for this
@@ -291,7 +368,7 @@ function matchPowerLoraField(entry, fieldKey, value) {
             for (const [key, short] of POWER_LORA_STRENGTH_KEYS) {
                 if (structured[short] == null) continue;
                 const rowVal = (row[key] != null && row[key] !== "") ? normPowerLoraStrength(row[key]) : null;
-                if (rowVal !== structured[short]) { strengthMatch = false; break; }
+                if (rowVal !== normPowerLoraStrength(structured[short])) { strengthMatch = false; break; }
             }
             if (strengthMatch) return true;
         }
@@ -308,9 +385,61 @@ function matchPowerLoraField(entry, fieldKey, value) {
     return false;
 }
 
+// ---------- Search lines ----------
+
+const SHORT_LINE_LIMIT = 200;
+const SHORT_FIELD_KEY = /lora|model|ckpt|checkpoint|unet|clip|vae|sampler|scheduler/i;
+// A field named like a model input that holds a prompt (CLIP text inputs) is not short.
+const TEXT_FIELD_KEY = /prompt|text|caption|^clip_[lg]$|t5xxl/i;
+const MODEL_FILE = /\.(?:safetensors|ckpt|pt|pth|gguf)\b/i;
+
+// The capped-value markers are the pack's words, not the asset's: never searched.
+function withoutMarker(text) {
+    for (const marker of [CONTROLS_TRUNCATED_MARKER, TRUNCATED_MARKER]) {
+        if (text.endsWith(marker)) return text.slice(0, -marker.length);
+    }
+    return text;
+}
+
+// Plain words also search a short line: a LoRA, model, checkpoint, UNet, CLIP or
+// VAE file, a sampler or scheduler name; never a prompt, a long value, or a number
+// (`enabled_lora_count 1`, `model_strength 0.8`: numbers are for `any:`).
+function isShortLine(key, text) {
+    if (text.length > SHORT_LINE_LIMIT || !/\p{L}/u.test(text)) return false;
+    return MODEL_FILE.test(text) || (SHORT_FIELD_KEY.test(key) && !TEXT_FIELD_KEY.test(key));
+}
+
+function fieldLines(prefix, key, value) {
+    const values = Array.isArray(value) ? value : [value];
+    return values.map((item) => {
+        const text = withoutMarker(formatTrackedValue(item));
+        return { text: [prefix, key, text].filter(Boolean).join(" "), short: isShortLine(String(key), text), value: text };
+    });
+}
+
+function genericSearchLines(entry, skip = new Set()) {
+    const fields = entry?.fields && typeof entry.fields === "object" ? entry.fields : {};
+    return Object.entries(fields).filter(([key]) => !skip.has(key))
+        .flatMap(([key, value]) => fieldLines(String(entry?.label || ""), key, value));
+}
+
+function powerLoraLines(rows) {
+    return rows.filter((row) => row && typeof row === "object")
+        .map((row) => {
+            const model = powerLoraRowModel(row);
+            return { text: powerLoraSearchLine(model), short: true, value: model.name };
+        });
+}
+
+function powerLoraSearchLines(entry) {
+    const rows = Array.isArray(entry?.fields?.power_loras) ? entry.fields.power_loras : [];
+    return [...powerLoraLines(rows), ...genericSearchLines(entry, new Set(["power_loras"]))];
+}
+
 registerTrackedRenderer("power_loras", {
     render: renderPowerLoraBody,
     matchField: matchPowerLoraField,
+    searchLines: powerLoraSearchLines,
 });
 
 // ComfyUI's native LoRA stack (LoadLoraModel / LoadLoraTextEncoder): the same
@@ -318,6 +447,7 @@ registerTrackedRenderer("power_loras", {
 registerTrackedRenderer("native_lora_stack", {
     render: (entry, ctx) => renderPowerLoraBody(entry, ctx, "LoRAs"),
     matchField: matchPowerLoraField,
+    searchLines: powerLoraSearchLines,
 });
 
 // A subgraph section's fields are its interface values, keyed by input label.
@@ -437,7 +567,7 @@ function renderControlField(entry, fieldKey, ctx) {
     return body;
 }
 
-function matchControlsField(entry, fieldKey, value) {
+function matchControlsField(entry, fieldKey, value, raw = undefined) {
     if (fieldKey !== "power_loras") return null;
     let hasRows = false;
     const typedFields = new Set();
@@ -446,7 +576,7 @@ function matchControlsField(entry, fieldKey, value) {
         if (rows === null) continue;
         hasRows = true;
         typedFields.add(control.field);
-        if (matchPowerLoraField({ fields: { power_loras: rows } }, fieldKey, value)) return true;
+        if (matchPowerLoraField({ fields: { power_loras: rows } }, fieldKey, value, raw)) return true;
     }
     // An actual scalar Control may use the same name as the virtual row field.
     for (const [key, literal] of Object.entries(entry?.fields || {})) {
@@ -518,10 +648,37 @@ function renderControlsBody(entry, ctx) {
     return { dom: wrap, consumedFields: consumed, pinnedFieldsGeneric: true };
 }
 
+// One line per Control as drawn: its LoRA rows, or `<label> <value>` where the
+// value is the kept full text when the asset holds it (`keptText`, the projection's
+// `controls_text` source) and the stored preview otherwise.
+function controlsSearchLines(entry, ctx = {}) {
+    const fields = entry?.fields && typeof entry.fields === "object" ? entry.fields : {};
+    const lines = [];
+    const covered = new Set();
+    for (const control of controlsOf(entry)) {
+        if (!Object.prototype.hasOwnProperty.call(fields, control.field)) continue;
+        covered.add(control.field);
+        const rows = nativeControlRows(entry, control);
+        if (rows !== null) {
+            lines.push(...powerLoraLines(rows));
+            continue;
+        }
+        const kept = ctx.keptText?.(control.binding_id);
+        lines.push(...(typeof kept === "string"
+            ? [{ text: `${control.field} ${kept}`, short: isShortLine(control.field, kept), value: kept }]
+            : fieldLines("", control.field, fields[control.field])));
+    }
+    for (const [key, value] of Object.entries(fields)) {
+        if (!covered.has(key)) lines.push(...fieldLines("", key, value));
+    }
+    return lines;
+}
+
 registerTrackedRenderer("controls", {
     render: renderControlsBody,
     renderField: renderControlField,
     matchField: matchControlsField,
+    searchLines: controlsSearchLines,
 });
 
 // ---------- Modes at run (server/controls_snapshot.py modes_section) ----------
@@ -565,4 +722,41 @@ function renderModesBody(entry, ctx) {
     return { dom: wrap, consumedFields: keys, pinnedFieldsGeneric: true };
 }
 
-registerTrackedRenderer("modes", { render: renderModesBody });
+// `<category> <choice>` per Mode, as its cell shows it.
+function modesSearchLines(entry) {
+    const fields = entry?.fields && typeof entry.fields === "object" ? entry.fields : {};
+    return Object.entries(fields).flatMap(([key, value]) => fieldLines("", key, value));
+}
+
+registerTrackedRenderer("modes", { render: renderModesBody, searchLines: modesSearchLines });
+
+const SOURCE_LINE_PREFIX = { prompt: "prompt", prompt_relay: "prompt relay", scene_name: "scene" };
+
+// Every search line of an asset: its tracked entries' rows and fields (each
+// renderer's own lines, else the generic `<section> <field> <value>`) and its
+// other sources (`prompt …`, `prompt relay …`, `scene …`; never short). A
+// Control's kept full text replaces its preview line rather than adding one.
+export function trackedSearchLines(entries, sources = []) {
+    const list = Array.isArray(sources) ? sources : [];
+    const kept = new Map(list.filter((source) => source?.source === "controls_text")
+        .map((source) => [source.key, source.text]));
+    const ctx = { keptText: (bindingId) => kept.get(bindingId) };
+    const lines = [];
+    for (const entry of Array.isArray(entries) ? entries : []) {
+        const handler = TRACKED_RENDERERS[resolveDisplayType(entry)];
+        let own = null;
+        if (typeof handler?.searchLines === "function") {
+            try {
+                own = handler.searchLines(entry, ctx);
+            } catch (err) {
+                console.warn("[tracked_metadata_renderers] searchLines failed", err);
+            }
+        }
+        lines.push(...(Array.isArray(own) ? own : genericSearchLines(entry)));
+    }
+    for (const source of list) {
+        const prefix = SOURCE_LINE_PREFIX[source?.source];
+        if (prefix && typeof source.text === "string") lines.push({ text: `${prefix} ${source.text}`, short: false });
+    }
+    return lines;
+}

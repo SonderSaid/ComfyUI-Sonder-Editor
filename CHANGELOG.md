@@ -13,9 +13,12 @@ a fresh `[Unreleased]` block.
 
 ### Added
 - Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
+- The gallery search takes `any:` followed by words, which finds assets where one field holds them all, prompts included: `any: lora cinematic 1 on`. Each `any:` starts another clause that must match too.
+- Plain words in the gallery search also find LoRA, model and sampler names.
 
 ### Changed
 - The gallery search, and each side's search in **Compare**, now filters once you pause typing, or at once when you press Enter, instead of on every keystroke, which made typing lag in a large project.
+- Clicking a LoRA row in the gallery writes a filter you can read, such as `field:power_loras=H3\H3%20Cinematic.safetensors|strength=1|on`.
 
 ## [0.10.2] - 2026-12-17
 

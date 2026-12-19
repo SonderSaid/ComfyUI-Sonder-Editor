@@ -26,9 +26,11 @@ import {
 } from "./thumbnail_repair_manager.js";
 import {
     controlsSuppliedLookup,
+    formatTrackedValue,
     renderTrackedSectionBody,
     renderTrackedFieldBody,
     trackedFieldMatchForEntry,
+    trackedSearchLines,
     TRACKED_RENDERERS,
 } from "./tracked_metadata_renderers.js";
 import {
@@ -49,8 +51,13 @@ import { mountMediaScrubBar } from "./media_scrub_bar.js";
 import { attachZoomPan as attachZoomPanCore } from "./media_zoom_pan.js";
 import { openContextMenu } from "./editor_context_menu.js";
 import { cancelProjectAssetDetails, requestProjectAssetDetails } from "./asset_refresh_coordinator.js";
-import { createDetailLoader, createSearchProjection } from "./asset_provenance_details.js";
+import {
+    assetNeedsDetail, createDetailLoader, createSearchProjection, searchValueFromProvenance,
+} from "./asset_provenance_details.js";
 import { createSearchSettle, isSearchApplyKey } from "./gallery_search_settle.js";
+import {
+    lineMatchesWords, normalizeSearchLine, parseGallerySearch, queryDemand, queryIsStrict, strongestDemand,
+} from "./gallery_search_query.js";
 import {
     rememberControlsFullText, resolveTrackedFieldCopy, resolvePowerLoraRowCopies, resolvePowerLoraNamesCopy,
     trackedFieldDisplayText,
@@ -493,15 +500,9 @@ function sameAssetIdSet(a, b) {
     return true;
 }
 
+// The cell formatter is the renderers' (`formatTrackedValue`): search lines read it too.
 function formatGenerationValue(value) {
-    if (value == null || value === "") return "-";
-    if (typeof value === "number" || typeof value === "boolean") return String(value);
-    if (typeof value === "string") return value;
-    try {
-        return JSON.stringify(value);
-    } catch {
-        return String(value);
-    }
+    return formatTrackedValue(value);
 }
 
 function assetExtension(asset) {
@@ -553,45 +554,17 @@ function parseAssetSearchQuery(rawQuery) {
     return parsed;
 }
 
+// The search box's tooltip (main and Compare): the grammar the placeholder leaves out.
+const SEARCH_HELP = "Plain words search names, plus LoRA, model and sampler names.\n"
+    + "any: words: one field holds them all (prompts included); each any: starts another clause.\n"
+    + "kind:, ext: filter by artifact kind or extension; tracked:, field: by tracked metadata.";
+const EMPTY_SEARCH_VALUE = Object.freeze({ tracked: null, sources: Object.freeze([]) });
 const parsedSearchQueries = new Map();
 const PARSED_SEARCH_QUERY_LIMIT = 8;
 
+// The grammar lives in `gallery_search_query.js`, shared by every search box.
 function parseAssetSearchQueryText(rawQuery) {
-    const result = { nameTerms: [], kindTerms: [], extTerms: [], trackedTerms: [], fieldTerms: [] };
-    for (const token of String(rawQuery || "").trim().split(/\s+/).filter(Boolean)) {
-        const lowerToken = token.toLowerCase();
-        if (lowerToken.startsWith("kind:")) {
-            const kind = lowerToken.slice(5).trim();
-            if (kind) result.kindTerms.push(kind);
-            continue;
-        }
-        if (lowerToken.startsWith("ext:")) {
-            const ext = lowerToken.slice(4).replace(/^\./, "").trim();
-            if (ext) result.extTerms.push(ext);
-            continue;
-        }
-        if (lowerToken.startsWith("tracked:")) {
-            const term = lowerToken.slice(8).trim();
-            if (term) result.trackedTerms.push(term);
-            continue;
-        }
-        if (lowerToken.startsWith("field:")) {
-            const rawField = token.slice(6);
-            const eqIndex = rawField.indexOf("=");
-            if (eqIndex > 0) {
-                const decode = (value) => {
-                    try { return decodeURIComponent(value); } catch { return value; }
-                };
-                result.fieldTerms.push({
-                    name: decode(rawField.slice(0, eqIndex)).toLowerCase(),
-                    value: decode(rawField.slice(eqIndex + 1)).toLowerCase(),
-                });
-            }
-            continue;
-        }
-        result.nameTerms.push(lowerToken);
-    }
-    return result;
+    return parseGallerySearch(rawQuery);
 }
 
 // The one authority for which `tracked_metadata` values count as entries. The search
@@ -637,9 +610,9 @@ function trackedMetadataBlob(entries) {
     return blob;
 }
 
-function trackedFieldMatches(entries, name, value) {
+function trackedFieldMatches(entries, name, value, raw = undefined) {
     for (const entry of entries) {
-        const registryDecision = trackedFieldMatchForEntry(entry, name, value);
+        const registryDecision = trackedFieldMatchForEntry(entry, name, value, raw);
         if (registryDecision === true) return true;
         if (registryDecision === false) continue; // registered matcher had a definitive "no" for this entry
         const fields = entry.fields && typeof entry.fields === "object" ? entry.fields : {};
@@ -886,24 +859,76 @@ export function mountSharedAssetGallery(container, options = {}) {
         return params && typeof params === "object" ? trackedEntriesFromParams(params) : [];
     }
 
-    function queryHasMetadataTerms(query) {
-        return !!(query?.trackedTerms?.length || query?.fieldTerms?.length);
+    // `{ tracked, sources }` for an asset: the projection's, or built from a record
+    // that carries its own provenance (never in the projection), memoized by its
+    // params; undefined while not adopted.
+    const inlineSearchValues = new WeakMap();
+    function searchValueFor(asset) {
+        const value = searchProjection.valueFor(asset);
+        if (value !== undefined) return value;
+        const params = asset?.generation_params;
+        if (params && typeof params === "object") {
+            let inline = inlineSearchValues.get(params);
+            if (!inline) {
+                inline = searchValueFromProvenance(params);
+                inlineSearchValues.set(params, inline);
+            }
+            return inline;
+        }
+        return assetNeedsDetail(asset) ? undefined : EMPTY_SEARCH_VALUE;
+    }
+
+    // What `any:` and plain words search, per search value: every line normalized
+    // once (a prompt shared by many takes is one normalized line), plus the short
+    // lines plain words read.
+    const searchLineMemo = new WeakMap();
+    function searchLinesFor(asset) {
+        const value = searchValueFor(asset);
+        if (value === undefined) return null;
+        let lines = searchLineMemo.get(value);
+        if (!lines) {
+            const all = trackedSearchLines(trackedEntriesFromValue(value.tracked), value.sources)
+                .map((line) => ({ norm: normalizeSearchLine(line.text), short: line.short, value: line.value }));
+            // Plain words read a short line's value alone (a LoRA's name, a sampler's),
+            // never its labels, keys or on/off: `clip` or `on` must not list every take.
+            lines = {
+                all: all.map((line) => line.norm),
+                short: all.filter((line) => line.short).map((line) => normalizeSearchLine(line.value ?? "")),
+            };
+            searchLineMemo.set(value, lines);
+        }
+        return lines;
+    }
+
+    // The strongest demand on the projection across every search showing: the main
+    // search and, while Compare shows them, both pickers. Every `ensure` passes it,
+    // so a list change never starts a build below what some surface still asks.
+    function projectionDemand() {
+        const overlay = state.overlayState;
+        const demands = [queryDemand(parseAssetSearchQuery(state.query))];
+        if (overlay.open && overlay.compareMode) {
+            demands.push(...[overlay.comparePickerQuery, overlay.comparePickerQueryB]
+                .map((query) => queryDemand(parseAssetSearchQuery(query || ""))));
+        }
+        return strongestDemand(demands);
     }
 
     // Compare pickers hold their own queries; they count only while compare is showing them.
-    function comparePickerHasMetadataQuery() {
+    function comparePickerHasProjectionDemand() {
         const overlay = state.overlayState;
         return !!(overlay.open && overlay.compareMode
             && [overlay.comparePickerQuery, overlay.comparePickerQueryB]
-                .some((query) => queryHasMetadataTerms(parseAssetSearchQuery(query || ""))));
+                .some((query) => queryDemand(parseAssetSearchQuery(query || ""))));
     }
 
     // Loading or error in place of results, in every view: a folders view would otherwise
-    // show its empty folders, which reads as "nothing matched".
-    function renderMetadataSearchStatus(status) {
-        const wrap = style(document.createElement("div"), `display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px;border-radius:6px;background:${THEME.bg2};color:${THEME.fg2};font-size:10px;`);
+    // show its empty folders, which reads as "nothing matched". With plain words only,
+    // a quieter line above the name matches (`plain`): metadata matches join later.
+    function renderMetadataSearchStatus(status, { plain = false } = {}) {
+        const wrap = style(document.createElement("div"), `display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:${plain ? "4px 10px" : "10px"};border-radius:6px;background:${plain ? "transparent" : THEME.bg2};color:${THEME.fg2};font-size:10px;`);
         const message = document.createElement("span");
-        message.textContent = status === "error" ? searchProjection.message : "Loading metadata for search…";
+        message.textContent = status === "error" ? searchProjection.message
+            : plain ? "Also searching LoRA, model and sampler names…" : "Loading metadata for search…";
         wrap.appendChild(message);
         if (status === "error") {
             const retry = makeActionButton("subtle");
@@ -915,10 +940,24 @@ export function mountSharedAssetGallery(container, options = {}) {
         return wrap;
     }
 
-    // Starts or reuses the complete projection for a metadata query; returns its status.
+    // Starts or reuses the projection for a query that needs it; returns its status
+    // ("ready" for one that needs none). It is ensured at the strongest demand of every
+    // search showing, not this query's alone. Only a strict query's list waits for
+    // "ready": plain words list name matches at once.
     function prepareMetadataSearch(query) {
-        if (!queryHasMetadataTerms(query)) return "ready";
-        return searchProjection.ensure({ projectId: detailProjectId(), assets: data.assets, version: dataListVersion });
+        const own = queryDemand(query);
+        if (!own) return "ready";
+        return searchProjection.ensure({
+            projectId: detailProjectId(), assets: data.assets, version: dataListVersion,
+            priority: strongestDemand([own, projectionDemand()]),
+        });
+    }
+
+    // The quiet line beside name matches while plain words' metadata loads or failed
+    // (a query with strict terms shows the full status in place of results instead).
+    function plainSearchStatusLine(query, status) {
+        if (queryDemand(query) !== "background" || status === "ready" || status === "idle") return null;
+        return renderMetadataSearchStatus(status, { plain: true });
     }
 
     const initialSettings = getEditorSettings();
@@ -1099,7 +1138,8 @@ export function mountSharedAssetGallery(container, options = {}) {
     const controls = style(document.createElement("div"), `display:flex;gap:6px;align-items:center;min-width:0;flex-wrap:wrap;`);
     const searchInput = style(document.createElement("input"), `flex:1 1 180px;${inputChromeCss({ minWidth: "120px" })}`);
     searchInput.type = "search";
-    searchInput.placeholder = "Search assets (kind:/ext:/tracked:/field:)";
+    searchInput.placeholder = "Search · any: lora cinematic";
+    searchInput.title = SEARCH_HELP;
     controls.appendChild(searchInput);
     // `state.query` is the applied search: what the list shows and every reader
     // (navigation, Inspect's scope, filters) sees. Typing reaches it after a
@@ -2158,7 +2198,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             const ext = assetExtension(asset);
             if (!query.extTerms.every((term) => ext === term)) return false;
         }
-        if (queryHasMetadataTerms(query)) {
+        if (queryIsStrict(query)) {
             // Never a partial answer: until the projection covers every listed asset,
             // nothing matches and the surface says it is loading.
             if (searchProjection.status !== "ready") return false;
@@ -2168,12 +2208,27 @@ export function mountSharedAssetGallery(container, options = {}) {
                 if (!query.trackedTerms.every((term) => blob.includes(term))) return false;
             }
             if (query.fieldTerms.length) {
-                if (!query.fieldTerms.every((term) => trackedFieldMatches(entries, term.name, term.value))) return false;
+                if (!query.fieldTerms.every((term) => trackedFieldMatches(entries, term.name, term.value, term.raw))) return false;
+            }
+            if (query.anyClauses.length) {
+                // One line (a field, a LoRA row, a prompt, the name) holds every word of a clause.
+                const lines = searchLinesFor(asset)?.all || [];
+                const nameLine = normalizeSearchLine(assetDisplayName(asset));
+                if (!query.anyClauses.every((words) => lineMatchesWords(nameLine, words)
+                    || lines.some((line) => lineMatchesWords(line, words)))) return false;
             }
         }
         if (!query.nameTerms.length) return true;
         const name = assetDisplayName(asset).toLowerCase();
-        return query.nameTerms.every((term) => name.includes(term));
+        // Names keep substring matching; a plain word may also match a short metadata
+        // line once this asset's search value is in (names first, metadata joins).
+        let shortLines;
+        return query.plainWords.every(({ term, words, metadata }) => {
+            if (name.includes(term)) return true;
+            if (!metadata) return false;
+            if (shortLines === undefined) shortLines = searchLinesFor(asset)?.short || null;
+            return !!shortLines && shortLines.some((line) => lineMatchesWords(line, words));
+        });
     }
 
     // The typed text becomes the applied query now, without painting: for a
@@ -2244,8 +2299,11 @@ export function mountSharedAssetGallery(container, options = {}) {
         }
     }
 
-    function fieldSearchToken(key, value) {
-        return `field:${encodeURIComponent(String(key || ""))}=${encodeURIComponent(String(value || ""))}`;
+    // `encoded`: the value is already a token value (a readable LoRA row escapes
+    // only what would break the token, `encodePowerLoraFilterValue`).
+    function fieldSearchToken(key, value, { encoded = false } = {}) {
+        const text = String(value || "");
+        return `field:${encodeURIComponent(String(key || ""))}=${encoded ? text : encodeURIComponent(text)}`;
     }
 
     function activeSearchTokens() {
@@ -2392,7 +2450,7 @@ export function mountSharedAssetGallery(container, options = {}) {
                 || compareStageSignature(currentOverlayAsset().asset_type, resolved.leftId, resolved.rightId)
                     !== overlay.mediaSignature) {
                 renderInspectOverlay();
-            } else if (!listArrival || comparePickerHasMetadataQuery()
+            } else if (!listArrival || comparePickerHasProjectionDemand()
                 || compareListSignature() !== state.overlayCompareListSignature) {
                 refreshCompareInPlace();
             }
@@ -2591,11 +2649,9 @@ export function mountSharedAssetGallery(container, options = {}) {
     // The search projection settled (ready, error, or restarting on a newer list).
     function handleSearchProjectionChange() {
         if (state.destroyed) return;
-        if (queryHasMetadataTerms(parseAssetSearchQuery(state.query))) render();
-        const overlay = state.overlayState;
-        if (overlay.open && overlay.compareMode
-            && [overlay.comparePickerQuery, overlay.comparePickerQueryB]
-                .some((query) => queryHasMetadataTerms(parseAssetSearchQuery(query)))) {
+        // Plain words re-render too: their metadata matches join the name matches.
+        if (queryDemand(parseAssetSearchQuery(state.query))) render();
+        if (comparePickerHasProjectionDemand()) {
             if (typeof state.overlayCompareChoosersRefresh === "function") {
                 try { state.overlayCompareChoosersRefresh(); } catch (err) { console.warn("[gallery] compare choosers refresh failed", err); }
             }
@@ -2607,7 +2663,7 @@ export function mountSharedAssetGallery(container, options = {}) {
     function handleTrackedFieldClick(event, info, surface) {
         if (!info || !info.fieldKey) return;
         event?.stopPropagation();
-        const token = fieldSearchToken(info.filterFieldKey ?? info.fieldKey, info.value);
+        const token = fieldSearchToken(info.filterFieldKey ?? info.fieldKey, info.value, { encoded: !!info.valueEncoded });
         if (compareModeActive()) {
             toggleCompareSearchToken("A", token);
             return;
@@ -2619,7 +2675,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         if (!info || !info.fieldKey) return;
         event?.preventDefault();
         event?.stopPropagation();
-        const token = fieldSearchToken(info.filterFieldKey ?? info.fieldKey, info.value);
+        const token = fieldSearchToken(info.filterFieldKey ?? info.fieldKey, info.value, { encoded: !!info.valueEncoded });
         if (compareModeActive()) {
             toggleCompareSearchToken("B", token);
             return;
@@ -3698,7 +3754,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         // asset. Read only for a side the removal vacates.
         const sideList = (side) => {
             const query = parseAssetSearchQuery(overlay[compareQueryRef(side)] || "");
-            if (prepareMetadataSearch(query) !== "ready") return null;
+            if (prepareMetadataSearch(query) !== "ready" && queryIsStrict(query)) return null;
             return compareFilteredCandidates(side).map((entry) => entry.asset_id);
         };
         const sideLists = {
@@ -6532,7 +6588,8 @@ export function mountSharedAssetGallery(container, options = {}) {
         const controls = style(document.createElement("div"), `display:flex;flex-direction:column;gap:6px;`);
         const search = style(document.createElement("input"), `width:100%;box-sizing:border-box;${inputChromeCss()}`);
         search.type = "search";
-        search.placeholder = `Search Gallery ${side} (kind:/ext:/tracked:/field:)`;
+        search.placeholder = `Search ${side} · any: lora cinematic`;
+        search.title = SEARCH_HELP;
         search.value = compareSearchBoxText(side);
         const sort = style(document.createElement("select"), `width:100%;box-sizing:border-box;${inputChromeCss()}`);
         for (const option of COMPARE_SORT_OPTIONS) {
@@ -6681,9 +6738,11 @@ export function mountSharedAssetGallery(container, options = {}) {
             const searchStatus = prepareMetadataSearch(chooserQuery);
             const naturalRows = buildOrderedNatural();
             for (const item of naturalRows) list.appendChild(renderRow(item));
-            if (queryHasMetadataTerms(chooserQuery) && searchStatus !== "ready") {
+            const plainStatus = plainSearchStatusLine(chooserQuery, searchStatus);
+            if (plainStatus) list.insertBefore(plainStatus, list.firstChild);
+            if (queryIsStrict(chooserQuery) && searchStatus !== "ready") {
                 list.appendChild(renderMetadataSearchStatus(searchStatus));
-            } else if (!naturalRows.length) {
+            } else if (!naturalRows.length && !plainStatus) {
                 const empty = style(document.createElement("div"), `color:${CHROME.textDim};font-size:11px;padding:8px;`);
                 empty.textContent = "No matching assets.";
                 list.appendChild(empty);
@@ -9006,8 +9065,15 @@ export function mountSharedAssetGallery(container, options = {}) {
         const selected = selectedAsset();
         const folders = allFolders();
         let renderedAnything = false;
-        const metadataSearch = queryHasMetadataTerms(metadataQuery);
-        if (!metadataSearch && !comparePickerHasMetadataQuery()) searchProjection.idle();
+        const metadataSearch = queryIsStrict(metadataQuery);
+        // Plain words keep the projection too: their metadata matches are still coming.
+        if (!projectionDemand()) searchProjection.idle();
+        const plainStatus = plainSearchStatusLine(metadataQuery, metadataSearchStatus);
+        // The quiet line stands in for "No assets match": more may still join.
+        if (plainStatus) {
+            listScroller.appendChild(plainStatus);
+            renderedAnything = true;
+        }
 
         if (metadataSearch && metadataSearchStatus !== "ready") {
             renderedAnything = true;
@@ -9031,7 +9097,8 @@ export function mountSharedAssetGallery(container, options = {}) {
 
             if (!inFolder.length) {
                 const emptyFolder = style(document.createElement("div"), `padding:8px 10px;border-radius:6px;border:1px dashed ${CHROME.borderStrong};color:${CHROME.textDim};font-size:10px;margin-bottom:2px;background:rgba(255,255,255,0.02);`);
-                emptyFolder.textContent = folderName ? "Empty folder. Drop files here to import into it." : "No root assets match the current filter.";
+                emptyFolder.textContent = folderName ? "Empty folder. Drop files here to import into it."
+                    : plainStatus ? "No root names match." : "No root assets match the current filter.";
                 listScroller.appendChild(emptyFolder);
                 continue;
             }
@@ -9702,7 +9769,13 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.allowAutoFocus = true;
         // An active metadata search must re-ensure its projection over the new list, which
         // only a full render does; additive insertion would test new rows against the old one.
-        if (queryHasMetadataTerms(parseAssetSearchQuery(state.query)) || !tryRenderAdditiveData(additiveAssets, previousAssets)) {
+        // Plain words stay additive (a new row matches by name at once) and re-ensure the
+        // projection first, so a value adopted at once (held details) is there for the
+        // insert, and a later one joins when the read lands.
+        const listQuery = parseAssetSearchQuery(state.query);
+        const strictList = queryIsStrict(listQuery);
+        if (!strictList && queryDemand(listQuery)) prepareMetadataSearch(listQuery);
+        if (strictList || !tryRenderAdditiveData(additiveAssets, previousAssets)) {
             render();
         } else {
             refreshThumbnailRepairObservation(selectedAsset());
