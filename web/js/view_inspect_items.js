@@ -41,7 +41,8 @@ export function inspectKind(model) {
 
 // The file or preview a pane shows. A preview's key is `prompt#n` per node, so
 // its node joins it: two samplers of one run can reach the same n.
-const mediaKey = model => (model.sampling ? `sampling:${model.frame.source}:${model.frame.key}` : `file:${fileKey(model.entry)}`);
+const mediaKey = model => (model.sampling ? `sampling:${model.frame.source}:${model.frame.key}`
+    : `file:${model.contentKey ?? fileKey(model.entry)}`);
 
 const positive = value => (Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0);
 // The media's own rate, the View's Timing, a KJ preview's rate, then the scene's.

@@ -11,6 +11,12 @@ state and ``runs/live/{prompt_id}/bytes`` serves the newest one, driven by
 
 Every read checks a file's presence on a worker thread and reports a held file
 whose size or modification time changed as unavailable, never the new bytes.
+
+Text (Plan A Phase 3): an inline text entry carries its string in memory, but no
+polled read carries it (`_public_entries`): a pane asks ``runs/{prompt_id}/text``
+for the one it shows, by its ``text_key`` or its hold. That route answers the kept
+text, else the one in ComfyUI's history (``full=1``: history first, for a text the
+kept copy cut), as ``text/plain`` that a browser never sniffs.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ from typing import Any, Iterable
 
 from aiohttp import web
 
-from . import run_control, run_feedback, run_outputs, sampling_previews, sdk_runs, session_registry
+from . import output_media, run_control, run_feedback, run_outputs, sampling_previews, sdk_runs, session_registry
 
 logger = logging.getLogger("sonder_editor")
 
@@ -141,9 +147,28 @@ def _revision(stat: tuple | None) -> str:
 
 def _mark_available(entries: Iterable[dict]) -> None:
     for entry in entries:
+        if output_media.is_inline_text(entry):
+            # Showable: kept here, or read from history by the text route.
+            entry["available"] = True
+            entry["revision"] = ""
+            continue
         stat = file_stat(entry.get("file")) if entry.get("file") is not None else None
         entry["available"] = stat is not None
         entry["revision"] = _revision(stat)
+
+
+def _public_entry(entry: dict) -> dict:
+    """An entry as a read answers it: an inline text's string stays out (the pane
+    asks the text route for the one it shows), so a poll never carries text."""
+    return {key: value for key, value in entry.items() if key != "text"} if "text" in entry else entry
+
+
+def _public_entries(entries: list) -> list:
+    return [_public_entry(entry) for entry in entries]
+
+
+def _showable(entry: dict) -> bool:
+    return entry.get("file") is not None or output_media.is_inline_text(entry)
 
 
 def _reap_removed_runs() -> None:
@@ -157,22 +182,28 @@ def _build_outputs(owners: list, workflow_id: str, sources: list[str], keep_hold
     for item in answer["sources"].values():
         if not item["result"]:
             continue
-        entries = item["result"]["entries"]
+        entries = item["result"]["entries"] = _public_entries(item["result"]["entries"])
         _mark_available(entries)
         if item["state"] != "ok":
             continue
         # A published result that cannot be shown says why, instead of "ok".
-        if all(entry.get("file") is None for entry in entries):
+        if not any(_showable(entry) for entry in entries):
             item["state"] = "unsupported"
         elif not any(entry["available"] for entry in entries):
             item["state"] = "missing_file"
     holds = []
     for hold in run_outputs.holds_for(owners, keep_holds):
-        stat = file_stat(hold["entry"].get("file"))
-        same = stat is not None and tuple(stat) == tuple(hold["stat"])
+        if output_media.is_inline_text(hold["entry"]):
+            # Held with its text (or its key, for history): nothing on disk to change.
+            same = True
+        else:
+            stat = file_stat(hold["entry"].get("file"))
+            same = stat is not None and hold["stat"] is not None and tuple(stat) == tuple(hold["stat"])
         holds.append({
             "hold_id": hold["hold_id"], "prompt_id": hold["prompt_id"], "source": hold["source"],
-            "index": hold["index"], "entry": {**hold["entry"], "revision": _revision(hold["stat"])}, "run": hold["run"],
+            "index": hold["index"], "entry": {**_public_entry(hold["entry"]), "revision": _revision(hold["stat"]),
+                                              **({"available": True} if output_media.is_inline_text(hold["entry"]) else {})},
+            "run": hold["run"],
             "editor_context": hold.get("editor_context"), "fresh": hold.get("fresh"),
             "state": "ok" if same else "unavailable",
         })
@@ -200,6 +231,7 @@ def _build_run(owners: list, prompt_id: str, workflow_id: str = "") -> dict | No
             return None
         found = run_outputs.entries_from_history(entry, stone)
     for source in found["sources"].values():
+        source["entries"] = _public_entries(source["entries"])
         _mark_available(source["entries"])
     return {"ok": True, **found}
 
@@ -236,7 +268,7 @@ async def hold_response(owners: list, owner: tuple, body: dict) -> web.Response:
     stat = await asyncio.to_thread(file_stat, (entry or {}).get("file")) if entry else None
     code, hold_id = await asyncio.to_thread(run_outputs.hold, owners, owner, prompt_id, source, index, stat)
     if code != "ok":
-        return web.json_response({"ok": False, "code": code}, status=409 if code == "too_many" else 404)
+        return web.json_response({"ok": False, "code": code}, status=409 if code in {"too_many", "too_large"} else 404)
     return web.json_response({"ok": True, "hold_id": hold_id})
 
 
@@ -250,6 +282,63 @@ async def cancel_response(owners: list, prompt_id: str) -> web.Response:
         return web.json_response({"ok": False, "code": "unsupported"}, status=409)
     logger.info("Run %s cancel requested by its owner: %s", prompt_id, how)
     return web.json_response({"ok": True, "cancel": how})
+
+
+def _build_text(owners: list, prompt_id: str, source: str, key: str, hold_id: str, full: bool,
+                workflow_id: str = "") -> tuple[str, str, dict]:
+    """``(code, text, facts)`` for the text route. ``facts``: ``{truncated, bytes,
+    from}``. Codes: ``ok``, ``unknown_run`` (not this owner's), ``unknown_hold``,
+    ``unavailable`` (neither kept nor in history). Blocking: history."""
+    from . import output_assets
+
+    kept = None
+    if hold_id:
+        held = run_outputs.held_text(owners, hold_id)
+        if held is None:
+            return "unknown_hold", "", {}
+        prompt_id, source, kept = held["prompt_id"], held["source"], held["entry"]
+        key = str(kept.get("text_key") or "")
+    else:
+        code, kept = run_outputs.kept_text(owners, prompt_id, source, key, workflow_id)
+        if code == "unknown_run":
+            return code, "", {}
+    have = kept is not None and isinstance(kept.get("text"), str)
+    if have and not (full and kept.get("truncated")):
+        return "ok", kept["text"], {"truncated": bool(kept.get("truncated")), "bytes": int(kept.get("text_bytes") or 0),
+                                    "from": "kept"}
+    found = output_assets.history_text(prompt_id, source, key)
+    if found is not None:
+        entry = found["entry"]
+        text, cut = entry["text"], False
+        if not full:
+            # A pane's read is cut as a kept text is: the whole text only with full=1.
+            text, cut = output_media.text_head(text.encode("utf-8", "replace"), output_media.TEXT_ENTRY_MAX_BYTES)
+        return "ok", text, {"truncated": cut, "bytes": int(entry.get("text_bytes") or 0), "from": "history"}
+    if have:
+        # History let go of the whole text: the kept part is what there is.
+        return "ok", kept["text"], {"truncated": True, "bytes": int(kept.get("text_bytes") or 0), "from": "kept"}
+    return "unavailable", "", {}
+
+
+async def text_response(owners: list, prompt_id: str, query) -> web.Response:
+    """One inline text a pane shows, by ``source`` and ``key`` or by ``hold_id``;
+    ``full=1`` asks for the whole text. ``X-Sonder-Text-Truncated`` and
+    ``X-Sonder-Text-Bytes`` say what part of it this is."""
+    hold_id = _clean_id(query.get("hold_id"))
+    source, key = _clean_id(query.get("source")), str(query.get("key") or "")[:MAX_ID_CHARS]
+    if not hold_id and (not source or not key):
+        return web.json_response({"ok": False, "code": "invalid_request"}, status=400)
+    code, text, facts = await asyncio.to_thread(_build_text, owners, _clean_id(prompt_id), source, key, hold_id,
+                                                query.get("full") == "1", str(query.get("workflow_id") or ""))
+    if code != "ok":
+        return web.json_response({"ok": False, "code": code}, status=404)
+    body = await asyncio.to_thread(text.encode, "utf-8", "replace")
+    return web.Response(body=body, content_type="text/plain", charset="utf-8", headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "inline",
+        "X-Sonder-Text-Truncated": "1" if facts.get("truncated") else "0",
+        "X-Sonder-Text-Bytes": str(facts.get("bytes") or len(body)),
+    })
 
 
 LIVE_MIMES = sampling_previews.SERVED_MIMES
@@ -464,6 +553,15 @@ def register_run_output_routes(routes) -> None:
         if code:
             return refused(code)
         return await asyncio.to_thread(feedback_response, [owner])
+
+    @routes.get("/sonder-editor/project/{project_id}/runs/{prompt_id}/text")
+    async def api_run_text(request: web.Request) -> web.Response:
+        """One inline text a View pane shows (Plan A Phase 3), for this host."""
+        query = request.rel_url.query
+        code, owner = await gate(request.match_info.get("project_id"), query.get("host_id"), query.get("session_id"))
+        if code:
+            return refused(code)
+        return await text_response([owner], request.match_info.get("prompt_id", ""), query)
 
     # Wildcard id after the named subresources above.
     @routes.get("/sonder-editor/project/{project_id}/runs/{prompt_id}")

@@ -76,6 +76,17 @@ _PAYLOADS: "collections.OrderedDict[tuple[str, str], int]" = collections.Ordered
 _LIVE_LATEST: dict[tuple, tuple[int, str]] = {}
 _LIVE_LISTENERS: list[Callable[[dict[str, Any]], None]] = []
 
+# Inline text entries (Plan A Phase 3) keep their string here, up to a process-wide
+# budget: a run's texts are dropped oldest first, a hold's last. A dropped entry
+# keeps its metadata; the text route then reads ComfyUI's history. A hold whose text
+# would take held text alone past the budget is refused (``too_large``), so dropping
+# every run text always brings the total back under it.
+TEXT_BUDGET_BYTES = 32 * 1024 * 1024
+_TEXT_N = itertools.count(1)
+_TEXT_BYTES = {"runs": 0, "holds": 0}
+# Run text entries holding their string, oldest first: token -> (entry, size).
+_TEXTS: "collections.OrderedDict[int, tuple[dict, int]]" = collections.OrderedDict()
+
 
 def _new_data() -> dict[str, Any]:
     return {"executing": set(), "nodes": {}, "entry_count": 0, "truncated": 0,
@@ -83,7 +94,54 @@ def _new_data() -> dict[str, Any]:
             # Phase 4: newest preview per source, first-record source facts, each
             # sampler's upstream Override nodes, the run's preview method, and the
             # nodes that actually ran (kept past finish, for From cache).
-            "live": {}, "live_info": {}, "kj_chain": {}, "display_ids": {}, "preview_method": "", "ran": None}
+            "live": {}, "live_info": {}, "kj_chain": {}, "display_ids": {}, "preview_method": "", "ran": None,
+            # Plan A Phase 3: the tokens of this run's kept texts (`_TEXTS`).
+            "text_tokens": set()}
+
+
+def _text_size(entry: dict) -> int:
+    text = entry.get("text")
+    return len(text.encode("utf-8", "replace")) if isinstance(text, str) else 0
+
+
+def _drop_text_locked(token: int) -> None:
+    """The one place a run's text leaves memory, so the counter stays exact."""
+    kept = _TEXTS.pop(token, None)
+    if kept is None:
+        return
+    entry, size = kept
+    _TEXT_BYTES["runs"] -= size
+    entry["text"] = None
+    entry["text_dropped"] = True
+
+
+def _keep_text_locked(data: dict, entry: dict) -> None:
+    """Count a run text entry just stored, then drop the oldest past the budget."""
+    size = _text_size(entry)
+    if not size:
+        return
+    token = next(_TEXT_N)
+    _TEXTS[token] = (entry, size)
+    _TEXT_BYTES["runs"] += size
+    data["text_tokens"].add(token)
+    _enforce_text_budget_locked()
+
+
+def _enforce_text_budget_locked() -> None:
+    while _TEXT_BYTES["runs"] + _TEXT_BYTES["holds"] > TEXT_BUDGET_BYTES and _TEXTS:
+        _drop_text_locked(next(iter(_TEXTS)))
+
+
+def _remove_hold_locked(hold_id: str) -> None:
+    """The one place a hold goes, so held text leaves the counter with it."""
+    item = _HOLDS.pop(hold_id, None)
+    if item is not None:
+        _TEXT_BYTES["holds"] -= int(item.get("text_size") or 0)
+
+
+def text_bytes_in_use() -> dict:
+    with _LOCK:
+        return dict(_TEXT_BYTES)
 
 
 def _prune_locked(live: set[str]) -> None:
@@ -91,6 +149,8 @@ def _prune_locked(live: set[str]) -> None:
     for prompt_id in [pid for pid in _DATA if pid not in live]:
         for source, record in _DATA[prompt_id]["live"].items():
             _drop_payload_locked(prompt_id, source, record)
+        for token in _DATA[prompt_id]["text_tokens"]:
+            _drop_text_locked(token)
         del _DATA[prompt_id]
     for key, (_seq, prompt_id) in list(_LIVE_LATEST.items()):
         if prompt_id not in _DATA:
@@ -172,10 +232,13 @@ def _record_output(prompt_id: str, node: Any, display_node: Any, output: Any) ->
             if data["entry_count"] >= output_media.MAX_ENTRIES_PER_RUN or len(slot["entries"]) >= output_media.MAX_ENTRIES_PER_NODE:
                 dropped += 1
                 continue
-            slot["entries"].append(dict(entry, index=len(slot["entries"])))
+            stored = dict(entry, index=len(slot["entries"]))
+            slot["entries"].append(stored)
             data["entry_count"] += 1
             known.add(identity)
             added += 1
+            if output_media.is_inline_text(stored):
+                _keep_text_locked(data, stored)
         slot["fresh"] = slot["fresh"] or fresh
         slot["at"] = time.time()
         data["truncated"] += dropped
@@ -184,8 +247,10 @@ def _record_output(prompt_id: str, node: Any, display_node: Any, output: Any) ->
 
 
 def _entry_key(entry: dict) -> tuple:
-    """Dedup key: the file, or the channel for an entry with no file (unsupported)."""
-    identity = output_media.file_identity(entry)
+    """Dedup key: the file, an inline text's channel, position and hash (the live
+    ``executed`` and ``finish``'s re-record from history name the same text), or the
+    channel for an entry with neither (unsupported)."""
+    identity = output_media.entry_identity(entry)
     return identity if identity is not None else ("unsupported", entry.get("channel"))
 
 
@@ -321,12 +386,12 @@ def _context_for(data: dict, source: str) -> dict | None:
 
 def _inherited_context(runs: list[dict], bound: dict, source: str, entries: list[dict]) -> dict | None:
     """A reused result keeps the context of the owner's earlier run that made those files."""
-    identities = {output_media.file_identity(entry) for entry in entries} - {None}
+    identities = {output_media.entry_identity(entry) for entry in entries} - {None}
     for earlier in runs:
         if earlier["seq"] >= bound["seq"]:
             continue
         slot = _DATA.get(earlier["prompt_id"], {}).get("nodes", {}).get(source)
-        if slot and slot["fresh"] and identities & {output_media.file_identity(entry) for entry in slot["entries"]}:
+        if slot and slot["fresh"] and identities & {output_media.entry_identity(entry) for entry in slot["entries"]}:
             return _context_for(_DATA[earlier["prompt_id"]], source)
     return None
 
@@ -412,7 +477,8 @@ def entries_from_history(entry: dict, stone: dict) -> dict:
 
 
 def entry_for(prompt_id: Any, source: Any, identity: Any) -> dict | None:
-    """One output a run published, matched by file identity: from the kept run, else
+    """One output a run published, matched by identity (its file, or an inline text's
+    ``output_media.entry_identity``): from the kept run, else
     from a hold of it (a hold outlives its run's data). ``{"entry", "found_in",
     "editors", "editor_context"}``, copies; None when neither has it.
 
@@ -432,14 +498,14 @@ def entry_for(prompt_id: Any, source: Any, identity: Any) -> dict | None:
         data = _DATA.get(prompt_id)
         slot = (data or {}).get("nodes", {}).get(source)
         for entry in (slot or {}).get("entries") or ():
-            if output_media.file_identity(entry) == identity:
+            if output_media.entry_identity(entry) == identity:
                 editors = list(data["source_editors"].get(source) or ())
                 contexts = {key: data["editor_context"][key] for key in editors if key in data["editor_context"]}
                 return {"entry": dict(entry), "found_in": "run", "editors": editors,
                         "editor_context": copy.deepcopy(contexts) or None}
         for item in _HOLDS.values():
             if (item["prompt_id"] == prompt_id and item["source"] == source
-                    and output_media.file_identity(item["entry"]) == identity):
+                    and output_media.entry_identity(item["entry"]) == identity):
                 contexts = item.get("editor_context") or None
                 return {"entry": dict(item["entry"]), "found_in": "hold",
                         "editors": list(contexts or ()), "editor_context": copy.deepcopy(contexts),
@@ -447,10 +513,42 @@ def entry_for(prompt_id: Any, source: Any, identity: Any) -> dict | None:
     return None
 
 
+def kept_text(owners: Iterable[tuple], prompt_id: str, source: str, key: str,
+              workflow_id: str = "") -> tuple[str, dict | None]:
+    """An inline text this owner's run published, for the text route: ``("ok",
+    entry)`` with ``entry["text"]`` None once the budget dropped it; ``("history",
+    None)`` for a run of this owner whose data is gone (its tombstone), or that has
+    no such text kept (history may); ``("unknown_run", None)`` otherwise."""
+    prompt_id, source, key = str(prompt_id or ""), str(source or ""), str(key or "")
+    owned = any(bound["prompt_id"] == prompt_id for bound in sdk_runs.visible_bound(owners, workflow_id))
+    if not owned:
+        return ("history", None) if tombstone_for(owners, prompt_id, workflow_id) else ("unknown_run", None)
+    with _LOCK:
+        slot = (_DATA.get(prompt_id) or {}).get("nodes", {}).get(source) or {}
+        for entry in slot.get("entries") or ():
+            if output_media.is_inline_text(entry) and entry.get("text_key") == key:
+                return "ok", dict(entry)
+    return "history", None
+
+
+def held_text(owners: Iterable[tuple], hold_id: str) -> dict | None:
+    """``{prompt_id, source, entry}`` of this owner's hold of an inline text; None otherwise."""
+    owners = {item for item in owners if isinstance(item, tuple)}
+    with _LOCK:
+        item = _HOLDS.get(str(hold_id or ""))
+        if item is None or item["owner"] not in owners or not output_media.is_inline_text(item["entry"]):
+            return None
+        return {"prompt_id": item["prompt_id"], "source": item["source"], "entry": dict(item["entry"])}
+
+
 # --- Holds ------------------------------------------------------------------------
 
 def hold(owners: Iterable[tuple], owner: tuple, prompt_id: str, source: str, index: int, stat: tuple | None) -> tuple[str, str]:
-    """Pin one entry. Returns ``(code, hold_id)``; ``stat`` is the file's (size, mtime_ns)."""
+    """Pin one entry. Returns ``(code, hold_id)``; ``stat`` is the file's (size, mtime_ns).
+
+    An inline text entry needs no stat: its text is held with it, counted in the
+    text budget (``too_large`` when held text alone would pass it). One whose text
+    was already dropped is held as its metadata; the text route reads history."""
     owners = [item for item in owners if isinstance(item, tuple)]
     found = read_run(owners, prompt_id)
     if found is None:
@@ -460,10 +558,12 @@ def hold(owners: Iterable[tuple], owner: tuple, prompt_id: str, source: str, ind
     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(entries):
         return "unknown_entry", ""
     entry = entries[index]
-    if entry.get("file") is None:
+    inline_text = output_media.is_inline_text(entry)
+    if entry.get("file") is None and not inline_text:
         return "unsupported", ""
-    if stat is None:
+    if stat is None and not inline_text:
         return "missing_file", ""
+    text_size = _text_size(entry) if inline_text else 0
     now = time.time()
     run = {name: found[name] for name in ("prompt_id", "seq", "purpose", "workflow_id", "graph_rev", "finished",
                                           "outcome", "saved_to_project", "committed_modified_at")}
@@ -471,12 +571,18 @@ def hold(owners: Iterable[tuple], owner: tuple, prompt_id: str, source: str, ind
         _expire_holds_locked(now)
         if sum(1 for item in _HOLDS.values() if item["owner"] == owner) >= MAX_HOLDS_PER_OWNER:
             return "too_many", ""
+        if text_size and _TEXT_BYTES["holds"] + text_size > TEXT_BUDGET_BYTES:
+            return "too_large", ""
         hold_id = uuid.uuid4().hex
         _HOLDS[hold_id] = {"owner": owner, "prompt_id": found["prompt_id"], "source": str(source), "index": index,
-                           "entry": dict(entry), "stat": tuple(stat), "run": run, "created": now, "seen": now,
+                           "entry": dict(entry), "stat": tuple(stat) if stat is not None else None,
+                           "run": run, "created": now, "seen": now, "text_size": text_size,
                            # A held result links like a fresh one (Phase 3B), after its run's data is pruned.
                            "editor_context": copy.deepcopy(found_source.get("editor_context")),
                            "fresh": found_source.get("fresh")}
+        if text_size:
+            _TEXT_BYTES["holds"] += text_size
+            _enforce_text_budget_locked()
         return "ok", hold_id
 
 
@@ -486,7 +592,7 @@ def release(owners: Iterable[tuple], hold_id: str) -> bool:
         item = _HOLDS.get(str(hold_id or ""))
         if item is None or item["owner"] not in owners:
             return False
-        del _HOLDS[hold_id]
+        _remove_hold_locked(hold_id)
         return True
 
 
@@ -512,7 +618,7 @@ def _expire_holds_locked(now: float) -> None:
     # A hold nobody has read for this long belongs to a host that went away.
     for hold_id, item in list(_HOLDS.items()):
         if now - item["seen"] > HOLD_IDLE_SEC:
-            del _HOLDS[hold_id]
+            _remove_hold_locked(hold_id)
 
 
 # --- Live sampling previews (Phase 4) ------------------------------------------------
@@ -834,3 +940,5 @@ def reset_for_tests() -> None:
         _PAYLOADS.clear()
         _LIVE_LATEST.clear()
         _LIVE_BYTES["total"] = 0
+        _TEXTS.clear()
+        _TEXT_BYTES.update(runs=0, holds=0)

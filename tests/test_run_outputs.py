@@ -356,10 +356,12 @@ def test_audio_vhs_sonder_video_and_unknown_channels():
         "sonder_video": [{"filename": "t.mp4", "subfolder": "sonder-projects/P/media", "type": "output", "fps": 24,
                           "has_audio": True, "poster": {"filename": "p.png", "type": "temp"},
                           "scene_map": {"scene_id": "s", "scene_start": 10, "scene_end": 20, "source_offset": 3}}],
+        # Text next to media is ignored (Plan A Phase 3); an unknown channel still says so.
         "text": ["hello"],
+        "latents": [{"x": 1}],
     })
     kinds = [(e["channel"], e["kind"]) for e in entries]
-    assert kinds == [("audio", "audio"), ("gifs", "video"), ("sonder_video", "video"), ("text", "unsupported")]
+    assert kinds == [("audio", "audio"), ("gifs", "video"), ("sonder_video", "video"), ("latents", "unsupported")]
     assert "fullpath" not in str(entries) and entries[1]["fps"] == 8.0
     assert entries[2]["scene_map"] == {"scene_id": "s", "scene_start": 10, "scene_end": 20, "source_offset": 3}
     assert entries[2]["poster"] == {"filename": "p.png", "subfolder": "", "type": "temp"}

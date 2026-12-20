@@ -46,7 +46,7 @@ out.visible = M.visiblePanes({count:3}).map(p => p.source.kind);
     assert junk["count"] == 1 and junk["arrangement"] == "grid" and [p["source"] for p in junk["panes"]] == [
         {"kind": "composite"}, {"kind": "guides"}, {"kind": "driver", "index": 2}, {"kind": "guides"}]
     assert junk["panes"][2] == {"source": {"kind": "driver", "index": 2}, "item": 3, "fit": "cover", "zoom": {"scale": 2, "x": 5, "y": -5},
-                                "link": True}
+                                "link": True, "wrap": True}
     assert junk["panes"][3]["zoom"] is None
     assert out["kept"] == [64, False, True, True, False]
     assert out["visible"] == ["composite", "guides", "guides"]

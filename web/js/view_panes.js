@@ -6,7 +6,8 @@
 // Inspect (the gallery's overlay, through the host) and sound, and for a video
 // or audio output its Link to the editor clock. A sampling-preview View
 // (Phase 4) shows its node's newest preview with its step, and offers only Fit,
-// Inspect and zoom/pan. The coordinator (views_coordinator.js)
+// Inspect and zoom/pan. A text output (Plan A Phase 3) shows in a text box with
+// Wrap and Copy instead of Fit, Link and sound. The coordinator (views_coordinator.js)
 // owns state; the widget owns the Composite canvas and is told where it goes
 // (`placeComposite`).
 import {
@@ -69,18 +70,20 @@ function contentKey(model) {
     if (source.kind !== "view") return `${source.kind}:${source.index ?? ""}`;
     // A sampling pane mounts once and swaps its previews in place.
     if (model.sampling) return `view:${source.viewId}:sampling`;
-    return `view:${source.viewId}:${model.entry ? fileKey(model.entry) : ""}`;
+    // A text by its run and key (a new run's identical text remounts), media by file.
+    return `view:${source.viewId}:${model.entry ? (model.contentKey ?? fileKey(model.entry)) : ""}`;
 }
 
 // `onInspect(index, {startTime, models})` opens a pane's media in the inspect
 // overlay (its promise settles once it opened or failed); without it there is no
 // button. `onModels(models)` hears the visible panes' models after each render.
-// `onContextMenu(index, {x, y, model, keyboard, capture})` opens the pane menu and says
+// `onContextMenu(index, {x, y, model, keyboard, capture, text})` opens the pane menu and says
 // whether it did (view_pane_menu.js); a pane it declines, or a Shift +
 // right-click, keeps the browser's own menu. Shift+F10 and the Menu key open it
-// on a focused pane.
+// on a focused pane. `notify(message, detail)` says what a text pane's Copy or
+// Open the whole text could not do.
 export function mountViewPanes({ root, header, coordinator, cache, audio, sourceHost, placeComposite, onInspect = null, onModels = () => {},
-    onContextMenu = null }) {
+    onContextMenu = null, notify = () => {} }) {
     let destroyed = false;
     let models = []; // the visible panes' models, from the last render
     let inspecting = null; // {index}: an Inspect still opening
@@ -225,7 +228,10 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
             // The frame shown at this moment (Plan A Phase 2): later playback changes nothing.
             let capture = null;
             try { capture = cells[index]?.content?.captureFrame?.() || null; } catch (_error) { capture = null; }
-            return !!onContextMenu(index, { x, y, model, keyboard, capture });
+            // A text pane's shown text and its whole text on demand (Plan A Phase 3).
+            let text = null;
+            try { text = cells[index]?.content?.textHandle?.() || null; } catch (_error) { text = null; }
+            return !!onContextMenu(index, { x, y, model, keyboard, capture, text });
         } catch (error) {
             console.warn("[Sonder] pane menu failed:", error);
             return false;
@@ -293,6 +299,10 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
                 fit: model.pane.fit, zoom: model.pane.zoom, takeSaved: !!model.result?.run?.saved_to_project,
                 clock: sourceHost.clock, link: model.linked ? model.link : null,
                 onLoaded: () => schedule(), // Inspect opens once the media has loaded
+                // A text reads by the pane's newest model while it shows the same text (a hold made since).
+                loadText: options => coordinator.loadText(
+                    cells[index]?.model?.contentKey === model.contentKey ? cells[index].model : model, options),
+                wrap: model.pane.wrap !== false, notify,
                 onDuration: sec => coordinator.setMediaDuration(index, fileKey(model.entry), sec),
                 onFollowerState: state => coordinator.setFollowerState(index, state),
                 onZoom: zoom => {
@@ -331,7 +341,8 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
             out.push(prev, count, next);
         }
         const player = model.entry ? entryPlayer(model.entry) : null;
-        if (player && player !== "audio" && player !== "unsupported") out.push(fitButton(index, model));
+        if (player === "text") out.push(wrapButton(index, model), copyTextButton(index));
+        else if (player && player !== "audio" && player !== "unsupported") out.push(fitButton(index, model));
         if (model.inspectOffered) out.push(inspectButton(index));
         // A video or audio output follows the editor clock while linked.
         if (model.linkable) {
@@ -392,6 +403,28 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
         return fit;
     }
 
+    function wrapButton(index, model) {
+        const on = model.pane.wrap !== false;
+        const wrap = button("Wrap", on ? "Long lines wrap. Show each line whole and scroll sideways" : "Wrap long lines");
+        wrap.setAttribute("aria-pressed", String(on));
+        wrap.addEventListener("click", () => {
+            coordinator.setPaneOption(index, { wrap: !on });
+            cells[index]?.content?.setWrap?.(!on);
+        });
+        return wrap;
+    }
+
+    function copyTextButton(index) {
+        const copy = button("Copy", "Copy the whole text");
+        copy.dataset.sonderPaneCopyText = String(index);
+        copy.addEventListener("click", () => {
+            const content = cells[index]?.content;
+            if (!content?.loaded?.()) { notify("The text has not loaded yet."); return; }
+            content.copyAll?.();
+        });
+        return copy;
+    }
+
     function inspectButton(index) {
         const inspect = button("Inspect", INSPECT_TITLE);
         inspect.dataset.sonderPaneInspect = String(index);
@@ -436,6 +469,7 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
         return JSON.stringify([model.entries?.length || 0, model.itemIndex, model.pane.fit, model.audible, model.held, model.holdPending,
             model.unavailable, model.canHold, model.cancellable, model.runnable,
             model.entry ? entryPlayer(model.entry) : null, !!model.linkable, !!model.pane.link, !!model.linked,
+            model.pane.wrap !== false,
             !!model.sampling, !!model.frame, !!model.inspectOffered]);
     }
 
@@ -453,6 +487,7 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
         } else if (model.source.kind === "view") {
             // A new run's timing, a Link toggle, a length check: no remount.
             entry.content?.setLink?.(model.linked ? model.link : null);
+            entry.content?.setWrap?.(model.pane.wrap !== false);
         } else if (model.source.kind === "guides" || model.source.kind === "driver") {
             // The scene changed under a paused clock (a hidden track, a muted
             // clip, a new layout): the painter reads it again.

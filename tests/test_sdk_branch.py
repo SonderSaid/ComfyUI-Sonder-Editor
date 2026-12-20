@@ -538,6 +538,51 @@ def test_sdk_live_routes_need_the_session_secret_and_its_tab(world, monkeypatch)
     run_outputs.reset_for_tests()
 
 
+def test_sdk_text_route_needs_the_session_secret_its_tab_and_its_own_run(world, monkeypatch):
+    """GET …/runs/{prompt_id}/text (feature break Plan A, Phase 3): the SDK headers,
+    only this session's runs' texts, and its own holds."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from server import run_outputs, sdk_routes
+
+    run_outputs.reset_for_tests()
+    monkeypatch.setattr(sdk_routes, "get_runner", lambda *a, **kw: world.runner)
+    routes = web.RouteTableDef()
+    sdk_routes.register_sdk_routes(routes, resolve_project=world.resolve, remember_event_loop=lambda: None, projects_dir=lambda: "")
+    app = web.Application()
+    app.add_routes(routes)
+
+    async def go():
+        session = await world.open()
+        await branch(world, session)
+        body = world.branch.bodies[-1]
+        prompt_id = body["prompt_id"]
+        sdk_runs.bind_queued(prompt_id, body["prompt"], body["partial_execution_targets"])
+        run_outputs.observe("executing", {"node": "2", "display_node": "2", "prompt_id": prompt_id})
+        run_outputs.observe("executed", {"node": "2", "display_node": "2", "prompt_id": prompt_id,
+                                         "output": {"text": ["an answer"]}})
+        [entry] = run_outputs.read_run(sdk_runs.bound_run(prompt_id)["owners"], prompt_id)["sources"]["2"]["entries"]
+        key = entry["text_key"]
+        mine = {sdk_routes.SECRET_HEADER: session.secret, sdk_routes.TAB_HEADER: "tab-1"}
+        base = f"/sonder-editor/sdk/session/{session.session_id}/runs"
+        params = {"source": "2", "key": key}
+        async with TestClient(TestServer(app)) as http:
+            wrong = await http.get(f"{base}/{prompt_id}/text", params=params,
+                                   headers={**mine, sdk_routes.SECRET_HEADER: "wrong"})
+            other_tab = await http.get(f"{base}/{prompt_id}/text", params=params,
+                                       headers={**mine, sdk_routes.TAB_HEADER: "tab-2"})
+            foreign = await http.get(f"{base}/someone-elses-prompt/text", params=params, headers=mine)
+            stranger_hold = await http.get(f"{base}/{prompt_id}/text", params={"hold_id": "h-nope"}, headers=mine)
+            ok = await http.get(f"{base}/{prompt_id}/text", params=params, headers=mine)
+            return ((wrong.status, other_tab.status, foreign.status, stranger_hold.status),
+                    (ok.status, await ok.text(), ok.headers.get("X-Content-Type-Options")))
+
+    refused, (status, text, nosniff) = asyncio.run(go())
+    assert refused == (404, 409, 404, 404)
+    assert (status, text, nosniff) == (200, "an answer", "nosniff")
+    run_outputs.reset_for_tests()
+
+
 def test_an_accepted_branch_reports_the_outputs_comfyui_skipped(world):
     world.branch.reply = (200, {"prompt_id": "p-1", "number": 1, "node_errors": {"7": {"errors": []}}})
 

@@ -692,7 +692,8 @@ import { createAudioOwnership } from "./audio_ownership.js";
 import { createOutputMediaCache } from "./output_media_cache.js";
 import { createViewsCoordinator } from "./views_coordinator.js";
 import { mountViewPanes } from "./view_panes.js";
-import { BRIDGE_NOT_FOUND_TEXT, addFailureText, addRefusalText, addableEntry, addedOutputKey, addingKey, frameAt, frameFileName, guideableImage, projectPathKey, outputItem, paneMenuItems, projectFileRole } from "./view_pane_menu.js";
+import { BRIDGE_NOT_FOUND_TEXT, addFailureText, addRefusalText, addableEntry, addedOutputKey, addingKey, frameAt, frameFileName, guideableImage, inlineText, projectPathKey, outputItem, paneMenuItems, projectFileRole, textFileName } from "./view_pane_menu.js";
+import { copyText, paneTextBoxFor, selectPaneText } from "./output_pane_text.js";
 import { capturePng, clipboardUnavailable, copyPngToClipboard, downloadBlob } from "./pane_frame_capture.js";
 import { normalizeSource as normalizeViewSource } from "./view_timing.js";
 import { viewUrl } from "./comfy_view_url.js";
@@ -6007,6 +6008,8 @@ export class EditorWidget {
             scene: this._viewsLinkScene(),
             onChange: () => this._viewPanes?.update(),
             notify: (message) => notifyWarning(message, { source: "output-views" }),
+            // A text file a node saved (core SaveText) is read through ComfyUI's /view.
+            viewTextUrl: (file) => viewUrl(file, (path) => api.apiURL(path)),
         });
         this._viewsCoordinator.start();
         return this._viewsCoordinator;
@@ -6061,6 +6064,7 @@ export class EditorWidget {
             onInspect: (index, request) => this._inspectViewPane(index, request),
             onModels: (models) => this._viewInspect?.session.refresh(models),
             onContextMenu: (index, request) => this._openViewPaneMenu(index, request),
+            notify: (message, detail = null) => notifyWarning(message, { source: "output-views", detail }),
         });
         coordinator.setVisible(true);
     }
@@ -6069,7 +6073,7 @@ export class EditorWidget {
 
     /** A pane's right-click (or Shift+F10 / Menu) menu; false when it offers nothing,
      *  so the browser's own menu shows. */
-    _openViewPaneMenu(index, { x = 0, y = 0, model = null, keyboard = false, capture = null } = {}) {
+    _openViewPaneMenu(index, { x = 0, y = 0, model = null, keyboard = false, capture = null, text = null } = {}) {
         if (this._destroyed || !model) return false;
         // Frozen now: the timeline pane's top clip, the scene and the playhead (a
         // frame action acts on what was shown at the right-click, not at the pick).
@@ -6081,6 +6085,7 @@ export class EditorWidget {
             inGallery: (entry) => this._viewOutputAssetId(model, entry),
             adding: !!this._viewPaneAdding?.has(addingKey(index, model)),
             capture,
+            text,
             clipboard: clipboardUnavailable(),
             guidesLocked: this._isGuideTrackLocked(),
             timeline: model.source?.kind === "composite" && this.activeScene
@@ -6090,7 +6095,7 @@ export class EditorWidget {
         // The capture lives while the menu is open. `onClose` runs just before a
         // pick's action, so it is dropped on the next tick: the pick has started
         // encoding it by then (`capturePng` copies the bitmap when called).
-        const held = { capture };
+        const held = { capture, text };
         const context = { index, model, held, pressed };
         const rows = items.map((item) => item.type === "separator" ? item : {
             label: item.label,
@@ -6160,6 +6165,15 @@ export class EditorWidget {
         }
         const entry = model?.entry;
         if (!entry) return;
+        if (id === "copy-text") {
+            // The whole text, read while the click's activation holds (output_pane_text.js).
+            if (held.text) copyText(held.text, (message, detail) => notifyWarning(message, { source: "output-views", detail }));
+            return;
+        }
+        if (id === "save-file" && inlineText(entry)) {
+            this._saveViewOutputText(model, held.text);
+            return;
+        }
         if (id === "frame-guide") {
             // Encoding starts now, while the capture is held (`_openViewPaneMenu`).
             const capture = held.capture;
@@ -6201,6 +6215,18 @@ export class EditorWidget {
         document.body.appendChild(link);
         link.click();
         link.remove();
+    }
+
+    /** Save File… of an inline text (Preview Any): its whole text, named as Add to
+     *  Gallery names it. A text file a node saved downloads from `/view` instead. */
+    _saveViewOutputText(model, text) {
+        if (!text) return;
+        const name = textFileName(model?.view?.title || "text", this._projectDirName(), this.activeScene?.name,
+            (model?.itemIndex || 0) + 1);
+        text.wholeBlob().then((blob) => downloadBlob(blob, name), (error) => {
+            console.warn("[Sonder] Text save failed:", error);
+            if (!this._destroyed) notifyWarning("The text could not be saved.", { source: "output-views", detail: error?.message || null });
+        });
     }
 
     /** Add to Gallery: copy a pane's outputs into the project (`POST assets/from-output`),
@@ -28766,6 +28792,13 @@ export class EditorWidget {
             };
             if (isInspectOverlayInput) return false;
             if (isPromptPanelInput || isContentEditor || isOrdinaryField) return false;
+            // A View pane's text (Plan A Phase 3): Ctrl/Cmd+C copies its selection and
+            // Ctrl/Cmd+A selects its text; the timeline's C, X and A never act on it.
+            const paneText = ctrl ? paneTextBoxFor(activeTarget, activeElement) : null;
+            if (paneText) {
+                if (normalizedKey === "a") { selectPaneText(paneText); return true; }
+                if (["c", "x", "insert"].includes(normalizedKey)) return PRESERVE_DEFAULT;
+            }
 
             // Guard: only handle keys when our editor is focused
             // (fullscreen always focused, node mode only when user clicked inside)

@@ -54,6 +54,7 @@ const preexisting=new Tracker();
 window.comfyAPI={changeTracker:{ChangeTracker:Tracker}};
 ''' + dialog_selector + '\n' + guard + '\nfunction setupGuard(){' + setup + '\n}\n' + '''
 const {register:registerKeyboardConsumer,PRIORITY:KEY_PRIORITY,PRESERVE_DEFAULT} = await import(MODULE_URL);
+const {paneTextBoxFor,selectPaneText} = await import(PANE_TEXT_URL);
 class Editor {
 ''' + keyboard + '''
  constructor(){this.isFullscreen=true;this._editorFocused=false;this.undos=0;this.redos=0;this.empty=false;this._setupKeyboardEvents();}
@@ -71,6 +72,7 @@ function dispatch(e){for(const fn of listeners.get('keydown')||[]){fn(e);if(e.st
 function state(tracker){return JSON.stringify([tracker.undoQueue,tracker.redoQueue,tracker.activeState]);}
 ''' + body
     script = script.replace('MODULE_URL', json.dumps((ROOT / 'web/js/keyboard_ownership.js').as_uri()))
+    script = script.replace('PANE_TEXT_URL', json.dumps((ROOT / 'web/js/output_pane_text.js').as_uri()))
     result = subprocess.run(['node', '--input-type=module', '-e', script], capture_output=True, text=True, encoding='utf-8')
     assert result.returncode == 0, result.stdout + result.stderr
 

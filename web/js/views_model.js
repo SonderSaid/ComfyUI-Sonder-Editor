@@ -54,7 +54,7 @@ export function paneGrid(count, arrangement) {
 }
 // The first pane starts on the Composite, the others on the Guides.
 // `link`: an output follows the editor's scene clock when it can (Phase 3B).
-export const defaultPane = (index = 0) => ({ source: { kind: index === 0 ? "composite" : "guides" }, item: 0, fit: "contain", zoom: null, link: true });
+export const defaultPane = (index = 0) => ({ source: { kind: index === 0 ? "composite" : "guides" }, item: 0, fit: "contain", zoom: null, link: true, wrap: true });
 
 export function normalizeSource(raw) {
     if (!raw || typeof raw !== "object") return null;
@@ -81,6 +81,8 @@ export function normalizePane(raw, index = 0) {
     pane.fit = FITS.includes(raw.fit) ? raw.fit : "contain";
     pane.zoom = normalizeZoom(raw.zoom);
     pane.link = raw.link !== false;
+    // A text pane wraps its lines unless turned off (Plan A Phase 3).
+    pane.wrap = raw.wrap !== false;
     return pane;
 }
 
@@ -338,6 +340,8 @@ const UNVIEWABLE_IMAGE = /\.(tif|tiff|exr|hdr|psd|dds)$/i;
 
 // What kind of player an entry needs, or why it has none.
 export function entryPlayer(entry) {
+    // Before the file check: an inline text (Preview Any) has none.
+    if (entry?.kind === "text") return "text";
     if (!entry?.file) return "unsupported";
     if (entry.kind === "image") return UNVIEWABLE_IMAGE.test(String(entry.file.filename || "")) ? "unsupported" : "image";
     if (entry.kind === "animated_image") return "animated";
@@ -360,7 +364,9 @@ export function viewPaneStatus({ view = null, read = null, run = null, hold = nu
     if (held) {
         if (!hold) return { message: "Holding…", chip: "Held", result: null };
         if (hold.state !== "ok") return { message: "Held result unavailable (file changed or removed)", chip: "Unavailable", result: null, unavailable: true };
-        return { message: null, chip: "Held", result: { entries: [hold.entry], run: hold.run, fixedIndex: true,
+        // Its run named as a live result names it: Add to Gallery and a text's key read it.
+        return { message: null, chip: "Held", result: { prompt_id: hold.prompt_id || hold.run?.prompt_id || "",
+            entries: [hold.entry], run: hold.run, fixedIndex: true,
             // A held result links as it did when held (its run's data may be gone).
             editor_context: hold.editor_context || null, fresh: hold.fresh } };
     }
@@ -468,6 +474,7 @@ export function mediaStatus(condition, { takeSaved = false } = {}) {
         case "decode": return { message: takeSaved ? "Can't play this here. Open it from Assets to play its proxy." : "Can't play this here",
             chip: "Can't play" };
         case "failed": return { message: "The output could not be loaded", chip: "Unavailable" };
+        case "text_unavailable": return { message: "This text is no longer kept. Run again to see it.", chip: "Unavailable" };
         default: return null;
     }
 }

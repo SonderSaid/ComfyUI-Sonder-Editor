@@ -5,8 +5,9 @@
 // In Gallery · Reveal once its file is an asset, and Save File…. Phase 2: frame
 // actions — Add to Guides and Copy Image on an image, Add Frame to Guides, Save
 // Frame as PNG… and Copy Frame on a video, Save and Copy only on a sampling
-// preview, and the same three on the timeline pane for its top clip. A pane with
-// nothing to offer opens no menu, so the browser's own menu shows.
+// preview, and the same three on the timeline pane for its top clip. Phase 3: a
+// text pane offers Add to Gallery (a `.txt`), Copy Text and Save File…. A pane
+// with nothing to offer opens no menu, so the browser's own menu shows.
 
 // A Sonder save node's pane: its file is the project's already (Save Video's
 // video), or a poster of one (Save Video's PNG-sequence thumbnail). Mirrors
@@ -24,10 +25,12 @@ export function guideableImage(entry) {
 }
 export const SAVE_NODE_NAMES = Object.freeze({ SonderSaveVideo: "Sonder Save Video", SonderSaveBridge: "Save Bridge" });
 
-const ADDABLE_KINDS = new Set(["image", "animated_image", "video", "audio"]);
-const KIND_WORDS = { image: "image", animated_image: "image", video: "video", audio: "audio" };
+const ADDABLE_KINDS = new Set(["image", "animated_image", "video", "audio", "text"]);
+const KIND_WORDS = { image: "image", animated_image: "image", video: "video", audio: "audio", text: "text" };
 
 const fileOf = entry => (entry && typeof entry.file === "object" && entry.file) || null;
+/** A text a node published as a string (Preview Any): no file, named by its `text_key`. */
+export const inlineText = entry => !!entry && entry.kind === "text" && !fileOf(entry) && !!entry.text_key;
 
 /**
  * Where a run output's file sits relative to this project, from its `/view`
@@ -58,6 +61,7 @@ export function projectPathKey(path) {
 
 /** The page's key for one added output: run, node and file (its revision when known). */
 export function addedOutputKey(promptId, source, entry) {
+    if (promptId && source && inlineText(entry)) return JSON.stringify([String(promptId), String(source), "text", entry.text_key]);
     const file = fileOf(entry);
     if (!promptId || !source || !file) return "";
     return JSON.stringify([String(promptId), String(source), file.type || "", file.subfolder || "", file.filename || "",
@@ -75,6 +79,8 @@ export function outputItem(model, entry, position) {
         file: file ? { filename: file.filename, subfolder: file.subfolder || "", type: file.type || "output" } : null,
         position,
     };
+    // An inline text is named by its key; the server writes it as a `.txt`.
+    if (inlineText(entry)) item.key = entry.text_key;
     if (typeof entry?.revision === "string" && entry.revision) item.revision = entry.revision;
     return item;
 }
@@ -87,7 +93,7 @@ export function addingKey(index, model) {
 
 /** Whether a pane's entry can be added: a run's file of a kind the gallery keeps. */
 export function addableEntry(entry) {
-    return !!fileOf(entry) && ADDABLE_KINDS.has(entry.kind);
+    return (!!fileOf(entry) || inlineText(entry)) && ADDABLE_KINDS.has(entry.kind);
 }
 
 const PROXY_REASON = "This file is played through a proxy; use Add Frame to Guides";
@@ -141,10 +147,11 @@ function timelineRows(facts) {
  * - `capture`: the frame at the right-click (`pane_frame_capture.js`), or null;
  * - `clipboard`: why Copy is unavailable, or "";
  * - `guidesLocked`: the scene's Guides track is locked;
- * - `timeline`: the timeline pane's top clip (`timelineRows`).
+ * - `timeline`: the timeline pane's top clip (`timelineRows`);
+ * - `text`: a text pane's loaded text (`output_pane_text.js` `textHandle`), or null.
  * Rows: `{id, label, disabled?, reason?}` or `{type: "separator"}`; ids
  * `add`, `add-this`, `add-all`, `reveal`, `bridge-reveal`, `saved`, `add-guide`,
- * `copy-image`, `frame-guide`, `frame-save`, `frame-copy`, `clip-name`, `save-file`.
+ * `copy-image`, `frame-guide`, `frame-save`, `frame-copy`, `clip-name`, `copy-text`, `save-file`.
  * An empty list means no menu (the browser's own shows).
  */
 export function paneMenuItems(model, facts = {}) {
@@ -156,7 +163,7 @@ export function paneMenuItems(model, facts = {}) {
         return facts.capture ? frameRows({ capture: facts.capture, clipboard: facts.clipboard || "" }) : [];
     }
     const entry = model.entry;
-    if (!fileOf(entry) || !ADDABLE_KINDS.has(entry.kind)) return [];
+    if (!addableEntry(entry)) return [];
     const rows = [];
     const unavailable = entry.available === false || !!model.unavailable;
     const gone = unavailable ? "This file is no longer available" : "";
@@ -190,7 +197,15 @@ export function paneMenuItems(model, facts = {}) {
         const reason = adding || noRun || (left ? "" : `All ${entries.length} are in the gallery`);
         rows.push({ id: "add-all", label: adding || `Add all ${entries.length} to Gallery`, disabled: !!reason, reason });
     }
-    const player = entry.kind === "video" ? "video" : entry.kind === "audio" ? "" : "image";
+    const player = entry.kind === "video" ? "video" : entry.kind === "audio" || entry.kind === "text" ? "" : "image";
+    // Text: Copy Text, the whole text (read on demand when the pane shows a part).
+    const notLoaded = entry.kind === "text" && !facts.text ? "The text has not loaded yet" : "";
+    if (entry.kind === "text") {
+        rows.push({ type: "separator" });
+        // Off a secure page only a text shown whole can be copied.
+        const reason = notLoaded || (facts.text?.shown?.truncated ? facts.clipboard || "" : "");
+        rows.push({ id: "copy-text", label: "Copy Text", disabled: !!reason, reason });
+    }
     if (player) {
         rows.push({ type: "separator" });
         const common = { capture: facts.capture, clipboard: facts.clipboard || "", locked: !!facts.guidesLocked };
@@ -208,7 +223,9 @@ export function paneMenuItems(model, facts = {}) {
         }
     }
     rows.push({ type: "separator" });
-    rows.push({ id: "save-file", label: "Save File…", disabled: unavailable, reason: gone });
+    // An inline text is saved from the page (its whole text), so it waits for the text.
+    const saveBlocked = gone || (inlineText(entry) ? notLoaded : "");
+    rows.push({ id: "save-file", label: "Save File…", disabled: !!saveBlocked, reason: saveBlocked });
     return rows;
 }
 
@@ -222,6 +239,7 @@ export function addRefusalText(code) {
         case "probe_failed": return "could not be read";
         case "empty_file": return "is empty";
         case "changed": return "was rewritten after this pane showed it";
+        case "empty_text": return "is an empty text";
         case "copy_failed": return "could not be copied";
         default: return "could not be added";
     }
@@ -262,6 +280,16 @@ export function frameFileName(prefix, project, scene, frame, when = new Date(), 
         ? `t${Math.max(0, Math.round((Number(mediaTime) || 0) * 1000))}ms`
         : `f${Math.max(0, Math.round(Number(frame) || 0))}`;
     return `${parts.join("_")}_${tail}.png`;
+}
+
+/** Save File…'s name for an inline text: `<title>_<project>_<scene>_<YYYYMMDD-HHMMSS>_NNNN.txt`,
+ *  the order Add to Gallery names it in (`output_assets.display_name`); empty parts left out. */
+export function textFileName(prefix, project, scene, position = 1, when = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${when.getFullYear()}${pad(when.getMonth() + 1)}${pad(when.getDate())}`
+        + `-${pad(when.getHours())}${pad(when.getMinutes())}${pad(when.getSeconds())}`;
+    const parts = [namePart(prefix) || "text", namePart(project), namePart(scene), stamp].filter(Boolean);
+    return `${parts.join("_")}_${String(Math.max(1, Math.round(Number(position) || 1))).padStart(4, "0")}.txt`;
 }
 
 /** A video output's frame number at `mediaTime` at its own rate, or null when the

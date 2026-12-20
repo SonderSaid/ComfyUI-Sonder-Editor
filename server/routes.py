@@ -12731,10 +12731,37 @@ def _check_output_item(raw) -> dict:
     return checked
 
 
+def _check_text_item(raw: dict) -> dict:
+    """One inline text a request names (``{prompt_id, source, key}``, Plan A Phase 3),
+    in `_check_output_item`'s shape: ``data`` is the text as UTF-8, the whole text
+    (`output_assets.resolve_text`). ``not_in_run`` when neither the run, a hold nor
+    history has it; ``empty_text`` for an empty one (import refuses 0-byte files too).
+    Blocking: history."""
+    checked: dict = {"code": "", "file": None, "path": "", "info": None, "resolved": None, "revision": "",
+                     "data": None}
+    key = raw.get("key")
+    if not isinstance(key, str) or not key or len(key) > 200:
+        checked["code"] = "invalid_file"
+        return checked
+    resolved = output_assets.resolve_text(raw.get("prompt_id"), raw.get("source"), key)
+    if resolved is None:
+        checked["code"] = "not_in_run"
+        return checked
+    checked["resolved"] = resolved
+    data = str(resolved.entry.get("text") or "").encode("utf-8", "replace")
+    if not data:
+        checked["code"] = "empty_text"
+        return checked
+    checked["data"] = data
+    return checked
+
+
 def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, title_hint: str) -> list[dict]:
     """What Add to Gallery does with each requested output, in request order:
     ``state`` "new" (copy it), "existing" (``asset_id``), "same_as" (a repeat of item
-    ``twin`` of this request) or "refused" (``code``). Blocking: stats, history."""
+    ``twin`` of this request) or "refused" (``code``). An inline text (an item with
+    ``key`` and no ``file``) is written as a ``.txt``; its ``data`` replaces ``path``.
+    Blocking: stats, history."""
     plans: list[dict] = []
     seen: dict[str, int] = {}
     taken: dict[str, set] = {}  # folder -> display names in use, this batch included
@@ -12746,6 +12773,16 @@ def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, ti
                 or not 1 <= position <= output_media.MAX_ENTRIES_PER_NODE:
             raise ValueError(f"items[{index}].position must be 1 to {output_media.MAX_ENTRIES_PER_NODE}")
         plan["position"] = position
+        if raw.get("file") is None and "key" in raw:
+            checked = _check_text_item(raw)
+            if checked["code"]:
+                plan["code"] = checked["code"]
+                continue
+            resolved = checked["resolved"]
+            key = output_assets.text_origin_key(resolved.prompt_id, resolved.source, raw["key"])
+            _plan_new_output(plan, project, resolved, key, ".txt", position, scene_hint, title_hint, seen, index,
+                             taken, data=checked["data"])
+            continue
         checked = _check_output_item(raw)
         file, path, info, resolved = checked["file"], checked["path"], checked["info"], checked["resolved"]
         if checked["code"] and checked["code"] != "changed":
@@ -12764,35 +12801,45 @@ def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, ti
             continue
         revision = checked["revision"]
         key = output_assets.origin_key(resolved.prompt_id, resolved.source, file, revision)
-        earlier = _asset_with_origin_key(project, key)
-        if earlier is not None:
-            plan.update(state="existing", asset_id=earlier.asset_id)
-            continue
-        if key in seen:
-            plan.update(state="same_as", twin=seen[key])
-            continue
-        seen[key] = index
-        scene = output_assets.scene_of(resolved, project, scene_hint)
-        title = resolved.title or title_hint or "output"
         extension = os.path.splitext(file["filename"])[1].lower()
         extension = extension if len(extension) <= 16 else ""
-        folder = output_assets.asset_folder(scene)
-        if folder not in taken:
-            taken[folder] = {asset.name for asset in project.assets
-                             if not _asset_is_trashed(asset) and (asset.folder or "") == folder}
-        name = output_assets.display_name(title, project, scene, resolved.finished_at, position, extension)
-        if name in taken[folder]:
-            # Two nodes with one title in one run: the node id tells them apart.
-            stem = name[:len(name) - len(extension)] if extension else name
-            name = f"{stem}_{output_media_safe_token(resolved.source)}{extension}"
-            suffix = 2
-            while name in taken[folder]:
-                name = f"{stem}_{output_media_safe_token(resolved.source)}-{suffix}{extension}"
-                suffix += 1
-        taken[folder].add(name)
-        plan.update(state="new", path=path, resolved=resolved, scene=scene, revision=revision, key=key,
-                    folder=folder, name=name, stat=(info.st_size, info.st_mtime_ns))
+        _plan_new_output(plan, project, resolved, key, extension, position, scene_hint, title_hint, seen, index,
+                         taken, path=path, revision=revision, stat=(info.st_size, info.st_mtime_ns))
     return plans
+
+
+def _plan_new_output(plan: dict, project: TimelineProject, resolved, key: str, extension: str, position: int,
+                     scene_hint: str, title_hint: str, seen: dict, index: int, taken: dict, *,
+                     path: str = "", revision: str = "", stat=None, data: bytes | None = None) -> None:
+    """An output not refused: ``existing`` when an earlier add has its origin key,
+    ``same_as`` an earlier item of this request, else ``new`` with its folder and a
+    display name no other asset of that folder has (this batch included)."""
+    earlier = _asset_with_origin_key(project, key)
+    if earlier is not None:
+        plan.update(state="existing", asset_id=earlier.asset_id)
+        return
+    if key in seen:
+        plan.update(state="same_as", twin=seen[key])
+        return
+    seen[key] = index
+    scene = output_assets.scene_of(resolved, project, scene_hint)
+    title = resolved.title or title_hint or "output"
+    folder = output_assets.asset_folder(scene)
+    if folder not in taken:
+        taken[folder] = {asset.name for asset in project.assets
+                         if not _asset_is_trashed(asset) and (asset.folder or "") == folder}
+    name = output_assets.display_name(title, project, scene, resolved.finished_at, position, extension)
+    if name in taken[folder]:
+        # Two nodes with one title in one run: the node id tells them apart.
+        stem = name[:len(name) - len(extension)] if extension else name
+        name = f"{stem}_{output_media_safe_token(resolved.source)}{extension}"
+        suffix = 2
+        while name in taken[folder]:
+            name = f"{stem}_{output_media_safe_token(resolved.source)}-{suffix}{extension}"
+            suffix += 1
+    taken[folder].add(name)
+    plan.update(state="new", path=path, data=data, resolved=resolved, scene=scene, revision=revision, key=key,
+                folder=folder, name=name, stat=stat)
 
 
 def output_media_safe_token(value) -> str:
@@ -15128,6 +15175,8 @@ if routes is not None:
         """Add to Gallery: copy run outputs a View pane shows into the project.
 
         Body ``{items: [{prompt_id, source, file, position, revision?}], scene_id, title}``.
+        An inline text item names ``key`` (its ``text_key``) instead of ``file``, and is
+        written as a ``.txt`` (`output_assets.resolve_text`; ``empty_text`` refused).
         Each item is found by its file among the run's outputs (`output_assets.resolve`);
         ``revision``, the bytes the pane showed, refuses a file rewritten since
         (``changed``). The answer has one result per item, ``{position, asset_id?,
@@ -15165,7 +15214,8 @@ if routes is not None:
         committed = project
         try:
             if fresh:
-                async with stage_local_copies([(plan["path"], plan["name"], plan["stat"]) for plan in fresh],
+                async with stage_local_copies([(plan["data"], plan["name"]) if plan["data"] is not None
+                                               else (plan["path"], plan["name"], plan["stat"]) for plan in fresh],
                                               media_dir) as staged:
                     registrations = await asyncio.to_thread(_output_registrations, project, fresh, staged)
                     if registrations:

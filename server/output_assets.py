@@ -72,6 +72,12 @@ def origin_key(prompt_id: str, source: str, file: dict, revision: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
+def text_origin_key(prompt_id: str, source: str, key: str) -> str:
+    """An inline text's ``origin_key``: its ``text_key`` (which carries its hash) in
+    the place of a file, under a type no file descriptor has."""
+    return origin_key(prompt_id, source, {"type": "text", "subfolder": "", "filename": str(key or "")}, "")
+
+
 def asset_origin_key(asset) -> str:
     """An asset's ``output_origin_key`` from its lean summary or its backing params;
     never hydrates."""
@@ -123,6 +129,23 @@ def _history_pick(prompt_id: str, source: str) -> dict | None:
     return found if isinstance(found, dict) else None
 
 
+def history_text(prompt_id: str, source: str, key: str,
+                 history_reader: Callable[[str, str], dict | None] | None = None) -> dict | None:
+    """The whole inline text ``key`` (`output_media.text_key`) a run's node published,
+    from ComfyUI's history: ``{"entry", "real_node", "history"}``, the entry uncut
+    (``text_limit=None``); None when history no longer has it. Blocking."""
+    prompt_id, source, key = str(prompt_id or ""), str(source or ""), str(key or "")
+    if not prompt_id or not source or not key:
+        return None
+    history = (history_reader or _history_pick)(prompt_id, source)
+    for node, output in (history or {}).get("outputs") or ():
+        found, _dropped = output_media.normalize(source, node, output, text_limit=None)
+        match = next((item for item in found if output_media.is_inline_text(item) and item.get("text_key") == key), None)
+        if match is not None:
+            return {"entry": match, "real_node": node, "history": history}
+    return None
+
+
 def _node_names(prompt: dict | None, *nodes: str) -> tuple[str, str]:
     """``(class_type, title)`` of the first of ``nodes`` the prompt has."""
     for node in nodes:
@@ -158,6 +181,55 @@ def resolve(prompt_id: Any, source: Any, file: Any,
                 break
     if entry is None:
         return None
+    return _resolved(prompt_id, source, real_node, entry, found_in, kept, history)
+
+
+def resolve_text(prompt_id: Any, source: Any, key: Any,
+                 history_reader: Callable[[str, str], dict | None] | None = None) -> Resolved | None:
+    """The inline text a request names by its ``text_key``, or None when no run
+    published it there. Its entry's ``text`` is the whole text: history's when the
+    kept copy was cut or dropped, else the kept one; the kept part when history has
+    let go of the rest (``truncated`` stays true)."""
+    prompt_id, source, key = str(prompt_id or "").strip(), str(source or "").strip(), str(key or "")
+    parts = key.rsplit(":", 2)
+    # ASCII digits only: `str.isdigit` also takes "²", which `int` refuses.
+    if not prompt_id or not source or len(parts) != 3 or not (parts[1].isascii() and parts[1].isdigit()):
+        return None
+    identity = ("text", parts[0], int(parts[1]), parts[2])
+    kept = run_outputs.entry_for(prompt_id, source, identity)
+    raw: list = []
+
+    def history():
+        # Read once, and only when needed: the kept copy is cut or dropped, or the run
+        # no longer names its prompt or finish time.
+        if not raw:
+            raw.append((history_reader or _history_pick)(prompt_id, source))
+        return raw[0]
+
+    def whole_text():
+        return history_text(prompt_id, source, key, history_reader=lambda _p, _s: history())
+
+    entry, real_node, found_in = None, "", ""
+    if kept is not None:
+        entry, found_in = dict(kept["entry"]), kept["found_in"]
+        real_node = str(entry.get("real_node") or source)
+        if entry.get("truncated") or not isinstance(entry.get("text"), str):
+            whole = whole_text()
+            if whole is not None:
+                entry.update(text=whole["entry"]["text"], truncated=False)
+        if not isinstance(entry.get("text"), str):
+            return None  # dropped from memory, and history has let go of it
+    elif (whole := whole_text()) is not None:
+        entry, real_node, found_in = whole["entry"], whole["real_node"], "history"
+    if entry is None:
+        return None
+    bound = sdk_runs.bound_run(prompt_id) or {}
+    needs_history = bool(raw) or not isinstance(sdk_runs.bound_prompt(prompt_id), dict) or not bound.get("finished")
+    return _resolved(prompt_id, source, real_node, entry, found_in, kept, history() if needs_history else None)
+
+
+def _resolved(prompt_id: str, source: str, real_node: str, entry: dict, found_in: str,
+              kept: dict | None, history: dict | None) -> Resolved:
     prompt = sdk_runs.bound_prompt(prompt_id)
     if not isinstance(prompt, dict):
         prompt = (history or {}).get("prompt")
@@ -216,6 +288,10 @@ def build_params(resolved: Resolved, project, scene, file_path: str, revision: s
         "finished_at": datetime.fromtimestamp(resolved.finished_at).isoformat() if resolved.finished_at else "",
         "details": "full" if resolved.prompt else "basic",
     }
+    if output_media.is_inline_text(entry):
+        # An inline text has no file: its key names it in the run.
+        origin.update(text_key=str(entry.get("text_key") or ""), text_bytes=int(entry.get("text_bytes") or 0),
+                      truncated=bool(entry.get("truncated")))
     scene_id = str(getattr(scene, "scene_id", "") or "") if scene else ""
     scene_name = str(getattr(scene, "name", "") or "") if scene else ""
     tracked: list = []

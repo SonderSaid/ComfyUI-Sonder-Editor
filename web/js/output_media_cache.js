@@ -18,6 +18,16 @@ export const fileKey = entry => {
     return `${file.type || "output"}/${file.subfolder || ""}/${file.filename}#${entry.revision || ""}`;
 };
 
+// What a pane shows, as one key: an inline text (Plan A Phase 3) by its run, node
+// and `text_key` (channel, position, hash), so a new run's identical text still
+// remounts; anything else by its file (`fileKey`).
+export const entryKey = (entry, promptId = "") => {
+    if (entry?.kind === "text" && !entry.file) {
+        return entry.text_key ? `text:${promptId || ""}:${entry.source || ""}:${entry.text_key}` : "";
+    }
+    return fileKey(entry);
+};
+
 export function createOutputMediaCache({ fetchImpl = (...args) => globalThis.fetch(...args), urlFor,
     softCapBytes = SOFT_CAP_BYTES, fileCeilingBytes = FILE_CEILING_BYTES,
     createObjectURL = blob => URL.createObjectURL(blob), revokeObjectURL = url => URL.revokeObjectURL(url),

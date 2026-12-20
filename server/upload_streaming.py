@@ -263,12 +263,27 @@ def _copy_into_staging(source_path: str, staged_path: str, staging_dir: str, exp
     return size
 
 
+def _write_bytes_into_staging(data: bytes, staged_path: str) -> int:
+    """Write bytes a server worker holds (an inline text) into their staged path, then fsync."""
+    with open(staged_path, "xb") as staged:
+        try:
+            staged.write(data)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise UploadRequestError(507, "Storage became full while writing the file") from exc
+            raise
+        staged.flush()
+        os.fsync(staged.fileno())
+    return len(data)
+
+
 @asynccontextmanager
 async def stage_local_copies(sources, destination_dir: str):
     """Yield staged copies of files already on this machine (Add to Gallery), as
     `StagedCopy` items in ``sources`` order, ``sources`` being ``(path, filename)`` or
     ``(path, filename, (size, mtime_ns))``, the bytes the caller expects (``changed``
-    when the file differs).
+    when the file differs). A source whose first part is ``bytes`` (an inline text
+    a View pane shows) is written into staging instead, under the same admission.
 
     The whole batch takes admission ONCE (the server semaphore, then the destination
     volume's lock) and keeps it until the block exits, as `receive_project_upload`
@@ -290,10 +305,13 @@ async def stage_local_copies(sources, destination_dir: str):
         raise UploadRequestError(507, f"Upload staging is unavailable: {exc}") from exc
 
     sources = [tuple(source) for source in sources]
-    items = [StagedCopy(source_path=os.path.abspath(str(source[0])), filename=_sanitize_upload_filename(source[1]))
-             for source in sources]
+    datas = [bytes(source[0]) if isinstance(source[0], (bytes, bytearray)) else None for source in sources]
+    items = [StagedCopy(source_path="" if data is not None else os.path.abspath(str(source[0])),
+                        filename=_sanitize_upload_filename(source[1]))
+             for source, data in zip(sources, datas)]
     expected = [source[2] if len(source) > 2 else None for source in sources]
-    sizes = await asyncio.to_thread(lambda: [_regular_file_size(item.source_path) for item in items])
+    sizes = await asyncio.to_thread(lambda: [len(data) if data is not None else _regular_file_size(item.source_path)
+                                             for item, data in zip(items, datas)])
     server_semaphore, volume_locks = _coordinator_for_current_loop()
     volume_lock = volume_locks.setdefault(volume_key, asyncio.Lock())
 
@@ -302,7 +320,7 @@ async def stage_local_copies(sources, destination_dir: str):
             try:
                 remaining = sum(size or 0 for size in sizes)
                 await asyncio.to_thread(_check_disk_space, staging_dir, remaining)
-                for item, size, wanted in zip(items, sizes, expected):
+                for item, size, wanted, data in zip(items, sizes, expected, datas):
                     if size is None:
                         item.code = "missing_file"
                         continue
@@ -312,8 +330,11 @@ async def stage_local_copies(sources, destination_dir: str):
                         _ACTIVE_PATHS.add(staged_path)
                     item.path = staged_path
                     try:
-                        item.size = await _await_worker(_copy_into_staging, item.source_path, staged_path,
-                                                        staging_dir, wanted)
+                        if data is not None:
+                            item.size = await _await_worker(_write_bytes_into_staging, data, staged_path)
+                        else:
+                            item.size = await _await_worker(_copy_into_staging, item.source_path, staged_path,
+                                                            staging_dir, wanted)
                     except SourceChanged:
                         item.code = "changed"
                     except FileNotFoundError:

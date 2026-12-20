@@ -211,7 +211,8 @@ def test_the_capture_is_taken_when_the_menu_opens_and_dropped_after():
     open_menu = panes[panes.index("function openPaneMenu("):]
     open_menu = open_menu[:open_menu.index("\n    }\n")]
     assert "cells[index]?.content?.captureFrame?.()" in open_menu
-    assert "onContextMenu(index, { x, y, model, keyboard, capture })" in open_menu
+    # Phase 3 adds the text pane's text beside the capture.
+    assert "onContextMenu(index, { x, y, model, keyboard, capture, text })" in open_menu
     for module in ("web/js/output_pane_media.js", "web/js/sampling_pane_media.js"):
         assert "captureFrame: () =>" in _source(module) and "captureElementFrame(" in _source(module), module
     widget = _source("web/js/editor_widget.js")

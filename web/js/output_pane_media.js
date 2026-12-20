@@ -14,6 +14,7 @@ import { mountMediaScrubBar } from "./media_scrub_bar.js";
 import { mediaFailedToDecode } from "./media_preview_support.js";
 import { entryPlayer } from "./views_model.js";
 import { captureElementFrame } from "./pane_frame_capture.js";
+import { mountOutputText } from "./output_pane_text.js";
 import { decodeChannel, minMaxPeaks } from "./waveform_peaks.js";
 import { EDITOR_COLORS as COLORS, FONT, SPACE, TYPE, chromeButtonCss } from "./editor_theme.js";
 
@@ -53,10 +54,20 @@ async function drawWaveform(canvas, url, signal) {
 // Catching up shows only once it lasts: a quick recovery is not news.
 export const CATCHING_UP_DELAY_MS = 250;
 
+// A text entry (Plan A Phase 3) mounts a text box instead (output_pane_text.js),
+// read through `loadText`, wrapped per `wrap`; `notify(message, detail)` says what
+// Copy or Open the whole text could not do.
 export function mountOutputMedia({ container, entry, cache, paneId, audio, fit = "contain", zoom = null, onZoom = () => {},
     onCondition = () => {}, takeSaved = false, clock = null, link = null, onDuration = () => {}, onFollowerState = () => {},
-    onLoaded = () => {} }) {
+    onLoaded = () => {}, loadText = null, wrap = true, notify = () => {} }) {
     const player = entryPlayer(entry);
+    if (player === "text") {
+        if (!loadText) { onCondition("unsupported"); return { destroy() {}, setFit() {}, setLink() {}, pause() {},
+            loaded: () => false, currentTime: () => 0, captureFrame: () => null }; }
+        if (entry.available === false) { onCondition("missing_file"); return { destroy() {}, setFit() {}, setLink() {},
+            pause() {}, loaded: () => false, currentTime: () => 0, captureFrame: () => null }; }
+        return mountOutputText({ container, load: loadText, wrap, onCondition, onLoaded, notify });
+    }
     const controller = new AbortController();
     let destroyed = false;
     let claim = null;

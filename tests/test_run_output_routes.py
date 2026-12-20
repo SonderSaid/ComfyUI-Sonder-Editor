@@ -125,7 +125,8 @@ def test_a_result_with_no_media_reads_unsupported(registry):
         graph = prompt()
         sdk_runs.bind_queued("p1", graph, ["out"])
         sdk_runs.open_release("1", "p1", graph, ["out"])
-        run_outputs.observe("executed", {"node": "out", "prompt_id": "p1", "output": {"text": ["hello"]}})
+        # Text reads ok since Plan A Phase 3 (test_view_text_outputs.py); a latent does not.
+        run_outputs.observe("executed", {"node": "out", "prompt_id": "p1", "output": {"latents": [{"x": 1}]}})
         async with client() as http:
             payload = await (await http.get(f"/sonder-editor/project/{PID}/runs/outputs",
                                             params={"host_id": HID, "session_id": CANVAS, "sources": "out"})).json()

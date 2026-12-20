@@ -157,6 +157,24 @@ export function createRunOutputsClient({ mode, identity, apiURL, fetchImpl = glo
             return { ok: true, status: resp.status, n: Number.isFinite(n) ? n : null,
                 mime: String(resp.headers?.get?.("Content-Type") || blob.type || "").split(";")[0].trim(), blob };
         },
+        // One inline text a pane shows (Plan A Phase 3): by its run, node and
+        // `text_key`, or by `holdId`; `full` asks for the whole text. {ok, status,
+        // code?, text, truncated (X-Sonder-Text-Truncated), bytes (X-Sonder-Text-Bytes)}.
+        async fetchText({ promptId = "", source = "", key = "", holdId = "" } = {}, { full = false, signal } = {}) {
+            const params = { ...hostFields(), ...(holdId ? { hold_id: holdId } : { source, key }) };
+            if (full) params.full = "1";
+            const query = new URLSearchParams(params);
+            const resp = await fetchImpl(apiURL(`${base()}/${encodeURIComponent(promptId || "-")}/text?${query}`),
+                { headers: headers(), cache: "no-store", ...(signal ? { signal } : {}) });
+            if (!resp.ok) {
+                const answer = await json(resp);
+                return { ok: false, status: resp.status, code: String(answer.code || "") };
+            }
+            const text = await resp.text();
+            const bytes = Number(resp.headers?.get?.("X-Sonder-Text-Bytes"));
+            return { ok: true, status: resp.status, text, truncated: resp.headers?.get?.("X-Sonder-Text-Truncated") === "1",
+                bytes: Number.isFinite(bytes) ? bytes : text.length };
+        },
         isOwnHint,
         // `listener(event)` for each `outputs_changed` hint about this host's runs. Returns cleanup.
         onOutputsChanged: listener => subscribe("outputs_changed", listener),

@@ -522,6 +522,14 @@ def register_sdk_routes(
         session = await runner.authorized(request.match_info.get("session_id", ""), _secret(request), _tab(request))
         return web.json_response(await runner.cancel_run(session, request.match_info.get("run_id", "")))
 
+    @routes.get("/sonder-editor/sdk/session/{session_id}/runs/{prompt_id}/text")
+    @handle
+    async def api_sdk_run_text(request: web.Request) -> web.Response:
+        """One inline text a View pane shows (Plan A Phase 3), for this session."""
+        owners, _holder = await output_owners(request)
+        return await run_output_routes.text_response(owners, request.match_info.get("prompt_id", ""),
+                                                     request.rel_url.query)
+
     @routes.get("/sonder-editor/sdk/session/{session_id}/runs/{prompt_id}")
     @handle
     async def api_sdk_run(request: web.Request) -> web.Response:

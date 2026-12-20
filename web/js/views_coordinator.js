@@ -30,6 +30,11 @@
 // newest preview's bytes when the read names a newer one than it has, one
 // fetch at a time; a 409 (a newer run took the node) reads once more, and a
 // refused preview is never asked for twice.
+//
+// Text (Plan A Phase 3): reads carry no text bodies. A text pane asks
+// `loadText(model)` for its own, cached per page by text key: an inline text
+// through the run outputs client (by its run, node and `text_key`, or its hold),
+// a text file through `/view` (`viewTextUrl`) with a Range past the limit.
 import {
     MAX_PANES, REQUEST_NOTICES, assignSource, cancelAvailability, mediaStatus, normalizeLayout, paneCount, refusalDetail,
     refusalText, requestChip, runAvailability, sameSource, samplingMediaStatus, samplingPaneStatus, viewPaneStatus,
@@ -37,7 +42,8 @@ import {
 import { TIMELINE } from "./audio_ownership.js";
 import { mintId } from "./controls_manage.js";
 import { contentStatus, isLinkable, resolveLink } from "./view_timing.js";
-import { fileKey } from "./output_media_cache.js";
+import { entryKey, fileKey } from "./output_media_cache.js";
+import { createOutputTextCache } from "./output_text.js";
 import { VIEW_FEED_SAMPLING, viewFeed } from "./control_targets.js";
 
 export const POLL_MS = 5000;
@@ -59,7 +65,8 @@ const HOLD_LIMIT_REASON = "Up to 8 results can be held at once, shared with this
 // size() -> {width, height}, scene(), playing(), assetForSourcePath(path), assetsLoaded()}.
 export function createViewsCoordinator({ host, controls, layoutStore, audio, cache, scene = null, onChange = () => {}, notify = () => {},
     now = () => Date.now(), setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id),
-    raf = fn => requestAnimationFrame(fn), documentRef = globalThis.document } = {}) {
+    raf = fn => requestAnimationFrame(fn), documentRef = globalThis.document, viewTextUrl = null,
+    fetchImpl = (...args) => globalThis.fetch(...args) } = {}) {
     let destroyed = false;
     let visible = false;
     let key = "";
@@ -92,6 +99,18 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
 
     const current = () => host();
     const client = () => current()?.runOutputs?.() || null;
+    const texts = createOutputTextCache({
+        fetchInline: (request, options) => (client()?.fetchText
+            ? client().fetchText(request, options) : Promise.resolve({ ok: false, status: 0 })),
+        fetchFile: async (entry, { range, signal }) => {
+            if (!viewTextUrl) return { ok: false, status: 0 };
+            const resp = await fetchImpl(viewTextUrl(entry.file), { ...(range ? { headers: { Range: range } } : {}),
+                ...(signal ? { signal } : {}) });
+            if (!resp.ok) return { ok: false, status: resp.status };
+            const span = /\/(\d+)\s*$/.exec(resp.headers?.get?.("Content-Range") || "");
+            return { ok: true, status: resp.status, buffer: await resp.arrayBuffer(), total: span ? Number(span[1]) : undefined };
+        },
+    });
     const viewList = () => controls.getView()?.views || [];
     const viewFor = id => viewList().find(view => view.view_id === id) || null;
     const visibleCount = () => paneCount(layout);
@@ -474,7 +493,9 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
             panes[index].released = false;
         } else {
             panes[index].held = null;
-            notify(answerHold.code === "too_many" ? HOLD_LIMIT_REASON : "This result can't be held. It may have been removed.");
+            notify(answerHold.code === "too_many" ? HOLD_LIMIT_REASON
+                : answerHold.code === "too_large" ? "This text can't be held: held texts already use the space kept for them. Release another first."
+                    : "This result can't be held. It may have been removed.");
         }
         changed();
         scheduleRead();
@@ -516,6 +537,11 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
         const entries = status.result?.entries || [];
         const itemIndex = Math.min(pane.item, Math.max(0, entries.length - 1));
         const entry = entries[status.result?.fixedIndex ? 0 : itemIndex] || null;
+        // A text pane reads its text by these (Plan A Phase 3): its hold once held.
+        const promptId = status.result?.prompt_id || "";
+        const heldId = state.held && !state.held.pending ? state.held.holdId || "" : "";
+        const textRequest = entry?.kind === "text" && !entry.file
+            ? { promptId, source: view?.path || entry.source || "", key: entry.text_key || "", holdId: heldId } : null;
         const media = state.condition ? mediaStatus(state.condition, { takeSaved: !!status.result?.run?.saved_to_project }) : null;
         const runMessage = state.outcome?.settled ? state.outcome.message : null;
         let chip = media?.chip || status.chip, chipTitle = "";
@@ -545,6 +571,7 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
         }
         return {
             ...model, view, read: item, status, entries, itemIndex, entry, chip, chipTitle, runMessage,
+            textRequest, contentKey: entry ? entryKey(entry, promptId) : "",
             linkable: !!entry && isLinkable(entry), link, linked, outside,
             message: media?.message || status.message || (outside ? "Outside generated range" : linked && link.pending ? "Linking…" : null),
             unavailable: !!status.unavailable,
@@ -760,6 +787,12 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
             panes[index].followerState = value;
             changed();
         },
+        // A text pane's text: {text, truncated, bytes} or {error}. `full` reads the
+        // whole text (Copy, Open the whole text), never kept.
+        loadText(model, { full = false, signal = null } = {}) {
+            if (!model?.entry || model.entry.kind !== "text") return Promise.resolve({ error: "failed" });
+            return texts.load(model.contentKey, model.entry, model.textRequest, { full, signal });
+        },
         run,
         cancel,
         hold,
@@ -867,6 +900,7 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
             clearTimer(pollTimer);
             clearTimer(keepaliveTimer);
             clearTimer(livePollTimer);
+            texts.destroy();
             current()?.setViewsDemand?.(false);
         },
     };

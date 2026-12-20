@@ -425,8 +425,9 @@ Rules of thumb:
 ## Output Views
 
 A **View** is one of your workflow's output nodes (**Preview Image**,
-**Sonder Preview Video**, **Sonder Save Video** and the like, including ones
-inside a subgraph) shown in a [viewport pane](editor-basics.md#panes). To add
+**Sonder Preview Video**, **Sonder Save Video**, **Preview as Text** and the
+like, including ones inside a subgraph) shown in a
+[viewport pane](editor-basics.md#panes). To add
 one, click a pane's source button, choose **Add output…** and click the node.
 To rename, reorder or delete Views, see [Manage](controls.md#manage).
 
@@ -472,9 +473,22 @@ The text beside the source button says what is happening:
 | **Disconnected** | In a mounted tab: the canvas page is closed, reloading or showing another workflow. |
 | **Waiting for the canvas** | In a mounted tab: the ComfyUI page hasn't started this run yet. **Cancel** stops it. |
 
+### Text outputs
+
+A View on a node that shows text, such as **Preview as Text** or **Save Text**,
+shows the text in its pane. To copy part of it, select it and press **Ctrl+C**
+(**Cmd+C** on a Mac). The pane's bar has:
+
+- **Wrap**: on, long lines wrap to the pane's width. Click it to show each
+  line whole and scroll sideways.
+- **Copy**: copies the whole text.
+
+When a node shows text next to an image, a video or audio, the pane shows
+those instead.
+
 ### Keeping an output
 
-Right-click a View pane that shows an image, a video or audio to open its
+Right-click a View pane that shows an image, a video, audio or text to open its
 menu. To open it from the keyboard, click the pane, then press **Shift+F10**
 or the Menu key. **Shift** + right-click opens the browser's own menu instead.
 
@@ -491,6 +505,8 @@ or the Menu key. **Shift** + right-click opens the browser's own menu instead.
 - A pane showing a file that **Sonder Save Video** or **Save Bridge** saved
   offers no copy. It reads **In Gallery · Reveal** or
   **Saved by Save Bridge · Reveal** instead.
+- On a text pane, **Add to Gallery** saves the text as a `.txt` file and
+  **Copy Text** copies it.
 - **Save File…** downloads the output.
 
 ### Frames from a pane
