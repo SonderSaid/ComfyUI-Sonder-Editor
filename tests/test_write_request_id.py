@@ -57,6 +57,8 @@ def _case_request(dir_name, key, request_id):
 @pytest.mark.parametrize("key", [key for key in HELPER_ROUTES if key in _ROUTE_CASES])
 def test_every_registered_route_commit_carries_its_request_id_on_both_aliases(key, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
+    if _ROUTE_CASES[key].get("prepare"):  # e.g. output-frame stubs its run-output check
+        _ROUTE_CASES[key]["prepare"](routes, monkeypatch)
     events = _capture_events(monkeypatch, routes)
     request_id = str(uuid.uuid4())
 

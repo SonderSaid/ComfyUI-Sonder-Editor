@@ -41,7 +41,10 @@ def view_model(entries, index=0, **extra):
 
 def test_menu_rows_for_each_kind_of_pane():
     one = _rows(view_model([image("a.png")]))
-    assert one == [["add", "Add to Gallery", False], "-", ["save-file", "Save File…", False]]
+    # Phase 2's frame rows sit between Add to Gallery and Save File… (no frame
+    # captured here, so Copy Image is off; Add to Guides needs none).
+    assert one == [["add", "Add to Gallery", False], "-", ["add-guide", "Add to Guides", False],
+                   ["copy-image", "Copy Image", True], "-", ["save-file", "Save File…", False]]
     many = _rows(view_model([image("a.png"), image("b.png"), {"kind": "unsupported", "file": None}], index=1))
     assert many[:2] == [["add-this", "Add this image to Gallery", False], ["add-all", "Add all 2 to Gallery", False]]
     held = _rows(view_model([image("a.png"), image("b.png")], held=True))
@@ -49,12 +52,14 @@ def test_menu_rows_for_each_kind_of_pane():
     video = _rows(view_model([image("a.mp4", "video"), image("b.mp4", "video")]))
     assert video[0][1] == "Add this video to Gallery"
     gone = _rows(view_model([image("a.png", available=False)]))
-    assert gone == [["add", "Add to Gallery", True], "-", ["save-file", "Save File…", True]]
+    assert gone == [["add", "Add to Gallery", True], "-", ["add-guide", "Add to Guides", True],
+                    ["copy-image", "Copy Image", True], "-", ["save-file", "Save File…", True]]
     adding = _rows(view_model([image("a.png")]), "{ adding: true }")
     assert adding[0] == ["add", "Adding…", True]
     no_run = _rows(view_model([image("a.png")], result=None))
     assert no_run[0] == ["add", "Add to Gallery", True]
-    # No menu: the browser's own shows.
+    # No menu: the browser's own shows (a timeline pane without a scene, a
+    # sampling pane with nothing shown).
     assert _rows({"source": {"kind": "composite"}}) == []
     assert _rows(view_model([image("a.png")], sampling=True)) == []
     assert _rows(view_model([{"kind": "unsupported", "file": None}])) == []
@@ -198,11 +203,15 @@ def test_the_widget_wires_the_menu_add_and_the_shortcut_overlay():
     assert 'this._withMutationGesture("viewOutputAdd"' in widget
     add = widget[widget.index("async _addViewOutputsToGalleryWithinGesture"):]
     add = add[:add.index("\n    }\n")]
-    assert "/assets/from-output" in add and "retryOnConflict: false, maxAttempts: 1" in add
-    assert 'this._deferOwnWrite(sent, ["assets"])' in add and "this._adoptOwnWrite(sent)" in add
+    # The send is shared with a View pane image's Add to Guides (Plan A Phase 2).
+    assert "this._postViewOutputAdds(diagnostics, index, model, picked)" in add
+    send = widget[widget.index("    async _postViewOutputAdds("):]
+    send = send[:send.index("\n    }\n")]
+    assert "/assets/from-output" in send and "retryOnConflict: false, maxAttempts: 1" in send
+    assert 'this._deferOwnWrite(sent, ["assets"])' in send and "this._adoptOwnWrite(sent)" in send
     # The project is checked before the answer is adopted or any asset read.
-    assert add.index("this._projectDirName() !== dirName") < add.index("this._deferOwnWrite(sent")
-    assert "detail: projectErrorDetail(error)" in add
+    assert send.index("this._projectDirName() !== dirName") < send.index("this._deferOwnWrite(sent")
+    assert "detail: projectErrorDetail(error)" in send
     lookup = widget[widget.index("    _viewOutputAssetId("):]
     assert "this._assetForProjectPath(role.sourcePath)" in lookup[:lookup.index("\n    }\n")]
     assert 'label: "Reveal"' in add

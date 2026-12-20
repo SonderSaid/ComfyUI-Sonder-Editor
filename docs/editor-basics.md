@@ -171,7 +171,8 @@ A reference image keyed to one frame on the Guides track, used for generation
 conditioning and as the viewport animatic. A guide "holds" until the next
 guide (or scene end). Create one by dropping an image on the Guides track,
 using **Add Frame to Guides** on a clip (captures the clip's frame at the
-playhead), or from Guide Management. Guides have a strength (0–1) and can be
+playhead) or on a viewport pane (the frame the pane shows), or from Guide
+Management. Guides have a strength (0–1) and can be
 muted, replaced in place, or re-keyed.
 
 ### Driver clips
@@ -325,7 +326,9 @@ open.</em></p>
 Each workflow remembers its own panes.
 
 Right-click a pane that shows an output to add it to the gallery or save its
-file: see [Keeping an output](generating.md#keeping-an-output).
+file: see [Keeping an output](generating.md#keeping-an-output). Right-click
+the **Composite** pane, or a View pane showing a picture, to place, save or
+copy its frame: see [Frames from a pane](generating.md#frames-from-a-pane).
 
 <a id="safety--recovery"></a>
 Deleted assets go to the **Trash**, and missing files can be relinked: see

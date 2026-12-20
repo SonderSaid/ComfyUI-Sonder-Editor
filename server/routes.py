@@ -969,7 +969,7 @@ except Exception:
 def _coerce_nonnegative_int(value, default: int = 0) -> int:
     try:
         return max(0, int(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # JSON 1e999 is an infinite float
         return default
 
 
@@ -12678,14 +12678,63 @@ def _bridge_registered_asset(project: TimelineProject, path: str) -> Asset | Non
     return None
 
 
-def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, title_hint: str) -> list[dict]:
-    """What Add to Gallery does with each requested output, in request order:
-    ``state`` "new" (copy it), "existing" (``asset_id``), "same_as" (a repeat of item
-    ``twin`` of this request) or "refused" (``code``). Blocking: stats, history."""
+# The View pane frame route's answer to a refused output (`_check_output_item`).
+_OUTPUT_FRAME_REFUSALS = {
+    "invalid_file": (400, "The output's file is not one ComfyUI serves."),
+    "missing_file": (404, "The output's file is no longer on disk."),
+    "not_in_run": (404, "ComfyUI no longer keeps this output's run."),
+    "changed": (409, "The output's file was rewritten after the pane showed it."),
+}
+
+
+def _check_output_item(raw) -> dict:
+    """One run output a request names (``{prompt_id, source, file, revision?}``),
+    checked: a plain file inside ComfyUI's folders that the named run published
+    (`output_assets.resolve`), whose bytes are still the ones the pane showed
+    (``revision``) or a hold recorded. ``{"code": ""|refusal, "file", "path",
+    "info" (its lstat), "resolved", "revision"}``. Shared by Add to Gallery and the
+    View pane's Add Frame to Guides. Blocking: stats, history."""
     from stat import S_ISREG
 
     from .run_output_routes import _file_path
 
+    raw = raw if isinstance(raw, dict) else {}
+    checked: dict = {"code": "", "file": None, "path": "", "info": None, "resolved": None, "revision": ""}
+    file = output_media.clean_file(raw.get("file"))
+    path = _file_path(file) if file is not None else None
+    if file is None or not path:
+        checked["code"] = "invalid_file"
+        return checked
+    checked.update(file=file, path=path)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        checked["code"] = "missing_file"
+        return checked
+    if not S_ISREG(info.st_mode) or _is_reparse_entry(path):
+        checked["code"] = "missing_file"
+        return checked
+    checked["info"] = info
+    resolved = output_assets.resolve(raw.get("prompt_id"), raw.get("source"), file)
+    if resolved is None:
+        checked["code"] = "not_in_run"
+        return checked
+    checked["resolved"] = resolved
+    revision = f"{info.st_size}:{info.st_mtime_ns}"
+    checked["revision"] = revision
+    shown = raw.get("revision")
+    if (isinstance(shown, str) and shown and shown != revision) or \
+            (resolved.held_stat and tuple(resolved.held_stat) != (info.st_size, info.st_mtime_ns)):
+        # The file was rewritten since the pane (or the hold) showed it: its bytes
+        # are not that run's output, so they would carry false provenance.
+        checked["code"] = "changed"
+    return checked
+
+
+def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, title_hint: str) -> list[dict]:
+    """What Add to Gallery does with each requested output, in request order:
+    ``state`` "new" (copy it), "existing" (``asset_id``), "same_as" (a repeat of item
+    ``twin`` of this request) or "refused" (``code``). Blocking: stats, history."""
     plans: list[dict] = []
     seen: dict[str, int] = {}
     taken: dict[str, set] = {}  # folder -> display names in use, this batch included
@@ -12697,22 +12746,10 @@ def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, ti
                 or not 1 <= position <= output_media.MAX_ENTRIES_PER_NODE:
             raise ValueError(f"items[{index}].position must be 1 to {output_media.MAX_ENTRIES_PER_NODE}")
         plan["position"] = position
-        file = output_media.clean_file(raw.get("file"))
-        path = _file_path(file) if file is not None else None
-        if file is None or not path:
-            plan["code"] = "invalid_file"
-            continue
-        try:
-            info = os.lstat(path)
-        except OSError:
-            plan["code"] = "missing_file"
-            continue
-        if not S_ISREG(info.st_mode) or _is_reparse_entry(path):
-            plan["code"] = "missing_file"
-            continue
-        resolved = output_assets.resolve(raw.get("prompt_id"), raw.get("source"), file)
-        if resolved is None:
-            plan["code"] = "not_in_run"
+        checked = _check_output_item(raw)
+        file, path, info, resolved = checked["file"], checked["path"], checked["info"], checked["resolved"]
+        if checked["code"] and checked["code"] != "changed":
+            plan["code"] = checked["code"]
             continue
         role, asset = _output_project_role(project, path)
         if role in {"media", "bridge"} or resolved.class_type in output_assets.SAVE_NODE_CLASSES:
@@ -12722,14 +12759,10 @@ def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, ti
             else:
                 plan["code"] = "saved_by_save_node"
             continue
-        revision = f"{info.st_size}:{info.st_mtime_ns}"
-        shown = raw.get("revision")
-        if (isinstance(shown, str) and shown and shown != revision) or \
-                (resolved.held_stat and tuple(resolved.held_stat) != (info.st_size, info.st_mtime_ns)):
-            # The file was rewritten since the pane (or the hold) showed it: its bytes
-            # are not that run's output, so they would carry false provenance.
+        if checked["code"] == "changed":
             plan["code"] = "changed"
             continue
+        revision = checked["revision"]
         key = output_assets.origin_key(resolved.prompt_id, resolved.source, file, revision)
         earlier = _asset_with_origin_key(project, key)
         if earlier is not None:
@@ -12861,9 +12894,13 @@ def _commit_derived_image(request: web.Request, route_key: str, route_project: T
                     _mutation_error("Another asset already uses this image's file.", 409,
                                     "destination_taken")
                 _copy_generated_asset_registration(existing, candidate)
+                if candidate.folder:
+                    _ensure_asset_folder(project, candidate.folder)
                 return True, existing.asset_id
             candidate.asset_id = _allocate_asset_id(project)
             project.add_asset(candidate)
+            if candidate.folder:
+                _ensure_asset_folder(project, candidate.folder)
             return True, candidate.asset_id
 
         project, asset_id = _commit_registered_write(
@@ -15429,6 +15466,122 @@ if routes is not None:
         except Exception as e:
             logger.warning("Failed to register viewport snapshot: %s", e)
             return _json_error(str(e), 500)
+
+        await _write_derived_thumbnail_best_effort(committed, asset_id, out_path, signature)
+        return web.json_response(
+            await run_project_io(_asset_payload, committed, committed.get_asset(asset_id)), status=201)
+
+    @routes.post("/sonder-editor/project/{project_id}/assets/output-frame")
+    async def api_output_frame_asset(request: web.Request) -> web.Response:
+        """Add Frame to Guides on a View pane's video (feature break Plan A, Phase 2):
+        the browser's PNG of the frame the pane showed, registered as an image in
+        `Previews/<scene>` with the run output's provenance plus the frame.
+
+        Multipart: ``file`` (the PNG, already scaled to the guide cap) and ``metadata``
+        ``{item: {prompt_id, source, file, revision}, position, frame, media_time,
+        scene_id, title}``. The output is checked as Add to Gallery checks it
+        (`_check_output_item`); a Sonder save node's video is allowed, since the frame
+        is a new image, never a second copy of its file. The frame's ``output_origin``
+        carries no origin key: it is not the output, so a later Add to Gallery of the
+        video still copies it. Committed by `_commit_derived_image`, as the clip menu's
+        snapshot is.
+        """
+        # The validated load: a stale `If-Match` is refused before the body is read.
+        try:
+            project = await run_project_io(_load_project_from_request, request)
+        except FileNotFoundError as e:
+            return _json_error(str(e), 404)
+        try:
+            reader = await request.multipart()
+            file_bytes = None
+            metadata = {}
+            async for field in reader:
+                if field.name == "file":
+                    file_bytes = await field.read(decode=False)
+                elif field.name == "metadata":
+                    metadata = json.loads((await field.text()) or "{}")
+        except json.JSONDecodeError:
+            return _json_error("Invalid metadata JSON", 400)
+        except Exception as e:
+            return _json_error(f"Invalid multipart body: {e}", 400)
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("item"), dict):
+            return _json_error("metadata.item is required", 400)
+        if not file_bytes:
+            return _json_error("file is required", 400)
+        if len(file_bytes) > 50 * 1024 * 1024:
+            return _json_error("The frame is too large", 413)
+        position = metadata.get("position")
+        if isinstance(position, bool) or not isinstance(position, int) \
+                or not 1 <= position <= output_media.MAX_ENTRIES_PER_NODE:
+            return _json_error(f"position must be 1 to {output_media.MAX_ENTRIES_PER_NODE}", 400)
+        # None when the output carries no frame rate: the frame is named by its time.
+        frame = None if metadata.get("frame") is None else _coerce_nonnegative_int(metadata.get("frame"), 0)
+        try:
+            media_time = float(metadata.get("media_time") or 0.0)
+        except (TypeError, ValueError):
+            media_time = 0.0
+        if not math.isfinite(media_time) or media_time < 0:
+            media_time = 0.0
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(file_bytes)) as img:
+                width, height = img.size
+                if img.format != "PNG" or width <= 0 or height <= 0:
+                    return _json_error("The frame must be a PNG image", 415)
+        except Exception as e:
+            return _json_error(f"Invalid frame image: {e}", 400)
+
+        checked = await asyncio.to_thread(_check_output_item, metadata["item"])
+        refusal = _OUTPUT_FRAME_REFUSALS.get(checked["code"])
+        if refusal:
+            status, text = refusal
+            return web.json_response({"error": text, "code": checked["code"]}, status=status)
+        resolved = checked["resolved"]
+        media_dir = project_media_root(project)
+        if not media_dir:
+            return _json_error("Invalid project media directory", 400)
+
+        def describe() -> tuple[str, str, dict]:
+            scene = output_assets.scene_of(resolved, project, str(metadata.get("scene_id") or "")[:128])
+            title = resolved.title or str(metadata.get("title") or "")[:200] or "output"
+            stem = output_assets.display_name(title, project, scene, resolved.finished_at, position, "")
+            # Not the output itself: no origin key (see the docstring).
+            params = output_assets.build_params(resolved, project, scene, "", checked["revision"], "")
+            params["output_origin"]["frame"] = {"index": frame, "media_time": round(media_time, 6)}
+            tail = f"f{frame}" if frame is not None else f"t{round(media_time * 1000)}ms"
+            return f"{stem}_{tail}.png", output_assets.asset_folder(scene), params
+
+        filename, folder, generation_params = await asyncio.to_thread(describe)
+
+        def write_frame(staged_path: str) -> dict:
+            with open(staged_path, "wb") as handle:
+                handle.write(file_bytes)
+            return {}
+
+        def build_frame_asset(_produced: dict) -> Asset:
+            asset = Asset(name=filename, asset_type="image", path="", width=width, height=height,
+                          generation_params=copy.deepcopy(generation_params))
+            asset.folder = _normalize_asset_folder(folder)
+            return asset
+
+        try:
+            committed, asset_id, out_path, signature = await run_project_io(
+                _commit_derived_image, request,
+                "POST /sonder-editor/project/{project_id}/assets/output-frame",
+                project, media_dir, filename, write_frame, build_frame_asset, lambda _current: None)
+        except ProjectVersionConflict:
+            return _derived_image_conflict_response()
+        except UploadRequestError as exc:
+            return _json_error(exc.message, exc.status)
+        except ProjectMutationRequestError as exc:
+            return _mutation_json_error(exc)
+        except (ProjectBusyError, ProjectStorageError):
+            raise  # the middleware's answers; their messages can name absolute paths
+        except Exception:
+            logger.warning("Failed to register a View pane frame", exc_info=True)
+            return _json_error("The frame could not be saved.", 500)
 
         await _write_derived_thumbnail_best_effort(committed, asset_id, out_path, signature)
         return web.json_response(

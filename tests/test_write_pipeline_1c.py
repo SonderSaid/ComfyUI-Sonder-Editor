@@ -307,6 +307,30 @@ _DERIVED = [
     (f"POST {P}/assets/extract_frame", _extract_request),
 ]
 
+_OUTPUT_FRAME = f"POST {P}/assets/output-frame"
+
+
+def _output_frame_request(dir_name):
+    return _Request(match_info={"project_id": dir_name}, body={"multipart": {
+        "file": _png_bytes(), "metadata": json.dumps({"item": {"prompt_id": "p1", "source": "9"},
+                                                      "position": 1, "frame": 4, "media_time": 0.2})}})
+
+
+# A View pane's frame (Plan A Phase 2) commits through the same helper; it has no
+# source asset, so the source-removed case does not apply to it.
+_DERIVED_ALL = _DERIVED + [(_OUTPUT_FRAME, _output_frame_request)]
+
+
+def _prepare(key, routes, monkeypatch):
+    """The output-frame route checks its run output (`_check_output_item`, tested in
+    test_view_output_frame.py): stubbed to a published output here."""
+    if key != _OUTPUT_FRAME:
+        return
+    monkeypatch.setattr(routes, "_check_output_item", lambda _raw: {
+        "code": "", "revision": "3:4", "resolved": routes.output_assets.Resolved(
+            prompt_id="p1", source="9", real_node="9", found_in="run", title="Hero",
+            entry={"channel": "gifs", "file": {"filename": "a.mp4", "subfolder": "", "type": "temp"}})})
+
 
 def _publish_hook(monkeypatch, routes, after_publish):
     """Run ``after_publish(final_path)`` right after the image is published to Media."""
@@ -321,10 +345,11 @@ def _publish_hook(monkeypatch, routes, after_publish):
     monkeypatch.setattr(routes, "atomic_replace", replace)
 
 
-@pytest.mark.parametrize("key, make_request", _DERIVED)
+@pytest.mark.parametrize("key, make_request", _DERIVED_ALL)
 def test_a_sync_placeholder_for_the_published_image_is_upgraded_in_place(
         key, make_request, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
+    _prepare(key, routes, monkeypatch)
     discovered = []
 
     def sync_discovers(final_path):
@@ -372,9 +397,10 @@ def test_a_source_removed_between_attempts_is_409_and_leaves_no_file(
     assert _staged_files(project_dir) == []
 
 
-@pytest.mark.parametrize("key, make_request", _DERIVED)
+@pytest.mark.parametrize("key, make_request", _DERIVED_ALL)
 def test_a_failed_save_removes_the_published_and_staged_files(key, make_request, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
+    _prepare(key, routes, monkeypatch)
     before = _media_files(project_dir)
 
     def failing_save(*args, **kwargs):
@@ -390,10 +416,11 @@ def test_a_failed_save_removes_the_published_and_staged_files(key, make_request,
     assert not upload_streaming._ACTIVE_PATHS
 
 
-@pytest.mark.parametrize("key, make_request", _DERIVED)
+@pytest.mark.parametrize("key, make_request", _DERIVED_ALL)
 def test_a_version_conflict_on_every_attempt_is_a_conflict_not_a_500(
         key, make_request, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
+    _prepare(key, routes, monkeypatch)
     before = _media_files(project_dir)
     real = routes.save_project
 
@@ -411,9 +438,10 @@ def test_a_version_conflict_on_every_attempt_is_a_conflict_not_a_500(
     assert _staged_files(project_dir) == []
 
 
-@pytest.mark.parametrize("key, make_request", _DERIVED)
+@pytest.mark.parametrize("key, make_request", _DERIVED_ALL)
 def test_a_failed_thumbnail_still_answers_the_committed_asset(key, make_request, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
+    _prepare(key, routes, monkeypatch)
 
     def broken(*args, **kwargs):
         raise RuntimeError("thumbnailer broke")

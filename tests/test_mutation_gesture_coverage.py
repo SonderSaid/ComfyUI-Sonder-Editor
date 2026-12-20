@@ -35,6 +35,12 @@ EXEMPT = {
     "_commitReferenceStageWithinGesture": (
         "Shared Reference stage tail; called only from inside the placeReferencePayload "
         "and stageReferenceItemOnLane gestures, which own the diagnostics and the Undo step."),
+    "_placeGuideFromAsset": (
+        "Shared Add to Guides tail (Plan A Phase 2); called only from inside the clip menu's, "
+        "a View pane image's and a View pane frame's gestures, which reserve the run cutoff."),
+    "_postViewOutputAdds": (
+        "Sends an Add to Gallery for its two gesture callers (Add to Gallery, a View pane "
+        "image's Add to Guides), with their diagnostics."),
     "_queueUndoWithinGesture": "Existing FIFO history boundary.",
     "_queueRedoWithinGesture": "Existing FIFO history boundary.",
     "_restoreScene": "Threaded history restore/token requests; never a new gesture.",

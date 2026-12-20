@@ -287,6 +287,71 @@ def test_add_frame_never_falls_back_to_extract_after_a_send_that_may_have_publis
     """)
 
 
+VIEW_FRAME = ADD_FRAME + """
+        w.activeSceneId = 'scene';
+        w._findAssetById = () => null;
+        const model = { entry: { kind: 'video', fps: 24, file: { filename: 'a.mp4', subfolder: '', type: 'temp' } },
+            itemIndex: 0, result: { prompt_id: 'p1' }, view: { path: '9', title: 'Clip' } };
+        const viewCapture = { ready: true, width: 8, height: 6, mediaTime: 0.5 };
+        const pressed = (extra = {}) => ({ sceneId: 'scene', playhead: 12, dirName: w._projectDirName(), ...extra });
+        const viewFrame = (extra) => w._addViewFrameToGuides(model, viewCapture, Promise.resolve(new Blob(['png'])), pressed(extra));
+"""
+
+
+def test_a_view_pane_frame_is_resent_once_when_stale_and_adds_one_guide():
+    """Plan A Phase 2: the View pane's frame posts to `output-frame`; a stale version is
+    refused before the body is read, so it is resent once; then the shared tail places
+    one guide."""
+    _run_gesture_node(VIEW_FRAME + """
+        replies.push(stale, [201, { asset_id: 'frame-1' }]);
+        await viewFrame();
+        assert.deepEqual(paths(), ['output-frame', 'output-frame']);
+        assert.deepEqual(guides, ['frame-1']);
+    """)
+
+
+def test_a_view_pane_frame_that_may_have_published_is_never_resent():
+    _run_gesture_node(VIEW_FRAME + """
+        for (const outcome of [
+            [409, { code: 'derived_image_conflict', error: 'The project changed while the frame was saved. Try again.' }],
+            [500, { error: 'disk full' }],
+            'network',
+        ]) {
+            requests.length = 0;
+            replies.push(outcome);
+            await viewFrame();
+            assert.deepEqual(paths(), ['output-frame'], JSON.stringify(outcome));
+            assert.deepEqual(guides, []);
+        }
+    """)
+
+
+def test_the_shared_tail_places_no_guide_after_a_scene_change_a_lock_or_a_non_image():
+    _run_gesture_node(VIEW_FRAME + """
+        // The scene changed while the frame was saved.
+        replies.push([201, { asset_id: 'frame-1' }]);
+        await viewFrame({ sceneId: 'earlier' });
+        assert.deepEqual(guides, []);
+        // The track was locked meanwhile: checked at the click and again in the tail.
+        let lockReads = 0;
+        w._isGuideTrackLocked = () => lockReads++ > 0;
+        replies.push([201, { asset_id: 'frame-2' }]);
+        await viewFrame();
+        assert.deepEqual(guides, []);
+        assert.equal(lockReads, 2);
+        // An asset that is not an image is never a guide.
+        w._isGuideTrackLocked = () => false;
+        w._findAssetById = () => ({ asset_id: 'frame-3', asset_type: 'artifact' });
+        replies.push([201, { asset_id: 'frame-3' }]);
+        await viewFrame();
+        assert.deepEqual(guides, []);
+        w._findAssetById = () => null;
+        replies.push([201, { asset_id: 'frame-4' }]);
+        await viewFrame();
+        assert.deepEqual(guides, ['frame-4']);
+    """)
+
+
 def test_add_frame_falls_back_to_extract_only_for_an_unusable_snapshot_or_a_failed_capture():
     _run_gesture_node(ADD_FRAME + """
         replies.push([400, { error: 'Invalid snapshot image' }], [201, { asset_id: 'frame-x' }]);

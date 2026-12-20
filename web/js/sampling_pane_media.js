@@ -7,6 +7,7 @@
 // module owns the elements, their listeners and object URLs, and returns
 // cleanup. The coordinator fetches the bytes (and aborts them).
 import { attachZoomPan } from "./media_zoom_pan.js";
+import { captureElementFrame } from "./pane_frame_capture.js";
 
 const IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const VIDEO_MIMES = new Set(["video/mp4"]);
@@ -108,6 +109,8 @@ export function mountSamplingMedia({ container, fit = "contain", zoom = null, on
         el: stage,
         show,
         currentTime: () => Math.max(0, Number(shown?.el.currentTime) || 0),
+        // The preview shown now, for the pane menu (pane_frame_capture.js).
+        captureFrame: () => (destroyed || !shown ? null : captureElementFrame(shown.el)),
         setFit(value) {
             fitValue = value === "cover" ? "cover" : "contain";
             for (const item of [shown, incoming]) if (item) item.el.style.objectFit = fitValue;

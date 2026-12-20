@@ -150,6 +150,9 @@ RESERVING = {
     "_applyPromptSetupWithinGesture": "prompt edit",
     "_moveItemToFrameWithinGesture": "timeline edit",
     "_addClipFrameToGuidesWithinGesture": "timeline edit",
+    # Plan A Phase 2: a View pane's Add to Guides (image, video frame).
+    "_addViewImageToGuidesWithinGesture": "timeline edit",
+    "_addViewFrameToGuidesWithinGesture": "timeline edit",
     "_deleteSelectedItemsWithinGesture": "timeline edit",
     "_splitItemsAtFrameWithinGesture": "timeline edit",
     "_replaceAssetWithinGesture": "asset replace",
@@ -179,10 +182,26 @@ def test_a_dialog_comes_before_the_reservation():
 
 
 def test_add_frame_to_guides_freezes_its_target_at_the_click():
-    body = _method_body(_source("editor_widget.js"), "_addClipFrameToGuidesWithinGesture")
-    frozen = body.index("const pressedPlayhead = this.playhead;")
-    assert "this.playhead" not in body[frozen + len("const pressedPlayhead = this.playhead;"):]
+    source = _source("editor_widget.js")
+    body = _method_body(source, "_addClipFrameToGuidesWithinGesture")
+    frozen_line = "const pressedPlayhead = pressed ? pressed.playhead : this.playhead;"
+    frozen = body.index(frozen_line)
+    assert "this.playhead" not in body[frozen + len(frozen_line):]
     assert "sceneId: pressedSceneId" in body
+    assert "this._placeGuideFromAsset(" in body
+    # A menu freezes its values when it opens, not at the pick (Plan A Phase 2).
+    menu = _method_body(source, "_openViewPaneMenu")
+    assert "playhead: this.playhead" in menu
+    assert "this._addClipFrameToGuides(hit.data, pressedForGuide)" in source
+    # The shared tail reads only the frozen values and never reserves (R6: each
+    # caller reserves at its click).
+    tail = _method_body(source, "_placeGuideFromAsset")
+    assert "this.playhead" not in tail
+    assert "_reserveRunCutoff" not in tail
+    assert "frame_index: pressedPlayhead" in tail
+    for caller in ("_addClipFrameToGuidesWithinGesture", "_addViewImageToGuidesWithinGesture",
+                   "_addViewFrameToGuidesWithinGesture"):
+        assert "this._placeGuideFromAsset(" in _method_body(source, caller), caller
 
 
 def test_the_r5_noop_sites():

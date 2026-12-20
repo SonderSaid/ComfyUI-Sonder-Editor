@@ -901,7 +901,8 @@ from server import project_storage  # noqa: E402
 from test_project_write_registry import _ROUTE_CASES, _Request, _png_bytes  # noqa: E402
 
 _HYDRATING_ROUTES = [f"POST {P}/assets/restore", f"PUT {P}/assets/{{asset_id}}",
-                     f"POST {P}/assets/viewport_snapshot", f"POST {P}/assets/extract_frame"]
+                     f"POST {P}/assets/viewport_snapshot", f"POST {P}/assets/extract_frame",
+                     f"POST {P}/assets/output-frame"]
 
 
 def _split_provenance(project_dir):
@@ -933,6 +934,8 @@ def test_a_route_answering_an_unhydrated_asset_hydrates_it_off_the_loop(key, tmp
     route_module, project_dir, dir_name = _setup(tmp_path, monkeypatch)
     _split_provenance(project_dir)
     case = _ROUTE_CASES[key]
+    if case.get("prepare"):
+        case["prepare"](route_module, monkeypatch)
 
     response = _run_route(route_module, key, _Request(
         match_info={"project_id": dir_name, **(case.get("match") or {})},
@@ -940,7 +943,7 @@ def test_a_route_answering_an_unhydrated_asset_hydrates_it_off_the_loop(key, tmp
 
     assert response.status in (200, 201), _response_json(response)
     if key in {f"POST {P}/assets/restore", f"PUT {P}/assets/{{asset_id}}"}:
-        # These answer a stored asset; the two frame routes answer the one they made.
+        # These answer a stored asset; the three frame routes answer the one they made.
         assert hydrations, "the answer read an unhydrated asset's provenance"
     assert not [asset_id for asset_id, on_loop in hydrations if on_loop]
 

@@ -452,6 +452,28 @@ def test_files_already_the_projects_are_never_copied(tmp_path, monkeypatch):
     assert len(load_project(str(project_dir)).assets) == 1
 
 
+def test_a_rewritten_project_file_still_answers_by_its_role(tmp_path, monkeypatch):
+    """`changed` is decided after the role check (Phase 2's `_check_output_item` kept
+    that order): a project file the pane showed at another revision is still the
+    project's, never `changed`."""
+    module, handler, project_dir, temp = _setup(tmp_path, monkeypatch)
+    (project_dir / "media" / "take.mp4").write_bytes(b"video")
+    project = load_project(str(project_dir))
+    project.assets.append(Asset(asset_id="take", name="take.mp4", asset_type="video", path="media/take.mp4"))
+    save_project(project, expected_modified_at=project.modified_at)
+    (temp / "sonder_savepng_x.png").write_bytes(b"thumb")
+    start_run(prompt=graph(("save",), class_type="SonderSaveVideo", title="Save"), roots=("save",))
+    media_file = {"filename": "take.mp4", "subfolder": "sonder-projects/Proj/media", "type": "output"}
+    publish("p1", "save", [media_file], channel="sonder_video")
+    publish("p1", "save", [temp_file("sonder_savepng_x.png")])
+    stale = [dict(_item("", 1, source="save", file=media_file), revision="1:1"),
+             dict(_item("sonder_savepng_x.png", 2, source="save"), revision="1:1")]
+    [(status, body)] = _post_all(handler, [{"items": stale}])
+    assert status == 200
+    assert body["items"] == [{"position": 1, "asset_id": "take", "existing": True},
+                             {"position": 2, "code": "saved_by_save_node"}]
+
+
 def test_a_save_bridge_cache_file_answers_with_the_asset_the_bridge_registered(tmp_path, monkeypatch):
     module, handler, project_dir, temp = _setup(tmp_path, monkeypatch)
     cache = project_dir / "cache" / "bridge_out" / "p1_7"

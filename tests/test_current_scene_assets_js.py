@@ -465,8 +465,9 @@ console.log(JSON.stringify(root.style));
     }
 
     widget_source = (root / "web" / "js" / "editor_widget.js").read_text(encoding="utf-8")
-    snapshot_start = widget_source.index("async _addClipFrameToGuides(")
-    snapshot_end = widget_source.index("async _deleteSelectedItems(", snapshot_start)
+    # Every Add to Guides places its guide through one tail (Plan A Phase 2).
+    snapshot_start = widget_source.index("async _placeGuideFromAsset(")
+    snapshot_end = widget_source.index("async _inspectViewPane(", snapshot_start)
     snapshot_source = widget_source[snapshot_start:snapshot_end]
     assert "strength: this._defaultGuideStrength()" in snapshot_source
     assert "this._seedFitDefaults({" in snapshot_source

@@ -75,7 +75,7 @@ function contentKey(model) {
 // `onInspect(index, {startTime, models})` opens a pane's media in the inspect
 // overlay (its promise settles once it opened or failed); without it there is no
 // button. `onModels(models)` hears the visible panes' models after each render.
-// `onContextMenu(index, {x, y, model, keyboard})` opens the pane menu and says
+// `onContextMenu(index, {x, y, model, keyboard, capture})` opens the pane menu and says
 // whether it did (view_pane_menu.js); a pane it declines, or a Shift +
 // right-click, keeps the browser's own menu. Shift+F10 and the Menu key open it
 // on a focused pane.
@@ -222,7 +222,10 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
         const model = cells[index]?.model;
         if (!onContextMenu || !model || destroyed) return false;
         try {
-            return !!onContextMenu(index, { x, y, model, keyboard });
+            // The frame shown at this moment (Plan A Phase 2): later playback changes nothing.
+            let capture = null;
+            try { capture = cells[index]?.content?.captureFrame?.() || null; } catch (_error) { capture = null; }
+            return !!onContextMenu(index, { x, y, model, keyboard, capture });
         } catch (error) {
             console.warn("[Sonder] pane menu failed:", error);
             return false;

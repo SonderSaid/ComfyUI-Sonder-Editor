@@ -138,7 +138,8 @@ Guide frames condition generation with a reference image at a specific frame
 - **Guide Management** (☰ on the Guides header) lists every guide with
   re-keying, strength, mute, in-place image replacement, and deletion.
 - **Add Frame to Guides** on any clip captures that clip's frame at the
-  playhead as a new image asset + guide.
+  playhead as a new image asset + guide. A viewport pane's menu offers it
+  too: see [Frames from a pane](#frames-from-a-pane).
 - **Settings ▸ Guides ▸ Collision Auto-Offset (project-wide)**, on by
   default, moves a single-image guide off a frame a Driver already uses (for
   LTX-style workflows).
@@ -491,6 +492,37 @@ or the Menu key. **Shift** + right-click opens the browser's own menu instead.
   offers no copy. It reads **In Gallery · Reveal** or
   **Saved by Save Bridge · Reveal** instead.
 - **Save File…** downloads the output.
+
+### Frames from a pane
+
+The same menu works with the frame a pane shows. The frame is taken when you
+right-click, so a video that keeps playing while the menu is open changes
+nothing.
+
+| Pane | Menu |
+|---|---|
+| A video | **Add Frame to Guides**, **Save Frame as PNG…**, **Copy Frame** |
+| An image | **Add to Guides**, **Copy Image** |
+| A sampling preview | **Save Frame as PNG…**, **Copy Frame** |
+| **Composite** | The same three as a video, for the top clip at the playhead |
+
+- **Add Frame to Guides** places a guide at the playhead, in the scene you
+  right-clicked in. When **Settings ▸ Guides ▸ Snapshot Max Long Edge** is
+  set, the frame is scaled down to it. A View pane's frame becomes an image
+  in **Previews**, in the scene's folder; the **Composite** pane's goes into
+  the gallery.
+- **Add to Guides** on a PNG, JPEG, WebP or GIF image adds the image to the
+  gallery first, as **Add to Gallery** does, then places it as a guide at its
+  own size, as dropping an image asset on the Guides track does.
+- On the **Composite** pane the first line of the menu names the clip it acts
+  on: the top clip at the playhead that is not muted and whose lane is
+  shown. Save and Copy take that clip's original frame at full size. A file
+  the editor plays through a proxy offers only **Add Frame to Guides**.
+- **Save Frame as PNG…** downloads the frame. Firefox saves it or asks where,
+  as its download settings say.
+- **Copy Frame** puts the frame on the clipboard, to paste into another
+  app. It needs the editor open on `localhost` or an `https` address; on
+  another address it is greyed out.
 
 ### Following the timeline
 

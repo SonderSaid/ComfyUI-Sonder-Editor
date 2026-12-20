@@ -128,11 +128,14 @@ ROLLBACK_SITES = {
     "editor_widget.js::_moveReferenceLaneWithinGesture::_runSceneMutation::1": HEAL,
     "editor_widget.js::_saveNewPromptSectionWithinGesture::_runSceneMutation::1": HEAL,
     "editor_widget.js::_updateLinkedPromptAttachmentWithinGesture::_runSceneMutation::1": HEAL,
-    "editor_widget.js::_addClipFrameToGuidesWithinGesture::_runSceneMutation::1": HEAL,
+    # The shared Add to Guides tail (the clip menu, View pane images and frames).
+    "editor_widget.js::_placeGuideFromAsset::_runSceneMutation::1": HEAL,
     "editor_widget.js::_addClipFrameToGuidesWithinGesture::_runVersionedProjectMutation::1": NO_PAINT,
     "editor_widget.js::_addClipFrameToGuidesWithinGesture::_runVersionedProjectMutation::2": NO_PAINT,
     # Add to Gallery from a View pane: only the pane's "Adding…" label, cleared in `finally`.
-    "editor_widget.js::_addViewOutputsToGalleryWithinGesture::_runVersionedProjectMutation::1": NO_PAINT,
+    "editor_widget.js::_postViewOutputAdds::_runVersionedProjectMutation::1": NO_PAINT,
+    # A View pane's Add Frame to Guides: the image commits before any guide is painted.
+    "editor_widget.js::_addViewFrameToGuidesWithinGesture::_runVersionedProjectMutation::1": NO_PAINT,
     "editor_widget.js::_replaceClipSource::_runSceneMutation::1": HEAL,
     "editor_widget.js::_replaceAudioSource::_runSceneMutation::1": HEAL,
     "editor_widget.js::_replaceGuideImage::_updateItemProperty::1": HEAL,

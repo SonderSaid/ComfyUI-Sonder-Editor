@@ -791,6 +791,20 @@ _ROUTE_CASES = {
         applied=lambda p: [a.name for a in p.assets if a.name.startswith("Viewport Snapshot")]
         == ["Viewport Snapshot 7"],
         agrees=lambda payload, disk: disk.get_asset(payload["asset_id"]).name == "Viewport Snapshot 7"),
+    # A View pane's frame: the run output is checked by `_check_output_item`, stubbed
+    # here (its own tests are in test_view_output_frame.py).
+    f"POST {P}/assets/output-frame": dict(
+        fresh=True,
+        prepare=lambda routes, monkeypatch: monkeypatch.setattr(routes, "_check_output_item", lambda _raw: {
+            "code": "", "revision": "3:4", "resolved": routes.output_assets.Resolved(
+                prompt_id="p1", source="9", real_node="9", found_in="run", title="Hero",
+                entry={"channel": "images", "file": {"filename": "a.mp4", "subfolder": "", "type": "temp"}})}),
+        body={"multipart": {"file": _png_bytes(),
+                            "metadata": json.dumps({"item": {"prompt_id": "p1", "source": "9"},
+                                                    "position": 1, "frame": 12, "media_time": 0.5})}},
+        applied=lambda p: [a.name.endswith("_0001_f12.png") for a in p.assets if a.name.startswith("Hero_")]
+        == [True],
+        agrees=lambda payload, disk: disk.get_asset(payload["asset_id"]).folder == "Previews"),
     f"POST {P}/assets/extract_frame": dict(
         fresh=True, body={"asset_id": "clip-1", "frame_index": 3},
         applied=lambda p: [a.name for a in p.assets if a.name.startswith("Frame ")] == ["Frame 3"],
@@ -838,6 +852,8 @@ def _arm_after_fresh_load(monkeypatch, routes, project_dir):
 def test_a_header_less_identity_write_keeps_a_concurrent_writers_change(key, tmp_path, monkeypatch):
     routes, project_dir, dir_name = _setup(tmp_path, monkeypatch)
     case = _ROUTE_CASES[key]
+    if case.get("prepare"):
+        case["prepare"](routes, monkeypatch)
     if case.get("fresh"):
         _arm_after_fresh_load(monkeypatch, routes, project_dir)
     keys = _spy_helper(monkeypatch, routes)

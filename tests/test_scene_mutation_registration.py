@@ -2489,11 +2489,12 @@ OPAQUE_GUARD_SITES = {
        "compares its keys with `TAKE_RESTORATION_EXPECTED_KEYS`."
        for op_type in ("create_clip", "create_audio_track")},
     **{"editor_widget.js:%s:create_guide" % scope:
-       "`expected` is `_guideReplacementGuard(...)`, one builder shared by both "
-       "guide-creating gestures. It must be read BEFORE the local apply, which "
-       "removes the occupant it names -- which is exactly why it is a method and "
-       "not an inline literal at two call sites."
-       for scope in ("_addClipFrameToGuidesWithinGesture",
+       "`expected` is `_guideReplacementGuard(...)`, one builder shared by the "
+       "asset drop and the shared Add to Guides tail (`_placeGuideFromAsset`: the "
+       "clip menu, a View pane's image and frame). It must be read BEFORE the "
+       "local apply, which removes the occupant it names -- which is exactly why "
+       "it is a method and not an inline literal at two call sites."
+       for scope in ("_placeGuideFromAsset",
                      "_handleAssetDropWithinGesture")},
     **{"editor_widget.js:%s:remove_lane" % scope:
        "`expected` is `_laneRemovalGuard(...)`, one builder shared by all four "
@@ -4327,7 +4328,7 @@ COALESCE_OPT_OUT_REVIEWED = {
         DECLINED,
         "`_apply_move_guide` is addressed by `from_frame_index`, which the "
         "previous move changed -- and the key carries that index."),
-    "editor_widget.js:_addClipFrameToGuidesWithinGesture:guide:${}:${}:create": (
+    "editor_widget.js:_placeGuideFromAsset:guide:${}:${}:create": (
         DECLINED,
         "`_apply_create_guide` creates a row from a CLIENT-minted `guide_id`, "
         "behind a `_guideReplacementGuard` describing what occupied the frame. "

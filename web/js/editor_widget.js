@@ -692,7 +692,8 @@ import { createAudioOwnership } from "./audio_ownership.js";
 import { createOutputMediaCache } from "./output_media_cache.js";
 import { createViewsCoordinator } from "./views_coordinator.js";
 import { mountViewPanes } from "./view_panes.js";
-import { BRIDGE_NOT_FOUND_TEXT, addFailureText, addRefusalText, addableEntry, addedOutputKey, addingKey, projectPathKey, outputItem, paneMenuItems, projectFileRole } from "./view_pane_menu.js";
+import { BRIDGE_NOT_FOUND_TEXT, addFailureText, addRefusalText, addableEntry, addedOutputKey, addingKey, frameAt, frameFileName, guideableImage, projectPathKey, outputItem, paneMenuItems, projectFileRole } from "./view_pane_menu.js";
+import { capturePng, clipboardUnavailable, copyPngToClipboard, downloadBlob } from "./pane_frame_capture.js";
 import { normalizeSource as normalizeViewSource } from "./view_timing.js";
 import { viewUrl } from "./comfy_view_url.js";
 
@@ -6068,23 +6069,50 @@ export class EditorWidget {
 
     /** A pane's right-click (or Shift+F10 / Menu) menu; false when it offers nothing,
      *  so the browser's own menu shows. */
-    _openViewPaneMenu(index, { x = 0, y = 0, model = null, keyboard = false } = {}) {
+    _openViewPaneMenu(index, { x = 0, y = 0, model = null, keyboard = false, capture = null } = {}) {
         if (this._destroyed || !model) return false;
+        // Frozen now: the timeline pane's top clip, the scene and the playhead (a
+        // frame action acts on what was shown at the right-click, not at the pick).
+        const pressed = { sceneId: String(this.activeSceneId || ""), playhead: this.playhead,
+            dirName: this._projectDirName() };
+        if (model.source?.kind === "composite") Object.assign(pressed, this._timelinePaneTarget(pressed.playhead));
         const items = paneMenuItems(model, {
             role: (entry) => projectFileRole(entry?.file, this._projectDirName()),
             inGallery: (entry) => this._viewOutputAssetId(model, entry),
             adding: !!this._viewPaneAdding?.has(addingKey(index, model)),
+            capture,
+            clipboard: clipboardUnavailable(),
+            guidesLocked: this._isGuideTrackLocked(),
+            timeline: model.source?.kind === "composite" && this.activeScene
+                ? { clip: pressed.clip ? { name: pressed.clipName } : null, proxy: !!pressed.proxy } : null,
         });
         if (!items.length) return false;
+        // The capture lives while the menu is open. `onClose` runs just before a
+        // pick's action, so it is dropped on the next tick: the pick has started
+        // encoding it by then (`capturePng` copies the bitmap when called).
+        const held = { capture };
+        const context = { index, model, held, pressed };
         const rows = items.map((item) => item.type === "separator" ? item : {
             label: item.label,
             disabled: !!item.disabled,
             hint: item.disabled && item.reason && item.reason !== item.label ? item.reason : "",
-            action: () => this._onViewPaneMenuPick(index, item.id, model),
+            action: () => this._onViewPaneMenuPick(item.id, context),
         });
         this._contextMenuClose?.();
-        this._contextMenuClose = openContextMenu({ x, y, items: rows, focusFirst: keyboard, closeOnScroll: true });
+        this._contextMenuClose = openContextMenu({ x, y, items: rows, focusFirst: keyboard, closeOnScroll: true,
+            onClose: () => setTimeout(() => { held.capture = null; }, 0) });
         return true;
+    }
+
+    /** The timeline pane's frame target at `playhead`: the top visible render clip
+     *  (`_getClipsAtFrame` is bottom-up), its name, and whether its original plays
+     *  through a proxy (Save and Copy then read nothing the browser can decode). */
+    _timelinePaneTarget(playhead) {
+        const clip = this._getClipsAtFrame(playhead).filter((item) => this._isRenderClip(item)).at(-1) || null;
+        if (!clip) return { clip: null };
+        const asset = this._getAssetForSourcePath(clip.source_path);
+        const clipName = asset?.name || String(clip.source_path || "").split(/[/\\]/).pop() || "clip";
+        return { clip, asset, clipName, proxy: !!asset && asset.asset_type !== "image" && needsProxy(this._projectDirName(), asset) };
     }
 
     /** The asset a pane entry's file already is: a file in this project's media, or
@@ -6120,9 +6148,30 @@ export class EditorWidget {
         return this._projectPathIndex.get(projectPathKey(path)) || null;
     }
 
-    _onViewPaneMenuPick(index, id, model) {
+    _onViewPaneMenuPick(id, { index, model, held, pressed }) {
+        if (id === "frame-save" || id === "frame-copy" || id === "copy-image") {
+            this._paneFrameOut(id === "frame-save" ? "save" : "copy", model, held.capture, pressed,
+                id === "copy-image" ? "image" : "frame");
+            return;
+        }
+        if (id === "frame-guide" && model?.source?.kind === "composite") {
+            if (pressed.clip) void this._addClipFrameToGuides(pressed.clip, pressed);
+            return;
+        }
         const entry = model?.entry;
         if (!entry) return;
+        if (id === "frame-guide") {
+            // Encoding starts now, while the capture is held (`_openViewPaneMenu`).
+            const capture = held.capture;
+            const png = capture?.ready ? capturePng(capture, this._guideSnapshotMaxLongEdge()) : null;
+            png?.catch(() => {}); // reported where it is awaited
+            void this._addViewFrameToGuides(model, capture, png, pressed);
+            return;
+        }
+        if (id === "add-guide") {
+            void this._addViewImageToGuides(index, model, pressed);
+            return;
+        }
         if (id === "reveal") {
             this._revealGalleryAsset(this._viewOutputAssetId(model, entry));
         } else if (id === "save-file") {
@@ -6163,61 +6212,9 @@ export class EditorWidget {
     }
 
     async _addViewOutputsToGalleryWithinGesture(diagnostics, index, model, picked, { revealOnly = false } = {}) {
-        if (!this.projectDir || !picked?.length) return;
-        const adding = (this._viewPaneAdding ||= new Set());
-        const addKey = addingKey(index, model);
-        if (adding.has(addKey)) return;
-        const dirName = this._projectDirName();
-        const items = picked.map(({ entry, position }) => outputItem(model, entry, position));
-        adding.add(addKey);
-        this._viewPanes?.update();
-        let sent;
-        try {
-            // Not resent: a conflict comes after the files were published (`output_add_conflict`).
-            sent = await this._runVersionedProjectMutation(
-                `/sonder-editor/project/${encodeURIComponent(dirName)}/assets/from-output`,
-                this._withMutationDiagnosticHeaders({
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ items, scene_id: String(this.activeSceneId || ""),
-                        title: String(model.view?.title || "") }),
-                }, diagnostics),
-                { projectId: dirName, retryOnConflict: false, maxAttempts: 1,
-                    owner: diagnostics?.owner || this._writeOwner });
-        } catch (error) {
-            console.warn("[Sonder] Add to Gallery failed:", error);
-            if (!this._destroyed) {
-                notifyWarning(addFailureText(error), { source: "view-add-gallery", detail: projectErrorDetail(error) });
-            }
-            return;
-        } finally {
-            adding.delete(addKey);
-            this._viewPanes?.update();
-        }
-        // Another project opened while this was sent: its answer is not this page's
-        // to adopt, nor its assets to read.
-        if (this._destroyed || this._projectDirName() !== dirName) return;
-        const results = Array.isArray(sent?.payload?.items) ? sent.payload.items : [];
-        const added = (this._addedViewOutputs ||= new Map());
-        results.forEach((result, i) => {
-            const key = addedOutputKey(model.result?.prompt_id, model.view?.path, picked[i]?.entry);
-            if (key && result?.asset_id) added.set(key, result.asset_id);
-        });
-        const fresh = results.filter((result) => result?.asset_id && !result.existing);
-        const known = results.filter((result) => result?.asset_id && result.existing);
-        const failed = results.filter((result) => !result?.asset_id);
-        if (fresh.length) {
-            // The asset read below adopts this request's commit (write pipeline Phase 2).
-            this._deferOwnWrite(sent, ["assets"]);
-            await this._fetchAssets();
-        } else {
-            // Nothing was written: the answer is applied as it is.
-            this._adoptOwnWrite(sent);
-            // An add from another page is read in, so Reveal finds it.
-            if (known.some((result) => !this._findAssetById(result.asset_id))) await this._fetchAssets();
-        }
-        if (this._destroyed || this._projectDirName() !== dirName) return;
-        this._viewPanes?.update();
+        const outcome = await this._postViewOutputAdds(diagnostics, index, model, picked);
+        if (outcome.stopped) return;
+        const { sent, results, fresh, known, failed } = outcome;
         const first = (fresh[0] || known[0])?.asset_id || "";
         if (revealOnly && first) {
             this._revealGalleryAsset(first);
@@ -6242,6 +6239,297 @@ export class EditorWidget {
             notifyWarning(revealOnly && failed[0].code === "saved_by_save_node" ? BRIDGE_NOT_FOUND_TEXT : text,
             { source: "view-add-gallery" });
         }
+    }
+
+    /** Send an Add to Gallery for `picked` (`POST assets/from-output`) and read the
+     *  assets it made: `{sent, results, fresh, known, failed}`, or `{stopped}` when
+     *  nothing came of it: `"busy"` (a send already out for this pane), `"failed"`
+     *  (reported here, worded for `action`), `"project"` (another project opened
+     *  meanwhile; nothing adopted), `"closed"`. `sceneId` names the scene for the folder. */
+    async _postViewOutputAdds(diagnostics, index, model, picked, sceneId = String(this.activeSceneId || ""),
+        { action = "Add to Gallery" } = {}) {
+        if (!this.projectDir || !picked?.length) return { stopped: "closed" };
+        const adding = (this._viewPaneAdding ||= new Set());
+        const addKey = addingKey(index, model);
+        if (adding.has(addKey)) return { stopped: "busy" };
+        const dirName = this._projectDirName();
+        const items = picked.map(({ entry, position }) => outputItem(model, entry, position));
+        adding.add(addKey);
+        this._viewPanes?.update();
+        let sent;
+        try {
+            // Not resent: a conflict comes after the files were published (`output_add_conflict`).
+            sent = await this._runVersionedProjectMutation(
+                `/sonder-editor/project/${encodeURIComponent(dirName)}/assets/from-output`,
+                this._withMutationDiagnosticHeaders({
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ items, scene_id: sceneId, title: String(model.view?.title || "") }),
+                }, diagnostics),
+                { projectId: dirName, retryOnConflict: false, maxAttempts: 1,
+                    owner: diagnostics?.owner || this._writeOwner });
+        } catch (error) {
+            console.warn(`[Sonder] ${action} failed:`, error);
+            if (!this._destroyed) {
+                notifyWarning(addFailureText(error, action), { source: "view-add-gallery", detail: projectErrorDetail(error) });
+            }
+            return { stopped: "failed" };
+        } finally {
+            adding.delete(addKey);
+            this._viewPanes?.update();
+        }
+        // Another project opened while this was sent: its answer is not this page's
+        // to adopt, nor its assets to read.
+        if (this._destroyed) return { stopped: "closed" };
+        if (this._projectDirName() !== dirName) return { stopped: "project" };
+        const results = Array.isArray(sent?.payload?.items) ? sent.payload.items : [];
+        const added = (this._addedViewOutputs ||= new Map());
+        results.forEach((result, i) => {
+            const key = addedOutputKey(model.result?.prompt_id, model.view?.path, picked[i]?.entry);
+            if (key && result?.asset_id) added.set(key, result.asset_id);
+        });
+        const fresh = results.filter((result) => result?.asset_id && !result.existing);
+        const known = results.filter((result) => result?.asset_id && result.existing);
+        const failed = results.filter((result) => !result?.asset_id);
+        if (fresh.length) {
+            // The asset read below adopts this request's commit (write pipeline Phase 2).
+            this._deferOwnWrite(sent, ["assets"]);
+            await this._fetchAssets();
+        } else {
+            // Nothing was written: the answer is applied as it is.
+            this._adoptOwnWrite(sent);
+            // An add from another page is read in, so Reveal finds it.
+            if (known.some((result) => !this._findAssetById(result.asset_id))) await this._fetchAssets();
+        }
+        if (this._destroyed) return { stopped: "closed" };
+        if (this._projectDirName() !== dirName) return { stopped: "project" };
+        this._viewPanes?.update();
+        return { sent, results, fresh, known, failed };
+    }
+
+    // ── Viewport pane frame actions (Plan A Phase 2) ─────────────────────────
+
+    /** Save Frame as PNG… / Copy Frame / Copy Image: a View pane's frame from the
+     *  capture taken at the right-click, the timeline pane's from its top clip's
+     *  original at full size. Copy writes synchronously in the pick (user activation
+     *  holds while the PNG is made); a failure is one warning. */
+    _paneFrameOut(mode, model, capture, pressed, noun = "frame") {
+        const timeline = model?.source?.kind === "composite";
+        let png;
+        let name;
+        if (timeline) {
+            if (!pressed?.clip) return;
+            png = this._timelineFramePng(pressed);
+            name = frameFileName(String(pressed.clipName || "").replace(/\.[^.]*$/, ""), this._projectDirName(),
+                this.activeScene?.name, pressed.playhead);
+        } else {
+            if (!capture?.ready) return;
+            png = capturePng(capture);
+            // An image has no frame; a video without a frame rate is named by its time.
+            const frame = model?.entry?.kind === "video" ? frameAt(capture.mediaTime, model.entry.fps) : 0;
+            name = frameFileName(model?.view?.title || "output", this._projectDirName(), this.activeScene?.name,
+                frame, new Date(), capture.mediaTime);
+        }
+        // A PNG that could not be made fails the clipboard write too, which Chromium
+        // reports as NotAllowedError: the PNG's own failure is the cause to report.
+        let pngFailure = null;
+        png = png.catch((error) => { pngFailure = error; throw error; });
+        const fail = (error) => {
+            console.warn(`[Sonder] Frame ${mode} failed:`, pngFailure || error);
+            if (this._destroyed) return;
+            const text = mode !== "copy" ? `The ${noun} could not be saved.`
+                : !pngFailure && error?.name === "NotAllowedError"
+                    ? `The browser did not allow copying to the clipboard, so the ${noun} was not copied.`
+                    : `The ${noun} could not be copied.`;
+            notifyWarning(text, { source: "pane-frame", detail: (pngFailure || error)?.message || null });
+        };
+        if (mode === "copy") {
+            try {
+                copyPngToClipboard(png).catch(fail);
+            } catch (error) {
+                fail(error);
+            }
+            return;
+        }
+        png.then((blob) => downloadBlob(blob, name), fail);
+    }
+
+    /** The timeline pane's top clip at the frozen playhead, as a PNG at the source's
+     *  own size: a video through `captureSourceFrame` (the original, never proxy
+     *  pixels), an image from its file. */
+    async _timelineFramePng({ clip, asset, playhead }) {
+        if (asset?.asset_type === "image") {
+            const url = buildProjectAssetViewURL(this.projectDir, clip.source_path);
+            if (!url) throw new Error("The image's file is not known");
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`The image could not be read (${response.status})`);
+            const bitmap = await createImageBitmap(await response.blob());
+            try {
+                const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+                canvas.getContext("2d").drawImage(bitmap, 0, 0);
+                return await canvas.convertToBlob({ type: "image/png" });
+            } finally {
+                bitmap.close?.();
+            }
+        }
+        const sourceFrame = Math.max(0, playhead - clip.timeline_start_frame + (clip.source_in_frame || 0));
+        const snapshot = await this._ensureViewportSurface()?.captureSourceFrame?.(clip.source_path, sourceFrame, 0);
+        if (!snapshot?.blob) throw new Error("The clip's frame could not be decoded");
+        return snapshot.blob;
+    }
+
+    /** Add Frame to Guides on a View pane's video: the PNG of the captured frame
+     *  (scaled to the guide cap, started at the pick) goes to `POST assets/output-frame`,
+     *  then a guide is placed where the menu opened. */
+    _addViewFrameToGuides(...args) {
+        return this._withMutationGesture("viewFrameToGuides",
+            (diagnostics) => this._addViewFrameToGuidesWithinGesture(diagnostics, ...args));
+    }
+
+    async _addViewFrameToGuidesWithinGesture(diagnostics, model, capture, pngPromise, pressed) {
+        if (!this.activeScene || !this.projectDir || !capture?.ready || !pngPromise) return;
+        if (this._isGuideTrackLocked()) {
+            this._showToast("Guides track is locked");
+            return;
+        }
+        // A Run pressed meanwhile waits for this guide (R6): reserved before the first wait.
+        this._reserveRunCutoff(diagnostics, "timeline edit");
+        const { sceneId, playhead, dirName } = pressed;
+        const entry = model.entry;
+        const position = (model.itemIndex || 0) + 1;
+        // Null when the output carries no frame rate: the server names it by its time.
+        const frame = frameAt(capture.mediaTime, entry?.fps);
+        let png;
+        try {
+            png = await pngPromise;
+        } catch (error) {
+            console.warn("[Sonder] Frame capture failed:", error);
+            notifyWarning("The frame could not be captured.", { source: "pane-frame", detail: error?.message || null });
+            return;
+        }
+        const form = new FormData();
+        form.append("file", png, "frame.png");
+        form.append("metadata", JSON.stringify({
+            item: outputItem(model, entry, position), position, frame, media_time: capture.mediaTime,
+            scene_id: sceneId, title: String(model.view?.title || ""),
+        }));
+        let sent;
+        try {
+            // A stale version is refused at the route's load, before the body is read:
+            // resent once. `derived_image_conflict` (after the publish) is never resent.
+            sent = await this._runVersionedProjectMutation(
+                `/sonder-editor/project/${encodeURIComponent(dirName)}/assets/output-frame`,
+                this._withMutationDiagnosticHeaders({ method: "POST", body: form }, diagnostics),
+                { projectId: dirName, owner: diagnostics?.owner || this._writeOwner });
+        } catch (error) {
+            console.warn("[Sonder] View pane frame failed:", error);
+            this._reportFrameNotAdded(error);
+            return;
+        }
+        // The deferred asset read in the guide placement adopts it (write pipeline Phase 2).
+        this._deferOwnWrite(sent, ["assets"]);
+        await this._placeGuideFromAsset(diagnostics, sent.payload?.asset_id, pressed);
+    }
+
+    /** Add to Guides on a View pane's image: the gallery asset it is, added first
+     *  when it is not one yet (uncapped, like dropping an image asset on Guides). */
+    _addViewImageToGuides(...args) {
+        return this._withMutationGesture("viewImageToGuides",
+            (diagnostics) => this._addViewImageToGuidesWithinGesture(diagnostics, ...args));
+    }
+
+    async _addViewImageToGuidesWithinGesture(diagnostics, index, model, pressed) {
+        if (!this.activeScene || !this.projectDir || !model?.entry) return;
+        if (!guideableImage(model.entry)) return; // the row is greyed with its reason
+        if (this._isGuideTrackLocked()) {
+            this._showToast("Guides track is locked");
+            return;
+        }
+        this._reserveRunCutoff(diagnostics, "timeline edit"); // before the first wait (R6)
+        let assetId = this._viewOutputAssetId(model, model.entry);
+        if (!assetId) {
+            const outcome = await this._postViewOutputAdds(diagnostics, index, model,
+                [{ entry: model.entry, position: (model.itemIndex || 0) + 1 }], pressed.sceneId,
+                { action: "Add to Guides" });
+            if (outcome.stopped === "busy") {
+                notifyInfo("This pane's output is still being added. Try again in a moment.", { source: "view-add-gallery" });
+                return;
+            }
+            if (outcome.stopped === "project") {
+                notifyWarning("The project changed while the image was added, so no guide was added.",
+                    { source: "guide-frame-dropped", transient: true });
+                return;
+            }
+            if (outcome.stopped) return; // reported, or the editor closed
+            const [result] = outcome.results;
+            if (!result?.asset_id) {
+                notifyWarning(`This output ${addRefusalText(result?.code)}.`, { source: "view-add-gallery" });
+                return;
+            }
+            assetId = result.asset_id;
+        }
+        await this._placeGuideFromAsset(diagnostics, assetId, pressed, { what: "the image was added" });
+    }
+
+    /** The guide every Add to Guides places (the clip menu, a View pane's image or
+     *  frame): at the playhead and in the scene frozen at the click, or none, with a
+     *  notice, when the editor, project or scene changed while the image was made.
+     *  It never reserves the run cutoff: each caller does at its click (R6). */
+    async _placeGuideFromAsset(diagnostics, assetId, { sceneId: pressedSceneId, playhead: pressedPlayhead, dirName },
+        { what = "the frame was captured" } = {}) {
+        if (!assetId) return false;
+        if (this._destroyed || this._projectDirName() !== dirName
+                || String(this.activeSceneId || "") !== pressedSceneId) {
+            const cause = this._destroyed ? "The editor closed"
+                : this._projectDirName() !== dirName ? "The project changed" : "The scene changed";
+            notifyWarning(`${cause} while ${what}, so no guide was added.`,
+                { source: "guide-frame-dropped", transient: true });
+            return false;
+        }
+        // Checked again here: the track may have been locked while the image was made.
+        if (this._isGuideTrackLocked()) {
+            notifyWarning(`The Guides track was locked while ${what}, so no guide was added.`,
+                { source: "guide-frame-dropped", transient: true });
+            return false;
+        }
+        // Only an image can be a guide (a .bmp output is registered as an artifact).
+        const placed = this._findAssetById(assetId);
+        if (placed && placed.asset_type !== "image") {
+            notifyWarning("This file is not an image the gallery can use as a guide, so no guide was added.",
+                { source: "guide-frame-dropped" });
+            return false;
+        }
+        const fields = this._seedFitDefaults({
+            guide_id: this._newLocalItemId("guide"),
+            frame_index: pressedPlayhead,
+            asset_id: assetId,
+            source: "asset",
+            strength: this._defaultGuideStrength(),
+        });
+        const replacementGuard = this._guideReplacementGuard(pressedPlayhead);
+        this._pushUndo("add guide");
+        this._applyLocalCreateGuide(fields);
+        this._renderSceneAfterLocalMutation();
+        this._deferProjectBackedRefresh(["assets"], "guide_snapshot_asset");
+        try {
+            await this._runSceneMutation(
+                [{ type: "create_guide", fields, expected: replacementGuard }],
+                {
+                    diagnostics,
+                    sceneId: pressedSceneId,
+                    key: `guide:${pressedSceneId}:${pressedPlayhead}:create`,
+                    label: "add guide",
+                    coalesce: false,
+                    failureMessage: (error) => error?.message
+                        || "Add guide failed — timeline restored.",
+                }
+            );
+        } catch (error) {
+            // Healed by the queue's gated read (`refreshScenes`), with heal retry.
+            console.warn("[Sonder] Add guide failed:", error);
+            return false;
+        }
+        return true;
     }
 
     // A View pane's Inspect: its media in the gallery's overlay (view_inspect_items.js),
@@ -16259,7 +16547,10 @@ export class EditorWidget {
                 action: () => this._setSelectionToFrameRange(hit.data.timeline_start_frame || 0, hit.data.timeline_end_frame || 0),
             });
             const guidesLocked = this._isGuideTrackLocked();
-            menuItems.push({ label: guidesLocked ? "Add Frame to Guides (locked)" : "Add Frame to Guides", action: guidesLocked ? () => {} : () => this._addClipFrameToGuides(hit.data), disabled: guidesLocked });
+            // Frozen when the menu opens, as every Add to Guides is (`_placeGuideFromAsset`).
+            const pressedForGuide = { sceneId: String(this.activeSceneId || ""), playhead: this.playhead,
+                dirName: this._projectDirName() };
+            menuItems.push({ label: guidesLocked ? "Add Frame to Guides (locked)" : "Add Frame to Guides", action: guidesLocked ? () => {} : () => this._addClipFrameToGuides(hit.data, pressedForGuide), disabled: guidesLocked });
             if (clipAsset?.asset_id) {
                 menuItems.push({ label: "Inspect in Gallery", action: () => this._inspectAssetInGallery(clipAsset) });
             }
@@ -24933,18 +25224,19 @@ export class EditorWidget {
             "addClipFrameToGuides", (diagnostics) => this._addClipFrameToGuidesWithinGesture(diagnostics, ...args));
     }
 
-    async _addClipFrameToGuidesWithinGesture(diagnostics, clip) {
+    async _addClipFrameToGuidesWithinGesture(diagnostics, clip, pressed = null) {
         if (!this.activeScene || !this.projectDir || !clip) return;
         if (this._isGuideTrackLocked()) {
             this._showToast("Guides track is locked");
             return;
         }
-        const dirName = this._projectDirName();
         // Frozen at the click (Run cutoff, lazy reads): the capture below waits, and
         // the guide is created where the author pressed, or not at all. A Run
-        // pressed meanwhile waits for it (R6).
-        const pressedSceneId = String(this.activeSceneId || "");
-        const pressedPlayhead = this.playhead;
+        // pressed meanwhile waits for it (R6). A menu passes the values it froze
+        // when it opened (the clip menu, the timeline pane's).
+        const dirName = pressed?.dirName || this._projectDirName();
+        const pressedSceneId = pressed ? String(pressed.sceneId || "") : String(this.activeSceneId || "");
+        const pressedPlayhead = pressed ? pressed.playhead : this.playhead;
         this._reserveRunCutoff(diagnostics, "timeline edit");
         const sourceFrame = Math.max(0, pressedPlayhead - clip.timeline_start_frame + (clip.source_in_frame || 0));
         const sourceAsset = this._getAssetForSourcePath(clip.source_path);
@@ -25045,38 +25337,8 @@ export class EditorWidget {
                 if (!originalUnplayable) notifyInfo("Captured via backend (viewport snapshot unavailable)");
             }
 
-            if (this._destroyed || this._projectDirName() !== dirName
-                    || String(this.activeSceneId || "") !== pressedSceneId) {
-                const cause = this._destroyed ? "The editor closed"
-                    : this._projectDirName() !== dirName ? "The project changed" : "The scene changed";
-                notifyWarning(`${cause} while the frame was captured, so no guide was added.`,
-                    { source: "guide-frame-dropped", transient: true });
-                return;
-            }
-            const fields = this._seedFitDefaults({
-                guide_id: this._newLocalItemId("guide"),
-                frame_index: pressedPlayhead,
-                asset_id: asset.asset_id,
-                source: "asset",
-                strength: this._defaultGuideStrength(),
-            });
-            const replacementGuard = this._guideReplacementGuard(pressedPlayhead);
-            this._pushUndo("add guide");
-            this._applyLocalCreateGuide(fields);
-            this._renderSceneAfterLocalMutation();
-            this._deferProjectBackedRefresh(["assets"], "guide_snapshot_asset");
-            await this._runSceneMutation(
-                [{ type: "create_guide", fields, expected: replacementGuard }],
-                {
-                    diagnostics,
-                    sceneId: pressedSceneId,
-                    key: `guide:${pressedSceneId}:${pressedPlayhead}:create`,
-                    label: "add guide",
-                    coalesce: false,
-                    failureMessage: (error) => error?.message
-                        || "Add guide failed — timeline restored.",
-                }
-            );
+            await this._placeGuideFromAsset(diagnostics, asset.asset_id,
+                { sceneId: pressedSceneId, playhead: pressedPlayhead, dirName });
         } catch (e) {
             // Healed by the queue's gated read (`refreshScenes`), with heal retry.
             console.warn("[Sonder] Add frame to guides failed:", e);

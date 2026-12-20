@@ -13,6 +13,7 @@ import { createClockFollower } from "./clock_follower.js";
 import { mountMediaScrubBar } from "./media_scrub_bar.js";
 import { mediaFailedToDecode } from "./media_preview_support.js";
 import { entryPlayer } from "./views_model.js";
+import { captureElementFrame } from "./pane_frame_capture.js";
 import { decodeChannel, minMaxPeaks } from "./waveform_peaks.js";
 import { EDITOR_COLORS as COLORS, FONT, SPACE, TYPE, chromeButtonCss } from "./editor_theme.js";
 
@@ -85,7 +86,7 @@ export function mountOutputMedia({ container, entry, cache, paneId, audio, fit =
         if (loaded !== was) onLoaded(loaded);
     };
     const inert = { destroy() { stage.remove(); transport.remove(); }, setFit() {}, setLink() {}, pause() {},
-        loaded: () => false, currentTime: () => 0 };
+        loaded: () => false, currentTime: () => 0, captureFrame: () => null };
     if (player === "unsupported") { condition("unsupported"); return inert; }
     if (entry.available === false) { condition("missing_file"); return inert; }
 
@@ -227,6 +228,8 @@ export function mountOutputMedia({ container, entry, cache, paneId, audio, fit =
         pause() { try { media?.pause?.(); } catch (_error) { /* detached */ } },
         loaded: () => loaded && !destroyed,
         currentTime: () => Math.max(0, Number(media?.currentTime) || 0),
+        // The frame shown now, for the pane menu (pane_frame_capture.js); null for audio.
+        captureFrame: () => (destroyed || !media ? null : captureElementFrame(media)),
         destroy() {
             if (destroyed) return;
             follower?.destroy();

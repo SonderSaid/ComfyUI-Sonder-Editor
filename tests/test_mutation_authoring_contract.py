@@ -584,6 +584,10 @@ _FORWARD_RE = re.compile(r"\bthis\.(_[\w$]*WithinGesture)\s*\(")
 UNWRAPPED_RESERVING_SCOPES = (
     "_setupTimelineEvents", "_showItemEditor", "_toggleHeaderVisibility",
     "_showGuideManagementPopup",
+    # The shared Add to Guides tail (feature break Plan A Phase 2): reached from
+    # three gestures (the clip menu, a View pane's image and frame) two levels
+    # down, so it is scanned under its own name.
+    "_placeGuideFromAsset",
 )
 
 # Every unit the scan reserves undo in, pinned so a shrinking scan cannot read
@@ -591,7 +595,7 @@ UNWRAPPED_RESERVING_SCOPES = (
 # holds two reservations and appears once.
 SCANNED_RESERVING_UNITS = (
     "_setupTimelineEvents", "_showGuideManagementPopup", "_showItemEditor",
-    "_toggleHeaderVisibility", "addClipFrameToGuides", "addLane",
+    "_toggleHeaderVisibility", "_placeGuideFromAsset", "addLane",
     # `appendReferenceMembers` left in Phase 5: an append is written by the
     # staged-item writer, which reserves the step and is scanned under
     # `writeReferenceItemFromPanel` below.

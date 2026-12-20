@@ -219,6 +219,8 @@ ROUTES: dict[str, WriteRoute] = {
     # Add Frame to Guides: `_commit_derived_image` owns the staged and published image
     # and commits a fresh load through the helper (`first_project`).
     f"POST {P}/assets/viewport_snapshot": _versioned(run_reads=False),
+    # A View pane's Add Frame to Guides (feature break Plan A): the same commit.
+    f"POST {P}/assets/output-frame": _versioned(run_reads=False),
     f"POST {P}/assets/extract_frame": _versioned(run_reads=False),
     f"PUT {P}/assets/bulk-move": _versioned(run_reads=False),
     f"POST {P}/assets/bulk-usages": _none(

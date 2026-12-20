@@ -135,7 +135,8 @@ To inspect an output, open the source menu at the top of a viewport pane and
 choose its View. A mask or processed-video View can have its own **Run**
 button, which runs that output's branch. Sampling previews update while
 generation runs. Right-click a View pane to keep its output in the gallery
-([Keeping an output](generating.md#keeping-an-output)).
+([Keeping an output](generating.md#keeping-an-output)), or to place, save or
+copy its frame ([Frames from a pane](generating.md#frames-from-a-pane)).
 
 See [Controls](controls.md) and [Output Views](generating.md#output-views)
 for the full instructions. The **Workflow** menu at the top of Controls
