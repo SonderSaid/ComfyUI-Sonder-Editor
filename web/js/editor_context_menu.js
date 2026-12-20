@@ -12,9 +12,11 @@ let sequence = 0;
 
 const isComposing = (event) => event?.isComposing === true || event?.keyCode === 229;
 
-/** Open one accessible menu stack. Returns an idempotent close function. */
+/** Open one accessible menu stack. Returns an idempotent close function.
+ *  `onClose` is called once, however the menu closes (a pick, before the pick's
+ *  action; Escape; a click outside; scroll; the next menu opening). */
 export function openContextMenu({ x = 0, y = 0, items = [], closeOnScroll = false,
-    focusFirst = false } = {}) {
+    focusFirst = false, onClose = null } = {}) {
     activeClose?.();
     // Whatever had focus when this opened. `focusFirst` moves focus INTO the
     // menu, and without giving it back a keyboard user lands on <body> after
@@ -45,6 +47,9 @@ export function openContextMenu({ x = 0, y = 0, items = [], closeOnScroll = fals
         keyOff?.();
         if (activeClose === close) activeClose = null;
         if (opener?.isConnected) opener.focus?.({ preventScroll: true });
+        if (typeof onClose === "function") {
+            try { onClose(); } catch (error) { console.warn("[Sonder] context menu onClose failed:", error); }
+        }
     };
     activeClose = close;
 

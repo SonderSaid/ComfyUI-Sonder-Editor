@@ -324,6 +324,9 @@ open.</em></p>
 
 Each workflow remembers its own panes.
 
+Right-click a pane that shows an output to add it to the gallery or save its
+file: see [Keeping an output](generating.md#keeping-an-output).
+
 <a id="safety--recovery"></a>
 Deleted assets go to the **Trash**, and missing files can be relinked: see
 [Asset lifecycle & safety](assets-and-gallery.md#asset-lifecycle--safety).
@@ -365,6 +368,7 @@ you're typing in a text field.
 | Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Undo / Redo |
 | ? | Shortcut overlay |
 | Esc | Exit fullscreen / dismiss overlay / clear selection |
+| Shift+F10 / Menu | Open the menu of the focused viewport pane |
 
 Gallery and inspect-overlay shortcuts are in
 [Assets & Gallery](assets-and-gallery.md#gallery--overlay-shortcuts). The

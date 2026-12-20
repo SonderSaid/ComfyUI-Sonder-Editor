@@ -12,6 +12,7 @@ a fresh `[Unreleased]` block.
 ## [Unreleased]
 
 ### Added
+- Right-click a View pane for **Add to Gallery**: a preview that was never saved is copied into the project, in a **Previews** folder for the scene. **Save File…** downloads it.
 - Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
 - The gallery search takes `any:` followed by words, which finds assets where one field holds them all, prompts included: `any: lora cinematic 1 on`. Each `any:` starts another clause that must match too.
 - Plain words in the gallery search also find LoRA, model and sampler names.

@@ -82,6 +82,7 @@ from .upload_streaming import (
     ensure_upload_disk_space,
     owned_staging_file,
     receive_project_upload,
+    stage_local_copies,
 )
 from .project_manager import (
     COMMIT_LOCK_WAIT_SECONDS,
@@ -187,6 +188,8 @@ from .request_receipts import RequestReceiptStore
 from . import project_write_registry
 from . import project_repair
 from . import proxy_media
+from . import output_assets
+from . import output_media
 from . import control_descriptors
 from .guide_collision import driver_window_span, resolve_execution_window, resolve_guide_collisions
 
@@ -10172,7 +10175,7 @@ def _discard_unreferenced_files(project_dir: str, paths, *,
     recoverable, a deleted file the document names is not.
 
     Used by the scene batch's derived-media ledger, `_commit_derived_image` and
-    `_streamed_import_commit`.
+    `_commit_staged_registrations` (import, Add to Gallery).
     """
     paths = [(rel_path, abs_path) for rel_path, abs_path in paths or () if abs_path]
     if not paths:
@@ -12457,70 +12460,334 @@ def _allocate_asset_id(project: TimelineProject) -> str:
     raise RuntimeError("Could not allocate a unique asset id")
 
 
-def _streamed_import_commit(project_dir: str, staged_path: str, filename: str, folder: str) -> tuple[TimelineProject, Asset]:
-    # `_commit_derived_image` publishes and registers a derived image the same way
-    # (placeholder upgrade, cleanup of an unregistered file); a fix to either belongs in both.
+def _probe_staged_media(staged_path: str) -> tuple[str, str, dict]:
+    """``(asset_type, artifact_kind, metadata)`` of a staged file; a media file that
+    cannot be probed raises (`MediaProbeError`/`ValueError`)."""
     asset_type, artifact_kind = _classify_asset_for_registration(staged_path)
     metadata = _extract_asset_media_metadata(
         staged_path,
         asset_type,
         strict=_media_asset_requires_probe(asset_type),
     )
-    first_project = load_project(project_dir)
-    rel_path, final_path = _unique_import_destination(first_project, filename)
-    candidate = Asset(
-        asset_id=_allocate_asset_id(first_project),
-        name=filename,
-        asset_type=asset_type,
-        artifact_kind=artifact_kind,
-        path=rel_path,
-    )
-    if folder:
-        candidate.folder = _normalize_asset_folder(folder)
-    _apply_uploaded_metadata(candidate, metadata, asset_type, artifact_kind, staged_path)
-    atomic_replace(staged_path, final_path)
-    candidate.media_probe_signature = _media_probe_signature(final_path)
+    return asset_type, artifact_kind, metadata
 
-    last_conflict = None
+
+@dataclass
+class _StagedRegistration:
+    """One staged file `_commit_staged_registrations` publishes and registers.
+    ``origin_key``: an added output's (`output_assets`); an earlier asset with the
+    same key makes this one ``existing_id`` instead of a second asset."""
+    staged_path: str
+    filename: str
+    folder: str
+    probe: tuple
+    generation_params: dict | None = None
+    origin_key: str = ""
+    rel_path: str = ""
+    final_path: str = ""
+    asset: Asset | None = None
+    existing_id: str = ""
+
+
+def _streamed_import_commit(project_dir: str, staged_path: str, filename: str, folder: str) -> tuple[TimelineProject, Asset]:
+    registration = _StagedRegistration(staged_path, filename, folder, _probe_staged_media(staged_path))
+    project = _commit_staged_registrations(project_dir, [registration])
+    return project, registration.asset
+
+
+def _asset_with_origin_key(project: TimelineProject, key: str, skip: Asset | None = None) -> Asset | None:
+    """The untrashed asset an earlier Add to Gallery of this output made; the lean
+    summary only, never a hydration (`output_assets.asset_origin_key`)."""
+    if not key:
+        return None
+    for asset in project.assets:
+        if asset is skip or _asset_is_trashed(asset):
+            continue
+        if output_assets.asset_origin_key(asset) == key:
+            return asset
+    return None
+
+
+def _commit_staged_registrations(project_dir: str, registrations: list) -> TimelineProject:
+    """Publish staged files at fresh `media/` paths and register them in ONE commit
+    (streamed import: one file; Add to Gallery: a batch). Each file is published
+    first; every attempt then reloads, upgrades a sync placeholder already at a
+    file's path in place (keeping its id), or adds the asset with a fresh id. An
+    added output whose origin key an untrashed asset already has (an earlier add,
+    another page's) becomes ``existing_id``: checked on every attempt, its own
+    placeholder dropped and its file removed after the commit. Until the commit is
+    known, any failure removes every published file no asset references.
+
+    An output already added in the first load is never published: concurrent adds
+    to one project hold the upload volume lock through their commit, so that load
+    decides them, and a repeat's file never sits in `media/` for a sync to find.
+    The per-attempt check stays for a writer outside that lock.
+
+    `_commit_derived_image` publishes and registers a derived image the same way
+    (placeholder upgrade, cleanup of an unregistered file); a fix to either belongs in both.
+    """
+    first_project = load_project(project_dir)
+    published: list[tuple[str, str]] = []
+    candidates: list[Asset] = []
     try:
+        for registration in registrations:
+            earlier = _asset_with_origin_key(first_project, registration.origin_key)
+            if earlier is not None:
+                registration.existing_id = earlier.asset_id
+                candidates.append(None)
+                continue
+            asset_type, artifact_kind, metadata = registration.probe
+            rel_path, final_path = _unique_import_destination(first_project, registration.filename)
+            candidate = Asset(
+                asset_id=_allocate_asset_id(first_project),
+                name=registration.filename,
+                asset_type=asset_type,
+                artifact_kind=artifact_kind,
+                path=rel_path,
+            )
+            if registration.folder:
+                candidate.folder = _normalize_asset_folder(registration.folder)
+            if registration.generation_params:
+                candidate.generation_params = copy.deepcopy(registration.generation_params)
+            _apply_uploaded_metadata(candidate, metadata, asset_type, artifact_kind, registration.staged_path)
+            atomic_replace(registration.staged_path, final_path)
+            published.append((rel_path, final_path))
+            registration.rel_path, registration.final_path = rel_path, final_path
+            candidate.media_probe_signature = _media_probe_signature(final_path)
+            candidates.append(candidate)
+
+        last_conflict = None
         for _attempt in range(3):
             current = load_project(project_dir)
             base_modified_at = str(getattr(current, "modified_at", "") or "")
-            same_path = current.asset_for_source_path(rel_path)
-            if same_path is not None:
-                # Asset sync can observe the atomically published file before the
-                # registry save. Upgrade that discovery record instead of duplicating it.
-                if _same_path_import_placeholder(same_path):
-                    preserved_id = same_path.asset_id
-                    same_path.name = candidate.name
-                    same_path.asset_type = candidate.asset_type
-                    same_path.path = candidate.path
-                    same_path.folder = candidate.folder
-                    _apply_uploaded_metadata(same_path, metadata, asset_type, artifact_kind, final_path)
-                    same_path.asset_id = preserved_id
-                    committed_asset = same_path
+            changed = False
+            for registration, candidate in zip(registrations, candidates):
+                if candidate is None:
+                    continue  # added before; nothing was published for it
+                asset_type, artifact_kind, metadata = registration.probe
+                registration.asset, registration.existing_id = None, ""
+                same_path = current.asset_for_source_path(registration.rel_path)
+                earlier = _asset_with_origin_key(current, registration.origin_key, skip=same_path)
+                if earlier is not None:
+                    # A repeat of an output already added: no second asset. Its file goes
+                    # after the commit; a sync placeholder that found it goes with it.
+                    if same_path is not None and _same_path_import_placeholder(same_path):
+                        current.remove_asset(same_path.asset_id)
+                        changed = True
+                    registration.existing_id = earlier.asset_id
+                    continue
+                if same_path is not None:
+                    # Asset sync can observe the atomically published file before the
+                    # registry save. Upgrade that discovery record instead of duplicating it.
+                    if _same_path_import_placeholder(same_path):
+                        preserved_id = same_path.asset_id
+                        same_path.name = candidate.name
+                        same_path.asset_type = candidate.asset_type
+                        same_path.path = candidate.path
+                        same_path.folder = candidate.folder
+                        _apply_uploaded_metadata(same_path, metadata, asset_type, artifact_kind,
+                                                 registration.final_path)
+                        if registration.generation_params:
+                            same_path.generation_params = copy.deepcopy(registration.generation_params)
+                        same_path.asset_id = preserved_id
+                        registration.asset = same_path
+                    else:
+                        registration.asset = same_path
                 else:
-                    committed_asset = same_path
-            else:
-                if current.get_asset(candidate.asset_id) is not None:
-                    candidate.asset_id = _allocate_asset_id(current)
-                current.add_asset(candidate)
-                committed_asset = candidate
-            if candidate.folder:
-                _ensure_asset_folder(current, candidate.folder)
+                    if current.get_asset(candidate.asset_id) is not None:
+                        candidate.asset_id = _allocate_asset_id(current)
+                    current.add_asset(candidate)
+                    registration.asset = candidate
+                if candidate.folder:
+                    _ensure_asset_folder(current, candidate.folder)
+                changed = True
+            if not changed:
+                # Every output was added before: nothing to write.
+                break
             try:
                 # This request's own commit, armed per attempt (`write_request`).
                 with write_request.commit_of_request(current.project_dir, base_modified_at):
                     save_project(current, expected_modified_at=base_modified_at)
-                return current, committed_asset
+                break
             except ProjectVersionConflict as exc:
                 last_conflict = exc
-        if last_conflict is not None:
-            raise last_conflict
-        raise RuntimeError("Import commit retry loop exhausted")
+        else:
+            if last_conflict is not None:
+                raise last_conflict
+            raise RuntimeError("Import commit retry loop exhausted")
     except Exception:
-        _discard_unreferenced_files(project_dir, [(rel_path, final_path)])
+        _discard_unreferenced_files(project_dir, published)
         raise
+    _discard_unreferenced_files(
+        project_dir, [(registration.rel_path, registration.final_path)
+                      for registration in registrations if registration.existing_id and registration.final_path],
+        committed=current)
+    return current
+
+
+def _output_project_role(project: TimelineProject, path: str) -> tuple[str, Asset | None]:
+    """Whether a run output's file is already this project's, by real path:
+    ``("media", asset)`` for a file in its media (``asset`` None when no untrashed
+    asset is registered there yet), ``("bridge", asset)`` for a Save Bridge cache
+    file (``asset`` the one the bridge registered for it, if found), ``("project",
+    None)`` elsewhere in the project folder, ``("", None)`` outside it."""
+    try:
+        real = os.path.realpath(path)
+        root = os.path.realpath(project.project_dir)
+        if os.path.commonpath([os.path.normcase(root), os.path.normcase(real)]) != os.path.normcase(root):
+            return "", None
+    except (OSError, ValueError):
+        return "", None
+
+    def within(base: str) -> bool:
+        try:
+            return os.path.commonpath([os.path.normcase(base), os.path.normcase(real)]) == os.path.normcase(base)
+        except ValueError:
+            return False
+
+    media_root = project_media_root(project)
+    media_real = os.path.realpath(media_root) if media_root else ""
+    if media_real and within(media_real):
+        rel = "media/" + os.path.relpath(real, media_real).replace("\\", "/")
+        asset = _project_asset_for_source_path(project, rel)
+        return "media", (asset if asset is not None and not _asset_is_trashed(asset) else None)
+    if within(os.path.realpath(os.path.join(project.project_dir, "cache", "bridge_out"))):
+        return "bridge", _bridge_registered_asset(project, real)
+    return "project", None
+
+
+# How far back a Save Bridge cache file's registered asset is looked for: the bridge
+# registers within moments of its run, and its cache files go after a minute.
+_BRIDGE_LOOKBACK_ASSETS = 256
+
+
+def _bridge_registered_asset(project: TimelineProject, path: str) -> Asset | None:
+    """The asset a Save Bridge registered for one of its cache files: the bridge
+    publishes by hard link, so the media file is the same file. None when the bridge
+    copied instead, or has not registered it yet."""
+    extension = os.path.splitext(path)[1].lower()
+    for asset in reversed(project.assets[-_BRIDGE_LOOKBACK_ASSETS:]):
+        if _asset_is_trashed(asset) or os.path.splitext(str(asset.path or ""))[1].lower() != extension:
+            continue
+        media_path = project_media_path(project, asset.path, purpose="bridge asset lookup", log=False)
+        try:
+            if media_path and os.path.samefile(media_path, path):
+                return asset
+        except OSError:
+            continue
+    return None
+
+
+def _plan_output_adds(project: TimelineProject, items: list, scene_hint: str, title_hint: str) -> list[dict]:
+    """What Add to Gallery does with each requested output, in request order:
+    ``state`` "new" (copy it), "existing" (``asset_id``), "same_as" (a repeat of item
+    ``twin`` of this request) or "refused" (``code``). Blocking: stats, history."""
+    from stat import S_ISREG
+
+    from .run_output_routes import _file_path
+
+    plans: list[dict] = []
+    seen: dict[str, int] = {}
+    taken: dict[str, set] = {}  # folder -> display names in use, this batch included
+    for index, raw in enumerate(items):
+        plan: dict = {"position": 0, "state": "refused", "code": ""}
+        plans.append(plan)
+        position = raw.get("position") if isinstance(raw, dict) else None
+        if isinstance(position, bool) or not isinstance(position, int) \
+                or not 1 <= position <= output_media.MAX_ENTRIES_PER_NODE:
+            raise ValueError(f"items[{index}].position must be 1 to {output_media.MAX_ENTRIES_PER_NODE}")
+        plan["position"] = position
+        file = output_media.clean_file(raw.get("file"))
+        path = _file_path(file) if file is not None else None
+        if file is None or not path:
+            plan["code"] = "invalid_file"
+            continue
+        try:
+            info = os.lstat(path)
+        except OSError:
+            plan["code"] = "missing_file"
+            continue
+        if not S_ISREG(info.st_mode) or _is_reparse_entry(path):
+            plan["code"] = "missing_file"
+            continue
+        resolved = output_assets.resolve(raw.get("prompt_id"), raw.get("source"), file)
+        if resolved is None:
+            plan["code"] = "not_in_run"
+            continue
+        role, asset = _output_project_role(project, path)
+        if role in {"media", "bridge"} or resolved.class_type in output_assets.SAVE_NODE_CLASSES:
+            # Saved already: by a Sonder save node, or a Save Bridge's external saver.
+            if asset is not None:
+                plan.update(state="existing", asset_id=asset.asset_id)
+            else:
+                plan["code"] = "saved_by_save_node"
+            continue
+        revision = f"{info.st_size}:{info.st_mtime_ns}"
+        shown = raw.get("revision")
+        if (isinstance(shown, str) and shown and shown != revision) or \
+                (resolved.held_stat and tuple(resolved.held_stat) != (info.st_size, info.st_mtime_ns)):
+            # The file was rewritten since the pane (or the hold) showed it: its bytes
+            # are not that run's output, so they would carry false provenance.
+            plan["code"] = "changed"
+            continue
+        key = output_assets.origin_key(resolved.prompt_id, resolved.source, file, revision)
+        earlier = _asset_with_origin_key(project, key)
+        if earlier is not None:
+            plan.update(state="existing", asset_id=earlier.asset_id)
+            continue
+        if key in seen:
+            plan.update(state="same_as", twin=seen[key])
+            continue
+        seen[key] = index
+        scene = output_assets.scene_of(resolved, project, scene_hint)
+        title = resolved.title or title_hint or "output"
+        extension = os.path.splitext(file["filename"])[1].lower()
+        extension = extension if len(extension) <= 16 else ""
+        folder = output_assets.asset_folder(scene)
+        if folder not in taken:
+            taken[folder] = {asset.name for asset in project.assets
+                             if not _asset_is_trashed(asset) and (asset.folder or "") == folder}
+        name = output_assets.display_name(title, project, scene, resolved.finished_at, position, extension)
+        if name in taken[folder]:
+            # Two nodes with one title in one run: the node id tells them apart.
+            stem = name[:len(name) - len(extension)] if extension else name
+            name = f"{stem}_{output_media_safe_token(resolved.source)}{extension}"
+            suffix = 2
+            while name in taken[folder]:
+                name = f"{stem}_{output_media_safe_token(resolved.source)}-{suffix}{extension}"
+                suffix += 1
+        taken[folder].add(name)
+        plan.update(state="new", path=path, resolved=resolved, scene=scene, revision=revision, key=key,
+                    folder=folder, name=name, stat=(info.st_size, info.st_mtime_ns))
+    return plans
+
+
+def output_media_safe_token(value) -> str:
+    """A node id as a name part: letters, digits, `-` and `_` only."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", str(value or "")).strip("-")[:32] or "node"
+
+
+def _output_registrations(project: TimelineProject, fresh: list[dict], staged: list) -> list[_StagedRegistration]:
+    """The staged outputs to register, each probed and with its provenance; an item
+    that was not staged or cannot be probed keeps its own code. Blocking."""
+    registrations = []
+    for plan, copied in zip(fresh, staged):
+        if copied.code or not copied.path:
+            plan["code"] = copied.code or "missing_file"
+            continue
+        try:
+            probe = _probe_staged_media(copied.path)
+        except (ValueError, MediaProbeError) as exc:
+            logger.info("Add to Gallery: an output could not be probed: %s", exc)
+            plan["code"] = "probe_failed"
+            continue
+        params = output_assets.build_params(plan["resolved"], project, plan["scene"], copied.path,
+                                            plan["revision"], plan["key"])
+        registration = _StagedRegistration(copied.path, plan["name"], plan["folder"], probe,
+                                           generation_params=params, origin_key=plan["key"])
+        plan["registration"] = registration
+        registrations.append(registration)
+    return registrations
 
 
 def _derived_image_conflict_response() -> web.Response:
@@ -12568,8 +12835,8 @@ def _commit_derived_image(request: web.Request, route_key: str, route_project: T
     fresh load is overwritten by attempt 1, as any non-bumping save can be; this route's
     asset is then the only one at the path.
 
-    `_streamed_import_commit` publishes and registers an upload the same way (placeholder
-    upgrade, cleanup of an unregistered file); a fix to either belongs in both.
+    `_commit_staged_registrations` publishes and registers an upload the same way
+    (placeholder upgrade, cleanup of an unregistered file); a fix to either belongs in both.
     """
     project_dir = route_project.project_dir
     with owned_staging_file(media_dir, filename) as staged_path:
@@ -12856,6 +13123,43 @@ def _regenerate_thumbnail_if_current(project_dir: str, asset_id: str, expected_s
                     os.remove(temp_path)
                 except OSError:
                     pass
+
+
+def _thumbnails_for_new_assets(project: TimelineProject, assets: list) -> None:
+    """Thumbnails for assets the caller's own commit just registered, read from that
+    commit's project: no reloads. `_regenerate_thumbnail_if_current` reloads three
+    times per asset, about a second each on a large project (a three-image Add to
+    Gallery on the Testground project spent 12 s there). The file's probe signature
+    is still checked before and after ffmpeg, so a file replaced meanwhile keeps no
+    stale thumbnail. A thumbnail that is not made here is made on demand by the
+    thumbnail route."""
+    for asset in assets:
+        if asset.asset_type not in {"video", "image", "audio"}:
+            continue
+        try:
+            with _asset_cache_lock(project, asset):
+                source_path = _asset_abspath(project, asset)
+                thumb_path = _asset_thumbnail_path(project, asset)
+                if not source_path or not thumb_path or os.path.isfile(thumb_path):
+                    continue
+                expected = asset.media_probe_signature
+                if not expected or _media_probe_signature(source_path) != expected:
+                    continue
+                os.makedirs(os.path.dirname(thumb_path), exist_ok=True)
+                temp_path = f"{thumb_path}.{uuid.uuid4().hex}.tmp.png"
+                try:
+                    if (ensure_thumbnail(asset.asset_type, source_path, temp_path)
+                            and _media_probe_signature(source_path) == expected):
+                        atomic_replace(temp_path, thumb_path)
+                finally:
+                    if os.path.isfile(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+        except Exception:
+            logger.warning("Could not write an added output's thumbnail; it is made on demand",
+                           exc_info=True)
 
 
 def _delete_asset_cache_files_locked(project: TimelineProject, asset: Asset) -> None:
@@ -14781,6 +15085,94 @@ if routes is not None:
         # Multipart only: the server-path JSON body (a file already inside ComfyUI's
         # input folder) was retired in write pipeline 1a; no client sent it.
         return _json_error("Content-Type must be multipart/form-data", 415)
+
+    @routes.post("/sonder-editor/project/{project_id}/assets/from-output")
+    async def api_add_outputs_to_gallery(request: web.Request) -> web.Response:
+        """Add to Gallery: copy run outputs a View pane shows into the project.
+
+        Body ``{items: [{prompt_id, source, file, position, revision?}], scene_id, title}``.
+        Each item is found by its file among the run's outputs (`output_assets.resolve`);
+        ``revision``, the bytes the pane showed, refuses a file rewritten since
+        (``changed``). The answer has one result per item, ``{position, asset_id?,
+        existing?, code?}``.
+        New assets are registered in one commit (`_commit_staged_registrations`).
+        """
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _json_error("Invalid JSON body", 400)
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list) or not body["items"]:
+            return _json_error("items is required", 400)
+        if len(body["items"]) > output_media.MAX_ENTRIES_PER_NODE:
+            return web.json_response({"error": "Too many outputs in one request.", "code": "too_many"}, status=413)
+        try:
+            # The body names run outputs, not a project version: like an import, the
+            # commit owns its preconditions (it reloads, and checks origin keys).
+            project = await run_project_io(
+                _load_project_from_request, request,
+                repair_missing_frames=False, version_checked=False,
+            )
+        except FileNotFoundError as e:
+            return _json_error(str(e), 404)
+        media_dir = project_media_root(project)
+        if not media_dir:
+            return _json_error("Invalid project media directory", 400)
+        try:
+            plans = await asyncio.to_thread(
+                _plan_output_adds, project, body["items"],
+                str(body.get("scene_id") or "")[:128], str(body.get("title") or "")[:200])
+        except ValueError as e:
+            return _json_error(str(e), 400)
+
+        fresh = [plan for plan in plans if plan["state"] == "new"]
+        committed = project
+        try:
+            if fresh:
+                async with stage_local_copies([(plan["path"], plan["name"], plan["stat"]) for plan in fresh],
+                                              media_dir) as staged:
+                    registrations = await asyncio.to_thread(_output_registrations, project, fresh, staged)
+                    if registrations:
+                        committed = await run_project_io(_commit_staged_registrations, project.project_dir,
+                                                         registrations)
+                        _remember_request_project(request, committed)
+        except UploadRequestError as exc:
+            return web.json_response({"error": exc.message, "code": "insufficient_storage" if exc.status == 507
+                                      else "staging_failed"}, status=exc.status)
+        except ProjectVersionConflict:
+            # After the files were published: coded, never the middleware's
+            # `project_version_conflict`, which the browser's helper resends.
+            return web.json_response({"error": "The project changed while the outputs were added. Try again.",
+                                      "code": "output_add_conflict"}, status=409)
+
+        results, payloads, new_assets = [], [], []
+        for plan in plans:
+            result = {"position": plan["position"]}
+            registration = plan.get("registration")
+            if plan["state"] == "same_as":
+                # A repeat of an earlier item of this request: that item's answer.
+                twin = results[plan["twin"]]
+                if twin.get("asset_id"):
+                    result.update(asset_id=twin["asset_id"], existing=True)
+                else:
+                    result["code"] = twin.get("code") or "not_added"
+            elif registration is not None and registration.asset is not None:
+                result["asset_id"] = registration.asset.asset_id
+                new_assets.append(registration.asset)
+            elif registration is not None and registration.existing_id:
+                result.update(asset_id=registration.existing_id, existing=True)
+            elif plan.get("asset_id"):
+                result.update(asset_id=plan["asset_id"], existing=True)
+            else:
+                result["code"] = plan.get("code") or "not_added"
+            results.append(result)
+        for asset in new_assets:
+            if asset.asset_type == "video":
+                proxy_media.enqueue_after_commit(committed.project_dir, [asset.asset_id])
+        if new_assets:
+            await asyncio.to_thread(_thumbnails_for_new_assets, committed, new_assets)
+        for asset in new_assets:
+            payloads.append(await run_project_io(_asset_payload, committed, asset))
+        return web.json_response({"items": results, "assets": payloads}, status=201 if new_assets else 200)
 
     @routes.post("/sonder-editor/project/{project_id}/assets/folders")
     async def api_create_asset_folder(request: web.Request) -> web.Response:

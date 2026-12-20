@@ -411,6 +411,42 @@ def entries_from_history(entry: dict, stone: dict) -> dict:
             "outcome": stone.get("outcome", ""), "recovered": True, "sources": sources}
 
 
+def entry_for(prompt_id: Any, source: Any, identity: Any) -> dict | None:
+    """One output a run published, matched by file identity: from the kept run, else
+    from a hold of it (a hold outlives its run's data). ``{"entry", "found_in",
+    "editors", "editor_context"}``, copies; None when neither has it.
+
+    No owner check, unlike the reads above: Add to Gallery (``output_assets``) names
+    the exact run, node and file, which ``/view`` and ``/history`` already serve to
+    any page on this ComfyUI. Isolation keeps a result from landing in another host
+    by mistake; a request that names the file cannot land there by mistake.
+    Identity is the file, never the entry's index: the kept run re-indexes a
+    source's entries to their slot position, while history keeps channel order. A
+    hold's answer also carries its ``stat``, the bytes it showed.
+    """
+    prompt_id, source = str(prompt_id or ""), str(source or "")
+    identity = tuple(identity) if isinstance(identity, (list, tuple)) else None
+    if not prompt_id or not source or identity is None:
+        return None
+    with _LOCK:
+        data = _DATA.get(prompt_id)
+        slot = (data or {}).get("nodes", {}).get(source)
+        for entry in (slot or {}).get("entries") or ():
+            if output_media.file_identity(entry) == identity:
+                editors = list(data["source_editors"].get(source) or ())
+                contexts = {key: data["editor_context"][key] for key in editors if key in data["editor_context"]}
+                return {"entry": dict(entry), "found_in": "run", "editors": editors,
+                        "editor_context": copy.deepcopy(contexts) or None}
+        for item in _HOLDS.values():
+            if (item["prompt_id"] == prompt_id and item["source"] == source
+                    and output_media.file_identity(item["entry"]) == identity):
+                contexts = item.get("editor_context") or None
+                return {"entry": dict(item["entry"]), "found_in": "hold",
+                        "editors": list(contexts or ()), "editor_context": copy.deepcopy(contexts),
+                        "stat": tuple(item["stat"]) if item.get("stat") else None}
+    return None
+
+
 # --- Holds ------------------------------------------------------------------------
 
 def hold(owners: Iterable[tuple], owner: tuple, prompt_id: str, source: str, index: int, stat: tuple | None) -> tuple[str, str]:

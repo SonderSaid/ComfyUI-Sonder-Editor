@@ -241,7 +241,7 @@ def test_there_is_no_bare_route_kind():
 # new one, of any kind, is a reviewed edit here, never only a registry entry. (A bare
 # save registered as `self_reload` would otherwise pass every other check.)
 FROZEN_SELF_COMMITTING = {
-    "self_reload": {f"POST {P}/assets/sync", f"POST {P}/assets/import",
+    "self_reload": {f"POST {P}/assets/sync", f"POST {P}/assets/import", f"POST {P}/assets/from-output",
                     f"POST {P}/assets/{{asset_id}}/replace", f"PUT {SCENE}/restore"},
     "create_or_configure": {"POST /sonder-editor/project"},
     "repair_digest": {f"POST {P}/storage/repair"},
@@ -256,7 +256,7 @@ FROZEN_WRITERS = {
         "server.project_repair:repair_storage",
         "server.routes:_save_versioned_sync_phase",
         "server.routes:_commit_sync_purge",
-        "server.routes:_streamed_import_commit",
+        "server.routes:_commit_staged_registrations",
         "server.routes:_streamed_replace_commit",
         "server.routes:api_restore_scene",
         "server.routes:_load_project_from_request",

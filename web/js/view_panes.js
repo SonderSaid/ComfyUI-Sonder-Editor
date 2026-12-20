@@ -19,6 +19,7 @@ import { mountSamplingMedia } from "./sampling_pane_media.js";
 import { mountDriverPainter, mountGuidesPainter } from "./editor_source_followers.js";
 import { fileKey } from "./output_media_cache.js";
 import { EDITOR_COLORS as COLORS, FONT, RADIUS, SPACE, THEME, TYPE, segmentCss, setButtonDisabled, setButtonVariant } from "./editor_theme.js";
+import { PRIORITY as KEY_PRIORITY, register as registerKeyboardConsumer } from "./keyboard_ownership.js";
 
 const ZOOM_SAVE_MS = 300;
 const INSPECT_TITLE = "Open in the inspect overlay. Compare it there with another pane of the same kind";
@@ -74,7 +75,12 @@ function contentKey(model) {
 // `onInspect(index, {startTime, models})` opens a pane's media in the inspect
 // overlay (its promise settles once it opened or failed); without it there is no
 // button. `onModels(models)` hears the visible panes' models after each render.
-export function mountViewPanes({ root, header, coordinator, cache, audio, sourceHost, placeComposite, onInspect = null, onModels = () => {} }) {
+// `onContextMenu(index, {x, y, model, keyboard})` opens the pane menu and says
+// whether it did (view_pane_menu.js); a pane it declines, or a Shift +
+// right-click, keeps the browser's own menu. Shift+F10 and the Menu key open it
+// on a focused pane.
+export function mountViewPanes({ root, header, coordinator, cache, audio, sourceHost, placeComposite, onInspect = null, onModels = () => {},
+    onContextMenu = null }) {
     let destroyed = false;
     let models = []; // the visible panes' models, from the last render
     let inspecting = null; // {index}: an Inspect still opening
@@ -179,6 +185,16 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
             + `padding:2px ${SPACE.s1}px;font:${TYPE.t11}px ${FONT.sans};color:${COLORS.textSecondary};`);
         const body = make("div", undefined, "position:relative;flex:1 1 auto;min-height:0;display:flex;flex-direction:column;"
             + "align-items:stretch;justify-content:center;overflow:hidden;background:#000;");
+        body.dataset.sonderPaneBody = String(index);
+        if (onContextMenu) {
+            // Focusable, so Shift+F10 and the Menu key can open its menu.
+            body.tabIndex = 0;
+            body.style.outlineOffset = "-2px";
+            body.addEventListener("contextmenu", event => {
+                if (event.shiftKey) return; // the browser's own menu
+                if (openPaneMenu(index, { x: event.clientX, y: event.clientY })) event.preventDefault();
+            });
+        }
         const sourceButton = button("", "Choose what this pane shows");
         sourceButton.dataset.sonderPaneSource = String(index);
         sourceButton.setAttribute("aria-haspopup", "menu");
@@ -201,6 +217,43 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
             inspect: null, model: null };
         return cells[index];
     }
+
+    function openPaneMenu(index, { x, y, keyboard = false }) {
+        const model = cells[index]?.model;
+        if (!onContextMenu || !model || destroyed) return false;
+        try {
+            return !!onContextMenu(index, { x, y, model, keyboard });
+        } catch (error) {
+            console.warn("[Sonder] pane menu failed:", error);
+            return false;
+        }
+    }
+
+    // The Menu key also fires `contextmenu` when it is released (Windows), on
+    // whatever has focus by then, our menu's first row: that one event is
+    // swallowed, or the browser's own menu would open over ours.
+    let swallowMenuUntil = 0;
+    const swallowKeyMenu = event => {
+        if (!swallowMenuUntil || performance.now() > swallowMenuUntil) return;
+        swallowMenuUntil = 0;
+        event.preventDefault();
+        event.stopPropagation();
+    };
+    if (onContextMenu) document.addEventListener("contextmenu", swallowKeyMenu, true);
+    const keyOff = onContextMenu ? registerKeyboardConsumer({
+        id: `view-panes-menu-${Math.random().toString(36).slice(2)}`,
+        priority: KEY_PRIORITY.EDITOR,
+        keydown: event => {
+            if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return false;
+            const focused = document.activeElement;
+            const index = cells.findIndex(entry => entry && entry.body === focused);
+            if (index < 0) return false;
+            const rect = focused.getBoundingClientRect();
+            const opened = openPaneMenu(index, { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, keyboard: true });
+            if (opened && event.key === "ContextMenu") swallowMenuUntil = performance.now() + 1000;
+            return opened;
+        },
+    }) : () => {};
 
     function destroyContent(entry) {
         try { entry.content?.destroy(); } catch (error) { console.warn("[Sonder] pane teardown failed:", error); }
@@ -543,6 +596,8 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
             if (destroyed) return;
             destroyed = true;
             unsubscribeAudio();
+            keyOff();
+            document.removeEventListener("contextmenu", swallowKeyMenu, true);
             if (frame !== null) cancelAnimationFrame(frame);
             closePicker();
             for (const timer of zoomTimers.values()) clearTimeout(timer);

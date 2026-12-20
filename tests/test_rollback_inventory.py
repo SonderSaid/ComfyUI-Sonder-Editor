@@ -131,6 +131,8 @@ ROLLBACK_SITES = {
     "editor_widget.js::_addClipFrameToGuidesWithinGesture::_runSceneMutation::1": HEAL,
     "editor_widget.js::_addClipFrameToGuidesWithinGesture::_runVersionedProjectMutation::1": NO_PAINT,
     "editor_widget.js::_addClipFrameToGuidesWithinGesture::_runVersionedProjectMutation::2": NO_PAINT,
+    # Add to Gallery from a View pane: only the pane's "Adding…" label, cleared in `finally`.
+    "editor_widget.js::_addViewOutputsToGalleryWithinGesture::_runVersionedProjectMutation::1": NO_PAINT,
     "editor_widget.js::_replaceClipSource::_runSceneMutation::1": HEAL,
     "editor_widget.js::_replaceAudioSource::_runSceneMutation::1": HEAL,
     "editor_widget.js::_replaceGuideImage::_updateItemProperty::1": HEAL,

@@ -265,6 +265,13 @@ def parity_cases():
                  "expect": "same", "assets": [], "assets_loaded": True})
     rows.append({"name": "a new unlinked track before assets load", "scene": _with(base, add_take(False)), "content": record,
                  "expect": "unknown", "assets": [], "assets_loaded": False})
+    # An output added from a View (Add to Gallery) has provenance but is the user's audio.
+    added = _with(base, lambda s: s["audio_tracks"].append(
+        {"track_id": "p1", "source_path": "media/ab12cd34_Preview.wav", "timeline_start_frame": 0, "timeline_end_frame": 20}))
+    rows.append({"name": "an added preview's audio placed in the range", "scene": added, "content": record, "expect": "changed",
+                 "assets": [{"path": "media/ab12cd34_Preview.wav", "has_provenance": True,
+                             "generation_summary": {"has_embedded_workflow": False, "output_origin_key": "k" * 32}}],
+                 "assets_loaded": True})
     return rows
 
 

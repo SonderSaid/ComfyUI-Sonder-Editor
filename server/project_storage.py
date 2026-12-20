@@ -156,7 +156,14 @@ def has_generation_provenance(asset):
 def generation_summary(params):
     export = params.get("editor_export", {})
     flag = export.get("has_embedded_workflow") if isinstance(export, dict) else None
-    return {"has_embedded_workflow": flag if isinstance(flag, bool) else None}
+    summary = {"has_embedded_workflow": flag if isinstance(flag, bool) else None}
+    # An output added from a View (Add to Gallery): its origin key, so a repeat add is
+    # found without hydrating (`output_assets`). Absent on every other asset.
+    origin = params.get("output_origin")
+    key = origin.get("key") if isinstance(origin, dict) else None
+    if isinstance(key, str) and key:
+        summary["output_origin_key"] = key
+    return summary
 
 
 def provenance_revision(params, summary, descriptor=None):

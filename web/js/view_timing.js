@@ -258,13 +258,15 @@ export function contentStatus(scene, content, helpers = {}) {
         const id = String(track?.track_id || "");
         if (present.has(id)) { audio.push(track); continue; }
         if (linkedToIgnored.has(id)) continue;
-        // A new track: a take's audio (its asset has provenance) or the user's.
+        // A new track: a take's audio (its asset has provenance) or the user's. An
+        // output added from a View (Add to Gallery, `output_origin_key` in its lean
+        // summary) has provenance too, but placing it is the user's edit.
         if (!overlap(track, content.window)) continue;
         if (!helpers.assetsLoaded) return "unknown";
         const asset = helpers.assetForSourcePath?.(track.source_path) || null;
         // Not in the asset list yet (a take's audio lands before the list refreshes).
         if (!asset) return "unknown";
-        if (asset.has_provenance) continue;
+        if (asset.has_provenance && !asset.generation_summary?.output_origin_key) continue;
         audio.push(track);
     }
     const kept = clips.filter(clip => !ignoredClips.has(String(clip?.clip_id || "")));

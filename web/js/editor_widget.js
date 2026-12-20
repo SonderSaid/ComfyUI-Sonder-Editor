@@ -692,6 +692,7 @@ import { createAudioOwnership } from "./audio_ownership.js";
 import { createOutputMediaCache } from "./output_media_cache.js";
 import { createViewsCoordinator } from "./views_coordinator.js";
 import { mountViewPanes } from "./view_panes.js";
+import { BRIDGE_NOT_FOUND_TEXT, addFailureText, addRefusalText, addableEntry, addedOutputKey, addingKey, projectPathKey, outputItem, paneMenuItems, projectFileRole } from "./view_pane_menu.js";
 import { normalizeSource as normalizeViewSource } from "./view_timing.js";
 import { viewUrl } from "./comfy_view_url.js";
 
@@ -3471,8 +3472,9 @@ export class EditorWidget {
         }
         this.assets = { video: [], image: [], audio: [], artifact: [] };
         this._pathToAsset = {};
-        // Output Views' normalized lookup is rebuilt from this list on demand.
+        // Output Views' normalized lookups are rebuilt from this list on demand.
         this._viewsAssetIndex = null;
+        this._projectPathIndex = null;
         this._viewsAssetsLoaded = true;
         for (const asset of (data?.assets || [])) {
             if (this.assets[asset.asset_type]) {
@@ -6057,8 +6059,189 @@ export class EditorWidget {
             placeComposite: (body, options) => this._placeComposite(body, options),
             onInspect: (index, request) => this._inspectViewPane(index, request),
             onModels: (models) => this._viewInspect?.session.refresh(models),
+            onContextMenu: (index, request) => this._openViewPaneMenu(index, request),
         });
         coordinator.setVisible(true);
+    }
+
+    // ── Viewport pane menu (feature break Plan A, view_pane_menu.js) ─────────
+
+    /** A pane's right-click (or Shift+F10 / Menu) menu; false when it offers nothing,
+     *  so the browser's own menu shows. */
+    _openViewPaneMenu(index, { x = 0, y = 0, model = null, keyboard = false } = {}) {
+        if (this._destroyed || !model) return false;
+        const items = paneMenuItems(model, {
+            role: (entry) => projectFileRole(entry?.file, this._projectDirName()),
+            inGallery: (entry) => this._viewOutputAssetId(model, entry),
+            adding: !!this._viewPaneAdding?.has(addingKey(index, model)),
+        });
+        if (!items.length) return false;
+        const rows = items.map((item) => item.type === "separator" ? item : {
+            label: item.label,
+            disabled: !!item.disabled,
+            hint: item.disabled && item.reason && item.reason !== item.label ? item.reason : "",
+            action: () => this._onViewPaneMenuPick(index, item.id, model),
+        });
+        this._contextMenuClose?.();
+        this._contextMenuClose = openContextMenu({ x, y, items: rows, focusFirst: keyboard, closeOnScroll: true });
+        return true;
+    }
+
+    /** The asset a pane entry's file already is: a file in this project's media, or
+     *  one this page added (dropped once that asset is gone or trashed); "" otherwise.
+     *  The server's `existing` answer covers adds made from another page. */
+    _viewOutputAssetId(model, entry) {
+        const role = projectFileRole(entry?.file, this._projectDirName());
+        if (role.role === "media") {
+            const asset = this._assetForProjectPath(role.sourcePath);
+            return asset && !asset.trashed_at ? asset.asset_id : "";
+        }
+        const key = addedOutputKey(model?.result?.prompt_id, model?.view?.path, entry);
+        const assetId = key ? this._addedViewOutputs?.get(key) || "" : "";
+        if (!assetId) return "";
+        const asset = this._findAssetById(assetId);
+        if (!asset || asset.trashed_at) {
+            this._addedViewOutputs.delete(key);
+            return "";
+        }
+        return assetId;
+    }
+
+    /** The asset at a project-relative path however it is spelled (`projectPathKey`).
+     *  Rebuilt with the asset list. */
+    _assetForProjectPath(path) {
+        if (!path) return null;
+        if (!this._projectPathIndex) {
+            this._projectPathIndex = new Map();
+            for (const asset of Object.values(this._pathToAsset || {})) {
+                if (asset?.path) this._projectPathIndex.set(projectPathKey(asset.path), asset);
+            }
+        }
+        return this._projectPathIndex.get(projectPathKey(path)) || null;
+    }
+
+    _onViewPaneMenuPick(index, id, model) {
+        const entry = model?.entry;
+        if (!entry) return;
+        if (id === "reveal") {
+            this._revealGalleryAsset(this._viewOutputAssetId(model, entry));
+        } else if (id === "save-file") {
+            this._saveViewOutputFile(entry);
+        } else if (id === "add" || id === "add-this" || id === "bridge-reveal") {
+            void this._addViewOutputsToGallery(index, model,
+                [{ entry, position: (model.itemIndex || 0) + 1 }], { revealOnly: id === "bridge-reveal" });
+        } else if (id === "add-all") {
+            const picked = (model.entries || []).map((item, i) => ({ entry: item, position: i + 1 }))
+                .filter(({ entry: item }) => addableEntry(item));
+            void this._addViewOutputsToGallery(index, model, picked);
+        }
+    }
+
+    _revealGalleryAsset(assetId) {
+        if (!assetId || this._destroyed) return;
+        this._assetGallery?.revealAsset?.(assetId, { focusList: true, scrollIntoView: true });
+    }
+
+    /** Save File…: the browser downloads the output from ComfyUI's `/view`. */
+    _saveViewOutputFile(entry) {
+        if (!entry?.file?.filename) return;
+        const link = document.createElement("a");
+        link.href = viewUrl(entry.file, (path) => api.apiURL(path));
+        link.download = entry.file.filename;
+        link.rel = "noopener";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+    }
+
+    /** Add to Gallery: copy a pane's outputs into the project (`POST assets/from-output`),
+     *  into `Previews/<scene>`. One notice with Reveal, the exception to "no routine
+     *  success toasts": the result lands out of view. Failures: one warning. */
+    _addViewOutputsToGallery(index, model, picked, options = {}) {
+        return this._withMutationGesture("viewOutputAdd",
+            (diagnostics) => this._addViewOutputsToGalleryWithinGesture(diagnostics, index, model, picked, options));
+    }
+
+    async _addViewOutputsToGalleryWithinGesture(diagnostics, index, model, picked, { revealOnly = false } = {}) {
+        if (!this.projectDir || !picked?.length) return;
+        const adding = (this._viewPaneAdding ||= new Set());
+        const addKey = addingKey(index, model);
+        if (adding.has(addKey)) return;
+        const dirName = this._projectDirName();
+        const items = picked.map(({ entry, position }) => outputItem(model, entry, position));
+        adding.add(addKey);
+        this._viewPanes?.update();
+        let sent;
+        try {
+            // Not resent: a conflict comes after the files were published (`output_add_conflict`).
+            sent = await this._runVersionedProjectMutation(
+                `/sonder-editor/project/${encodeURIComponent(dirName)}/assets/from-output`,
+                this._withMutationDiagnosticHeaders({
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ items, scene_id: String(this.activeSceneId || ""),
+                        title: String(model.view?.title || "") }),
+                }, diagnostics),
+                { projectId: dirName, retryOnConflict: false, maxAttempts: 1,
+                    owner: diagnostics?.owner || this._writeOwner });
+        } catch (error) {
+            console.warn("[Sonder] Add to Gallery failed:", error);
+            if (!this._destroyed) {
+                notifyWarning(addFailureText(error), { source: "view-add-gallery", detail: projectErrorDetail(error) });
+            }
+            return;
+        } finally {
+            adding.delete(addKey);
+            this._viewPanes?.update();
+        }
+        // Another project opened while this was sent: its answer is not this page's
+        // to adopt, nor its assets to read.
+        if (this._destroyed || this._projectDirName() !== dirName) return;
+        const results = Array.isArray(sent?.payload?.items) ? sent.payload.items : [];
+        const added = (this._addedViewOutputs ||= new Map());
+        results.forEach((result, i) => {
+            const key = addedOutputKey(model.result?.prompt_id, model.view?.path, picked[i]?.entry);
+            if (key && result?.asset_id) added.set(key, result.asset_id);
+        });
+        const fresh = results.filter((result) => result?.asset_id && !result.existing);
+        const known = results.filter((result) => result?.asset_id && result.existing);
+        const failed = results.filter((result) => !result?.asset_id);
+        if (fresh.length) {
+            // The asset read below adopts this request's commit (write pipeline Phase 2).
+            this._deferOwnWrite(sent, ["assets"]);
+            await this._fetchAssets();
+        } else {
+            // Nothing was written: the answer is applied as it is.
+            this._adoptOwnWrite(sent);
+            // An add from another page is read in, so Reveal finds it.
+            if (known.some((result) => !this._findAssetById(result.asset_id))) await this._fetchAssets();
+        }
+        if (this._destroyed || this._projectDirName() !== dirName) return;
+        this._viewPanes?.update();
+        const first = (fresh[0] || known[0])?.asset_id || "";
+        if (revealOnly && first) {
+            this._revealGalleryAsset(first);
+        } else if (fresh.length) {
+            const folder = sent.payload?.assets?.[0]?.folder || "Previews";
+            const what = fresh.length === 1 ? "Added" : `Added ${fresh.length} outputs`;
+            notifySuccess(`${what} to ${folder}`, {
+                source: "view-add-gallery",
+                actions: [{ label: "Reveal", fn: () => this._revealGalleryAsset(first) }],
+            });
+        } else if (known.length && !failed.length) {
+            notifyInfo(known.length === 1 ? "Already in the gallery." : "These outputs are already in the gallery.", {
+                source: "view-add-gallery",
+                actions: [{ label: "Reveal", fn: () => this._revealGalleryAsset(first) }],
+            });
+        }
+        if (failed.length) {
+            const text = results.length === 1
+                ? `This output ${addRefusalText(failed[0].code)}.`
+                : `${failed.length} of ${results.length} outputs were not added: `
+                    + failed.map((result) => `#${result.position} ${addRefusalText(result.code)}`).join("; ") + ".";
+            notifyWarning(revealOnly && failed[0].code === "saved_by_save_node" ? BRIDGE_NOT_FOUND_TEXT : text,
+            { source: "view-add-gallery" });
+        }
     }
 
     // A View pane's Inspect: its media in the gallery's overlay (view_inspect_items.js),
@@ -26823,6 +27006,11 @@ export class EditorWidget {
                 ["From a View pane", "S and Delete don’t apply; ↑ / ↓ moves between panes"],
             ]) +
             this._shortcutSection("Reference Media Editor", REFERENCE_MEDIA_EDITOR_SHORTCUTS) +
+            this._shortcutSection("Viewport Panes", [
+                ["Right-click an output pane", "Add to Gallery, Save File…"],
+                ["Shift+F10 / Menu", "Open that menu on the focused pane"],
+                ["Shift+Right-click", "The browser's own menu"],
+            ]) +
             this._shortcutSection("View", [
                 ["Wheel", "Vertical lane scroll"],
                 ["Ctrl+Wheel", "Horizontal timeline pan"],
@@ -33731,6 +33919,7 @@ export class EditorWidget {
         // Holds and results belong to the project's runs: they end before its sync goes.
         this._viewsAssetsLoaded = false;
         this._viewsAssetIndex = null;
+        this._projectPathIndex = null;
         this._viewsCoordinator?.projectChanged();
         this._clearStaleReplayState();
         this._assetGallery?.cancelThumbnailRepairs?.();

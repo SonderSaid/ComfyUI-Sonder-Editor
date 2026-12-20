@@ -86,6 +86,11 @@ raw generation dump:
   exposing the same labels.
 - A **Raw** collapsible keeps the untouched generation dump.
 
+Outputs you add from a View pane with
+[Add to Gallery](generating.md#keeping-an-output) go to the **Previews**
+folder, in a folder named after the scene. When ComfyUI still keeps the run
+and it had **Controls**, their values show in the tracked metadata section.
+
 **Artifacts** (latents, JSON, checkpoints…) appear in the gallery and can be
 searched and inspected, but have no preview and can't go on the timeline.
 

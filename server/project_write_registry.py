@@ -201,8 +201,14 @@ ROUTES: dict[str, WriteRoute] = {
                "save, which the next ordinary load makes."),
     f"POST {P}/assets/import": WriteRoute(
         commit="self_reload",
-        reason="Multipart upload: `_streamed_import_commit` reloads and commits against "
+        reason="Multipart upload: `_commit_staged_registrations` reloads and commits against "
                "fresh state; the bytes are not derived from a client version.", run_reads=False),
+    # Add to Gallery from a View pane (feature break Plan A).
+    f"POST {P}/assets/from-output": WriteRoute(
+        commit="self_reload",
+        reason="Copies named run outputs: `_commit_staged_registrations` reloads and commits "
+               "against fresh state, checking each output's origin key on every attempt; the "
+               "body names run outputs, not a project version.", run_reads=False),
     # The gallery's writes name assets and folders by id or name, checked on every
     # attempt's document; a no-op is verified.
     f"POST {P}/assets/folders": _versioned(run_reads=False),
@@ -348,9 +354,9 @@ WRITERS: dict[str, Writer] = {
         sites=1, reason="Media sync's Trash purge: staged media, a bumping save, and the "
                         "unlink only after it commits." + _EMPTY_VERSION,
         routes=(f"POST {P}/assets/sync",)),
-    "server.routes:_streamed_import_commit": Writer(
-        sites=1, reason="Streamed import's fresh-state commit." + _EMPTY_VERSION,
-        routes=(f"POST {P}/assets/import",)),
+    "server.routes:_commit_staged_registrations": Writer(
+        sites=1, reason="Streamed import's and Add to Gallery's fresh-state commit." + _EMPTY_VERSION,
+        routes=(f"POST {P}/assets/import", f"POST {P}/assets/from-output")),
     "server.routes:_streamed_replace_commit": Writer(
         sites=1, reason="Streamed replace's commit." + _EMPTY_VERSION,
         routes=(f"POST {P}/assets/{{asset_id}}/replace",)),

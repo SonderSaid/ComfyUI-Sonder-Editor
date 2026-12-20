@@ -471,6 +471,27 @@ The text beside the source button says what is happening:
 | **Disconnected** | In a mounted tab: the canvas page is closed, reloading or showing another workflow. |
 | **Waiting for the canvas** | In a mounted tab: the ComfyUI page hasn't started this run yet. **Cancel** stops it. |
 
+### Keeping an output
+
+Right-click a View pane that shows an image, a video or audio to open its
+menu. To open it from the keyboard, click the pane, then press **Shift+F10**
+or the Menu key. **Shift** + right-click opens the browser's own menu instead.
+
+- **Add to Gallery** copies the output into the project, so a preview that
+  was never saved stays after ComfyUI restarts. It goes to the gallery folder
+  **Previews**, inside a folder named after the scene.
+- The copy is named after the node's title, the project, the scene and the
+  run's time, then its number in the pane, for example
+  `Hero_Preview_My_Project_Opening_20261219-210625_0001.png`.
+- When the pane shows several images, **Add this image to Gallery** adds the
+  one you see and **Add all 3 to Gallery** adds every one.
+- An output that is already in the gallery reads **In Gallery · Reveal**.
+  Click it to select the asset.
+- A pane showing a file that **Sonder Save Video** or **Save Bridge** saved
+  offers no copy. It reads **In Gallery · Reveal** or
+  **Saved by Save Bridge · Reveal** instead.
+- **Save File…** downloads the output.
+
 ### Following the timeline
 
 A video or audio View pane can play and scrub with the editor, so you can

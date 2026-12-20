@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from aiohttp.multipart import BodyPartReader
 
 from .path_security import sanitize_filename_component
+
+logger = logging.getLogger(__name__)
 
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024
@@ -189,6 +192,154 @@ def owned_staging_file(destination_dir: str, filename: str):
         finally:
             with _ACTIVE_PATHS_LOCK:
                 _ACTIVE_PATHS.discard(staged_path)
+
+
+@dataclass
+class StagedCopy:
+    """One file of a `stage_local_copies` batch. ``path`` is its staged copy, ``""``
+    when it was not staged; ``code`` says why (``missing_file``, ``empty_file``,
+    ``copy_failed``, ``changed``: its bytes are not the ones the caller named)."""
+    source_path: str
+    filename: str
+    path: str = ""
+    size: int = 0
+    code: str = ""
+
+
+class SourceChanged(Exception):
+    """A local source's bytes are not the ones its caller named (`stage_local_copies`)."""
+
+
+def _plain_file_stat(path: str):
+    """``os.lstat`` of a regular file that is not a link or reparse point, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or _is_reparse_stat(st) or os.path.islink(path):
+        return None
+    return st
+
+
+def _regular_file_size(path: str) -> int | None:
+    """The size of a regular file that is not a link or reparse point, else None."""
+    st = _plain_file_stat(path)
+    return int(st.st_size) if st is not None else None
+
+
+def _copy_into_staging(source_path: str, staged_path: str, staging_dir: str, expected=None) -> int:
+    """Copy one local file into its staged path in chunks, then fsync. Returns its size.
+    A source that is gone, is no longer a plain file, or was swapped for another file
+    between the check and the open raises FileNotFoundError. ``expected``, a
+    ``(size, mtime_ns)``, is the bytes the caller named: a file that differs before or
+    after the copy raises `SourceChanged`."""
+    checked = _plain_file_stat(source_path)
+    if checked is None:
+        raise FileNotFoundError(source_path)
+    size = 0
+    with open(source_path, "rb") as source, open(staged_path, "xb") as staged:
+        opened = os.fstat(source.fileno())
+        if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+            raise FileNotFoundError(source_path)
+        if expected is not None and (opened.st_size, opened.st_mtime_ns) != tuple(expected):
+            raise SourceChanged(source_path)
+        while True:
+            chunk = source.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            try:
+                staged.write(chunk)
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise UploadRequestError(507, "Storage became full while copying the file") from exc
+                raise
+            size += len(chunk)
+        staged.flush()
+        os.fsync(staged.fileno())
+        if expected is not None:
+            after = os.fstat(source.fileno())
+            if (after.st_size, after.st_mtime_ns) != tuple(expected) or size != after.st_size:
+                raise SourceChanged(source_path)
+    return size
+
+
+@asynccontextmanager
+async def stage_local_copies(sources, destination_dir: str):
+    """Yield staged copies of files already on this machine (Add to Gallery), as
+    `StagedCopy` items in ``sources`` order, ``sources`` being ``(path, filename)`` or
+    ``(path, filename, (size, mtime_ns))``, the bytes the caller expects (``changed``
+    when the file differs).
+
+    The whole batch takes admission ONCE (the server semaphore, then the destination
+    volume's lock) and keeps it until the block exits, as `receive_project_upload`
+    does for one file: the volume lock cannot be re-entered, so staging the files of
+    one request one admission at a time would deadlock. The disk reserve is checked
+    against the batch's total size first, then before each file. A source that is gone
+    or not a plain file is skipped with its own code; running out of space fails the
+    batch (507). Every staged file not moved away is removed when the block exits.
+    """
+    destination_dir = os.path.abspath(str(destination_dir or ""))
+    if not destination_dir:
+        raise UploadRequestError(400, "Invalid upload destination")
+    staging_dir = os.path.join(destination_dir, UPLOAD_STAGING_DIRNAME)
+    await asyncio.to_thread(_prepare_staging_dir, staging_dir)
+    await asyncio.to_thread(_sweep_stale_parts, staging_dir)
+    try:
+        volume_key = int((await asyncio.to_thread(os.stat, staging_dir)).st_dev)
+    except OSError as exc:
+        raise UploadRequestError(507, f"Upload staging is unavailable: {exc}") from exc
+
+    sources = [tuple(source) for source in sources]
+    items = [StagedCopy(source_path=os.path.abspath(str(source[0])), filename=_sanitize_upload_filename(source[1]))
+             for source in sources]
+    expected = [source[2] if len(source) > 2 else None for source in sources]
+    sizes = await asyncio.to_thread(lambda: [_regular_file_size(item.source_path) for item in items])
+    server_semaphore, volume_locks = _coordinator_for_current_loop()
+    volume_lock = volume_locks.setdefault(volume_key, asyncio.Lock())
+
+    async with server_semaphore:
+        async with volume_lock:
+            try:
+                remaining = sum(size or 0 for size in sizes)
+                await asyncio.to_thread(_check_disk_space, staging_dir, remaining)
+                for item, size, wanted in zip(items, sizes, expected):
+                    if size is None:
+                        item.code = "missing_file"
+                        continue
+                    await asyncio.to_thread(_check_disk_space, staging_dir, size)
+                    staged_path = os.path.abspath(os.path.join(staging_dir, _staging_filename(item.filename)))
+                    with _ACTIVE_PATHS_LOCK:
+                        _ACTIVE_PATHS.add(staged_path)
+                    item.path = staged_path
+                    try:
+                        item.size = await _await_worker(_copy_into_staging, item.source_path, staged_path,
+                                                        staging_dir, wanted)
+                    except SourceChanged:
+                        item.code = "changed"
+                    except FileNotFoundError:
+                        item.code = "missing_file"
+                    except PermissionError:
+                        item.code = "missing_file"
+                    except OSError as exc:
+                        # One source that cannot be read (locked, an I/O error) skips that
+                        # item; running out of space is the batch's 507 (`_copy_into_staging`).
+                        logger.warning("Add to Gallery: could not copy %s: %s", item.filename, exc)
+                        item.code = "copy_failed"
+                    if not item.code and item.size <= 0:
+                        item.code = "empty_file"
+                    if item.code:
+                        await asyncio.to_thread(_safe_remove_staging_file, staged_path, staging_dir)
+                        with _ACTIVE_PATHS_LOCK:
+                            _ACTIVE_PATHS.discard(staged_path)
+                        item.path = ""
+                yield items
+            finally:
+                for item in items:
+                    if not item.path:
+                        continue
+                    await asyncio.to_thread(_safe_remove_staging_file, item.path, staging_dir)
+                    with _ACTIVE_PATHS_LOCK:
+                        _ACTIVE_PATHS.discard(item.path)
 
 
 def _sanitize_upload_filename(value: str) -> str:

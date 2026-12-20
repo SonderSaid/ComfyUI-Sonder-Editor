@@ -1,7 +1,6 @@
 import json
 import os
 import logging
-import hashlib
 import math
 import random
 import re
@@ -57,6 +56,8 @@ from .prompt_once import run_once_per_prompt
 from .cache_policy import ALWAYS_RUNS, CACHEABLE, PER_RUN, TAKES_PROJECT
 from ..server.controls_snapshot import FULL_TEXT_KEY, MODES_DISPLAY_TYPE, controls_capture, modes_section
 from ..server.json_text import dumps_utf8, scrub as json_text_scrub
+from ..server import media_naming
+from ..server.media_naming import EDITOR_EXPORT_SCHEMA_VERSION
 from ..server.prompt_graph import downstream_set
 from ..server.color_correction import (
     COLOR_DRIFT_METADATA_KEY,
@@ -256,9 +257,6 @@ def _bridge_output_ids(staged_entries) -> list[str]:
             for staged in staged_entries for item in staged.get("items") or []]
 
 
-EDITOR_EXPORT_SCHEMA_VERSION = "1.0"
-
-
 def _json_clone(value):
     try:
         return json.loads(json.dumps(value, default=str))
@@ -280,12 +278,8 @@ def _public_execution_context(context: dict) -> dict:
     }
 
 
-def _produced_by_metadata() -> dict:
-    return {
-        "tool": "sonder-editor",
-        "version": "",
-        "comfyui_version": "",
-    }
+# The one definition is `server/media_naming.py` (shared with Add to Gallery).
+_produced_by_metadata = media_naming.produced_by_metadata
 
 
 def _tracked_metadata_from_context(context: dict, prompt=None, consumer_unique_id=None, controls_consumers=None,
@@ -387,17 +381,7 @@ def _workflow_from_extra_pnginfo(extra_pnginfo):
     return None
 
 
-def _workflow_digest(workflow) -> str:
-    if workflow is None:
-        return ""
-    try:
-        # UTF-8-safe: the canvas workflow repeats the prompt's text, so a lone
-        # surrogate there used to fail the save here (Hardening Phase 10).
-        # Every other workflow hashes to the same digest as before.
-        payload = dumps_utf8(workflow, sort_keys=True, default=str)
-    except Exception:
-        payload = json_text_scrub(str(workflow))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+_workflow_digest = media_naming.workflow_digest
 
 
 def _compact_editor_export(project, context: dict, *, has_embedded_workflow=False, workflow=None, prompt=None, consumer_unique_id=None, controls_consumers=None, asset_only=None) -> dict:
@@ -587,14 +571,9 @@ def _project_thumbnail_path(project, asset_id: str, *, purpose: str = "generated
         os.makedirs(os.path.dirname(thumb_path), exist_ok=True)
     return thumb_path
 
-_BRIDGE_SANITIZE_PATTERN = re.compile(r"[^A-Za-z0-9_-]+")
-
-
 def _sanitize_bridge_component(value: str) -> str:
-    replaced = _BRIDGE_SANITIZE_PATTERN.sub("_", str(value or ""))
-    while "__" in replaced:
-        replaced = replaced.replace("__", "_")
-    return replaced.strip("_")
+    # A wrapper, not an alias: tests monkeypatch this module's names.
+    return media_naming.sanitize_component(value)
 
 
 def _safe_output_stem(value: str, fallback: str = "output") -> str:
@@ -621,18 +600,9 @@ def _safe_extension_from_filename(filename: str) -> str:
 
 
 def _build_bridge_naming_stem(project, context: dict, prefix: str) -> str:
-    parts: list[str] = []
-    prefix_part = _sanitize_bridge_component(prefix)
-    if prefix_part:
-        parts.append(prefix_part)
-    project_part = _sanitize_bridge_component(getattr(project, "name", "") or "")
-    parts.append(project_part or "bridge")
+    # One scheme with Add to Gallery (`server/media_naming.py`); tests monkeypatch this name.
     scene_name = context.get("scene_name", "") if isinstance(context, dict) else ""
-    scene_part = _sanitize_bridge_component(scene_name)
-    if scene_part:
-        parts.append(scene_part)
-    parts.append(datetime.now().strftime("%Y%m%d-%H%M%S"))
-    return "_".join(parts)
+    return media_naming.naming_stem(prefix, getattr(project, "name", "") or "", scene_name)
 
 
 def _safe_bridge_relpath(path: str, root: str) -> str:
