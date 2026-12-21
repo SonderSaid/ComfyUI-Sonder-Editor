@@ -70,6 +70,7 @@ RAW_WRITES = {
     ("editor_node_controller.js", "fetchJson("): "the controller's read helper `fetchJson(url, signal)`",
     ("node_pack_mappings.js", "fetch"): "node pack mapping reads",
     ("output_media_cache.js", "globalThis.fetch("): "output media reads",
+    ("output_text.js", "fetchImpl("): "text file reads through `/view` (`fetchTextFile`: a GET, at most a Range header)",
     ("playback_source_cache.js", "fetch"): "playback media reads",
     ("project_create.js", "globalThis.fetch(...args)"): "the default fetch, forwarded",
     ("views_coordinator.js", "fetch"): "Output Views frame reads",

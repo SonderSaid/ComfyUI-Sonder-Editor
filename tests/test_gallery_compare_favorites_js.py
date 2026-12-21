@@ -43,7 +43,7 @@ def _overlay_source() -> str:
 # can reach. A side's search matches names containing it; `tracked:` stays
 # "not ready" until `metadataReady` is set.
 _OVERLAY_HARNESS = """
-        const { inspectOverlayPolicy, planCompareRemoval, resolveCompareSlots, resolveInspectOverlayScope } = await import('__SCOPE_URL__');
+        const { inspectOverlayPolicy, isComparableOverlayItem, planCompareRemoval, resolveCompareSlots, resolveInspectOverlayScope } = await import('__SCOPE_URL__');
         Object.assign(state, { scopeMode: 'all', overlaySession: 1 });
         state.overlayState.replacedAt = { A: 0, B: 0, single: 0 };
         let favoritesView = false;

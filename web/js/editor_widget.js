@@ -6570,6 +6570,8 @@ export class EditorWidget {
         const session = openInspectSession({
             models, cache: this._outputMediaCache, anchorIndex: index, fps: this._effectiveFps, startTime,
             subgraphNames: this._viewsCoordinator?.controlsView()?.subgraph_names || null, signal: controller.signal,
+            loadText: (model, options) => this._viewsCoordinator?.loadText(model, options)
+                ?? Promise.resolve({ error: "failed" }),
         });
         const current = this._viewInspect = { controller, session };
         const result = await session.ready;
@@ -6586,7 +6588,7 @@ export class EditorWidget {
         }
         this._viewInspect = null;
         session.release();
-        notifyWarning("This pane's media could not be opened.", { source: "output-views" });
+        notifyWarning("This pane's output could not be opened.", { source: "output-views" });
     }
 
     // The gallery's Inspect overlay opened or closed (gallery, Reference and View

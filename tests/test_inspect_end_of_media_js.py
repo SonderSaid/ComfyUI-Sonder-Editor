@@ -167,7 +167,8 @@ def _run_overlay(assets: str, body: str):
         f"const data = {{ assets: {assets} }};")
     assert harness != RENDER.replace(_STUB, "")
     functions = [name for name in _RENDER_FUNCTIONS if name not in _EXTRA_FUNCTIONS] + list(_EXTRA_FUNCTIONS)
-    imports = f"const {{ nextPlayableOverlayItem }} = await import({json.dumps(SCOPE.as_uri())});\n"
+    imports = (f"const {{ nextPlayableOverlayItem }} = await import({json.dumps(SCOPE.as_uri())});\n"
+               f"const {{ isTextArtifact }} = await import({json.dumps((GALLERY.parent / 'output_text.js').as_uri())});\n")
     script = harness + imports + _MEDIA + "".join(_fn(name) for name in functions) + body \
         + "\nconsole.log('RESULT=' + JSON.stringify(out));"
     with tempfile.TemporaryDirectory() as folder:

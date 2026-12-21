@@ -534,7 +534,7 @@ _FUNCTIONS = ("isExternalOverlay", "overlayPolicy", "overlayItem", "clearOverlay
               "syncOverlayWithAssets", "overlayWatchedAssets", "compareFilteredCandidates", "videoBlocked", "overlayWaveform")
 
 OVERLAY = FAKE_DOM + r"""
-const { inspectOverlayPolicy, resolveInspectOverlayScope } = await import(SCOPE_URL);
+const { inspectOverlayPolicy, isComparableOverlayItem, resolveInspectOverlayScope } = await import(SCOPE_URL);
 const out = {};
 const log = [];
 const DEFAULT_SORT_MODE = 'newest';
@@ -773,7 +773,7 @@ out.rebuilt = renders === before + 1;
 # panel on small DOM stubs; only the two stage renderers are stubbed.
 
 RENDER = FAKE_DOM + r"""
-const { inspectHelpRows, inspectOverlayPolicy, planCompareRemoval, resolveCompareSlots, resolveInspectOverlayScope } = await import(SCOPE_URL);
+const { inspectHelpRows, inspectOverlayPolicy, isComparableOverlayItem, planCompareRemoval, resolveCompareSlots, resolveInspectOverlayScope } = await import(SCOPE_URL);
 const out = {};
 const DEFAULT_SORT_MODE = 'newest', CHROME = {}, FONT = {}, FAVORITE_STAR_COLOR = 'gold', KEY_PRIORITY = { OVERLAY: 1 };
 const calls = [], carried = [];
@@ -1001,7 +1001,7 @@ console.log('RESULT=' + JSON.stringify(out));
     assert out["closed"] == [None, [1]]
     assert out["scope"] == [1, True, None]
     assert out["pending"] == [True, 2, 0]
-    notice = ["This pane's media could not be opened.", "output-views"]
+    notice = ["This pane's output could not be opened.", "output-views"]
     assert out["failed"] == [1, 1, None, [notice, notice]]
 
 

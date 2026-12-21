@@ -43,7 +43,7 @@ import { TIMELINE } from "./audio_ownership.js";
 import { mintId } from "./controls_manage.js";
 import { contentStatus, isLinkable, resolveLink } from "./view_timing.js";
 import { entryKey, fileKey } from "./output_media_cache.js";
-import { createOutputTextCache } from "./output_text.js";
+import { createOutputTextCache, fetchTextFile } from "./output_text.js";
 import { VIEW_FEED_SAMPLING, viewFeed } from "./control_targets.js";
 
 export const POLL_MS = 5000;
@@ -102,14 +102,8 @@ export function createViewsCoordinator({ host, controls, layoutStore, audio, cac
     const texts = createOutputTextCache({
         fetchInline: (request, options) => (client()?.fetchText
             ? client().fetchText(request, options) : Promise.resolve({ ok: false, status: 0 })),
-        fetchFile: async (entry, { range, signal }) => {
-            if (!viewTextUrl) return { ok: false, status: 0 };
-            const resp = await fetchImpl(viewTextUrl(entry.file), { ...(range ? { headers: { Range: range } } : {}),
-                ...(signal ? { signal } : {}) });
-            if (!resp.ok) return { ok: false, status: resp.status };
-            const span = /\/(\d+)\s*$/.exec(resp.headers?.get?.("Content-Range") || "");
-            return { ok: true, status: resp.status, buffer: await resp.arrayBuffer(), total: span ? Number(span[1]) : undefined };
-        },
+        fetchFile: (entry, { range, signal }) => (viewTextUrl
+            ? fetchTextFile(fetchImpl, viewTextUrl(entry.file), { range, signal }) : Promise.resolve({ ok: false, status: 0 })),
     });
     const viewList = () => controls.getView()?.views || [];
     const viewFor = id => viewList().find(view => view.view_id === id) || null;

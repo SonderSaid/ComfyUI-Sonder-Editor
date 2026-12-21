@@ -488,6 +488,8 @@ export const DEFAULT_EDITOR_SETTINGS = {
         // What a video or audio in the single Inspect view does when it ends:
         // stop, loop, or open the next playable item and play it.
         endOfMedia: "stop",
+        // Whether long lines wrap in Inspect's text stage.
+        textWrap: true,
     },
     // Sonder App (Settings → Sonder App): the Launcher icon beside ⚙ in every
     // editor mode. Off by default; the entry is meant to be discreet.
@@ -1664,6 +1666,9 @@ export function normalizeEditorSettings(source = null) {
             endOfMedia: VALID_END_OF_MEDIA.has(stored?.inspector?.endOfMedia)
                 ? stored.inspector.endOfMedia
                 : defaults.inspector.endOfMedia,
+            textWrap: stored?.inspector?.textWrap == null
+                ? defaults.inspector.textWrap
+                : !!stored.inspector.textWrap,
         },
         sdk: {
             launcher: {

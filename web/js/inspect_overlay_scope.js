@@ -1,5 +1,10 @@
 const MEDIA_TYPES = new Set(["image", "audio", "video"]);
 
+/** Whether Compare can show this item: images, video and audio, never text or another artifact. */
+export function isComparableOverlayItem(item) {
+    return MEDIA_TYPES.has(String(item?.asset_type || ""));
+}
+
 export function isDirectInspectAssetUsable(asset) {
     return !!asset
         && MEDIA_TYPES.has(String(asset.asset_type || ""))
@@ -157,7 +162,7 @@ export function inspectOverlayPolicy(external = false) {
 // Shortcuts that act on a project asset, so an external overlay has neither.
 export const INSPECT_ASSET_ONLY_KEYS = Object.freeze(new Set(["S", "Delete"]));
 const EXTERNAL_SHORTCUT_TEXT = {
-    "ArrowLeft / ArrowRight": "Video: step 1 frame back / forward · Image/Audio: previous / next pane",
+    "ArrowLeft / ArrowRight": "Video: step 1 frame back / forward · Image/Audio/Text: previous / next pane",
     "ArrowUp / ArrowDown": "Previous / next pane (compare: cycle the active A/B side)",
 };
 

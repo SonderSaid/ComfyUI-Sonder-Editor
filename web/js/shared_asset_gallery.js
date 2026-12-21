@@ -12,7 +12,7 @@ import {
     updateEditorSettings,
     VALID_END_OF_MEDIA,
 } from "./editor_settings.js";
-import { register as registerKeyboardConsumer, PRIORITY as KEY_PRIORITY } from "./keyboard_ownership.js";
+import { register as registerKeyboardConsumer, PRIORITY as KEY_PRIORITY, PRESERVE_DEFAULT } from "./keyboard_ownership.js";
 import { resolveEffectiveStreamingMode } from "./media_streaming.js";
 import { mediaFailedToDecode } from "./media_preview_support.js";
 import { blockedState, changedAssetIds, displayVideoSource, proxyStore } from "./media_display_source.js";
@@ -44,9 +44,11 @@ import {
     statusPillCss,
 } from "./editor_theme.js";
 import {
-    inspectHelpRows, inspectOverlayPolicy, nextPlayableOverlayItem, planCompareRemoval, resolveCompareSlots,
-    resolveInspectOverlayScope,
+    inspectHelpRows, inspectOverlayPolicy, isComparableOverlayItem, nextPlayableOverlayItem, planCompareRemoval,
+    resolveCompareSlots, resolveInspectOverlayScope,
 } from "./inspect_overlay_scope.js";
+import { createOutputTextCache, decodeTextBytes, fetchTextFile, isTextArtifact, textCutNote } from "./output_text.js";
+import { mountOutputText, selectPaneText } from "./output_pane_text.js";
 import { mountMediaScrubBar } from "./media_scrub_bar.js";
 import { attachZoomPan as attachZoomPanCore } from "./media_zoom_pan.js";
 import { openContextMenu } from "./editor_context_menu.js";
@@ -99,7 +101,7 @@ const THUMBNAIL_SIZE_CONFIG = {
 };
 
 export const INSPECT_OVERLAY_SHORTCUTS = Object.freeze([
-    ["ArrowLeft / ArrowRight", "Video: step 1 frame back / forward · Image/Audio: previous / next asset"],
+    ["ArrowLeft / ArrowRight", "Video: step 1 frame back / forward · Image/Audio/Text: previous / next asset"],
     ["Shift + ArrowLeft / ArrowRight", "Video: step 10 frames back / forward"],
     ["Ctrl + ArrowLeft / ArrowRight", "Video: step 1 second back / forward"],
     ["ArrowUp / ArrowDown", "Previous / next asset (compare: cycle the active A/B side)"],
@@ -110,8 +112,9 @@ export const INSPECT_OVERLAY_SHORTCUTS = Object.freeze([
     ["C", "Toggle Compare"],
     ["S", "Favorite / Unfavorite (Compare: the ↑/↓ side)"],
     ["Delete", "Move asset to Trash"],
-    ["F / 0", "Fit"],
-    ["+ / -", "Zoom"],
+    ["Ctrl/Cmd + A", "Text: select all of it (PageUp / PageDown / Home / End scroll it)"],
+    ["F / 0", "Fit (images and video)"],
+    ["+ / -", "Zoom (images and video)"],
     ["Wheel", "Zoom / waveform zoom"],
     ["Esc", "Close overlay"],
 ]);
@@ -1049,6 +1052,13 @@ export function mountSharedAssetGallery(container, options = {}) {
             pendingAutoplay: null,
             // Applies the At end choice to the single view's live media.
             applyEndOfMedia: null,
+            // Inspect's text stage: whether long lines wrap (browser-local), how the
+            // stage on screen takes a change of it, and its text box (Ctrl/Cmd+A).
+            textWrap: initialSettings?.inspector?.textWrap !== false,
+            applyTextWrap: null,
+            textBox: null,
+            // Where the text stage was scrolled, for a rebuild of the same item.
+            textScroll: null,
             zoomLevel: 1,
             panX: 0,
             panY: 0,
@@ -1964,6 +1974,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.overlayState.audioCompareMonitor = inspector.audioCompareMonitor || DEFAULT_INSPECTOR_SETTINGS.audioCompareMonitor;
         state.overlayState.compareCycleSide = inspector.compareCycleSide || DEFAULT_INSPECTOR_SETTINGS.compareCycleSide;
         applyEndOfMediaSetting(nextSettings);
+        applyTextWrapSetting(nextSettings);
         updateControlState();
         if (!skipRender && !state.destroyed) {
             render();
@@ -2005,20 +2016,27 @@ export function mountSharedAssetGallery(container, options = {}) {
         state.overlayState.endOfMedia = VALID_END_OF_MEDIA.has(choice) ? choice : "stop";
         try { state.overlayState.applyEndOfMedia?.(); } catch (error) { console.warn("[Sonder] At end update failed:", error); }
     }
-    const settingsWithoutEndOfMedia = (settings) => JSON.stringify({
+    // Inspect's text Wrap, likewise: the text stage on screen takes it in place.
+    function applyTextWrapSetting(settings) {
+        state.overlayState.textWrap = settings?.inspector?.textWrap !== false;
+        try { state.overlayState.applyTextWrap?.(); } catch (error) { console.warn("[Sonder] Text wrap update failed:", error); }
+    }
+    const overlayOnlyOf = (settings) => JSON.stringify([settings?.inspector?.endOfMedia, settings?.inspector?.textWrap]);
+    const settingsWithoutOverlayOnly = (settings) => JSON.stringify({
         ...(settings || {}),
-        inspector: { ...(settings?.inspector || {}), endOfMedia: undefined },
+        inspector: { ...(settings?.inspector || {}), endOfMedia: undefined, textWrap: undefined },
     });
-    let appliedSettingsSignature = settingsWithoutEndOfMedia(initialSettings);
-    let appliedEndOfMedia = initialSettings?.inspector?.endOfMedia;
+    let appliedSettingsSignature = settingsWithoutOverlayOnly(initialSettings);
+    let appliedOverlayOnly = overlayOnlyOf(initialSettings);
     const unsubscribeSettings = subscribeEditorSettings((settings) => {
-        const signature = settingsWithoutEndOfMedia(settings);
-        const endOfMedia = settings?.inspector?.endOfMedia;
-        const onlyEndOfMedia = signature === appliedSettingsSignature && endOfMedia !== appliedEndOfMedia;
+        const signature = settingsWithoutOverlayOnly(settings);
+        const overlayOnly = overlayOnlyOf(settings);
+        const onlyOverlay = signature === appliedSettingsSignature && overlayOnly !== appliedOverlayOnly;
         appliedSettingsSignature = signature;
-        appliedEndOfMedia = endOfMedia;
-        if (onlyEndOfMedia) {
+        appliedOverlayOnly = overlayOnly;
+        if (onlyOverlay) {
             applyEndOfMediaSetting(settings);
+            applyTextWrapSetting(settings);
             return;
         }
         const demandChanged = detailLoader.applySettings(settings?.gallery || {});
@@ -5747,8 +5765,11 @@ export function mountSharedAssetGallery(container, options = {}) {
         try { onExternalClosed?.(); } catch (error) { console.warn("[Sonder] Inspect closed hook failed:", error); }
     }
 
+    // Compare's candidates: images, video and audio of the same type. Text and
+    // other artifacts have none, so Compare is never offered for them.
     function sameTypeOverlayAssets(asset) {
-        return asset ? overlayAssets().filter((entry) => entry.asset_type === asset.asset_type) : [];
+        if (!isComparableOverlayItem(asset)) return [];
+        return overlayAssets().filter((entry) => entry.asset_type === asset.asset_type);
     }
 
     function resetOverlayTransform() {
@@ -6358,6 +6379,148 @@ export function mountSharedAssetGallery(container, options = {}) {
         return true;
     }
 
+    // ---------- Text stage (Plan A Phase 4): a text asset, or a View pane's text ----------
+
+    // A text asset's first part, cached per gallery by asset and size; the whole
+    // file on demand, never kept. Read-only: nothing here writes the file.
+    const galleryTexts = createOutputTextCache({
+        fetchFile: (entry, { range, signal }) => fetchTextFile((url, init) => fetch(url, init), entry.file, { range, signal }),
+    });
+    const textAssetKey = (asset) => `asset:${currentProjectDir()}:${asset.asset_id}:${asset.size_bytes ?? ""}:${asset.path || ""}`;
+
+    function loadTextAsset(asset, { full = false, signal = null } = {}) {
+        const url = buildAssetViewUrl(currentProjectDir(), asset?.path);
+        if (!url) return Promise.resolve({ error: "failed" });
+        // Always by Range: the listed size can be stale, and a read past it must stay capped.
+        // An empty file answers 416 to it, which reads as empty.
+        return galleryTexts.load(textAssetKey(asset), { kind: "text", file: url }, null, { full, signal });
+    }
+
+    // The side inspector's opening lines of a text asset: its first TEXT_HEAD_BYTES,
+    // read once per asset and size, a few kept. {text, more} or {error}.
+    const TEXT_HEAD_BYTES = 4096;
+    const TEXT_HEADS_KEPT = 32;
+    const textHeads = new Map(); // key -> promise, oldest first
+    function textAssetHead(asset) {
+        const key = textAssetKey(asset);
+        const hit = textHeads.get(key);
+        if (hit) {
+            textHeads.delete(key);
+            textHeads.set(key, hit);
+            return hit;
+        }
+        const url = buildAssetViewUrl(currentProjectDir(), asset?.path);
+        // Always by Range, so a stale listed size never reads more (an empty file answers 416).
+        const promise = !url ? Promise.resolve({ error: "failed" })
+            : fetchTextFile((target, init) => fetch(target, init), url, { range: `bytes=0-${TEXT_HEAD_BYTES - 1}` })
+                .then((answer) => {
+                    if (answer.status === 416) return { text: "", more: false };
+                    if (!answer.ok) return { error: "failed" };
+                    let buffer = answer.buffer;
+                    const total = Number.isFinite(answer.total) ? answer.total : buffer.byteLength;
+                    if (buffer.byteLength > TEXT_HEAD_BYTES) buffer = buffer.slice(0, TEXT_HEAD_BYTES);
+                    const more = buffer.byteLength < total;
+                    return { text: decodeTextBytes(buffer, more), more };
+                }, () => ({ error: "failed" }));
+        textHeads.set(key, promise);
+        // A failure is not kept: the next look reads again.
+        void promise.then((result) => {
+            if (result.error && textHeads.get(key) === promise) textHeads.delete(key);
+        });
+        while (textHeads.size > TEXT_HEADS_KEPT) textHeads.delete(textHeads.keys().next().value);
+        return promise;
+    }
+
+    const notifyText = (message, detail = null) => notifyWarning(message, { source: "gallery", detail });
+    // A text asset's words; a pane's text keeps the pane's, with the size it was cut from.
+    const ASSET_TEXT_WORDS = Object.freeze({
+        note: (result) => textCutNote(result?.bytes),
+        whole: "Open the whole file",
+        wholeTitle: "Open the whole file in a new browser tab",
+        blocked: "The browser blocked the new tab. Allow pop-ups for this page, then try again.",
+        unreadable: "The whole file could not be read.",
+        label: "Text file",
+        empty: "Empty file",
+        longCopy: "Copying a file larger than 1 MB needs a secure page (localhost or https). Use Open the whole file instead.",
+    });
+    const PANE_TEXT_INSPECT_WORDS = Object.freeze({ note: (result) => textCutNote(result?.bytes) });
+
+    function renderTextStage(asset, content) {
+        const overlay = state.overlayState;
+        const external = !!asset.external;
+        const scrollKey = `${state.overlaySession}:${asset.asset_id}`;
+        const carried = overlay.textScroll?.key === scrollKey ? overlay.textScroll : null;
+        overlay.textScroll = null;
+        const row = style(document.createElement("div"), `display:flex;align-items:center;gap:8px;flex-wrap:wrap;`);
+        const wrapBtn = makeActionButton("subtle");
+        wrapBtn.textContent = "Wrap";
+        const copyBtn = makeActionButton("subtle");
+        copyBtn.textContent = "Copy";
+        copyBtn.title = external ? "Copy the whole text" : "Copy the whole file";
+        const hint = style(document.createElement("div"), `color:${CHROME.textDim};font-size:10px;`);
+        hint.textContent = "Read-only | Ctrl/Cmd+A selects all | Ctrl/Cmd+C copies the selection";
+        row.append(wrapBtn, copyBtn, hint);
+        const stage = style(document.createElement("div"), `position:relative;flex:1 1 auto;min-height:0;border-radius:12px;background:#020507;border:1px solid #24323e;display:flex;flex-direction:column;overflow:hidden;`);
+        content.append(row, stage);
+        const failure = style(document.createElement("div"), `display:none;margin:auto;padding:10px 14px;color:${CHROME.textDim};font-size:12px;text-align:center;`);
+        const text = mountOutputText({
+            container: stage,
+            load: external
+                ? (options) => overlay.external?.textOf?.(asset.asset_id, options) ?? Promise.resolve({ error: "failed" })
+                : (options) => loadTextAsset(asset, options),
+            wrap: overlay.textWrap !== false,
+            notify: notifyText,
+            words: external ? PANE_TEXT_INSPECT_WORDS : ASSET_TEXT_WORDS,
+            onCondition: (value) => {
+                // A rebuild of the same item (S, Metadata) keeps where the reader was.
+                if (!value && carried) {
+                    const box = text.box();
+                    box.scrollTop = carried.top;
+                    box.scrollLeft = carried.left;
+                }
+                failure.style.display = value ? "block" : "none";
+                failure.textContent = !value ? ""
+                    : value === "text_unavailable"
+                        ? (external ? "This text is no longer kept. Run again to see it." : "This file is no longer there.")
+                        : (external ? "This text could not be read." : "This file could not be read.");
+            },
+        });
+        stage.appendChild(failure);
+        const syncWrap = () => {
+            const on = overlay.textWrap !== false;
+            setActionButtonVariant(wrapBtn, on ? "active" : "subtle");
+            wrapBtn.setAttribute("aria-pressed", String(on));
+            wrapBtn.title = on ? "Long lines wrap. Show each line whole and scroll sideways" : "Wrap long lines";
+        };
+        syncWrap();
+        const toggleWrap = () => {
+            overlay.textWrap = overlay.textWrap === false;
+            text.setWrap(overlay.textWrap);
+            syncWrap();
+            persistInspectorSetting("textWrap", overlay.textWrap);
+        };
+        const copyAll = () => {
+            if (!text.loaded()) {
+                notifyText(external ? "The text has not loaded yet." : "The file has not loaded yet.");
+                return;
+            }
+            text.copyAll();
+        };
+        const applyWrap = () => { text.setWrap(overlay.textWrap !== false); syncWrap(); };
+        wrapBtn.addEventListener("click", toggleWrap);
+        copyBtn.addEventListener("click", copyAll);
+        overlay.applyTextWrap = applyWrap;
+        overlay.textBox = text.box();
+        overlay.cleanupFns.push(() => {
+            wrapBtn.removeEventListener("click", toggleWrap);
+            copyBtn.removeEventListener("click", copyAll);
+            if (overlay.applyTextWrap === applyWrap) overlay.applyTextWrap = null;
+            if (overlay.textBox === text.box()) overlay.textBox = null;
+            if (text.loaded()) overlay.textScroll = { key: scrollKey, top: text.box().scrollTop || 0, left: text.box().scrollLeft || 0 };
+            text.destroy();
+        });
+    }
+
     function renderSingleOverlay(asset, host, carriedImage = null) {
         const projectDir = currentProjectDir();
         const content = style(document.createElement("div"), `display:flex;flex-direction:column;gap:12px;flex:1 1 auto;min-height:0;`);
@@ -6369,6 +6532,21 @@ export function mountSharedAssetGallery(container, options = {}) {
             const missing = style(document.createElement("div"), `margin:auto;color:${THEME.statusFailed};font-size:13px;`);
             missing.textContent = "Missing asset preview unavailable.";
             content.appendChild(missing);
+            return;
+        }
+
+        // Text: a text asset (by extension) or a View pane's text output.
+        if (isTextArtifact(asset) || (asset.external && asset.asset_type === "text")) {
+            dropAutoplayIntent(`s:${asset.asset_id}`);
+            renderTextStage(asset, content);
+            return;
+        }
+
+        if (asset.asset_type === "artifact") {
+            dropAutoplayIntent(`s:${asset.asset_id}`);
+            const none = style(document.createElement("div"), `margin:auto;color:${CHROME.textDim};font-size:13px;`);
+            none.textContent = "No preview for this kind of file";
+            content.appendChild(none);
             return;
         }
 
@@ -7361,6 +7539,21 @@ export function mountSharedAssetGallery(container, options = {}) {
         const keyDownHandler = (event) => {
             if (!overlay.open) return false;
             if (event.target?.closest?.("input, textarea, select")) return false;
+            // The text stage: Ctrl/Cmd+A selects its text, and the copy keys keep the
+            // browser's own copy (no editor shortcut sees them); zoom keys do nothing.
+            const textBox = overlay.textBox?.isConnected ? overlay.textBox : null;
+            if (textBox) {
+                const key = String(event.key || "").toLowerCase();
+                if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+                    if (key === "a") { selectPaneText(textBox); return true; }
+                    if (key === "c" || key === "x" || key === "insert") return PRESERVE_DEFAULT;
+                }
+                if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+                    // Home/End would be swallowed as overlay keys: they scroll the text.
+                    if (["home", "end", "pageup", "pagedown"].includes(key)) return PRESERVE_DEFAULT;
+                    if (["f", "0", "+", "=", "-", "_"].includes(key)) return true;
+                }
+            }
             const activeAsset = currentOverlayAsset();
             const compareAudio = overlay.compareMode && activeAsset?.asset_type === "audio";
             // Video Left/Right = frame step (Shift = 10 frames, Ctrl/Cmd = 1 second) in BOTH
@@ -7507,6 +7700,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             });
             toolbarActions.appendChild(trashBtn);
         }
+        // Text and other artifacts have nothing to fit or compare.
+        const mediaShown = isComparableOverlayItem(asset);
         const fitBtn = makeActionButton("subtle");
         fitBtn.textContent = "Fit";
         fitBtn.title = "Fit (F / 0)";
@@ -7514,7 +7709,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             resetOverlayTransform();
             renderInspectOverlay();
         });
-        toolbarActions.appendChild(fitBtn);
+        if (mediaShown) toolbarActions.appendChild(fitBtn);
         const compareBtn = makeActionButton();
         compareBtn.textContent = overlay.compareMode ? "Compare Off" : "Compare";
         const syncCompareButton = (count) => {
@@ -7528,7 +7723,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             resetOverlayTransform();
             renderInspectOverlay();
         });
-        toolbarActions.appendChild(compareBtn);
+        if (mediaShown || overlay.compareMode) toolbarActions.appendChild(compareBtn);
 
         const metadataBtn = makeActionButton(overlay.showMetadata ? "active" : "subtle");
         metadataBtn.textContent = overlay.showMetadata ? "Metadata On" : "Metadata";
@@ -8002,13 +8197,41 @@ export function mountSharedAssetGallery(container, options = {}) {
             const artifactLabel = style(document.createElement("div"), `color:${THEME.fg1};font-size:10px;text-transform:uppercase;letter-spacing:0.08em;`);
             artifactLabel.textContent = "Artifact Metadata";
             const artifactIntro = style(document.createElement("div"), `color:${CHROME.textDim};font-size:10px;line-height:1.5;max-width:340px;`);
-            artifactIntro.textContent = "Artifacts stay inspectable and searchable, but they do not render a media preview in the gallery.";
+            const textAsset = isTextArtifact(asset);
+            artifactIntro.textContent = textAsset
+                ? "A text file, read-only. Open it in Inspect to read it."
+                : "Artifacts stay inspectable and searchable, but they do not render a media preview in the gallery.";
             const artifactSummary = style(document.createElement("div"), `display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:100%;`);
             artifactSummary.appendChild(makeMetaCell("Kind", String(asset.artifact_kind || "other")));
             artifactSummary.appendChild(makeMetaCell("Ext", assetExtension(asset) ? `.${assetExtension(asset)}` : "-"));
             artifactSummary.appendChild(makeMetaCell("Size", formatBytes(asset.size_bytes)));
             artifactSummary.appendChild(makeMetaCell("Imported", formatDate(asset.imported_at)));
             artifactWrap.append(artifactLabel, artifactIntro, artifactSummary);
+            if (textAsset && !assetIsMissing(asset)) {
+                const headLabel = style(document.createElement("div"), `color:${THEME.fg1};font-size:10px;text-transform:uppercase;letter-spacing:0.08em;`);
+                headLabel.textContent = "Opening Lines";
+                // textContent only: markup in the file shows as characters.
+                const head = style(document.createElement("div"), `width:100%;box-sizing:border-box;max-height:180px;overflow:auto;padding:8px 10px;border-radius:8px;background:#020507;border:1px solid #24323e;color:${CHROME.text};font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;`);
+                head.dataset.sonderTextHead = "true";
+                head.textContent = "Loading…";
+                const openText = makeActionButton("subtle");
+                openText.textContent = "Open in Inspect";
+                openText.title = "Read the whole file in Inspect";
+                openText.addEventListener("click", () => openInspectOverlay(asset));
+                artifactWrap.append(headLabel, head, openText);
+                void textAssetHead(asset).then((result) => {
+                    if (result.error) {
+                        head.textContent = "The opening lines could not be read.";
+                        return;
+                    }
+                    head.textContent = result.text;
+                    if (!result.text || result.more) {
+                        const tail = style(document.createElement("span"), `color:${CHROME.textDim};font-style:italic;`);
+                        tail.textContent = result.text ? "\n…" : "Empty file";
+                        head.appendChild(tail);
+                    }
+                });
+            }
             previewSurface.appendChild(artifactWrap);
         } else {
             const placeholder = style(document.createElement("div"), `color:#8ea0af;font-size:10px;`);
@@ -9826,6 +10049,8 @@ export function mountSharedAssetGallery(container, options = {}) {
         resizeObserver?.disconnect();
         closeInspectOverlay();
         clearOverlayMediaCache();
+        galleryTexts.destroy();
+        textHeads.clear();
         dismissFavoriteRemovalNotice();
         // Its Retry would call a host that is gone.
         dismissRefreshFailure();

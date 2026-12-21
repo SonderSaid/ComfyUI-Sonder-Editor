@@ -92,7 +92,10 @@ folder, in a folder named after the scene. When ComfyUI still keeps the run
 and it had **Controls**, their values show in the tracked metadata section.
 
 **Artifacts** (latents, JSON, checkpoints…) appear in the gallery and can be
-searched and inspected, but have no preview and can't go on the timeline.
+searched, but can't go on the timeline. Text files (`.txt`, `.md`, `.json`,
+`.csv`, `.log`) can be read in [Inspect](#the-inspect-overlay). Select one to
+see its **Opening Lines** in the inspector, with **Open in Inspect**. Other
+artifacts have no preview.
 
 ## Takes
 
@@ -185,6 +188,12 @@ Double-click a gallery asset for fullscreen inspection. **Inspect** on a
 - **Video** — **right-drag anywhere on the video scrubs** from the current
   playhead.
 - **Audio** — click or drag on the waveform to seek.
+- **Text** — read-only. **Wrap** wraps long lines and **Copy** copies the
+  whole text. Click in the text to select part of it: **Ctrl+A** / **Cmd+A**
+  selects it all and **Ctrl+C** / **Cmd+C** copies the selection; **Page Up**,
+  **Page Down**, **Home** and **End** scroll it. A file over
+  1 MB shows its first 1 MB; **Open the whole file** opens all of it in a new
+  browser tab.
 - **At end** — next to the play button, for video and audio: **Stop**,
   **Loop**, or **Next**. **Next** plays the next video or audio when one
   ends, skipping images, and goes back to the first after the last. Opened
@@ -194,7 +203,7 @@ The keys are listed under [Inspect overlay](#inspect-overlay).
 
 ## Compare mode
 
-**Compare** puts two same-type assets side by side, for take review. To open
+**Compare** puts two same-type images, videos or audio side by side, for take review. To open
 it, click **Assets** at the upper left, double-click a result to inspect it,
 then click **Compare** in the inspection overlay (or press **C** there). To
 make the winner the take that plays, see [Takes](#takes).
@@ -336,7 +345,7 @@ export in its target player or editor.
 
 | Key | Action |
 |---|---|
-| ← / → | Video: step 1 frame · Image/Audio: previous / next asset |
+| ← / → | Video: step 1 frame · Image/Audio/Text: previous / next asset |
 | Shift+← / → | Video: step 10 frames |
 | Ctrl+← / → | Video: step 1 second |
 | ↑ / ↓ | Previous / next asset (compare: cycle the active side) |

@@ -11,6 +11,10 @@
 // anchor (the pane whose button was pressed) is still loading; the other items
 // join as theirs load. No DOM: the overlay owns elements, and reports what they
 // loaded (`markShown`) or could not (`markFailed`).
+//
+// A text pane's item (Plan A Phase 4) holds no blob: it reads its text through
+// `loadText(model, {full, signal})` (views_coordinator), cached by its text key,
+// and the overlay asks for it by `textOf(id, {full})`.
 import { fileKey } from "./output_media_cache.js";
 import { previewKind } from "./sampling_pane_media.js";
 import { entryPlayer, subgraphChain, viewLabel } from "./views_model.js";
@@ -20,11 +24,11 @@ export const MAX_PEAKS = 4096;
 export const NOTE_NEWER = "A newer result is in the pane";
 export const NOTE_OTHER_SOURCE = "This pane now shows another source";
 
-const KIND_OF_PLAYER = { image: "image", animated: "image", video: "video", audio: "audio" };
-const KIND_LABELS = { image: "Image", video: "Video", audio: "Audio" };
+const KIND_OF_PLAYER = { image: "image", animated: "image", video: "video", audio: "audio", text: "text" };
+const KIND_LABELS = { image: "Image", video: "Video", audio: "Audio", text: "Text" };
 let serial = 0;
 
-// What a pane's media is in the overlay ("image" | "video" | "audio"), whether or
+// What a pane's media is in the overlay ("image" | "video" | "audio" | "text"), whether or
 // not it has loaded; null for media the overlay can't show and for editor sources.
 export function inspectableKind(model) {
     if (model?.source?.kind !== "view") return null;
@@ -72,6 +76,7 @@ function itemDetails(item, model, subgraphNames) {
 // `models` are the visible panes' models; `fps` the scene's. `startTime` is
 // where the anchor's own media is. `signal` abandons the open.
 export function openInspectSession({ models = [], cache, anchorIndex, fps = 0, startTime = 0, subgraphNames = null, signal = null,
+    loadText = null,
     createObjectURL = blob => URL.createObjectURL(blob), revokeObjectURL = url => URL.revokeObjectURL(url),
     decode = decodeChannel } = {}) {
     const name = `inspect:${++serial}`;
@@ -90,7 +95,9 @@ export function openInspectSession({ models = [], cache, anchorIndex, fps = 0, s
     // or the anchor when it is one of them (its notes must be its own pane's).
     const taken = new Map();
     for (const model of models) {
-        if (!inspectKind(model)) continue;
+        const kind = inspectKind(model);
+        // A text pane joins only where its text can be read.
+        if (!kind || (kind === "text" && typeof loadText !== "function")) continue;
         const key = mediaKey(model);
         if (!taken.has(key) || model.index === anchorIndex) taken.set(key, model);
     }
@@ -110,6 +117,8 @@ export function openInspectSession({ models = [], cache, anchorIndex, fps = 0, s
         if (item.live) {
             item.blob = model.frame.blob;
             item.ready = true;
+        } else if (item.kind === "text") {
+            // Read below, like a file: its text is cached by key, so this reads at most once.
         } else {
             item.claim = cache.acquire(model.entry, `${name}:${model.index}`);
         }
@@ -119,6 +128,13 @@ export function openInspectSession({ models = [], cache, anchorIndex, fps = 0, s
     const byId = id => all.find(item => item.id === id) || null;
 
     async function load(item) {
+        if (item.kind === "text") {
+            const result = await loadText(item.model, {});
+            if (released) return { error: "aborted" };
+            if (!result || result.error) return { error: result?.error || "failed" };
+            item.ready = true;
+            return {};
+        }
         if (!item.claim) return {};
         const result = await item.claim.ready;
         if (released) return { error: "aborted" };
@@ -225,6 +241,14 @@ export function openInspectSession({ models = [], cache, anchorIndex, fps = 0, s
         events.forEach(emit);
     }
 
+    // A text item's text, as the pane reads it ({text, truncated, bytes} or {error}):
+    // its shown part, cached, or with `full` the whole text, never kept.
+    function textOf(id, { full = false, signal: textSignal = null } = {}) {
+        const item = byId(id);
+        if (!item || released || item.kind !== "text") return Promise.resolve({ error: "failed" });
+        return loadText(item.model, { full, signal: textSignal });
+    }
+
     // {peaks} of an audio item, decoded once; null when it can't be.
     function peaksOf(id) {
         const item = byId(id);
@@ -260,6 +284,6 @@ export function openInspectSession({ models = [], cache, anchorIndex, fps = 0, s
             listeners.add(listener);
             return () => listeners.delete(listener);
         },
-        refresh, markShown, markFailed, urlOf, peaksOf, release,
+        refresh, markShown, markFailed, urlOf, peaksOf, textOf, release,
     };
 }

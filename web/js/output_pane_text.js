@@ -7,6 +7,10 @@
 //
 // `load({full, signal})` reads the text (views_coordinator `loadText`): the
 // pane's part, cached, or the whole text for Copy and Open, never kept.
+//
+// The gallery's Inspect (Phase 4) mounts the same box for a text asset or a
+// pane's text, with its own words (`words`): the cut note, the button, the
+// notice when the browser blocks the tab.
 import { TEXT_SHOW_MAX_BYTES, copyTextToClipboard, textBlob } from "./output_text.js";
 import { EDITOR_COLORS as COLORS, FONT, SPACE, TYPE, chromeButtonCss } from "./editor_theme.js";
 
@@ -18,6 +22,18 @@ const make = (tag, css = "") => {
 const MB = Math.round(TEXT_SHOW_MAX_BYTES / (1024 * 1024));
 export const TRUNCATED_NOTE = `Showing the first ${MB} MB`;
 export const PANE_TEXT_SELECTOR = "[data-sonder-pane-text]";
+const SAVE_HINT = "Use Save File… from the pane's menu instead.";
+// A pane's words; Inspect passes its own.
+export const PANE_TEXT_WORDS = Object.freeze({
+    note: () => TRUNCATED_NOTE,
+    whole: "Open the whole text",
+    wholeTitle: "Open the whole text in a new browser tab",
+    blocked: `The browser blocked the new tab. ${SAVE_HINT}`,
+    unreadable: "The whole text could not be read.",
+    label: "Text output",
+    empty: "Empty text",
+    longCopy: `Copying a text longer than 1 MB needs a secure page (localhost or https). ${SAVE_HINT}`,
+});
 
 /** The text box a key acts in: the first element given that is, or is inside, one. */
 export function paneTextBoxFor(...elements) {
@@ -39,7 +55,8 @@ export function selectPaneText(box, doc = globalThis.document) {
 }
 
 export function mountOutputText({ container, load, wrap = true, onCondition = () => {}, onLoaded = () => {},
-    notify = () => {} }) {
+    notify = () => {}, words = PANE_TEXT_WORDS }) {
+    const say = { ...PANE_TEXT_WORDS, ...(words || {}) };
     const controller = new AbortController();
     let destroyed = false;
     let loaded = false;
@@ -52,8 +69,8 @@ export function mountOutputText({ container, load, wrap = true, onCondition = ()
     noteText.textContent = TRUNCATED_NOTE;
     const whole = make("button", chromeButtonCss({ padding: `1px ${SPACE.s2}px`, fontSize: `${TYPE.t11}px` }));
     whole.type = "button";
-    whole.textContent = "Open the whole text";
-    whole.title = "Open the whole text in a new browser tab";
+    whole.textContent = say.whole;
+    whole.title = say.wholeTitle;
     whole.dataset.sonderTextWhole = "true";
     note.append(noteText, whole);
     const box = make("div", "flex:1 1 auto;min-height:0;overflow:auto;user-select:text;-webkit-user-select:text;"
@@ -64,7 +81,7 @@ export function mountOutputText({ container, load, wrap = true, onCondition = ()
     // selection and Ctrl/Cmd+A selects its text (editor_widget's key consumer).
     box.tabIndex = 0;
     box.setAttribute("role", "document");
-    box.setAttribute("aria-label", "Text output");
+    box.setAttribute("aria-label", say.label);
     stage.append(note, box);
     container.append(stage);
 
@@ -93,9 +110,10 @@ export function mountOutputText({ container, load, wrap = true, onCondition = ()
         box.textContent = result.text;
         if (!result.text) {
             const empty = make("span", `color:${COLORS.textDim};font-style:italic;`);
-            empty.textContent = "Empty text";
+            empty.textContent = say.empty;
             box.append(empty);
         }
+        noteText.textContent = say.note(result);
         note.style.display = result.truncated ? "flex" : "none";
         condition(null);
     });
@@ -119,10 +137,10 @@ export function mountOutputText({ container, load, wrap = true, onCondition = ()
             const url = URL.createObjectURL(blob);
             setTimeout(() => URL.revokeObjectURL(url), 60_000);
             if (tab && !tab.closed) tab.location.href = url;
-            else notify("The browser blocked the new tab. Use Save File… from the pane's menu instead.");
+            else notify(say.blocked);
         }, (error) => {
             try { tab?.close?.(); } catch (_error) { /* gone */ }
-            notify("The whole text could not be read.", error?.message || null);
+            notify(say.unreadable, error?.message || null);
         });
     }, { signal: controller.signal });
 
@@ -139,11 +157,14 @@ export function mountOutputText({ container, load, wrap = true, onCondition = ()
         textHandle: () => (loaded && shown ? {
             shown: { text: shown.text, truncated: !!shown.truncated, bytes: shown.bytes || 0 },
             wholeBlob,
+            longCopy: say.longCopy,
         } : null),
+        /** The box itself (Inspect's keys select in it). */
+        box: () => box,
         /** Copy the whole text. Synchronous from a click; failures are one notice. */
         copyAll() {
             if (!shown) return;
-            copyText({ shown, wholeBlob }, notify);
+            copyText({ shown, wholeBlob, longCopy: say.longCopy }, notify);
         },
         destroy() {
             if (destroyed) return;
@@ -184,12 +205,12 @@ function copyShownText(text, env) {
  * (a hidden textarea); a longer one says to save it instead.
  */
 export function copyText(handle, notify = () => {}, env = globalThis) {
-    const { shown, wholeBlob } = handle || {};
+    const { shown, wholeBlob, longCopy = PANE_TEXT_WORDS.longCopy } = handle || {};
     if (!canWriteItems(env)) {
         if (shown && !shown.truncated) {
             if (!copyShownText(shown.text, env)) notify("The text could not be copied.");
         } else {
-            notify("Copying a text longer than 1 MB needs a secure page (localhost or https). Use Save File… from the pane's menu instead.");
+            notify(longCopy);
         }
         return;
     }

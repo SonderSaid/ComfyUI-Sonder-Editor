@@ -15,6 +15,7 @@ a fresh `[Unreleased]` block.
 - Right-click a View pane for **Add to Gallery**: a preview that was never saved is copied into the project, in a **Previews** folder for the scene. **Save File…** downloads it.
 - Right-click a viewport pane to add its frame to Guides, save it as a PNG or copy it; on the **Composite** pane these act on the top clip at the playhead.
 - A View pane shows text from nodes such as **Preview as Text** and **Save Text**, with **Wrap** and **Copy**. Right-click it to add the text to the gallery as a `.txt` file.
+- Inspect reads text files in the gallery (`.txt`, `.md`, `.json`, `.csv`, `.log`) and a text pane's output; the inspector shows a text file's opening lines.
 - Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
 - The gallery search takes `any:` followed by words, which finds assets where one field holds them all, prompts included: `any: lora cinematic 1 on`. Each `any:` starts another clause that must match too.
 - Plain words in the gallery search also find LoRA, model and sampler names.
