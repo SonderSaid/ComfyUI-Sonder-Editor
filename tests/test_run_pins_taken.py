@@ -763,3 +763,440 @@ def test_the_live_list_past_its_cap_keeps_the_newest(fakes, monkeypatch):
         runs.bind_cutoff(f"pr-{index}", stamped(sub, p=0))
     again = runs.cutoff_hello(pid, resume, ())
     assert again["live"] == ids[1:]
+
+
+# -- jobs of the Sonder App: a kept pin (feature break Plan D, Phase 1) ------------------------
+
+JOB = "job-prompt-1"
+TOKEN = "job-token-1"
+
+
+class _ComfyQueue:
+    """ComfyUI's PromptQueue as far as the hooks and an execution need it."""
+
+    def __init__(self):
+        self.queued, self.currently_running, self.before_add, self.after_add = [], {}, None, None
+
+    def put(self, entry):
+        if self.before_add:
+            self.before_add()
+        self.queued.append(entry)
+        if self.after_add:
+            self.after_add()
+
+    def get(self, timeout=None):
+        self.currently_running[1] = self.queued.pop(0)
+        return self.currently_running[1], 1
+
+    def task_done(self, item_id, history_result, status=None, process_item=None):
+        del self.currently_running[item_id]
+
+    def get_current_queue_volatile(self):
+        return list(self.currently_running.values()), list(self.queued)
+
+
+@pytest.fixture
+def jobs_world(tmp_path, monkeypatch):
+    """A real Editor, the real queue hooks, and a kept pin of a clip at frame 0; live has
+    moved on to frame 10 since."""
+    from test_editor_node import TEST_PACKAGE
+    mods = _editor_world(tmp_path, monkeypatch)
+    io_nodes = importlib.import_module(f"{TEST_PACKAGE}.nodes.io_nodes")
+    mods.gate = importlib.import_module(f"{TEST_PACKAGE}.server.job_gate")
+    mods.queue = _ComfyQueue()
+    monkeypatch.setattr(io_nodes, "_load_prompt_server_instance",
+                        lambda: types.SimpleNamespace(prompt_queue=mods.queue))
+    monkeypatch.setattr(io_nodes, "_BRIDGE_HOOKED_PROMPT_QUEUE_ID", None)
+    monkeypatch.setattr(mods.cutoff, "_KEEPS", {})
+    monkeypatch.setattr(mods.cutoff, "_DROPS", [])
+    assert io_nodes._install_bridge_prompt_queue_hooks()
+    mods.kept = []
+    name = mods.pins.new_kept_name("0123456789ab", 1)
+    mods.cutoff.keep_for_job("1", EDITOR, mods.folder, {"p": 0}, name,
+                             lambda kept, error: mods.kept.append((kept, error)) or True)
+    mods.cutoff.pin_work_once()
+    assert mods.kept[0][0]["name"] == name and mods.runs.cutoff_binding_count() == 0
+    assert _pin_names(mods) == [name]  # its run pin is gone already
+    live = mods.pm.load_project(mods.project_dir)
+    live.get_scene("scene-1").clips[0].timeline_start_frame = 10
+    mods.pm.save_project(live)
+    yield mods
+    mods.runs.reset_for_tests()
+
+
+def _pin_names(mods):
+    return sorted(n for n in os.listdir(os.path.join(mods.project_dir, "state", "pins")) if n.startswith("p-"))
+
+
+def _job_prompt(mods, token=TOKEN, **meta):
+    return {EDITOR: {"class_type": "SonderEditor", "inputs": {"project": mods.folder},
+                     "_meta": {"sonder_run": token, "sonder_cutoff": {"p": 0}, **meta}},
+            "9": {"class_type": "SonderSaveVideo", "inputs": {"project": [EDITOR, 0], "frames": [EDITOR, 1]}}}
+
+
+def _register(mods, prompt_id=JOB, token=TOKEN, kept=None):
+    project_id = mods.pm.load_project(mods.project_dir).project_id
+    mods.runs.register_token(token, [project_id])
+    mods.runs.register_attempt(prompt_id, token, EDITOR, mods.folder, kept or mods.kept[0][0])
+
+
+def _entry(prompt_id, prompt, outputs=("9",)):
+    return (0, prompt_id, prompt, {"client_id": "c"}, list(outputs), {})
+
+
+def _start(mods, prompt, prompt_id, monkeypatch):
+    """What ComfyUI's worker does with the next item: get, run the Editor, finish."""
+    entry, item_id = mods.queue.get()
+    assert entry[1] == prompt_id
+    mods.cutoff.pin_work_once()
+    seen = {}
+    real_render = mods.editor.SonderEditor._render_scene_frames
+
+    def render(self, proj, scene, start, end, **kwargs):
+        seen.update({c.clip_id: c.timeline_start_frame for c in scene.clips})
+        return real_render(self, proj, scene, start, end, **kwargs)
+    monkeypatch.setattr(mods.editor.SonderEditor, "_render_scene_frames", render)
+    try:
+        mods.editor.SonderEditor().execute(
+            project=mods.folder, project_name="Ignored", fps=24.0, width=32, height=32, scene_id="scene-1",
+            selection_start=0, selection_end=24, prompt=prompt, unique_id=EDITOR)
+    finally:
+        mods.queue.task_done(item_id, {}, status=types.SimpleNamespace(
+            status_str="success", completed=True, messages=[]))
+    return seen
+
+
+def test_a_job_reads_the_timeline_it_was_made_with(jobs_world, monkeypatch):
+    mods = jobs_world
+    _register(mods)
+    prompt = _job_prompt(mods)
+    mods.queue.put(_entry(JOB, prompt))
+    assert mods.runs.attempt_of(JOB)["state"] == mods.runs.ATTEMPT_ADMITTED
+    assert _start(mods, prompt, JOB, monkeypatch) == {"user-clip": 0}
+    mods.cutoff.pin_work_once()
+    assert _pin_names(mods) == [mods.kept[0][0]["name"]]  # the run's own is gone, the job's stays
+    assert mods.runs.cutoff_binding_count() == 0 and mods.runs.token_state(TOKEN) is None
+
+
+@pytest.mark.parametrize("how", ["missing", "changed"])
+def test_a_job_without_its_timeline_fails_and_never_reads_live(jobs_world, monkeypatch, how):
+    mods = jobs_world
+    kept = dict(mods.kept[0][0])
+    path = os.path.join(mods.project_dir, "state", "pins", kept["name"])
+    if how == "missing":
+        os.remove(path)
+    else:
+        kept["size"] += 1
+    _register(mods, kept=kept)
+    prompt = _job_prompt(mods)
+    mods.queue.put(_entry(JOB, prompt))
+    with pytest.raises(Exception, match=rf"\({how}\)"):
+        _start(mods, prompt, JOB, monkeypatch)
+
+
+def test_a_job_whose_stamp_was_removed_after_the_gate_never_reads_live(jobs_world, monkeypatch):
+    mods = jobs_world
+    _register(mods)
+    prompt = _job_prompt(mods)
+    mods.queue.put(_entry(JOB, prompt))
+    del prompt[EDITOR]["_meta"]["sonder_cutoff"]
+    with pytest.raises(Exception, match="did not read the project"):
+        _start(mods, prompt, JOB, monkeypatch)
+
+
+@pytest.mark.parametrize("when", ["before", "while running", "after"])
+def test_a_copy_of_a_jobs_graph_gets_nothing_of_it(jobs_world, monkeypatch, when):
+    """Queued under another prompt id: neither the pin nor the token, and the end of the
+    copy does not end the job's own run."""
+    mods = jobs_world
+    _register(mods)
+    prompt, copied = _job_prompt(mods), _job_prompt(mods)
+    if when != "before":
+        mods.queue.put(_entry(JOB, prompt))
+    if when == "after":
+        _start(mods, prompt, JOB, monkeypatch)
+        mods.runs.settle_attempt(JOB)
+    elif when == "while running":
+        mods.queue.queued.append(mods.queue.queued.pop(0))
+    mods.queue.put(_entry("a-copy", copied))
+    if when == "while running":
+        mods.queue.queued.reverse()  # Queue Front
+    assert mods.runs.cutoff_kept_pin(mods.runs.cutoff_binding("a-copy", EDITOR)["submission"]) is None
+    with pytest.raises(RuntimeError, match="no longer known"):
+        _start(mods, copied, "a-copy", monkeypatch)
+    if when == "after":
+        return
+    assert mods.runs.token_state(TOKEN)["state"] == "registered"
+    if when == "before":
+        mods.queue.put(_entry(JOB, prompt))
+    assert _start(mods, prompt, JOB, monkeypatch) == {"user-clip": 0}
+
+
+def test_a_token_of_a_job_does_not_expire_while_its_attempt_lives(jobs_world, monkeypatch):
+    mods = jobs_world
+    _register(mods)
+    mods.runs.register_token("plain", ["x"])
+    for token in (TOKEN, "plain"):
+        mods.runs._TOKENS[token]["registered_at"] -= mods.runs.REGISTERED_TOKEN_TTL_SEC + 60
+    mods.runs.register_token("another", ["x"])
+    assert mods.runs.token_state(TOKEN) and mods.runs.token_state("plain") is None
+    prompt = _job_prompt(mods)
+    mods.queue.put(_entry(JOB, prompt))
+    assert _start(mods, prompt, JOB, monkeypatch) == {"user-clip": 0}
+
+
+# -- keeping a Generate's timeline ----------------------------------------------------------------
+
+@pytest.fixture
+def keeps(fakes, monkeypatch):
+    """The fake pin store, with `keep` and `drop`."""
+    from server import project_run_pins
+    monkeypatch.setattr(run_cutoff, "_KEEPS", {})
+    monkeypatch.setattr(run_cutoff, "_DROPS", [])
+    fakes.kept, fakes.dropped = [], []
+
+    def keep(directory, pin, name):
+        assert fakes.held[(directory, pin.owner)] is pin  # still held while it is kept
+        fakes.kept.append((directory, name))
+        return {"name": name, "size": 1, "mtime_ns": 2}
+    monkeypatch.setattr(project_run_pins, "keep", keep)
+    monkeypatch.setattr(project_run_pins, "drop", lambda directory, name: fakes.dropped.append((directory, name)))
+    return fakes
+
+
+def _keep(told, *, stamp=None, project=PROJECT, number="7", answer=True):
+    def done(kept, error):
+        told.append((kept, error))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    run_cutoff.keep_for_job(number, EDITOR, project, stamp or {"p": 0}, f"name-{number}", done)
+
+
+def _nothing_left(fakes):
+    return (run_cutoff._KEEPS, runs._CUTOFF_BINDINGS, fakes.held) == ({}, {}, {})
+
+
+def test_a_generate_waits_for_its_own_edits_and_tells_the_page(keeps):
+    page, told, seen = hello(), [], events()
+    pid, sub, held = page["page_id"], page["ids"][0], eid()
+    runs.cutoff_items(pid, sub, [item(held)])
+    _keep(told, stamp={"id": sub, "p": 1})
+    work()
+    assert told == [] and keeps.taken == []
+    assert [e["type"] for e in seen if e["type"] in ("bound", "pinned")] == ["bound"]
+    commit(pid, held)
+    work()
+    assert told == [({"name": "name-7", "size": 1, "mtime_ns": 2}, "")]
+    assert [e["type"] for e in seen if e["type"] in ("bound", "pinned")] == ["bound", "pinned"]
+    assert keeps.kept == [(TARGET, "name-7")] and keeps.dropped == [] and _nothing_left(keeps)
+
+
+def test_a_refused_edit_fails_the_generate_with_the_editors_sentence(keeps):
+    page, told = hello(), []
+    pid, (sub, other), held = page["page_id"], page["ids"][:2], eid()
+    for listed in (sub, other):
+        runs.cutoff_items(pid, listed, [item(held)])
+    _keep(told, stamp={"id": sub, "p": 1})
+    work()
+    assert told == []
+    assert runs.cutoff_item_state(pid, held, runs.ITEM_UNSENT_ENDED)
+    runs.bind_cutoff("a-run", stamped(other))  # an ordinary run waiting for the same edit
+    expected = runs.cutoff_read_state("a-run", EDITOR, DIR)["message"]
+    runs.release_cutoff_prompts(["a-run"])
+    work()
+    assert told == [(None, expected)] and expected
+    assert keeps.kept == [] and _nothing_left(keeps)
+
+
+@pytest.mark.parametrize("project, fail, code", [("Missing", "", "no_project"), (PROJECT, "copy_failed", "copy_failed")])
+def test_a_timeline_that_cannot_be_kept_is_told(keeps, project, fail, code):
+    told = []
+    keeps.fail = fail
+    _keep(told, project=project)
+    work()
+    assert told == [(None, run_cutoff.pin_failed_message(code))] and _nothing_left(keeps)
+
+
+@pytest.mark.parametrize("answer, dropped", [(True, []), (False, [(TARGET, "name-7")]), (RuntimeError("bug"), [])])
+def test_an_unwanted_timeline_is_deleted_and_a_failed_answer_deletes_nothing(keeps, answer, dropped):
+    _keep([], answer=answer)
+    work()
+    assert keeps.dropped == dropped and _nothing_left(keeps)
+
+
+def test_a_canceled_generate_is_not_told_and_leaves_nothing(keeps):
+    page, told = hello(), []
+    runs.cutoff_items(page["page_id"], page["ids"][0], [item(eid())])
+    _keep(told, stamp={"id": page["ids"][0], "p": 1})
+    work()
+    run_cutoff.cancel_keep("7")
+    run_cutoff.cancel_keep("7")
+    work()
+    assert told == [] and _nothing_left(keeps)
+
+
+def test_a_cancel_while_the_worker_keeps_it_lets_the_answer_decide(keeps, monkeypatch):
+    from server import project_run_pins
+    real, told = project_run_pins.keep, []
+
+    def keep(*args):
+        run_cutoff.cancel_keep("7")
+        return real(*args)
+    monkeypatch.setattr(project_run_pins, "keep", keep)
+    _keep(told, answer=False)
+    work()
+    assert len(told) == 1 and keeps.dropped == [(TARGET, "name-7")] and _nothing_left(keeps)
+
+
+def test_three_hundred_generates_leave_nothing_and_the_binding_sweep_spares_them(keeps, clock):
+    page, told = hello(), []
+    held = eid()
+    runs.cutoff_items(page["page_id"], page["ids"][0], [item(held)])
+    _keep(told, stamp={"id": page["ids"][0], "p": 1}, number="1")
+    clock.advance(runs.CUTOFF_BINDING_SWEEP_GRACE_SEC + 1)
+    runs.bind_cutoff("vanished", stamped("", p=0))
+    clock.advance(runs.CUTOFF_BINDING_SWEEP_GRACE_SEC + 1)
+    runs.sweep_cutoff_bindings(set())
+    assert {key[0] for key in runs._CUTOFF_BINDINGS} == {"job:1"}
+    commit(page["page_id"], held)
+    for number in range(2, 301):
+        _keep(told, number=str(number))
+        work()
+    work()
+    assert len(told) == 300 and all(kept for kept, _error in told) and _nothing_left(keeps)
+    assert not runs._PIN_OPEN
+
+
+def test_a_first_generate_on_a_fresh_server_starts_the_worker(keeps, monkeypatch):
+    """Nothing was queued yet, so only `keep_for_job` can have started it."""
+    monkeypatch.delenv("SONDER_RUN_PIN_WORKER")
+    monkeypatch.setattr(run_cutoff, "_WORKER", {"thread": None})
+    stop, real_step = threading.Event(), run_cutoff.pin_work_once
+
+    def step():
+        if stop.is_set():
+            raise _StopLoop()
+        return real_step()
+    monkeypatch.setattr(run_cutoff, "pin_work_once", step)
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    told = []
+    try:
+        _keep(told)
+        deadline = real_time.monotonic() + 5
+        while not told and real_time.monotonic() < deadline:
+            real_time.sleep(0.01)
+        assert told and told[0][0]["name"] == "name-7"
+    finally:
+        stop.set()
+        runs.signal_pin_worker()
+        run_cutoff._WORKER["thread"].join(5)
+
+
+def test_a_step_of_the_worker_before_the_binding_costs_nothing(keeps, monkeypatch):
+    """Audit H1: the worker saw the request first, told it was never recorded, and the
+    binding made after that stayed for good."""
+    real, told = runs.bind_cutoff, []
+
+    def bind(*args):
+        work()
+        return real(*args)
+    monkeypatch.setattr(runs, "bind_cutoff", bind)
+    _keep(told)
+    assert told == []
+    work()
+    assert told[0][0]["name"] == "name-7" and _nothing_left(keeps)
+
+
+def test_a_cancel_before_the_binding_leaves_nothing(keeps, monkeypatch):
+    real, told = runs.bind_cutoff, []
+
+    def bind(*args):
+        run_cutoff.cancel_keep("7")
+        return real(*args)
+    monkeypatch.setattr(runs, "bind_cutoff", bind)
+    _keep(told)
+    work()
+    assert told == [] and _nothing_left(keeps)
+
+
+def test_the_real_list_and_the_real_worker_agree_under_load(keeps, monkeypatch, tmp_path):
+    """The list, `run_cutoff` and its thread together, while other threads hold the lock
+    every binding needs. Only the pin files are fakes."""
+    from server import job_store as js, project_run_pins
+    monkeypatch.setattr(project_run_pins, "keep",
+                        lambda directory, pin, name: {"name": name, "size": 1, "mtime_ns": 2})
+    stop = threading.Event()
+
+    def loop(step):
+        while not stop.is_set():
+            step()
+
+    def contend():
+        with runs._LOCK:
+            runs.signal_pin_worker()
+        real_time.sleep(0)
+
+    def worker_step():
+        runs.wait_pin_signal(0.02)
+        run_cutoff.pin_work_once()
+    threads = [threading.Thread(target=loop, args=(step,)) for step in (worker_step, contend, contend, contend)]
+    store = js.JobStore(str(tmp_path / "jobs"))
+    assert store.open()["ok"]
+    payload = js.graph_payload(stamped(project=PROJECT), EDITOR, [])
+    for thread in threads:
+        thread.start()
+    try:
+        for n in range(60):
+            number, ids = store.add({"project": PROJECT, "project_dir": TARGET}, payload, [{}, {}],
+                                    room=store.reserve_room(2))
+            store.keep_timeline(number, EDITOR, {"p": 0})
+            if n % 3 == 0:
+                store.remove(ids)
+        deadline = real_time.monotonic() + 30
+        while real_time.monotonic() < deadline and (run_cutoff._KEEPS or runs._CUTOFF_BINDINGS or keeps.held):
+            real_time.sleep(0.01)
+        found = store.snapshot()
+        assert {job["state"] for job in found["jobs"].values()} == {js.WAITING} and len(found["jobs"]) == 80
+        assert _nothing_left(keeps) and store._keeping == {} and store._reserved == {}
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(5)
+        store.close()
+
+
+def test_a_jobs_submission_invites_no_tab_and_tells_no_overlap(fakes, monkeypatch):
+    """Its edits were waited for, and what others saved was told, at the click."""
+    from server import project_run_pins
+    noted = []
+    monkeypatch.setattr(run_cutoff, "_note_overlap", lambda *args: noted.append(args))
+    monkeypatch.setattr(project_run_pins, "take_kept", lambda directory, owner, kept: fakes.take(directory, owner))
+    _bind_tab(hello()["page_id"])
+    seen = events()
+    kept = {"name": "p-0123456789ab-1-1-1.json", "size": 1, "mtime_ns": 2}
+    runs.register_token(TOKEN, ["x"])
+    runs.register_attempt(JOB, TOKEN, EDITOR, PROJECT, kept)
+    assert runs.admit_attempt(JOB)
+    runs.bind_cutoff(JOB, stamped("", p=0, host=HOST))
+    work()
+    assert fakes.taken == [(TARGET, sub_of(JOB))] and noted == []
+    assert [e for e in seen if e["type"] == "join_ask"] == []
+    runs.bind_cutoff("plain", stamped("", p=0))
+    work()
+    assert len(noted) == 1
+
+
+def test_a_take_landed_since_joins_a_job(jobs_world, monkeypatch):
+    mods = jobs_world
+    live = mods.pm.load_project(mods.project_dir)
+    live.assets.append(mods.state.Asset(asset_id="t1", name="t1", asset_type="video", path="media/t1.mp4",
+                                        generation_params={"take_placement_policy": "authored_v1"}))
+    live.get_scene("scene-1").clips.append(mods.state.ClipReference(
+        clip_id="the-take-before", source_path="media/t1.mp4", track_index=0, timeline_start_frame=24,
+        timeline_end_frame=48, is_generated=True))
+    mods.pm.save_project(live)
+    _register(mods)
+    prompt = _job_prompt(mods)
+    mods.queue.put(_entry(JOB, prompt))
+    assert _start(mods, prompt, JOB, monkeypatch) == {"user-clip": 0, "the-take-before": 24}

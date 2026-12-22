@@ -44,6 +44,12 @@ Editors' project inputs with the Editor's own resolver (`set_project_resolver`, 
 `nodes/editor_node.py`), take pins, and release the pins of ended submissions. As it
 takes one it asks the commit journal what others saved after Run that the pin holds
 (`_note_overlap`, Part 2.5); that never fails or changes the pin.
+
+**Jobs of the Sonder App** (Jobs, feature break Plan D) use the same worker, so nothing
+else touches a pin file. `keep_for_job` waits for a Generate's pre-cutoff edits as a read
+would, then keeps its pin across restarts (`project_run_pins.keep`). When a job runs, its
+read gets that kept pin (`sdk_runs.cutoff_kept_pin`), or fails; never the live project.
+`request_drop` deletes one nobody needs any more.
 """
 
 from __future__ import annotations
@@ -183,6 +189,10 @@ def await_read(prompt: Any, prompt_id: Any, editor_key: Any, project_dir: Any,
     node = prompt.get(editor_key) if isinstance(prompt, dict) else None
     stamp = sdk_runs.cutoff_stamp(node)
     if stamp is None:
+        # The gate lets no job in without its stamp; one that lost it since still never
+        # reads the live project.
+        if sdk_runs.attempt_reads(prompt_id if callable(prompt_id) else lambda: prompt_id, editor_key):
+            raise CutoffReadError(NOT_BOUND_MESSAGE)
         return None
     # Every stamp binds (Part 2.3): one with nothing pending gets a submission too,
     # so its run reads a pin. No binding means `put` did not bind it: never live (H4).
@@ -313,8 +323,10 @@ def pin_work_once(max_rounds: int = 8) -> int:
     from . import project_run_pins  # file work: never imported by the read path's callers
     done = 0
     for _round in range(max_rounds):
+        kept = _kept_pins_step()
+        done += kept
         work = sdk_runs.cutoff_pin_work()
-        if not (work["release"] or work["resolve"] or work["take"]):
+        if not (kept or work["release"] or work["resolve"] or work["take"]):
             break
         for target, owner in work["release"]:
             try:
@@ -327,8 +339,10 @@ def pin_work_once(max_rounds: int = 8) -> int:
             done += 1
         for sub_id, directory, target in work["take"]:
             done += 1
+            job_pin = sdk_runs.cutoff_kept_pin(sub_id)
             try:
-                pin = project_run_pins.take(target, sub_id)
+                pin = (project_run_pins.take(target, sub_id) if job_pin is None
+                       else project_run_pins.take_kept(target, sub_id, job_pin))
             except project_run_pins.PinError as exc:
                 logger.warning("Run cutoff: could not keep a run's copy of its project (%s)", exc.code)
                 sdk_runs.cutoff_pin_failed(sub_id, directory, exc.code)
@@ -337,7 +351,8 @@ def pin_work_once(max_rounds: int = 8) -> int:
                 logger.exception("Run cutoff: could not keep a run's copy of its project")
                 sdk_runs.cutoff_pin_failed(sub_id, directory, "error")
                 continue
-            _note_overlap(sub_id, target, pin)
+            if job_pin is None:  # a job's was told when it was kept
+                _note_overlap(sub_id, target, pin)
             if not sdk_runs.cutoff_pin_taken(sub_id, directory, pin):
                 # The run ended while its pin was being taken: let it go at once.
                 try:
@@ -345,6 +360,160 @@ def pin_work_once(max_rounds: int = 8) -> int:
                 except Exception:
                     logger.exception("Could not release a run pin")
     return done
+
+
+# -- jobs' kept pins --------------------------------------------------------------------
+
+# Generates whose jobs wait for their timeline: Generate number -> request. And kept pins
+# to delete: ``(project folder, name)``. Both guarded by ``_KEEP_GUARD``, never held over
+# file work or a callback.
+_KEEPS: dict[str, dict[str, Any]] = {}
+_DROPS: list[tuple[str, str]] = []
+_KEEP_GUARD = threading.Lock()
+
+
+def keep_for_job(number: str, editor_key: str, project: str, stamp: dict[str, Any], name: str,
+                 done: Callable[[dict | None, str], bool]) -> None:
+    """Keep the timeline of Generate ``number`` as ``name`` once the edits made before its
+    click are saved. Returns at once.
+
+    The click's own ``stamp`` is bound like a queued prompt's, under an id of its own, so
+    the page hears ``bound`` and ``pinned`` as for any run. ``done`` is called once, on the
+    pin worker, holding nothing: ``(kept, "")`` with `project_run_pins.keep`'s answer, or
+    ``(None, sentence)`` when an edit failed or the project could not be kept. It answers
+    whether the kept pin is wanted; an unwanted one is deleted. The binding, and the run
+    pin with it, ends on every way out: no queue event would end it. `cancel_keep` ends
+    one without calling ``done``.
+    """
+    number = str(number)
+    binding = sdk_runs.JOB_BINDING_PREFIX + number
+    with _KEEP_GUARD:
+        if number in _KEEPS:
+            raise ValueError("this Generate is being kept already")
+        # Busy until it is bound: the worker would take a request without its binding for
+        # one that was refused, and nothing would ever end a binding made after that.
+        request = _KEEPS[number] = {"binding": binding, "editor_key": str(editor_key), "name": name,
+                                    "done": done, "canceled": False, "busy": True}
+    try:
+        node = {"class_type": sdk_runs.EDITOR_CLASS_TYPE, "inputs": {"project": project},
+                "_meta": {"sonder_cutoff": dict(stamp)}}
+        sdk_runs.bind_cutoff(binding, {request["editor_key"]: node})
+        ensure_pin_worker()
+    except BaseException:
+        _end_keep(number, request)
+        raise
+    with _KEEP_GUARD:
+        request["busy"] = False
+        canceled = request["canceled"]
+    if canceled:
+        _end_keep(number, request)
+    sdk_runs.signal_pin_worker()
+
+
+def cancel_keep(number: str) -> None:
+    """Nobody waits for this Generate's timeline any more. ``done`` is not called, unless
+    the worker is keeping it right now: then it is, and answers that nobody wants it."""
+    with _KEEP_GUARD:
+        request = _KEEPS.get(str(number))
+        if request is None:
+            return
+        request["canceled"] = True
+        if request["busy"]:
+            return  # the worker, or `keep_for_job` itself, ends it
+    _end_keep(str(number), request)
+
+
+def request_drop(project_dir: str, name: str) -> None:
+    """Have the worker delete a kept pin. Returns at once."""
+    with _KEEP_GUARD:
+        _DROPS.append((project_dir, name))
+    ensure_pin_worker()
+    sdk_runs.signal_pin_worker()
+
+
+def _end_keep(number: str, request: dict[str, Any]) -> None:
+    with _KEEP_GUARD:
+        if _KEEPS.get(number) is request:
+            del _KEEPS[number]
+    sdk_runs.release_cutoff_prompts([request["binding"]])
+
+
+def _kept_pins_step() -> int:
+    """Keep the pins that are ready, delete those nobody needs. Returns how many."""
+    from . import project_run_pins
+    done = 0
+    with _KEEP_GUARD:
+        drops, requests = list(_DROPS), list(_KEEPS.items())
+        _DROPS.clear()
+    for project_dir, name in drops:
+        done += 1
+        try:
+            project_run_pins.drop(project_dir, name)  # one still open goes with a sweep
+        except Exception:
+            logger.exception("Could not delete a job's kept timeline")
+    for number, request in requests:
+        with _KEEP_GUARD:
+            if request["canceled"] or request["busy"] or _KEEPS.get(number) is not request:
+                continue
+            request["busy"] = True
+        ended = False
+        try:
+            ended = _keep_one(request)
+        except Exception:
+            logger.exception("Could not keep a job's timeline")
+            ended = True
+            _tell(request, None, pin_failed_message("error"))
+        finally:
+            with _KEEP_GUARD:
+                request["busy"] = False
+                ended = ended or request["canceled"]
+            if ended:
+                done += 1
+                _end_keep(number, request)
+    return done
+
+
+def _keep_one(request: dict[str, Any]) -> bool:
+    """One request's step: False while its edits or its run pin are still to come."""
+    from . import project_run_pins
+    binding, editor_key = request["binding"], request["editor_key"]
+    directory = sdk_runs.cutoff_editor_dir(binding, editor_key)
+    if directory is None:
+        return False
+    state = sdk_runs.cutoff_read_state(binding, editor_key, directory)
+    if state["state"] == sdk_runs.READ_WAIT:
+        return False
+    if state["state"] != sdk_runs.READ_READY:
+        _tell(request, None, str(state.get("message") or NOT_BOUND_MESSAGE))
+        return True
+    if not directory:
+        _tell(request, None, pin_failed_message("no_project"))
+        return True
+    answer = sdk_runs.cutoff_read_pin(binding, editor_key, directory)
+    if answer["state"] == sdk_runs.PIN_WAIT:
+        return False
+    if answer["state"] != sdk_runs.PIN_READY:
+        _tell(request, None, pin_failed_message(answer.get("code")))
+        return True
+    target = sdk_runs.cutoff_pin_target(binding, editor_key, directory)
+    try:
+        kept = project_run_pins.keep(target, answer["pin"], request["name"])
+    except project_run_pins.PinError as exc:
+        _tell(request, None, pin_failed_message(exc.code))
+        return True
+    if _tell(request, kept, "") is False:
+        request_drop(target, request["name"])
+    return True
+
+
+def _tell(request: dict[str, Any], kept: dict | None, message: str) -> bool | None:
+    """``done``'s answer; None when it failed, and then nothing is deleted: the list may
+    have taken the pin already, and a sweep asks it."""
+    try:
+        return bool(request["done"](kept, message))
+    except Exception:
+        logger.exception("Could not note a job's kept timeline")
+        return None
 
 
 def _note_overlap(sub_id: str, target: str, pin: Any) -> None:

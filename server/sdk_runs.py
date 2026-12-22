@@ -32,6 +32,9 @@ stand in for it.
   ``put`` hook binds a registration to the prompt id ComfyUI queued it under, so a
   run that finishes before the submit reply is still known. A receipt is a
   correlation id, not a credential: it sits in the prompt and in history.
+- **Attempts** are the sends of a Sonder App job (Jobs, feature break Plan D): one
+  record per try, by prompt id, made before the send. It alone says whether the try got
+  into ComfyUI's queue (``server/job_gate.py``), and it names the kept pin the run reads.
 - **Bound runs** are what binding creates: per prompt id, the run's owners,
   ``seq``, workflow and lifecycle (queued, started, finished or removed), bounded
   and fair across owners. This is the one record of a registered run;
@@ -178,7 +181,7 @@ def open_release(key: Any, prompt_id: Any = "", prompt: Any = None, roots: Any =
         }
         hinted_token = _prompt_run_token(prompt)
         hinted = _TOKENS.get(hinted_token)
-        if hinted is not None:
+        if hinted is not None and _token_is_for_locked(hinted, prompt_id):
             # Kept so a run that ends before its editor executes still reports its
             # token, and so closing the record retires it (no later replay).
             record["hinted_token"] = hinted_token
@@ -686,8 +689,20 @@ def notify_run_finished(payload: dict[str, Any]) -> None:
 
 def _expire_tokens_locked(now: float) -> None:
     for token, entry in list(_TOKENS.items()):
-        if entry["state"] == "registered" and now - entry["registered_at"] > REGISTERED_TOKEN_TTL_SEC:
+        if (entry["state"] == "registered" and now - entry["registered_at"] > REGISTERED_TOKEN_TTL_SEC
+                and entry.get("attempt_id") not in _ATTEMPTS):  # a job's lasts as long as its attempt
             del _TOKENS[token]
+
+
+def _token_is_for_locked(entry: dict[str, Any], prompt_id: Any) -> bool:
+    """Whether a token may act for this prompt. A job's belongs to its own attempt and
+    only once the gate let that in: a copy of its graph under another prompt id gets
+    neither the token nor the pin, and cannot end the run."""
+    expected = entry.get("attempt_id")
+    if not expected:
+        return True
+    attempt = _ATTEMPTS.get(expected)
+    return attempt is not None and attempt["state"] == ATTEMPT_ADMITTED and _key(prompt_id) == expected
 
 
 def register_token(token: str, project_ids, **details: Any) -> None:
@@ -717,6 +732,8 @@ def claim_token(token: str, project_ids, key: Any = "") -> str:
         _expire_tokens_locked(time.time())
         entry = _TOKENS.get(token)
         if entry is None:
+            return TOKEN_UNKNOWN
+        if not _token_is_for_locked(entry, (_RELEASES.get(_key(key)) or {}).get("prompt_id")):
             return TOKEN_UNKNOWN
         if entry["state"] != "registered":
             return TOKEN_USED
@@ -768,9 +785,131 @@ def token_state(token: str) -> dict[str, Any] | None:
         return dict(entry) if entry is not None else None
 
 
+def token_for_prompt(token: Any, prompt_id: Any) -> bool:
+    """Whether a registered token belongs to the run ComfyUI knows as ``prompt_id``."""
+    with _LOCK:
+        entry = _TOKENS.get(str(token or "").strip())
+        return entry is not None and _token_is_for_locked(entry, prompt_id)
+
+
 def forget_token(token: str) -> None:
     with _LOCK:
         _TOKENS.pop(str(token or "").strip(), None)
+
+
+# --- Attempts: the sends of a Sonder App job --------------------------------------
+#
+# An HTTP answer cannot say whether a prompt reached ComfyUI's queue: it can get lost, or
+# come after the run ended. So every try is recorded here before it is sent, and the
+# queue's ``put`` hook asks the gate (`server/job_gate.py`) before anything is queued.
+# Under ``_LOCK`` a try goes from ``registered`` to exactly one of:
+#
+# - ``admitted``: it goes into the queue. Its run is followed to its end.
+# - ``withdrawn``: the line gave it up. A later ``put`` of it queues nothing.
+# - ``refused``: it arrived, but not as it was sent or with nothing that saves a take.
+#
+# An admitted one whose ``put`` failed is ``not_queued``. The record stays until the line
+# has dealt with it (`settle_attempt`), not until its token expires. Settled ids are
+# remembered: a copy arriving still later is refused too.
+
+ATTEMPT_REGISTERED, ATTEMPT_ADMITTED = "registered", "admitted"
+ATTEMPT_WITHDRAWN, ATTEMPT_REFUSED, ATTEMPT_NOT_QUEUED = "withdrawn", "refused", "not_queued"
+MAX_SETTLED_ATTEMPTS = 4096
+_ATTEMPTS: dict[str, dict[str, Any]] = {}
+_SETTLED_ATTEMPTS: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+
+
+def register_attempt(prompt_id: Any, token: str, editor_key: Any, project: str, kept: dict[str, Any]) -> None:
+    """Record a try before it is sent. ``token`` is registered already and belongs to
+    this try from now on. ``project`` is the Editor's project input, ``kept`` the kept
+    pin its read takes (`project_run_pins.keep`'s answer)."""
+    prompt_id, token = _key(prompt_id), str(token or "").strip()
+    with _LOCK:
+        if not prompt_id or prompt_id in _ATTEMPTS or prompt_id in _SETTLED_ATTEMPTS:
+            raise ValueError("an attempt needs a prompt id of its own")
+        entry = _TOKENS.get(token)
+        if entry is None or entry.get("attempt_id"):
+            raise ValueError("an attempt needs a registered token of its own")
+        entry["attempt_id"] = prompt_id
+        _ATTEMPTS[prompt_id] = {
+            "prompt_id": prompt_id, "token": token, "editor_key": _key(editor_key), "project": str(project),
+            "kept": {key: kept[key] for key in ("name", "size", "mtime_ns")},
+            "state": ATTEMPT_REGISTERED, "reason": "",
+        }
+
+
+def attempt_of(prompt_id: Any) -> dict[str, Any] | None:
+    """A copy of the record, or None for a prompt that is no job's (or a settled one)."""
+    with _LOCK:
+        record = _ATTEMPTS.get(_key(prompt_id))
+        return dict(record) if record is not None else None
+
+
+def attempt_settled(prompt_id: Any) -> bool:
+    with _LOCK:
+        return _key(prompt_id) in _SETTLED_ATTEMPTS
+
+
+def decide_attempt(prompt_id: Any, state: str, reason: str = "") -> str:
+    """Take a ``registered`` try to ``state``, or leave a decided one as it is. Returns
+    the state it has now, "" for no record: the caller that asked for the state it gets
+    back may not be the one that set it, so only `admit_attempt` tells the two apart."""
+    with _LOCK:
+        record = _ATTEMPTS.get(_key(prompt_id))
+        if record is None:
+            return ""
+        if record["state"] == ATTEMPT_REGISTERED:
+            record["state"], record["reason"] = state, str(reason)
+        return record["state"]
+
+
+def admit_attempt(prompt_id: Any) -> bool:
+    """Let a ``registered`` try into the queue: True once, for one caller."""
+    with _LOCK:
+        record = _ATTEMPTS.get(_key(prompt_id))
+        if record is None or record["state"] != ATTEMPT_REGISTERED:
+            return False
+        record["state"] = ATTEMPT_ADMITTED
+        return True
+
+
+def withdraw_attempt(prompt_id: Any) -> str:
+    """Give a try up. ``withdrawn``, and it never gets into the queue; or the state it had
+    already: ``admitted`` means it did, and its run must be followed."""
+    return decide_attempt(prompt_id, ATTEMPT_WITHDRAWN)
+
+
+def attempt_not_queued(prompt_id: Any) -> None:
+    """The queue refused an admitted try: it never got in."""
+    with _LOCK:
+        record = _ATTEMPTS.get(_key(prompt_id))
+        if record is not None and record["state"] == ATTEMPT_ADMITTED:
+            record["state"] = ATTEMPT_NOT_QUEUED
+
+
+def settle_attempt(prompt_id: Any) -> None:
+    """The line has dealt with this try: its run ended, or it never got in. An undecided
+    one is given up by this. Its token goes too; no run's end would end that of a try
+    that never ran."""
+    prompt_id = _key(prompt_id)
+    with _LOCK:
+        record = _ATTEMPTS.pop(prompt_id, None)
+        if record is None:
+            return
+        _TOKENS.pop(record["token"], None)
+        _SETTLED_ATTEMPTS[prompt_id] = None
+        while len(_SETTLED_ATTEMPTS) > MAX_SETTLED_ATTEMPTS:
+            _SETTLED_ATTEMPTS.popitem(last=False)
+
+
+def attempt_reads(prompt_id: Callable[[], Any], editor_key: Any) -> bool:
+    """Whether this Editor is a job's, which never reads the live project. ``prompt_id``
+    is asked only while there is an attempt at all."""
+    with _LOCK:
+        if not _ATTEMPTS:
+            return False
+    record = attempt_of(prompt_id())
+    return record is not None and record["editor_key"] == _key(editor_key)
 
 
 # --- Registrations and bound runs -------------------------------------------------
@@ -913,6 +1052,8 @@ def bind_queued(prompt_id: Any, prompt: Any, roots: Any = None, workflow_id: str
         for token in tokens:
             entry = _TOKENS.get(token)
             if entry is None or entry.get("observed_prompt_id") or not entry.get("run_id"):
+                continue
+            if not _token_is_for_locked(entry, prompt_id):
                 continue
             entry["observed_prompt_id"] = prompt_id
             seqs.append(entry["seq"])
@@ -1302,6 +1443,9 @@ CUTOFF_GRACE_SEC = 90.0
 # long after the page is gone: covers a POST still in ComfyUI's validation.
 CUTOFF_ABANDON_AFTER_GONE_SEC = 60.0
 CUTOFF_BINDING_SWEEP_GRACE_SEC = 5.0
+# In place of a prompt id: the binding of a Generate whose jobs still wait for their
+# timeline (`run_cutoff.keep_for_job`). No queue event ends it.
+JOB_BINDING_PREFIX = "job:"
 # A sealed submission no put bound within this long is abandoned, even while its page
 # is open, so an open page cannot grow submissions without bound (audit M-4).
 CUTOFF_UNBOUND_TTL_SEC = 10 * 60
@@ -1926,6 +2070,9 @@ def _new_submission_locked(sub_id: str, page_id: str, kind: str, state: str, now
         # one naming nothing (Part 2.4: the pages hold their later edits until then).
         "projects": {}, "pin_dirs": {}, "pins": {}, "pin_failed": {}, "pin_taking": set(),
         "told_bound": set(), "bound_said": False,
+        # A job's run (`register_attempt`): the kept pin to take in place of a new one.
+        # Such a submission has that one Editor only.
+        "kept": None,
         # The overlap notice (Part 2.5): the commit journal's position when this run
         # first reached the server (its Generate, its list or its put), and the kinds
         # told so far. ``pressed``: the page to tell and its own baseline, when the run
@@ -3070,6 +3217,8 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
     with _LOCK:
         _cutoff_sweep_locked(now)
         already = any(key[0] == prompt_id for key in _CUTOFF_BINDINGS)
+        job = _ATTEMPTS.get(prompt_id)
+        job = job if job is not None and job["state"] == ATTEMPT_ADMITTED else None
         # One server-made submission per prompt, for its Editors whose page had
         # nothing pending and no pool id (Part 2.3: the run still gets its pin), or
         # a replay whose host has tabs (Phase 1b.2).
@@ -3077,6 +3226,12 @@ def bind_cutoff(prompt_id: Any, prompt: Any, client_id: str = "") -> int:
         for editor_key, (sub_id, p, child), project, host in stamps:
             if already:
                 verdict, sub = VERDICT_DUPLICATE, None
+            elif job is not None and editor_key == job["editor_key"]:
+                # A job's Editor reads the kept pin its record names, whatever its stamp
+                # says. Its edits were waited for when it became a job.
+                sub, host, child = _server_submission_locked(now), "", None
+                sub["kept"] = dict(job["kept"])
+                verdict, sub_id = VERDICT_OK, sub["id"]
             elif p == 0 and _pool_id_unknown_locked(sub_id):
                 # No id, or one this process does not know (evicted, another
                 # incarnation, never issued; audit 2.3 #1): nothing was pending, so
@@ -3196,7 +3351,8 @@ def sweep_cutoff_bindings(present: set[str] | None, grace: float | None = None) 
     cutoff = time.time() - (CUTOFF_BINDING_SWEEP_GRACE_SEC if grace is None else grace)
     with _LOCK:
         gone = {binding["prompt_id"] for binding in _CUTOFF_BINDINGS.values()
-                if binding["prompt_id"] not in present and binding["bound_at"] < cutoff
+                if not binding["prompt_id"].startswith(JOB_BINDING_PREFIX)  # no prompt: `run_cutoff` ends it
+                and binding["prompt_id"] not in present and binding["bound_at"] < cutoff
                 and _RELEASE_STATE_BY_PROMPT.get(binding["prompt_id"], ("",))[0] != RELEASE_OPEN}
     return release_cutoff_prompts(gone)
 
@@ -3474,6 +3630,35 @@ def cutoff_pin_resolved(sub_id: Any, resolved: dict[str, tuple[str, str] | None]
         _PIN_OPEN.add(sub["id"])
         _notify_changed_locked()
     _emit(events)
+
+
+def cutoff_kept_pin(sub_id: Any) -> dict[str, Any] | None:
+    """The kept pin to take in place of the project's current root: a job's
+    (`register_attempt`). None for every other run."""
+    with _LOCK:
+        sub = _CUTOFF_SUBMISSIONS.get(str(sub_id or ""))
+        return dict(sub["kept"]) if sub is not None and sub["kept"] is not None else None
+
+
+def cutoff_editor_dir(prompt_id: Any, editor_key: Any) -> str | None:
+    """The canonical directory a bound Editor's project input resolved to, "" when it
+    does not resolve (or nothing is bound), None while the worker has yet to resolve it."""
+    with _LOCK:
+        binding = _CUTOFF_BINDINGS.get((_key(prompt_id), _key(editor_key)))
+        sub = _CUTOFF_SUBMISSIONS.get(binding["submission"]) if binding is not None else None
+        return sub["projects"].get(binding["project"], "") if sub is not None else ""
+
+
+def cutoff_pin_target(prompt_id: Any, editor_key: Any, directory: str) -> str:
+    """The project folder behind a bound Editor's canonical ``directory``."""
+    with _LOCK:
+        binding = _CUTOFF_BINDINGS.get((_key(prompt_id), _key(editor_key)))
+        sub = _CUTOFF_SUBMISSIONS.get(binding["submission"]) if binding is not None else None
+        return (sub["pin_dirs"].get(directory) if sub is not None else "") or directory
+
+
+def signal_pin_worker() -> None:
+    _PIN_SIGNAL.set()
 
 
 def cutoff_pin_taken(sub_id: Any, directory: str, pin: Any) -> bool:
@@ -3755,6 +3940,8 @@ def _verdict_message(verdict: str) -> str:
 def reset_for_tests() -> None:
     with _LOCK:
         _CANCELS.clear()
+        _ATTEMPTS.clear()
+        _SETTLED_ATTEMPTS.clear()
         _RELEASES.clear()
         _KEY_BY_PROMPT_OBJECT.clear()
         _TOKENS.clear()

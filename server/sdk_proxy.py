@@ -107,7 +107,12 @@ def own_upstream_url(args: Any = None) -> str:
     args = args or _comfy_args()
     if getattr(args, "tls_keyfile", None) or getattr(args, "tls_certfile", None):
         raise ProxyUnavailable("Sonder App does not support ComfyUI over HTTPS yet.", "tls_unsupported")
-    return f"http://{_listen_host(getattr(args, 'listen', '127.0.0.1'))}:{int(getattr(args, 'port', 8188))}"
+    return f"http://{_listen_host(getattr(args, 'listen', '127.0.0.1'))}:{own_port(args)}"
+
+
+def own_port(args: Any = None) -> int:
+    """The port this ComfyUI was started for. The Sonder App's job list lies by it."""
+    return int(getattr(args or _comfy_args(), "port", 8188))
 
 
 def _same_upstream(a: str, b: str) -> bool:

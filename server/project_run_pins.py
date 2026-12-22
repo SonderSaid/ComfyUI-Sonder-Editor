@@ -27,8 +27,17 @@ Pins last a process lifetime: ComfyUI's queue does not survive a restart. Equal 
 share one pin within a process, proved by ``os.path.samestat`` with a non-zero inode (a
 held link keeps its inode alive, so the number cannot be reused). Copies are not shared.
 
+**Kept pins** (Jobs, feature break Plan D) are the exception to the process lifetime: a
+job of the Sonder App waits across restarts, so its pin must too. Same name shape, with
+the job list's id in place of the incarnation and the Generate's number in place of
+``g``, and no liveness lock: ``p-<list id>-<number>-<unix ms>-<n>.json``. Sonder 0.10.2
+and older protect such a file like any pin and reclaim it only after 30 days. `keep`
+makes one from a run pin, `drop` deletes it, and `take_kept` makes an ordinary run pin
+from it when the job runs. Only the job list says whether one is still needed
+(`set_job_list`); without a loaded list, none of its files is touched.
+
 Nothing here takes the project lock or calls a project writer. Reclaiming runs on the
-storage maintenance worker (`sweep`).
+storage maintenance worker (`sweep`); everything else on the run pin worker.
 """
 import atexit
 import itertools
@@ -70,6 +79,10 @@ _LOCK_ATTEMPTS = 8
 # deleted while it is held, and the owner checks its handle is still the named file.
 _NAMES_SWAP_UNDER_HANDLES = os.name != "nt"
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+# This server's job list (`job_store.JobStore`), or None. Its ``list_id`` is "" while it
+# is not loaded; ``where(name)`` is the project folder a kept pin still belongs to, ""
+# when nobody needs it, None when the list cannot say.
+_JOB_LIST = [None]
 
 
 class PinError(Exception):
@@ -213,21 +226,27 @@ def take(project_dir, owner):
             root_info = os.stat(root)
         except OSError:
             raise PinError("no_project") from None
-        pin = _reusable(state, root_info)
-        if pin is None:
-            if len(state.pins) >= MAX_PINS:
-                raise PinError("too_many")
-            try:
-                _ensure_lock(state)
-                pin = _create(state, root)
-            except BaseException:
-                _settle(state)  # a liveness lock taken for nothing is let go
-                raise
-            state.pins[pin.name] = pin
-            state.owners[pin.name] = set()
-        state.owners[pin.name].add(owner)
-        state.by_owner[owner] = pin.name
-        return pin
+        return _take_of(state, root, root_info, owner)
+
+
+def _take_of(state, source, info, owner):
+    """``owner``'s pin of the file ``source``, shared with an equal one. Caller holds
+    ``state.lock``."""
+    pin = _reusable(state, info)
+    if pin is None:
+        if len(state.pins) >= MAX_PINS:
+            raise PinError("too_many")
+        try:
+            _ensure_lock(state)
+            pin = _create(state, source)
+        except BaseException:
+            _settle(state)  # a liveness lock taken for nothing is let go
+            raise
+        state.pins[pin.name] = pin
+        state.owners[pin.name] = set()
+    state.owners[pin.name].add(owner)
+    state.by_owner[owner] = pin.name
+    return pin
 
 
 def release(project_dir, owner):
@@ -287,6 +306,117 @@ def owners(project_dir):
         return {}
     with state.lock:
         return {name: len(found) for name, found in state.owners.items()}
+
+
+# ---------------------------------------------------------------------------
+# Kept pins (a job's timeline)
+# ---------------------------------------------------------------------------
+
+def set_job_list(job_list):
+    """The job list this server keeps pins for, loaded or not (None: it has none)."""
+    _JOB_LIST[0] = job_list
+
+
+def new_kept_name(list_id, number):
+    """A file name for a kept pin of Generate ``number``. Made before the file, so the
+    list can protect it first."""
+    name = f"p-{list_id}-{int(number)}-{int(time.time() * 1000)}-{next(_SEQUENCE)}.json"
+    if kept_name_parts(name) is None:
+        raise ValueError("not a job list id")
+    return name
+
+
+def kept_name_parts(name):
+    """``(list id, Generate number)`` of a kept pin's name, or None. Checked before any
+    use of a name that was read from a file."""
+    match = _PIN_NAME.fullmatch(name) if isinstance(name, str) else None
+    return (match.group(1), int(match.group(2))) if match and match.group(5) == "json" else None
+
+
+def keep(project_dir, pin, name):
+    """Keep the run pin ``pin``, still held here, as ``name``: ``{name, size, mtime_ns}``.
+
+    A hard link, or a copy where links do not work. The run pin protects its components
+    until this returns, the kept file from then on. A name is used once. Raises `PinError`.
+    """
+    _off_loop()
+    if kept_name_parts(name) is None:
+        raise PinError("unavailable")
+    state = _state(project_dir)
+    with state.lock:
+        if not isinstance(pin, RunPin) or state.pins.get(pin.name) is not pin:
+            raise PinError("released")
+        if _folder_state(state.pins_dir) != "ok":
+            raise PinError("unavailable")
+        source = _regular(pin.path)
+        if (source.st_size, source.st_mtime_ns) != (pin.size, pin.mtime_ns):
+            raise PinError("changed")
+        path = os.path.join(state.pins_dir, name)
+        try:
+            os.link(pin.path, path)
+        except FileExistsError:
+            raise PinError("copy_failed") from None
+        except OSError:
+            _copy(state, pin.path, name[:-len("json")] + "part", path)
+        info = _regular(path)
+        return {"name": name, "size": info.st_size, "mtime_ns": info.st_mtime_ns}
+
+
+def drop(project_dir, name):
+    """Delete a kept pin nobody needs any more. Returns whether it is gone; one that
+    cannot be deleted yet goes with a later `sweep`."""
+    _off_loop()
+    if kept_name_parts(name) is None or not pins_dir_of(project_dir):
+        return False
+    state = _state(project_dir)
+    with state.lock:
+        folder = _folder_state(state.pins_dir)
+        if folder != "ok":
+            return folder == "missing"
+        gone = _remove(state.pins_dir, name)
+    _request_maintenance(project_dir)
+    return gone
+
+
+def take_kept(project_dir, owner, kept):
+    """``owner``'s run pin of the kept pin ``kept`` (`keep`'s answer): `take`, but of the
+    project as it was kept, never of the current root. ``missing`` when the file is
+    gone, ``changed`` when it is not the file that was kept. The run pin is a file of
+    its own: dropping the kept one meanwhile does not touch the run."""
+    _off_loop()
+    name = kept.get("name") if isinstance(kept, dict) else None
+    if kept_name_parts(name) is None:
+        raise PinError("missing")
+    state = _state(project_dir)
+    with state.lock:
+        held_name = state.by_owner.get(owner)
+        if held_name is not None:
+            return state.pins[held_name]
+        folder = _folder_state(state.pins_dir)
+        if folder != "ok":
+            raise PinError("missing" if folder == "missing" else "unavailable")
+        path = os.path.join(state.pins_dir, name)
+        info = _regular(path)
+        if (info.st_size, info.st_mtime_ns) != (kept.get("size"), kept.get("mtime_ns")):
+            raise PinError("changed")
+        try:
+            return _take_of(state, path, info, owner)
+        except PinError as exc:
+            raise PinError("missing" if exc.code == "no_project" else exc.code) from None
+
+
+def _regular(path):
+    """``lstat`` of a pin file, or `PinError`: ``missing``, or ``unavailable`` when it
+    cannot be looked at right now, which does not say that it is gone."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        raise PinError("missing") from None
+    except OSError:
+        raise PinError("unavailable") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise PinError("missing")
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -527,13 +657,51 @@ def sweep(project_dir, *, now=None):
     groups = _list_groups(pins_dir)
     if groups is None:
         return []
+    job_list = _JOB_LIST[0]
+    list_id = job_list.list_id if job_list is not None else ""
     removed = []
     for (incarnation, group), found in sorted(groups.items()):
         if incarnation == INCARNATION:
             removed.extend(_sweep_own(state, pins_dir, group, found))
+        elif list_id and incarnation == list_id:
+            removed.extend(_sweep_kept(project_dir, job_list, list_id, found["files"]))
+        elif found["lock"] is None and job_list is not None and not list_id:
+            continue  # it may be a kept pin of this server's own list, not loaded yet
         else:
             removed.extend(_reclaim(pins_dir, incarnation, group, found, now))
     return removed
+
+
+def _sweep_kept(project_dir, job_list, list_id, names):
+    """Delete this server's kept pins that no job needs. Asked again for each file right
+    before its delete, under the lock `keep`, `drop` and `take_kept` hold too."""
+    state = _state(project_dir)
+    removed = []
+    for name in names:
+        with state.lock:
+            whole = name[:-len("part")] + "json" if name.endswith(".part") else name
+            owner_dir = job_list.where(whole)
+            if owner_dir is None:
+                break  # the list was closed meanwhile: it can no longer say
+            if owner_dir and not _is_copy_of(os.path.join(state.pins_dir, name), owner_dir, name, state.key):
+                continue
+            if _remove(state.pins_dir, name):
+                removed.append(name)
+    return removed
+
+
+def _is_copy_of(path, owner_dir, name, key):
+    """Whether a needed kept pin, found in the project ``key``, is only a copy that came
+    with a copied folder: its own project still has it, as another file. A folder that
+    was moved or renamed, or a drive that is away, does not prove that."""
+    if _project_key(owner_dir) == key:
+        return False
+    original = pins_dir_of(owner_dir)
+    try:
+        here, there = os.lstat(path), os.lstat(os.path.join(original, name)) if original else None
+    except OSError:
+        return False
+    return bool(there is not None and here.st_ino and there.st_ino and not os.path.samestat(here, there))
 
 
 def _list_groups(pins_dir):

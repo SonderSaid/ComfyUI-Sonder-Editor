@@ -919,3 +919,294 @@ def test_a_lock_name_removed_under_the_owner_is_never_used_for_real(tmp_path, mo
     state = pins._state(project_dir)
     assert os.path.basename(opened[0]) != state.lock_name
     assert pin_files(project_dir) == sorted([pin.name, state.lock_name])
+
+
+# ---------------------------------------------------------------------------
+# Kept pins: a job's timeline (Jobs, feature break Plan D, Phase 1)
+# ---------------------------------------------------------------------------
+
+class JobList:
+    """The two things a sweep asks of the job list."""
+
+    def __init__(self, list_id="0123456789ab"):
+        self.list_id, self.needed = list_id, {}
+
+    def where(self, name):
+        return self.needed.get(name, "") if self.list_id else None
+
+
+@pytest.fixture
+def job_list():
+    found = JobList()
+    pins.set_job_list(found)
+    yield found
+    pins.set_job_list(None)
+
+
+def no_links(monkeypatch):
+    monkeypatch.setattr(pins.os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError(1142, "too many links")))
+
+
+def keep(project_dir, job_list, number=1, owner="generate"):
+    """Keep the current state as the job list would; its run pin is let go after."""
+    name = pins.new_kept_name(job_list.list_id, number)
+    job_list.needed[name] = project_dir
+    kept = pins.keep(project_dir, pins.take(project_dir, owner), name)
+    pins.release(project_dir, owner)
+    return kept
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_kept_pin_holds_the_state_across_processes_until_it_is_dropped(
+        tmp_path, monkeypatch, peers, job_list, linked):
+    """²"""
+    project_dir = make_project(tmp_path)
+    first = provenance_file(project_dir)
+    if not linked:
+        no_links(monkeypatch)
+    kept = keep(project_dir, job_list)
+    assert pin_files(project_dir) == [kept["name"]]
+    supersede(project_dir)
+    # A server that knows no job list at all, and one collecting with no patience.
+    assert peers.finish(peers.start("sweep", project_dir)) == {"reclaimed": [], "removed": []}
+    assert pins.sweep(project_dir) == [] and first.exists()
+    pin = pins.take_kept(project_dir, "run-1", kept)
+    assert pm.load_pinned_project(project_dir, pin).assets[0].generation_params["prompt"] == "a0"
+    assert pins.take_kept(project_dir, "run-1", kept) is pin
+    # The run's pin is a file of its own: the job may leave the list while it runs.
+    del job_list.needed[kept["name"]]
+    assert pins.drop(project_dir, kept["name"])
+    assert first.name not in ps.collect_unreferenced_components(project_dir, retention_seconds=0)
+    every_component(project_dir, pm.load_pinned_project(project_dir, pin))
+    pins.release(project_dir, "run-1")
+    gc.collect()
+    assert first.name in ps.collect_unreferenced_components(project_dir, retention_seconds=0)
+    assert pin_files(project_dir) == []
+
+
+def test_jobs_of_one_generate_and_a_live_run_share_the_kept_file(tmp_path, job_list):
+    project_dir = make_project(tmp_path)
+    kept = keep(project_dir, job_list)
+    one, two = pins.take_kept(project_dir, "r1", kept), pins.take_kept(project_dir, "r2", kept)
+    assert one is two is pins.take(project_dir, "r3")  # the root is still that state
+
+
+@pytest.mark.parametrize("change, code", [
+    ("gone", "missing"), ("folder gone", "missing"), ("rewritten", "changed"), ("folder in its place", "missing"),
+    ("not a name", "missing"), ("another time", "changed"), ("held by a scanner", "unavailable"),
+])
+def test_a_kept_pin_that_is_not_the_one_saved_is_never_used(tmp_path, monkeypatch, job_list, change, code):
+    import shutil
+    project_dir = make_project(tmp_path)
+    no_links(monkeypatch)
+    kept = keep(project_dir, job_list)
+    path = pins_dir(project_dir) / kept["name"]
+    if change == "gone":
+        path.unlink()
+    elif change == "folder gone":
+        shutil.rmtree(pins_dir(project_dir))
+    elif change == "rewritten":
+        path.write_bytes(path.read_bytes() + b" ")
+    elif change == "folder in its place":
+        path.unlink()
+        path.mkdir()
+    elif change == "another time":
+        kept = {**kept, "mtime_ns": kept["mtime_ns"] + 1}
+    elif change == "held by a scanner":
+        real = os.lstat
+        monkeypatch.setattr(pins.os, "lstat", lambda p, **k: (_ for _ in ()).throw(PermissionError(13, "held"))
+                            if str(p).endswith(kept["name"]) else real(p, **k))
+    else:
+        kept = {**kept, "name": "../../project.json"}
+    with pytest.raises(pins.PinError) as refused:
+        pins.take_kept(project_dir, "run-1", kept)
+    assert refused.value.code == code
+    assert "run-1" not in pins._state(project_dir).by_owner
+
+
+def test_only_a_pin_held_here_can_be_kept_and_only_under_its_own_name(tmp_path, job_list):
+    project_dir = make_project(tmp_path)
+    pin = pins.take(project_dir, "g")
+    name = pins.new_kept_name(job_list.list_id, 1)
+    with pytest.raises(pins.PinError) as refused:
+        pins.keep(project_dir, pin, "../project.json")
+    assert refused.value.code == "unavailable"
+    kept = pins.keep(project_dir, pin, name)
+    assert (kept["name"], kept["size"]) == (name, pin.size)
+    with pytest.raises(pins.PinError):
+        pins.keep(project_dir, pin, name)  # a name is used once
+    pins.release(project_dir, "g")
+    with pytest.raises(pins.PinError) as released:
+        pins.keep(project_dir, pin, pins.new_kept_name(job_list.list_id, 2))
+    assert released.value.code == "released"
+    assert not pins.drop(project_dir, "../../project.json") and root(project_dir).exists()
+
+
+def test_a_failed_copy_keeps_nothing(tmp_path, monkeypatch, job_list):
+    project_dir = make_project(tmp_path)
+    pin = pins.take(project_dir, "g")
+    no_links(monkeypatch)
+    monkeypatch.setattr(pins, "_read_bytes", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "disk")))
+    with pytest.raises(pins.PinError):
+        pins.keep(project_dir, pin, pins.new_kept_name(job_list.list_id, 1))
+    assert not [n for n in pin_files(project_dir) if job_list.list_id in n]
+
+
+def test_the_sweep_asks_the_job_list_and_nothing_else(tmp_path, job_list):
+    project_dir = make_project(tmp_path)
+    folder = pins_dir(project_dir)
+    needed, unneeded = keep(project_dir, job_list, 1), keep(project_dir, job_list, 2)
+    old = f"p-{job_list.list_id}-3-1000-1.json"  # from 1970, still needed
+    (folder / old).write_bytes(root(project_dir).read_bytes())
+    job_list.needed[old] = project_dir
+    half, making = f"p-{job_list.list_id}-4-1000-1.part", f"p-{job_list.list_id}-5-1000-1.part"
+    for name in (half, making):
+        (folder / name).write_bytes(b"{")
+    job_list.needed[making[:-4] + "json"] = project_dir
+    del job_list.needed[unneeded["name"]]
+    assert sorted(pins.sweep(project_dir)) == sorted([unneeded["name"], half])
+    assert pin_files(project_dir) == sorted([needed["name"], old, making])
+
+
+def test_an_unloaded_job_list_costs_no_kept_pin_whatever_its_age(tmp_path, job_list):
+    project_dir = make_project(tmp_path)
+    folder = pins_dir(project_dir)
+    folder.mkdir()
+    old = f"p-{'b' * 12}-1-1000-1.json"
+    (folder / old).write_bytes(root(project_dir).read_bytes())
+    job_list.list_id = ""  # in use, unreadable, or not opened yet
+    assert pins.sweep(project_dir) == []
+    job_list.list_id = "0123456789ab"  # loaded: this one is another server's, by its age
+    assert pins.sweep(project_dir) == [old]
+
+
+def test_a_list_closed_during_the_sweep_stops_it(tmp_path, job_list, monkeypatch):
+    project_dir = make_project(tmp_path)
+    kept = keep(project_dir, job_list)
+    monkeypatch.setattr(job_list, "where", lambda name: None, raising=False)
+    assert pins.sweep(project_dir) == [] and kept["name"] in pin_files(project_dir)
+
+
+@pytest.mark.parametrize("how, swept", [("copied", True), ("moved", False), ("original away", False)])
+def test_kept_pins_go_from_a_copied_project_but_not_from_a_moved_one(tmp_path, job_list, how, swept):
+    import shutil
+    project_dir = make_project(tmp_path)
+    kept = keep(project_dir, job_list)
+    other = tmp_path / "other"
+    if how == "moved":
+        pins._PROJECTS.clear()
+        os.rename(project_dir, other)
+    else:
+        shutil.copytree(project_dir, other)
+        if how == "original away":
+            shutil.rmtree(project_dir)
+    assert pins.sweep(str(other)) == ([kept["name"]] if swept else [])
+    if how == "copied":
+        assert pin_files(project_dir) == [kept["name"]]
+
+
+def test_a_real_list_and_the_sweep_agree_at_every_step(tmp_path, monkeypatch):
+    """The sweep runs after every step of a Generate's life, and at one inside each save:
+    a kept pin is there exactly as long as the list in memory or the one on disk, read
+    as after a crash, could still need it."""
+    from server import job_store as js, sdk_paths
+    project_dir = make_project(tmp_path)
+    folder = str(tmp_path / "jobs")
+
+    class Worker:
+        """Does at once what the pin worker does later."""
+        requests = {}
+
+        def keep_for_job(self, number, _editor, _project, _stamp, name, done):
+            pin = pins.take(project_dir, f"job:{number}")
+            swept()
+            kept = pins.keep(project_dir, pin, name)
+            swept()
+            assert done(kept, "")
+            pins.release(project_dir, f"job:{number}")
+
+        def cancel_keep(self, number):
+            pass
+
+        def request_drop(self, target, name):
+            swept()
+            assert pins.drop(target, name)
+
+    def needed_after_a_crash():
+        try:
+            with open(os.path.join(folder, "line.json"), encoding="utf-8") as handle:
+                return set(js._pin_names(json.load(handle)))
+        except FileNotFoundError:
+            return set()
+
+    def swept():
+        pins.sweep(project_dir)
+        there = set(pin_files(project_dir))
+        assert needed_after_a_crash() <= there
+        with store._guard:
+            assert {n for n in js._pin_names(store._doc) if store._saved} <= there
+
+    real_write, fail = sdk_paths.write_json_atomic, [False]
+
+    def write(path, data, **options):
+        swept()
+        if fail[0]:
+            raise OSError(28, "no space")
+        real_write(path, data, **options)
+        swept()
+    monkeypatch.setattr(sdk_paths, "write_json_atomic", write)
+    prompt = {"1": {"class_type": "SonderEditor", "inputs": {"project": "Pinned"}}}
+    store = js.JobStore(folder, pins=Worker())
+    assert store.open()["ok"]
+    pins.set_job_list(store)
+    try:
+        ids = []
+        for _ in range(2):
+            number, new = store.add({"project": "Pinned", "project_dir": project_dir},
+                                    js.graph_payload(prompt, "1", []), [{}], room=store.reserve_room(1))
+            store.keep_timeline(number, "1", {"p": 0})
+            ids += new
+            supersede(project_dir, prompt=f"after {number}")
+            swept()
+        assert len(pin_files(project_dir)) == 2
+        store.mark_sent(ids[0])
+        fail[0] = True
+        assert store.end(ids[0]) is False
+        assert len(pin_files(project_dir)) == 2  # a crash now runs that job again: it needs its timeline
+        assert store.remove([ids[1]])["saved"] is False
+        assert len(pin_files(project_dir)) == 2
+        fail[0] = False
+        assert store.flush()
+        assert pin_files(project_dir) == []
+    finally:
+        pins.set_job_list(None)
+        store.close()
+
+
+def _released_module(tag="v0.10.2"):
+    """`project_run_pins` as a released version has it."""
+    import importlib.util
+    found = subprocess.run(["git", "show", f"{tag}:server/project_run_pins.py"], cwd=WORKER.parent.parent,
+                           capture_output=True)
+    if found.returncode:
+        pytest.skip(f"no {tag} tag in this checkout")
+    spec = importlib.util.spec_from_loader("server.project_run_pins_released", loader=None)
+    module = importlib.util.module_from_spec(spec)
+    module.__package__, module.__file__ = "server", pins.__file__
+    exec(compile(found.stdout.decode("utf-8"), f"{tag}/project_run_pins.py", "exec"), module.__dict__)
+    return module
+
+
+def test_a_released_version_protects_kept_pins_for_30_days(tmp_path, monkeypatch, job_list):
+    released = _released_module()
+    project_dir = make_project(tmp_path)
+    first = provenance_file(project_dir)
+    kept = keep(project_dir, job_list)
+    supersede(project_dir)
+    assert released.sweep(project_dir) == []
+    monkeypatch.setattr(pins, "pinned_names", released.pinned_names)
+    ps.collect_unreferenced_components(project_dir, retention_seconds=0)
+    assert first.exists() and pin_files(project_dir) == [kept["name"]]
+    later = time.time() + released.NO_LOCKS_RECLAIM_SECONDS + 60
+    monkeypatch.setattr(released.time, "time", lambda: later)
+    assert released.sweep(project_dir) == [kept["name"]]

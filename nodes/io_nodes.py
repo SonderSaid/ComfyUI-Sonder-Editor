@@ -23,7 +23,7 @@ from ..server.timeline_state import ClipReference, Asset, LaneConfig, AudioTrack
 from ..server.lane_registry import allocate_take_lane
 from ..server.take_placement import calculate_take_placement
 from ..server.timeline_state import effective_scene_fps
-from ..server import comfy_idle, external_links
+from ..server import comfy_idle, external_links, job_gate
 from ..server.atomic_io import atomic_replace
 from ..server.project_file_lock import ProjectBusyError
 from ..server.project_manager import ProjectVersionConflict, load_project, save_project
@@ -1544,7 +1544,7 @@ def _install_bridge_prompt_queue_hooks() -> bool:
                         for node in (prompt or {}).values():
                             meta = node.get("_meta") if isinstance(node, dict) else None
                             token = meta.get("sonder_run") if isinstance(meta, dict) else None
-                            if isinstance(token, str) and sdk_runs.token_state(token):
+                            if isinstance(token, str) and sdk_runs.token_for_prompt(token, prompt_id):
                                 sdk_progress.watch(prompt_id, token)
                                 break
                 except Exception:
@@ -1619,12 +1619,20 @@ def _install_bridge_prompt_queue_hooks() -> bool:
                 # reply, so a registration bound here is known even to a run
                 # that finishes before its submitter hears back. Bind first:
                 # the worker can take the item the moment it is in the queue.
+                # A Sonder App job's try gets in once and as it was sent, or not at all
+                # (`job_gate`). Before anything is bound; any other prompt just passes.
+                if not job_gate.admit(item):
+                    return None
                 try:
                     _bind_queued_item(item)
                     _reap_removed_runs(prompt_queue)
                 except Exception:
                     logger.exception("Binding a queued prompt to its run registration failed")
-                result = original_put(item, *args, **kwargs)
+                try:
+                    result = original_put(item, *args, **kwargs)
+                except BaseException:
+                    job_gate.put_failed(item, prompt_queue)
+                    raise
                 # A cancel that arrived while the prompt was still in validation
                 # (a client-chosen id) takes it straight back off the queue.
                 try:
@@ -1635,6 +1643,7 @@ def _install_bridge_prompt_queue_hooks() -> bool:
                 return result
 
             wrapped_put._sonder_bridge_wrapped = True
+            wrapped_put._sonder_job_gate = True
             setattr(prompt_queue, "put", wrapped_put)
 
         for name in ("delete_queue_item", "wipe_queue"):
