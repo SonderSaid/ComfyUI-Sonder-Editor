@@ -154,6 +154,9 @@ const d = driver();
 for (const pid of ['a', 'b', 'c']) d.applyRecord(rec(pid, 1, 'queued', {receipt: RECEIPT}));
 assert.equal(progressItems().length, 1); assert.equal(list.length, 1);
 assert.equal(list[0].detail, '+2 waiting');
+// The router places these by their tag; a batch keeps one key to its last result.
+const batch = list[0].run.batch;
+assert.deepEqual(list[0].run, {role: 'live', kind: 'live', batch, waiting: 2});
 d.applyRecord(rec('a', 2, 'running', {stage: 'rendering', count: {value: 1, max: 48}, elapsed_ms: 10}));
 d.applyRecord(rec('a', 3, 'completed', {terminal: {outcome: 'success', take_saved: true}}));
 assert.equal(progressItems().length, 1, 'the live toast moves on');
@@ -171,6 +174,10 @@ d.applyRecord(rec('c', 3, 'failed', {terminal: {outcome: 'error', node_type: 'VA
 assert.equal(progressItems().length, 0);
 const failed = list.find(n => n.id === liveId);
 assert.deepEqual([failed.tier, failed.message], ['error', 'Failed in VAEDecode'], 'the last run resolves the live toast');
+assert.deepEqual(failed.run, {role: 'live', kind: 'failed', batch, waiting: 0});
+assert.deepEqual(merged[0].run, {role: 'receipt', kind: 'landed', batch, waiting: 0});
+d.applyRecord(rec('n', 1, 'queued'));
+assert.notEqual(progressItems()[0].run.batch, batch, 'a Run after the queue drained is a new batch');
 
 // Started and unstarted cancels never merge.
 reset();

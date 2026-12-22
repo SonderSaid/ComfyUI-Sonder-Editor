@@ -1,6 +1,8 @@
 import { installComfyApiShim } from "./comfy_api_shim.js";
 import { FONT, THEME, applyNativeControlTheme, chromeButtonCss, injectSonderFontFaces, statusPillCss } from "./editor_theme.js";
 import { mountToastStack } from "./editor_toast_stack.js";
+import { mountRunCard } from "./run_card.js";
+import { runStatus } from "./run_status_view.js";
 import { configureNotifications, notify, notifySuccess, notifyWarning } from "./editor_notifications.js";
 import { getEditorSettings, notificationCoreConfig, subscribeEditorSettings } from "./editor_settings.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
@@ -341,6 +343,12 @@ function mountToastsOnce() {
     // Page-level notification toast stack, mounted once.
     if (!document.querySelector("[data-sonder-toast-stack]")) {
         mountToastStack(document.body);
+    }
+    // A tab page is an editor for its whole life: the top bar's pill is the way back
+    // to a hidden run card.
+    runStatus().setSurface("editor", { fixed: true });
+    if (!document.querySelector("[data-sonder-run-card]")) {
+        mountRunCard(document.body);
     }
     configureNotifications(notificationCoreConfig());
     subscribeEditorSettings(() => configureNotifications(notificationCoreConfig()));

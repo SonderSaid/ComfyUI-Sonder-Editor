@@ -1,0 +1,197 @@
+// Where run notifications show on this page: the run card, its chip, the top bar's
+// pill or the toast stack (plans/feature-break-c-2026-12.md).
+//
+// DOM-free. The notification Core owns every item and its lifetime; this module
+// is the only one that decides which presenter shows a run item, and it owns the
+// page's view state: which item the card holds, whether the user hid or showed
+// the card for a batch, and which surface is up. Hiding is view state, never a
+// dismiss, so the pill keeps its run. Presenters (`run_card.js`,
+// `editor_toast_stack.js`, the pill in `editor_top_chrome.js`) subscribe here.
+
+import { dismiss, subscribe } from "./editor_notifications.js";
+
+export const RUN_STATUS_MODES = Object.freeze(["card", "pill", "off"]);
+
+// Endings that must be seen in every mode, beside the error tier.
+const ALWAYS_TOLD = new Set(["failed", "ended", "unconfirmed"]);
+
+/** A run result that is a failure to the user: shown in every mode, at full size. */
+export function isRunFailure(item) {
+    return item?.tier !== "progress" && (item?.tier === "error" || ALWAYS_TOLD.has(item?.run?.kind));
+}
+
+// Batches whose hidden/shown choice is kept. Several can be unfinished at once: one
+// for each workflow the user switches between.
+const CHOICES_KEPT = 16;
+
+const isLive = (item) => item?.tier === "progress";
+const isDetached = (item) => item?.run?.kind === "detached";
+
+/** Whether the card shows this batch: the user's choice for it, else the mode's default. */
+export function batchShown(batch, { mode = "card", choices = null } = {}) {
+    if (mode === "off") return false;
+    return choices?.get(batch) ?? (mode === "card");
+}
+
+/**
+ * Places every notification. Only the item `cardId` names (the newest live run
+ * this page has shown) may use the card or the chip, so an older sticky failure
+ * never goes back into it.
+ *
+ * `drop` lists finished run items shown nowhere: the caller dismisses them, so a
+ * sticky one never lingers unseen in the Core.
+ */
+export function routeRunItems(list, { mode = "card", surface = "canvas", cardId = null, choices = null } = {}) {
+    const placed = { card: null, chip: null, pill: null, toasts: [], drop: [] };
+    let otherForeground = null;
+    let liveRun = null;
+    const own = list.find((item) => item.id === cardId && item.run) || null;
+    // "Still running in another workflow" is over once a run of its batch has ended here.
+    const overtaken = isDetached(own) && list.some((item) => item.run && !isLive(item) && !isDetached(item)
+        && item.run.batch === own.run.batch && item.updatedAt > own.updatedAt);
+    const ownShown = !!own && !overtaken && batchShown(own.run.batch, { mode, choices });
+    if (ownShown) placed.card = own;
+    for (const item of list) {
+        if (!item.run) {
+            placed.toasts.push(item);
+            // The most recently updated foreground task (export, import, repair).
+            if (item.foreground && isLive(item)
+                && (!otherForeground || item.updatedAt > otherForeground.updatedAt)) otherForeground = item;
+            continue;
+        }
+        if (isLive(item)) {
+            if (item !== own) continue;
+            if (mode !== "off") liveRun = item;
+            if (!ownShown && mode === "card" && surface === "canvas") placed.chip = item;
+            continue;
+        }
+        if (item === placed.card) continue;
+        // "Still running in another workflow" is said once, by the card, or not at all.
+        if (isDetached(item)) { placed.drop.push(item); continue; }
+        if (mode !== "off" || isRunFailure(item)) placed.toasts.push(item);
+        else placed.drop.push(item);
+    }
+    placed.pill = liveRun || otherForeground;
+    return placed;
+}
+
+/** The page's router. One per page (`runStatus`); tests build their own. */
+export function createRunStatusView({ subscribeCore = subscribe, dismissCore = dismiss } = {}) {
+    const listeners = new Set();
+    let list = [];
+    let mode = "card";
+    let surface = "canvas";
+    let surfaceFixed = false;
+    let cardId = null;
+    const choices = new Map(); // batch -> shown, the user's ✕ and pill clicks
+    let inset = 0;            // px the card or chip takes at the toasts' corner
+    let placed = null;
+    let stopCore = null;
+    let publishing = false;
+    let again = false;
+
+    function route() {
+        placed = {
+            ...routeRunItems(list, { mode, surface, cardId, choices }),
+            surface, inset,
+        };
+    }
+
+    // Every presenter gets the same result before anything unseen is dismissed. A
+    // change made while publishing is published once this round is done, so no
+    // presenter is left on an older one.
+    function publish() {
+        if (publishing) { again = true; return; }
+        publishing = true;
+        try {
+            do {
+                again = false;
+                route();
+                const result = placed;
+                for (const fn of [...listeners]) {
+                    try { fn(result); } catch (error) { console.error("[Sonder] run status listener failed", error); }
+                }
+                for (const item of result.drop) dismissCore(item.id);
+            } while (again);
+        } finally {
+            publishing = false;
+        }
+    }
+
+    function onCore(next) {
+        list = next;
+        for (const item of next) {
+            if (item.run?.role === "live" && isLive(item)) cardId = item.id;
+        }
+        publish();
+    }
+
+    /** The live run the card can hold now, or null. */
+    const current = () => list.find((item) => item.id === cardId && isLive(item)) || null;
+
+    function setShown(shown) {
+        const item = current();
+        if (!item) return;
+        choices.delete(item.run.batch);
+        choices.set(item.run.batch, shown);
+        if (choices.size > CHOICES_KEPT) choices.delete(choices.keys().next().value);
+        publish();
+    }
+
+    return {
+        subscribe(fn) {
+            listeners.add(fn);
+            if (!stopCore) {
+                // The Core answers at once with the current list, which publishes.
+                stopCore = subscribeCore(onCore);
+            } else {
+                try { fn(placed); } catch (error) { console.error("[Sonder] run status listener failed", error); }
+            }
+            return () => {
+                listeners.delete(fn);
+                if (listeners.size || !stopCore) return;
+                stopCore();
+                stopCore = null;
+            };
+        },
+        /** ✕ on the card: out of sight for this batch. A finished result is dismissed. */
+        hideCard() {
+            if (current()) { setShown(false); return; }
+            if (placed?.card) dismissCore(placed.card.id);
+        },
+        showCard() { setShown(true); },
+        toggleCard() {
+            const item = current();
+            if (item) setShown(!batchShown(item.run.batch, { mode, choices }));
+        },
+        setMode(next) {
+            const value = RUN_STATUS_MODES.includes(next) ? next : "card";
+            if (value === mode) return;
+            mode = value;
+            publish();
+        },
+        /** "canvas" or "editor". A mounted tab and the Sonder App are always "editor" (`fixed`). */
+        setSurface(next, { fixed = false } = {}) {
+            if (surfaceFixed && !fixed) return;
+            surfaceFixed = surfaceFixed || fixed;
+            const value = next === "editor" ? "editor" : "canvas";
+            if (value === surface) return;
+            surface = value;
+            publish();
+        },
+        /** The height the card or chip takes at the toasts' corner; toasts start above it. */
+        setInset(px) {
+            const value = Math.max(0, Math.ceil(Number(px) || 0));
+            if (value === inset) return;
+            inset = value;
+            publish();
+        },
+    };
+}
+
+let page = null;
+
+/** This page's router, made on first use. */
+export function runStatus() {
+    return page || (page = createRunStatusView());
+}

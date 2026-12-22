@@ -23,6 +23,7 @@ import {
 import { createSonderProject, snapFpsToTemplate } from "./project_create.js";
 import { FONT, THEME, chromeInputCss, injectSonderFontFaces } from "./editor_theme.js";
 import { mountToastStack } from "./editor_toast_stack.js";
+import { mountRunCard } from "./run_card.js";
 import { notify, notifyProgress, notifyInfo, notifyWarning, configureNotifications } from "./editor_notifications.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { mountNodeVideoPreview, unmountNodeVideoPreview } from "./node_video_preview.js";
@@ -1598,6 +1599,10 @@ app.registerExtension({
         // since fullscreen is an overlay on this same document.body.
         if (!document.querySelector("[data-sonder-toast-stack]")) {
             mountToastStack(document.body);
+        }
+        // The run's own card beside it, for the same page lifetime.
+        if (!document.querySelector("[data-sonder-run-card]")) {
+            mountRunCard(document.body);
         }
         installWorkflowTabIdStoreHooks(workflowTabIds(), app.extensionManager?.workflow);
         // A load that ran before these hooks existed settled nothing.

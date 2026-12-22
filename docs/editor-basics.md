@@ -94,6 +94,15 @@ clears them).
 
 The **References** tab is covered in [References](references.md).
 
+## Run status
+
+While a run is going, a card at the bottom right shows what it is doing.
+
+- **▾** collapses the card to one line; **▴** opens it again.
+- **✕** hides the card until every waiting run has finished. The runs go on.
+- To bring the card back, click the progress pill in the header bar. On the
+  ComfyUI canvas, click the small chip at the bottom right.
+
 ## The timeline
 
 ### Track order (top to bottom)

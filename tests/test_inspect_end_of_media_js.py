@@ -85,6 +85,7 @@ def test_a_change_of_at_end_alone_skips_the_gallery_render():
     apply_settings = re.search(r"^    function applyGallerySettings\(.*?^    \}\n", source, re.M | re.S)[0]
     result = _run("""
 const VALID_END_OF_MEDIA = new Set(['stop', 'loop', 'next']);
+const { onlyRunCardChanged } = await import(SETTINGS_URL);
 let listener = null, renders = 0, applied = 0;
 const subscribeEditorSettings = (fn) => { listener = fn; return () => {}; };
 const base = { gallery: { sortMode: 'newest' }, inspector: { compareLayout: 'divider', endOfMedia: 'stop' } };
@@ -96,7 +97,7 @@ const syncDetailDemand = () => {}, updateControlState = () => {}, render = () =>
 const SORT_OPTIONS = [{ value: 'newest' }, { value: 'oldest' }], DEFAULT_SORT_MODE = 'newest';
 const normalizeGalleryTab = (v) => v, normalizeGalleryScope = (v) => v, normalizeGalleryView = (v) => v;
 const DEFAULT_EDITOR_SETTINGS = { gallery: {} }, DEFAULT_INSPECTOR_SETTINGS = {};
-""" + apply_settings + block + """
+""".replace("SETTINGS_URL", json.dumps(SETTINGS.as_uri())) + apply_settings + block + """
 const send = (patch) => listener(JSON.parse(JSON.stringify({ ...base, ...patch, inspector: { ...base.inspector, ...(patch.inspector || {}) } })));
 send({ inspector: { endOfMedia: 'next' } });
 const onlyAtEnd = [renders, applied, state.overlayState.endOfMedia];

@@ -457,6 +457,7 @@ console.log('RESULT=' + JSON.stringify([S.DEFAULT_EDITOR_SETTINGS.inspector.text
     apply_settings = re.search(r"^    function applyGallerySettings\(.*?^    \}\n", source, re.M | re.S)[0]
     result = node_run("""
 const VALID_END_OF_MEDIA = new Set(['stop', 'loop', 'next']);
+const { onlyRunCardChanged } = await import(SETTINGS_URL);
 let listener = null, renders = 0, wraps = 0;
 const subscribeEditorSettings = (fn) => { listener = fn; return () => {}; };
 const base = { gallery: { sortMode: 'newest' }, inspector: { compareLayout: 'divider', endOfMedia: 'stop', textWrap: true } };
@@ -468,7 +469,7 @@ const syncDetailDemand = () => {}, updateControlState = () => {}, render = () =>
 const SORT_OPTIONS = [{ value: 'newest' }], DEFAULT_SORT_MODE = 'newest';
 const normalizeGalleryTab = (v) => v, normalizeGalleryScope = (v) => v, normalizeGalleryView = (v) => v;
 const DEFAULT_EDITOR_SETTINGS = { gallery: {} }, DEFAULT_INSPECTOR_SETTINGS = {};
-""" + apply_settings + block + """
+""".replace("SETTINGS_URL", url("editor_settings.js")) + apply_settings + block + """
 const send = (patch) => listener(JSON.parse(JSON.stringify({ ...base, ...patch, inspector: { ...base.inspector, ...(patch.inspector || {}) } })));
 send({ inspector: { textWrap: false } });
 const only = [renders, wraps, state.overlayState.textWrap];

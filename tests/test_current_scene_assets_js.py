@@ -312,7 +312,8 @@ console.log(JSON.stringify({
     assert "duration_only" in result["labelModes"]
     assert result["labelVertical"] == ["top", "middle", "bottom"]
     assert result["labelHorizontal"] == ["start", "middle", "end"]
-    assert result["notifications"] == {"toastDurationMs": 4000, "errorToastDurationMs": 0}
+    assert result["notifications"] == {"toastDurationMs": 4000, "errorToastDurationMs": 0,
+                                       "runCard": {"show": "card", "compact": False}}
     assert result["playback"]["prebufferBoundaryDepth"] == 12
     assert result["playback"]["prebufferMaxEntries"] == 64
     assert result["playback"]["decodeConcurrency"] == 8
@@ -528,7 +529,7 @@ def test_timeline_fps_frontend_semantics_are_wired_at_all_boundaries():
     assert "clampMediaTargetTime(active.video" in viewport_source[playback_start:playback_end]
 
     settings_source = (root / "web" / "js" / "editor_settings.js").read_text(encoding="utf-8")
-    toast_source = (root / "web" / "js" / "editor_toast_stack.js").read_text(encoding="utf-8")
+    toast_source = (root / "web" / "js" / "editor_toast_view.js").read_text(encoding="utf-8")
     template_start = widget_source.index("async _applyPromptSetup(")
     template_end = widget_source.index("_deletePromptTemplate(templateId)", template_start)
     template_source = widget_source[template_start:template_end]
@@ -537,4 +538,4 @@ def test_timeline_fps_frontend_semantics_are_wired_at_all_boundaries():
     assert "Math.round((s.start_frame || 0) * timeScale)" in template_source
     assert "source_fps: Math.max(0.001, Number(this._effectiveFps) || 24)" in template_source
     assert "source_fps: Number.isFinite(Number(raw.source_fps))" in settings_source
-    assert 'el.title = [n.detail, "Hover to expand · right-click to copy"]' in toast_source
+    assert 'const hint = [n.detail, "Hover to expand · right-click to copy"]' in toast_source

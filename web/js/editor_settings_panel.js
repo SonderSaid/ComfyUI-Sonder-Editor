@@ -1567,7 +1567,7 @@ function showSettingsPanel() {
     addSectionReset(
         notificationsSection,
         "Reset Notifications Section",
-        "Restore toast timing defaults.",
+        "Restore toast timing and the run card's defaults.",
         () => this._updateSettings({ notifications: DEFAULT_EDITOR_SETTINGS.notifications })
     );
 

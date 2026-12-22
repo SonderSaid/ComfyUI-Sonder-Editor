@@ -7,8 +7,9 @@
 // which stays the authority for an App run's state and outcome). The driver is
 // one per page: it keeps the records this page owns, follows the earliest
 // unfinished run with a single live notification updated only through its handle,
-// and turns each earlier run's outcome into a receipt toast. It never touches the
-// DOM; the notification Core and its presenters do.
+// and turns each earlier run's outcome into a receipt toast. Its items carry a
+// `run` tag, by which `run_status_view.js` places them (card, pill or toasts). It
+// never touches the DOM; the notification Core and its presenters do.
 
 import { ambiguityText } from "./controls_modes_model.js";
 import { removedReferenceSourcesMessage } from "./prompt_context_diagnostics.js";
@@ -248,6 +249,9 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {Function} [args.now]           clock (tests)
  * @param {number[]} [args.readRetriesMs] waits between failed reads (tests)
  */
+// Counted for the page, not per driver: the router remembers choices by batch key.
+let batches = 0;
+
 export function createRunFeedbackDriver({
     page,
     ownerMatch,
@@ -265,7 +269,7 @@ export function createRunFeedbackDriver({
     const receipts = new Map();   // receipt source -> { handle, lines[] }
     const appMode = !!app;
     let epoch = "";
-    let live = null;              // { handle, key }
+    let live = null;              // { handle, key, batch }, the followed run's
     let seen = 0;
     let destroyed = false;
 
@@ -274,6 +278,16 @@ export function createRunFeedbackDriver({
     // its pin (``waiting.left`` 0, "Keeping this run's project state").
     const savingEstimate = (record) => (record?.stage === "waiting_for_edits" && record?.waiting?.left !== 0
         ? estimate?.() ?? null : null);
+
+    // Runs queued together are one batch: what hiding the run card covers. A run
+    // joins the live one's batch when this page first sees it, and keeps it when
+    // its live item ends and comes back under a new id (a workflow tab switch).
+    const batchFor = () => {
+        if (live?.handle?.alive()) return live.batch;
+        // Several new runs in one App status update: none is live yet.
+        const open = [...items.values()].find(unfinished);
+        return open ? open.batch : `${page}:${++batches}`;
+    };
 
     function keep(record) {
         const pid = String(record?.prompt_id || "");
@@ -301,7 +315,7 @@ export function createRunFeedbackDriver({
     function hostItem(pid) {
         let item = items.get(pid);
         if (!item) {
-            item = { key: pid, ended: false, shownLive: false, project: "", firstSeenAt: now() };
+            item = { key: pid, ended: false, shownLive: false, project: "", firstSeenAt: now(), batch: batchFor() };
             items.set(pid, item);
         }
         return item;
@@ -339,7 +353,10 @@ export function createRunFeedbackDriver({
         if (summary) slot.lines = [...slot.lines, summary].slice(-RECEIPTS_LISTED);
         const shared = own && slot.runs > 1 ? "" : outcome.note;
         const detail = [shared, extraDetail, ...receiptsFor(item, slot)].filter(Boolean).join("\n") || null;
-        slot.handle = notify({ tier: outcome.tier, message: outcome.message, detail, source });
+        slot.handle = notify({
+            tier: outcome.tier, message: outcome.message, detail, source,
+            run: { role: "receipt", kind: outcome.kind, batch: item.batch, waiting: 0 },
+        });
         receipts.set(source, slot);
     }
 
@@ -377,6 +394,7 @@ export function createRunFeedbackDriver({
             live.handle.resolve({
                 tier: outcome.tier, verb: null, message: outcome.message, startedAt: null,
                 detail: [outcome.note, extra, ...lines].filter(Boolean).join("\n") || null,
+                run: { role: "live", kind: outcome.kind, batch: item.batch, waiting: 0 },
             });
             live = null;
         } else {
@@ -444,16 +462,23 @@ export function createRunFeedbackDriver({
         });
         // The clock counts this run's own time: since it started, or since it was queued.
         const fields = { ...notice, startedAt: (isRunning(followed) ? startedAtOf(followed) : queuedSinceOf(followed)) || null };
+        // The followed run's own batch: a run back from another workflow may be hidden.
+        const { batch } = followed;
+        const run = { role: "live", kind: "live", batch, waiting: open.length - 1 };
         if (live?.handle?.alive()) {
-            // Handle-only updates: the live toast moves on to the next run in place.
+            // Handle-only updates: the live item moves on to the next run in place.
             live.key = followed.key;
-            live.handle.update(fields);
+            live.batch = batch;
+            live.handle.update({ ...fields, run });
             return;
         }
-        // Gone from the screen: the author dismissed it. Stay quiet for that run;
-        // the next run to lead opens a new one.
+        // Gone from the Core: something dismissed it (the card's ✕ only hides).
+        // Stay quiet for that run; the next run to lead opens a new one.
         if (live && live.key === followed.key) return;
-        live = { handle: notify({ ...fields, foreground: true, source: `run-live:${page}` }), key: followed.key };
+        live = {
+            handle: notify({ ...fields, foreground: true, source: `run-live:${page}`, run }),
+            key: followed.key, batch,
+        };
     }
 
     // ── Host pages (canvas and mounted): records are the whole state ──
@@ -578,7 +603,7 @@ export function createRunFeedbackDriver({
             if (!key) continue;
             let item = items.get(key);
             if (!item) {
-                item = { key, ended: false, order: ++seen, app: null, appStartedAt: null, firstSeenAt: now_ };
+                item = { key, ended: false, order: ++seen, app: null, appStartedAt: null, firstSeenAt: now_, batch: batchFor() };
                 items.set(key, item);
                 // A reload's first snapshot reports runs that already ended: no replay.
                 if (!primed && APP_FINAL.has(String(run.state || ""))) item.ended = true;

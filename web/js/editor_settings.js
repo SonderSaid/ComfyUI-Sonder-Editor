@@ -8,6 +8,7 @@ import {
     normalizePromptAttachments,
     normalizePromptDocument,
 } from "./prompt_context_chips.js";
+import { RUN_STATUS_MODES } from "./run_status_view.js";
 import { normalizeLayoutMap } from "./views_model.js";
 
 // Renamed during the Sonder pivot. No fallback read by design.
@@ -382,6 +383,10 @@ export const DEFAULT_EDITOR_SETTINGS = {
     notifications: {
         toastDurationMs: 4000,
         errorToastDurationMs: 0, // 0 = stay until dismissed
+        // The run card: where run status shows ("card", "pill", "off") and the
+        // size the card was last given. A change of this alone redraws nothing
+        // else (`onlyRunCardChanged`).
+        runCard: { show: "card", compact: false },
     },
     appearance: {
         waveformAccent: "#89a4bc",
@@ -1459,6 +1464,12 @@ export function normalizeEditorSettings(source = null) {
                 defaults.notifications.errorToastDurationMs,
                 true,
             ),
+            runCard: {
+                show: RUN_STATUS_MODES.includes(stored?.notifications?.runCard?.show)
+                    ? stored.notifications.runCard.show
+                    : defaults.notifications.runCard.show,
+                compact: stored?.notifications?.runCard?.compact === true,
+            },
         },
         appearance: {
             waveformAccent: isHexColor(stored?.appearance?.waveformAccent)
@@ -1797,6 +1808,21 @@ export function notificationCoreConfig(settings = currentSettings) {
         warning: n.errorToastDurationMs,
         error: n.errorToastDurationMs,
     };
+}
+
+/**
+ * Whether the run card's own settings are all that changed. The editor and the
+ * gallery then skip their full refresh: collapsing the card must not redraw the
+ * gallery or stop a playing video. Two equal settings answer false: an unchanged
+ * notification still refreshes, which some controls rely on.
+ */
+export function onlyRunCardChanged(previous, next) {
+    const card = (settings) => JSON.stringify(settings?.notifications?.runCard);
+    const rest = (settings) => JSON.stringify({
+        ...(settings || {}),
+        notifications: { ...(settings?.notifications || {}), runCard: undefined },
+    });
+    return card(previous) !== card(next) && rest(previous) === rest(next);
 }
 
 export function updateEditorSettings(partial) {

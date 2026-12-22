@@ -418,6 +418,7 @@ import {
 import { REFERENCE_LANE_CAUSE, classifyReferenceChunks, referenceMemberDisplayNames } from "./reference_resolution.js";
 import { deriveCurrentSceneAssetIds } from "./current_scene_assets.js";
 import { notifyInfo, notifySuccess, notifyWarning, notifyError, notifyProgress } from "./editor_notifications.js";
+import { runStatus } from "./run_status_view.js";
 import { blockedState, changedAssetIds, displayVideoSource, needsProxy, proxyStore } from "./media_display_source.js";
 import {
     confirmAndReportDecodeFailure, confirmDecodeFailure, proxyFileUrl, refreshProxyStates, reportDecodeFailure,
@@ -591,6 +592,7 @@ import {
     detectResolutionPresetSelections,
     frameConstraintsEqual,
     getEditorSettings,
+    onlyRunCardChanged,
     controlsPanelSettingPatch,
     getAllModelTemplates,
     getAllPromptChannelTemplates,
@@ -13944,6 +13946,12 @@ export class EditorWidget {
     _handleSettingsChange(settings) {
         const nextSettings = settings || getEditorSettings();
         const previousSettings = this._settings;
+        if (onlyRunCardChanged(previousSettings, nextSettings)) {
+            // The run card draws itself; an open Settings panel still follows.
+            this._settings = nextSettings;
+            this._syncSettingsPanelControls();
+            return;
+        }
         const prevTrackCollapseSignature = this._activeTrackCollapseSignature(this._settings);
         const nextTrackCollapseSignature = this._activeTrackCollapseSignature(nextSettings);
         const prevQueueBatchCollapseSignature = this._activeQueueBatchCollapseSignature(this._settings);
@@ -28199,6 +28207,8 @@ export class EditorWidget {
         } else {
             toolbarButtons.append(exitBtn);
         }
+        // What this page is running (editor_top_chrome.js), in space the bar has free.
+        if (this._foregroundPill) toolbarButtons.prepend(this._foregroundPill);
         toolbar.append(this._fsTitle, spacer, toolbarButtons);
 
         // Content area — three-panel layout
@@ -28545,6 +28555,7 @@ export class EditorWidget {
         this._mountViewPanes();
         this._setControlsVisible(this._settings?.layout?.fullscreenSidebarContent === "controls");
         EditorWidget._activeFullscreen = this;
+        runStatus().setSurface("editor");
         // Initial entry and project load share a wave; explicit events do not.
         this._sweepRenderCache(undefined, { generation: this._renderCacheSweepGeneration });
 
@@ -28734,6 +28745,7 @@ export class EditorWidget {
         // Restore heights
         this.isFullscreen = false;
         EditorWidget._activeFullscreen = null;
+        runStatus().setSurface("canvas");
         this._timelineHeight = TIMELINE_HEIGHT;
         this._galleryHeight = GALLERY_HEIGHT;
 
@@ -36302,6 +36314,7 @@ export class EditorWidget {
         this.isFullscreen = false;
         if (EditorWidget._activeFullscreen === this) {
             EditorWidget._activeFullscreen = null;
+            runStatus().setSurface("canvas");
         }
     }
 }

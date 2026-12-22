@@ -1,5 +1,7 @@
 import { ASPECT_RATIO_PRESETS, MAX_SCENE_DURATION_FRAMES, getEditorSettings, renderCacheMaxBytes } from "./editor_settings.js";
-import { subscribeForeground, formatElapsed, formatProgress } from "./editor_notifications.js";
+import { formatElapsed, formatProgress } from "./editor_notifications.js";
+import { keepFocusOnPointer } from "./editor_toast_view.js";
+import { runStatus } from "./run_status_view.js";
 import { createGenerateControls } from "./generate_controls.js";
 import {
     EDITOR_COLORS as COLORS,
@@ -182,14 +184,23 @@ function makeStatusPill({ text, state }) {
     return pill;
 }
 
-// Foreground-progress pill: a single toolbar pill showing the highest-priority
-// active foreground progress (encode/export/bridge). Coexists with — never
-// replaces — the Idle/Running/Pending queue pills. Driven by the notification
-// Core's subscribeForeground (most-recent foreground progress wins).
-function makeForegroundPill() {
-    const pill = document.createElement("span");
+// Foreground-progress pill: one pill showing the page's run, else the latest
+// export, import or repair. Coexists with — never replaces — the toolbar's
+// Idle/Running/Pending queue pills. The run router (run_status_view.js) names its
+// item. While it shows a run it is a button: the way to hide the run card and
+// back. The fullscreen overlay puts it in the editor's top bar, whose free space
+// takes it at a steady width: in the toolbar it added a row or two at common
+// widths, and the toolbar's groups go inert while a scene loads.
+// Its width follows the window, not its text; a narrow window keeps more for the scene picker.
+const FOREGROUND_PILL_WIDTH = "clamp(110px, 15vw, 190px)";
+
+export function makeForegroundPill() {
+    const pill = document.createElement("button");
+    pill.type = "button";
     pill.dataset.sonderForegroundPill = "1";
-    pill.style.cssText = `${statusPillCss({ state: "progress", padding: "2px 7px" })}font-size:${TYPE.t10}px;line-height:1.35;margin-left:6px;display:none;max-width:200px;`;
+    pill.style.cssText = `${statusPillCss({ state: "progress", padding: "2px 7px" })}appearance:none;font-size:${TYPE.t10}px;line-height:1.35;flex:0 0 auto;width:${FOREGROUND_PILL_WIDTH};box-sizing:border-box;margin-right:8px;display:none;`;
+    keepFocusOnPointer(pill);
+    pill.addEventListener("click", () => { if (pill._isRun) runStatus().toggleCard(); });
     const dot = document.createElement("span");
     dot.style.cssText = `width:6px;height:6px;border-radius:999px;background:var(--sonder-status-color);flex:0 0 auto;`;
     const label = document.createElement("span");
@@ -199,15 +210,27 @@ function makeForegroundPill() {
     return pill;
 }
 
-function updateForegroundPill(widget, item) {
+function updateForegroundPill(widget, item, cardShown = false) {
     const pill = widget._foregroundPill;
     if (!pill) return;
     if (!item) {
         if (pill._clock) window.clearInterval(pill._clock);
         pill._clock = null;
+        pill._isRun = false;
         pill.style.display = "none";
         return;
     }
+    pill._isRun = !!item.run;
+    pill.tabIndex = pill._isRun ? 0 : -1;
+    pill.style.cursor = pill._isRun ? "pointer" : "default";
+    if (pill._isRun) {
+        pill.removeAttribute("aria-disabled");
+        pill.setAttribute("aria-pressed", String(cardShown));
+    } else {
+        pill.setAttribute("aria-disabled", "true");
+        pill.removeAttribute("aria-pressed");
+    }
+    const action = !pill._isRun ? "" : cardShown ? "Click to hide the run card" : "Click to show the run card";
     const prog = formatProgress(item.progress);
     let text;
     if (item.verb) text = prog ? `${item.verb}: ${prog}` : `${item.verb}…`;
@@ -217,7 +240,7 @@ function updateForegroundPill(widget, item) {
         const shown = item.startedAt ? `${text} · ${formatElapsed(Date.now() - item.startedAt)}` : text;
         pill._label.textContent = shown;
         // The detail names what the progress belongs to (a Sonder App take's workflow).
-        pill.title = item.detail ? `${shown} — ${item.detail}` : shown;
+        pill.title = [item.detail ? `${shown} — ${item.detail}` : shown, action].filter(Boolean).join("\n");
     };
     paint();
     if (pill._clock) window.clearInterval(pill._clock);
@@ -225,12 +248,12 @@ function updateForegroundPill(widget, item) {
     pill.style.display = "inline-flex";
 }
 
-function wireForegroundPill(widget) {
+export function wireForegroundPill(widget) {
     if (widget._foregroundPillUnsub) {
         widget._foregroundPillUnsub();
         widget._foregroundPillUnsub = null;
     }
-    const unsubscribe = subscribeForeground((item) => updateForegroundPill(widget, item));
+    const unsubscribe = runStatus().subscribe(({ pill, card }) => updateForegroundPill(widget, pill, !!card));
     widget._foregroundPillUnsub = () => {
         unsubscribe();
         const pill = widget._foregroundPill;
@@ -784,7 +807,7 @@ export function buildEditorToolbar(widget) {
         makeToolCluster(fitBtn, widget._toolBtnTimecode, widget._toolBtnAnimatic, zoomOut, zoomIn),
         makeToolCluster(
             ...(widget._generateControls ? [widget._generateControls.element] : []),
-            widget._queueBtn, widget._batchQueueBtn, widget._queueStatusWrap, widget._foregroundPill, widget._exportBtn
+            widget._queueBtn, widget._batchQueueBtn, widget._queueStatusWrap, widget._exportBtn
         )
     );
 

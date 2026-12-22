@@ -3,7 +3,8 @@
 // Leaf module: DOM-free, no editor-surface imports — importable from anywhere
 // (fullscreen widget, persistent tab, dormant controller, gallery, extension
 // hooks). Per `durable_rules.md` > Notification System, ALL user-facing status
-// routes through here; presenters (toast stack, foreground pill) subscribe and
+// routes through here; presenters (toast stack, run card, toolbar pill) subscribe
+// through the run router (`run_status_view.js`), which places run items, and
 // render. This module owns notification state + lifecycle timers + coalescing;
 // it never touches the DOM or the theme.
 //
@@ -67,7 +68,6 @@ function _ensure() {
         notifications: new Map(), // id -> notif
         timers: new Map(),        // id -> timeout handle
         listeners: new Set(),     // (list) => void
-        fgListeners: new Set(),   // (item|null) => void
     };
     return _state;
 }
@@ -127,6 +127,9 @@ function _publicView(notif) {
         startedAt: notif.startedAt,
         foreground: notif.foreground,
         source: notif.source,
+        // A run's item only (`run_feedback_notice.js` sets it, `run_status_view.js`
+        // places by it): { role: "live" | "receipt", kind, batch, waiting }.
+        run: notif.run,
         onRetry: notif.onRetry,
         actions: notif.actions,
         count: notif.count,
@@ -142,23 +145,10 @@ function _list(s) {
         .map(_publicView);
 }
 
-function _foreground(s) {
-    let best = null;
-    for (const n of s.notifications.values()) {
-        if (!n.foreground || n.tier !== "progress") continue;
-        if (!best || n.updatedAt > best.updatedAt) best = n;
-    }
-    return best ? _publicView(best) : null;
-}
-
 function _emit(s) {
     const list = _list(s);
     for (const fn of s.listeners) {
         try { fn(list); } catch (e) { console.error("[Sonder] notification listener failed", e); }
-    }
-    const fg = _foreground(s);
-    for (const fn of s.fgListeners) {
-        try { fn(fg); } catch (e) { console.error("[Sonder] foreground listener failed", e); }
     }
 }
 
@@ -210,6 +200,7 @@ function _applyOpts(notif, opts) {
     if ("detail" in opts) notif.detail = opts.detail ?? null;
     if ("progress" in opts) notif.progress = opts.progress ?? null;
     if ("foreground" in opts) notif.foreground = !!opts.foreground;
+    if ("run" in opts) notif.run = opts.run ?? null;
     if ("onRetry" in opts) notif.onRetry = opts.onRetry ?? null;
     if ("actions" in opts) notif.actions = opts.actions ?? null;
     if ("durationMs" in opts) {
@@ -222,7 +213,7 @@ function _applyOpts(notif, opts) {
 
 // ── Core API ───────────────────────────────────────────────────────────────────
 
-// notify({ tier, verb, message, detail, progress, startedAt, foreground, source, onRetry, actions, durationMs, transient })
+// notify({ tier, verb, message, detail, progress, startedAt, foreground, run, source, onRetry, actions, durationMs, transient })
 // Action descriptors are { label, variant, fn, dismiss? }; dismiss defaults to
 // true in presenters, while false keeps a progress notification mounted.
 // Returns a handle: { id, update, progress, resolve, dismiss }.
@@ -255,6 +246,7 @@ export function notify(opts = {}) {
         progress: opts.progress ?? null,
         startedAt: Number(opts.startedAt) > 0 ? Number(opts.startedAt) : null,
         foreground: !!opts.foreground,
+        run: opts.run ?? null,
         source: opts.source ?? null,
         onRetry: opts.onRetry ?? null,
         actions: opts.actions ?? null,
@@ -349,15 +341,6 @@ export function subscribe(fn) {
     s.listeners.add(fn);
     try { fn(_list(s)); } catch (e) { console.error("[Sonder] notification subscribe failed", e); }
     return () => s.listeners.delete(fn);
-}
-
-// subscribeForeground(fn): fn(item|null) with the single highest-priority active
-// foreground progress item (most recently updated wins).
-export function subscribeForeground(fn) {
-    const s = _ensure();
-    s.fgListeners.add(fn);
-    try { fn(_foreground(s)); } catch (e) { console.error("[Sonder] foreground subscribe failed", e); }
-    return () => s.fgListeners.delete(fn);
 }
 
 // ── Convenience sugar ───────────────────────────────────────────────────────────

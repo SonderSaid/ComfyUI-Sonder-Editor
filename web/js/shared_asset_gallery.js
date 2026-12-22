@@ -7,6 +7,7 @@ import {
     GALLERY_TAB_OPTIONS,
     GALLERY_VIEW_OPTIONS,
     getEditorSettings,
+    onlyRunCardChanged,
     migrateLegacyGalleryProjectPrefs,
     subscribeEditorSettings,
     updateEditorSettings,
@@ -2025,10 +2026,16 @@ export function mountSharedAssetGallery(container, options = {}) {
     const settingsWithoutOverlayOnly = (settings) => JSON.stringify({
         ...(settings || {}),
         inspector: { ...(settings?.inspector || {}), endOfMedia: undefined, textWrap: undefined },
+        notifications: { ...(settings?.notifications || {}), runCard: undefined },
     });
+    let appliedSettings = initialSettings;
     let appliedSettingsSignature = settingsWithoutOverlayOnly(initialSettings);
     let appliedOverlayOnly = overlayOnlyOf(initialSettings);
     const unsubscribeSettings = subscribeEditorSettings((settings) => {
+        // The run card's size is nothing this gallery shows.
+        const cardOnly = onlyRunCardChanged(appliedSettings, settings);
+        appliedSettings = settings;
+        if (cardOnly) return;
         const signature = settingsWithoutOverlayOnly(settings);
         const overlayOnly = overlayOnlyOf(settings);
         const onlyOverlay = signature === appliedSettingsSignature && overlayOnly !== appliedOverlayOnly;

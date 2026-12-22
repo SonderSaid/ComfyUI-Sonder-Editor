@@ -233,7 +233,7 @@ console.log(JSON.stringify({{
 def test_gallery_settings_and_toast_presenter_use_thumbnail_repair_contracts():
     gallery = (ROOT / "web" / "js" / "shared_asset_gallery.js").read_text(encoding="utf-8")
     settings = (ROOT / "web" / "js" / "editor_settings_panel.js").read_text(encoding="utf-8")
-    toast = (ROOT / "web" / "js" / "editor_toast_stack.js").read_text(encoding="utf-8")
+    toast = (ROOT / "web" / "js" / "editor_toast_view.js").read_text(encoding="utf-8")
 
     assert "new IntersectionObserver" in gallery
     assert "enqueueAutomaticThumbnailRepair" in gallery
