@@ -13949,7 +13949,7 @@ export class EditorWidget {
         if (onlyRunCardChanged(previousSettings, nextSettings)) {
             // The run card draws itself; an open Settings panel still follows.
             this._settings = nextSettings;
-            this._syncSettingsPanelControls();
+            this._settingsPanelHandle?.syncRunCard();
             return;
         }
         const prevTrackCollapseSignature = this._activeTrackCollapseSignature(this._settings);

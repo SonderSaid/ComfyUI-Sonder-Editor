@@ -56,14 +56,30 @@ el.fire('mouseleave'); advance(4500); assert.equal(el.isConnected, false);
 let publish; const own = { subscribe: fn => { publish = fn; return () => {}; } };
 const off = mountToastStack(document.body, { status: own }); const list = document.body.children.at(-1);
 const item = (id) => ({ id, tier: 'info', message: id, count: 1 });
-publish({ toasts: [item('a'), item('b')], inset: 0 }); const old = list.children[0];
-publish({ toasts: [item('b')], inset: 0 }); publish({ toasts: [item('b'), item('c')], inset: 0 });
+publish({ toasts: [item('a'), item('b')] }); const old = list.children[0];
+publish({ toasts: [item('b')] }); publish({ toasts: [item('b'), item('c')] });
 assert.equal(list.children[0], old, 'still leaving'); assert.deepEqual(list.children.map(c => c.children[1].children[0].textContent), ['a', 'b', 'c']);
-moves = 0; publish({ toasts: [item('b'), item('c')], inset: 0 }); assert.equal(moves, 0, 'nothing moves around it');
+moves = 0; publish({ toasts: [item('b'), item('c')] }); assert.equal(moves, 0, 'nothing moves around it');
 advance(200); assert.equal(list.children.length, 2); off();
 // A button keeps focus where it was, so Space still plays.
 N.notify({ message: 'x', source: 'q', actions: [{ label: 'Go', fn() {} }] });
 assert.equal(byText(stack, 'Go').fire('mousedown').defaultPrevented, true); assert.equal(byLabel(stack, 'Dismiss').fire('mousedown').defaultPrevented, true);
+''',
+    "room": r'''
+// The stack stands under the card while it fits there by its own height, else above it.
+let publish; const own = { subscribe: fn => { publish = fn; return () => {}; } };
+const off = mountToastStack(document.body, { status: own }); const list = document.body.children.at(-1);
+const item = (id) => ({ id, tier: 'error', message: id, count: 1 }); const toasts = [item('a'), item('b')];
+const bottom = () => Number.parseFloat(list.style.bottom), grow = (h) => { list.offsetHeight = h; observed(list); };
+const room = { lift: 400, below: 200, above: 500 };
+publish({ toasts }); assert.equal(bottom(), 16); publish({ toasts, clearance: room }); assert.equal(bottom(), 16);
+grow(200); assert.equal(bottom(), 16); grow(214); assert.equal(bottom(), 416, 'a third toast does not fit');
+grow(190); assert.equal(bottom(), 416, 'no going back and forth'); grow(160); assert.equal(bottom(), 16);
+// A toast that grows under the pointer stays; the side is chosen when it leaves.
+const el = list.children[0]; el.fire('mouseenter'); grow(300); assert.equal(bottom(), 16); el.fire('mouseleave'); assert.equal(bottom(), 416);
+el.fire('mouseenter'); publish({ toasts, clearance: { ...room, lift: 414 } }); assert.equal(bottom(), 430, 'it still follows the card'); grow(20); assert.equal(bottom(), 430);
+publish({ toasts, clearance: null }); assert.equal(bottom(), 16, 'the card left'); publish({ toasts, clearance: { lift: 108, below: -8, above: 700 } }); assert.equal(bottom(), 124, 'and one that appears under the pointer is cleared'); off();
+assert.equal(observers.size, 1, 'only the first stack still watches');
 ''',
     "order_and_corner": r'''
 // An older failure that leaves the run card goes above newer toasts, which stay put.
@@ -76,7 +92,7 @@ assert.equal(stack.children[1], later);
 // The card has read that failure out: its toast is not announced again.
 assert.deepEqual([stack.children[0].getAttribute('role'), stack.children[0].getAttribute('aria-live')], ['group', null]);
 assert.equal(later.getAttribute('role'), 'status');
-status.setInset(80); assert.equal(stack.style.bottom, '104px'); status.setInset(0); assert.equal(stack.style.bottom, '16px');
+status.setClearance({ lift: 88, below: -8, above: 700 }); assert.equal(stack.style.bottom, '104px'); status.setClearance(null); assert.equal(stack.style.bottom, '16px');
 unmount(); assert.equal(document.body.children.length, 0);
 ''',
 }

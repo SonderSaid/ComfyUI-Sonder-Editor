@@ -101,7 +101,15 @@ While a run is going, a card at the bottom right shows what it is doing.
 - **▾** collapses the card to one line; **▴** opens it again.
 - **✕** hides the card until every waiting run has finished. The runs go on.
 - To bring the card back, click the progress pill in the header bar. On the
-  ComfyUI canvas, click the small chip at the bottom right.
+  ComfyUI canvas, click the small chip that took the card's place.
+- To move the card, drag it by its title. Double-click the title to put it
+  back. The canvas and the editor each keep their own place.
+
+To see less, open **Settings ▸ Notifications ▸ Run Status**:
+
+- **Pill Only** shows no card. The editor keeps the progress pill, the canvas
+  shows nothing while a run goes, and results show as messages.
+- **Off** shows only runs that fail.
 
 ## The timeline
 

@@ -313,7 +313,8 @@ console.log(JSON.stringify({
     assert result["labelVertical"] == ["top", "middle", "bottom"]
     assert result["labelHorizontal"] == ["start", "middle", "end"]
     assert result["notifications"] == {"toastDurationMs": 4000, "errorToastDurationMs": 0,
-                                       "runCard": {"show": "card", "compact": False}}
+                                       "runCard": {"show": "card", "compact": False,
+                                                   "position": {"canvas": None, "editor": None}}}
     assert result["playback"]["prebufferBoundaryDepth"] == 12
     assert result["playback"]["prebufferMaxEntries"] == 64
     assert result["playback"]["decodeConcurrency"] == 8

@@ -17,6 +17,7 @@ export const TOAST_Z = 1000100;
 // The page corner toasts and the run card share, and the space between them.
 export const TOAST_MARGIN = 16;
 export const TOAST_GAP = 8;
+export const TOAST_MAX_WIDTH = 360;
 
 export function tierAccent(tier) {
     switch (tier) {
@@ -223,7 +224,7 @@ export function createToastView(first, { announced = false } = {}) {
         pointer-events: auto;
         box-sizing: border-box;
         min-width: 240px;
-        max-width: 360px;
+        max-width: ${TOAST_MAX_WIDTH}px;
         background: ${THEME.bg2};
         border: 1px solid ${THEME.line2};
         border-radius: ${RADIUS.r3}px;

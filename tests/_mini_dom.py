@@ -1,6 +1,7 @@
 """A small fake DOM for the notification presenters (toast stack, run card).
 
-It has no layout: sizes, overlap and wrapping are checked in the running editor.
+It has no layout: a test sets an element's size, and its rect follows from its fixed
+position; overlap and wrapping are checked in the running editor.
 ``moves`` counts every insertion, so a test can tell an element that was left in
 place from one that was taken out and put back."""
 import json
@@ -16,7 +17,7 @@ MINI_DOM = r'''
 import assert from 'node:assert/strict';
 let moves = 0;
 class El {
-    constructor(tag) { this.tagName = tag.toUpperCase(); this._text = ''; this.children = []; this.parentNode = null; this.dataset = {}; this.attributes = {}; this.listeners = {}; this.offsetHeight = 0; this.textWrites = 0;
+    constructor(tag) { this.tagName = tag.toUpperCase(); this._text = ''; this.children = []; this.parentNode = null; this.dataset = {}; this.attributes = {}; this.listeners = {}; this.offsetHeight = 0; this.offsetWidth = 0; this.textWrites = 0;
         const css = {}; this.style = new Proxy(css, { get: (t, k) => k in t ? t[k] : '', set: (t, k, v) => { if (k === 'cssText') { for (const part of String(v).split(';')) { const at = part.indexOf(':'); if (at > 0) t[part.slice(0, at).trim().replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = part.slice(at + 1).trim(); } } else t[k] = String(v); return true; } }); }
     _place(node, at) { node.remove(); moves += 1; node.parentNode = this; this.children.splice(at < 0 ? this.children.length : at, 0, node); return node; }
     append(...nodes) { for (const node of nodes) this._place(node, -1); }
@@ -24,6 +25,8 @@ class El {
     insertBefore(node, ref) { if (node === ref) return node; node.remove(); return this._place(node, ref ? this.children.indexOf(ref) : -1); }
     replaceChildren(...nodes) { for (const child of [...this.children]) child.remove(); this.append(...nodes); }
     remove() { if (!this.parentNode) return; const a = this.parentNode.children; a.splice(a.indexOf(this), 1); this.parentNode = null; }
+    get parentElement() { return this.parentNode; }
+    get options() { return this.children; }
     get firstChild() { return this.children[0] || null; }
     get nextSibling() { const a = this.parentNode?.children || []; return a[a.indexOf(this) + 1] || null; }
     get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === document.body; }
@@ -32,6 +35,8 @@ class El {
     setAttribute(k, v) { this.attributes[k] = String(v); }
     getAttribute(k) { return this.attributes[k] ?? null; }
     removeAttribute(k) { delete this.attributes[k]; }
+    getBoundingClientRect() { const px = k => Number.parseFloat(this.style[k]), [dx = 0, dy = 0] = (String(this.style.transform).match(/-?[\d.]+/g) || []).map(Number), width = this.offsetWidth, height = this.offsetHeight;
+        return { width, height, left: dx + (Number.isFinite(px('left')) ? px('left') : window.innerWidth - px('right') - width), top: dy + (Number.isFinite(px('top')) ? px('top') : window.innerHeight - px('bottom') - height) }; }
     addEventListener(k, f) { (this.listeners[k] ||= []).push(f); }
     fire(k, extra = {}) { const e = { type: k, target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...extra }; for (const f of this.listeners[k] || []) f(e); return e; }
 }
@@ -49,11 +54,15 @@ globalThis.setInterval = (fn, ms) => { timers.set(++timerId, { fn, at: clock + m
 globalThis.clearTimeout = globalThis.clearInterval = id => { timers.delete(id); };
 const advance = (ms) => { const end = clock + ms; for (;;) { const due = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0]; if (!due) break; const [id, t] = due; clock = t.at; if (t.every) t.at += t.every; else timers.delete(id); t.fn(); } clock = end; };
 const stored = new Map();
-globalThis.window = { setTimeout, clearTimeout, setInterval, clearInterval, addEventListener() {},
+globalThis.window = { setTimeout, clearTimeout, setInterval, clearInterval, innerWidth: 1300, innerHeight: 900, listeners: {},
+    addEventListener(k, f) { (this.listeners[k] ||= []).push(f); }, removeEventListener(k, f) { this.listeners[k] = (this.listeners[k] || []).filter(g => g !== f); },
+    fire(k, e = {}) { for (const f of [...(this.listeners[k] || [])]) f({ type: k, ...e }); },
     localStorage: { getItem: k => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, String(v)), removeItem: k => stored.delete(k) } };
 globalThis.localStorage = window.localStorage;
-let observed = null;
-globalThis.ResizeObserver = class { constructor(fn) { observed = fn; } observe() {} disconnect() { observed = null; } };
+// "observed()" is a size change of everything watched, "observed(el)" of one element.
+const observers = new Set();
+const observed = (el = null) => { for (const o of [...observers]) if (!el || o.targets.has(el)) o.fn(); };
+globalThis.ResizeObserver = class { constructor(fn) { this.fn = fn; this.targets = new Set(); observers.add(this); } observe(el) { this.targets.add(el); } disconnect() { observers.delete(this); } };
 
 const url = name => new URL(name, JS_ROOT).href;
 const N = await import(url('editor_notifications.js'));

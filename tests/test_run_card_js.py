@@ -16,6 +16,8 @@ const status = R.createRunStatusView();
 let writes = 0; S.subscribeEditorSettings(() => { writes += 1; });
 const unmount = mountRunCard(document.body, { status });
 const [card, chip] = document.body.children;
+// The pointer the header holds, so its moves and release arrive from anywhere.
+let captured = null; card.children[1].setPointerCapture = id => { captured = id; }; card.children[1].releasePointerCapture = () => { captured = null; };
 const compact = () => S.getEditorSettings().notifications.runCard.compact;
 '''
 
@@ -52,9 +54,9 @@ toggle.fire('click'); assert.equal(toggle.getAttribute('aria-label'), 'Expand');
 d.applyRecord(running('d', 1)); assert.equal(toggle.getAttribute('aria-label'), 'Expand', 'the remembered size');
 toggle.fire('click'); assert.equal(compact(), false);
 // A stored size is read back; anything else is the default.
-stored.set('sonder-editor-settings', JSON.stringify({ version: 1, notifications: { runCard: { show: 'nope', compact: 'yes' } } }));
+stored.set('sonder-editor-settings', JSON.stringify({ version: 1, notifications: { runCard: { show: 'nope', compact: 'yes', position: { canvas: { corner: 'tl', dx: '1px;', dy: 2 }, editor: { corner: 'br', dx: 4, dy: -1 } } } } }));
 const again = await import(url('editor_settings.js') + '?2');
-assert.deepEqual(again.getEditorSettings().notifications.runCard, { show: 'card', compact: false });
+assert.deepEqual(again.getEditorSettings().notifications.runCard, { show: 'card', compact: false, position: { canvas: null, editor: null } });
 ''',
     "hover_and_expiry": r'''
 // The pointer rests on a result while the next run takes the card: the result still expires.
@@ -103,10 +105,110 @@ S.updateEditorSettings({ notifications: { runCard: { show: 'card' } } }); byLabe
 chip.fire('click', { detail: 2 }); assert.ok(visible(chip)); chip.fire('click', { detail: 1 }); assert.ok(visible(card));
 ''',
     "corner": r'''
-let inset = null; status.subscribe(p => { inset = p.inset; });
-const d = driver(); d.applyRecord(running('a', 1)); card.offsetHeight = 96; observed(); assert.equal(inset, 96);
-byLabel(card, 'Hide').fire('click'); card.offsetHeight = 0; chip.offsetHeight = 26; observed(); assert.equal(inset, 26);
+let inset = null; status.subscribe(p => { inset = p.clearance ? p.clearance.lift - 8 : 0; });
+const d = driver(); d.applyRecord(running('a', 1)); card.offsetWidth = 300; card.offsetHeight = 96; observed(card); assert.equal(inset, 96);
+byLabel(card, 'Hide').fire('click'); card.offsetHeight = 0; card.offsetWidth = 0; chip.offsetWidth = 90; chip.offsetHeight = 26; observed(chip); assert.equal(inset, 26);
 status.showCard(); d.applyRecord(done('a', 2)); advance(6000); chip.offsetHeight = 0; observed(); assert.equal(inset, 0);
+''',
+    "drag": r'''
+const header = card.children[1], size = (w, h) => { card.offsetWidth = w; card.offsetHeight = h; observed(); };
+const at = (el = card) => { const r = el.getBoundingClientRect(); return [r.left, r.top]; };
+const places = () => S.getEditorSettings().notifications.runCard.position;
+const press = (x, y, extra = {}) => header.fire('pointerdown', { pointerId: 1, button: 0, clientX: x, clientY: y, ...extra });
+const move = (x, y, extra = {}) => header.fire('pointermove', { pointerId: 1, clientX: x, clientY: y, ...extra });
+const drop = (kind = 'pointerup') => header.fire(kind, { pointerId: 1 });
+let inset = 0; status.subscribe(p => { inset = p.clearance ? p.clearance.lift - 8 : 0; });
+const d = driver(); d.applyRecord(running('a', 1)); size(300, 100);
+assert.deepEqual(at(), [984, 784], 'bottom right'); assert.equal(inset, 100);
+// A click, a wobble, another button and a press on ▾ or ✕ are no drag.
+press(1000, 790); move(1002, 792); drop(); press(1000, 790, { button: 2 }); move(900, 700); drop();
+press(1000, 790, { target: byLabel(card, 'Collapse') }); move(900, 700); drop();
+assert.deepEqual([at(), writes], [[984, 784], 0]);
+press(1000, 790); move(1000, 794); assert.deepEqual(at(), [984, 788], 'four pixels are a drag'); header.fire('pointercancel', { pointerId: 1 });
+assert.equal(header.fire('mousedown').defaultPrevented, true, 'focus stays where it was'); assert.equal(header.style.touchAction, 'none');
+// It follows the pointer and stays in the window; one write, at the drop.
+press(1000, 790); move(500, 400); assert.deepEqual(at(), [484, 394]); move(-900, 400, { pointerId: 2 }); assert.deepEqual(at(), [484, 394]); assert.equal(captured, 1);
+// A second pointer neither takes the drag nor ends it.
+header.fire('pointerdown', { pointerId: 2, button: 0, clientX: 490, clientY: 400 }); header.fire('pointerup', { pointerId: 2 }); header.fire('lostpointercapture', { pointerId: 2 }); assert.deepEqual([at(), writes, captured], [[484, 394], 0, 1]);
+move(-900, 50); assert.deepEqual(at(), [0, 44]); const held = [card.style.left, card.style.top]; move(-900, 60); assert.deepEqual(at(), [0, 54]); assert.deepEqual([card.style.left, card.style.top], held, 'moved by a transform only'); move(-900, 50);
+// It gains a line while held: its top stays under the pointer, and it still fits.
+move(500, 880); assert.deepEqual(at(), [484, 800]); size(300, 120); assert.deepEqual(at(), [484, 780]); move(-900, 50); size(300, 100); d.applyRecord(running('a', 2, 9)); assert.deepEqual(at(), [0, 44], 'an update leaves it there');
+move(56, 36); assert.deepEqual(at(), [40, 30]); assert.equal(inset, 100, 'toasts wait for the drop'); assert.equal(writes, 0); drop(); assert.equal(card.style.transform, '');
+assert.equal(writes, 1); assert.deepEqual(places(), { canvas: { corner: 'tl', dx: 40, dy: 30 }, editor: null });
+assert.equal(inset, 0, 'their corner is free'); drop('lostpointercapture'); assert.equal(writes, 1);
+size(300, 38); assert.deepEqual(at(), [40, 30], 'it grows and shrinks from its corner');
+press(100, 50); move(300, 300); move(100, 50); drop(); assert.equal(writes, 1, 'back where it stood'); assert.deepEqual(at(), [40, 30]);
+// The editor views have a place of their own; the chip shares the canvas's.
+status.setSurface('editor'); assert.deepEqual(at(), [984, 846]); press(1000, 850); move(1100, 60); drop();
+assert.deepEqual(places().editor, { corner: 'tr', dx: 0, dy: 56 });
+status.setSurface('canvas'); assert.deepEqual(at(), [40, 30]);
+byLabel(card, 'Hide').fire('click'); size(0, 0); chip.offsetWidth = 90; chip.offsetHeight = 26; observed(); assert.deepEqual(at(chip), [40, 30]); chip.fire('click'); size(300, 100);
+// A smaller window clamps what is drawn, never what is stored.
+status.setSurface('editor'); const before = writes; window.innerHeight = 120; window.fire('resize'); assert.deepEqual(at(), [1000, 20]);
+// Dropped where the small window holds it: its own place is kept.
+press(1010, 30); move(900, 10); move(1010, 30); drop(); assert.equal(writes, before);
+window.innerHeight = 900; window.fire('resize'); assert.deepEqual(at(), [1000, 56]); assert.equal(writes, before);
+// Double-click on the title puts this surface back; on a button, or in place already, nothing.
+header.fire('dblclick', { target: byLabel(card, 'Hide') }); assert.equal(writes, before);
+header.fire('dblclick'); assert.equal(writes, before + 1); assert.deepEqual(at(), [984, 784]); header.fire('dblclick'); assert.equal(writes, before + 1);
+assert.deepEqual(places(), { canvas: { corner: 'tl', dx: 40, dy: 30 }, editor: null });
+assert.equal(inset, 100); assert.equal(header.style.cursor, 'grab'); unmount(); assert.deepEqual(window.listeners.resize, []); assert.equal(inset, 0, 'the toasts get their corner back');
+''',
+    "drag_interrupted": r'''
+const header = card.children[1]; const at = () => { const r = card.getBoundingClientRect(); return [r.left, r.top]; };
+const press = () => header.fire('pointerdown', { pointerId: 1, button: 0, clientX: 1000, clientY: 790 });
+const move = (x, y) => header.fire('pointermove', { pointerId: 1, clientX: x, clientY: y });
+const d = driver(); d.applyRecord(running('a', 1)); card.offsetWidth = 300; card.offsetHeight = 100; observed();
+press(); move(500, 400); header.fire('pointercancel', { pointerId: 1 }); assert.deepEqual([at(), writes], [[984, 784], 0], 'put back'); assert.equal(captured, null);
+press(); move(500, 400); header.fire('lostpointercapture', { pointerId: 1 }); assert.deepEqual([at(), writes], [[984, 784], 0]);
+// A release the page never heard: the next move without a button, or the next press, ends it.
+press(); move(500, 400); header.fire('pointermove', { pointerId: 1, buttons: 0, clientX: 300, clientY: 300 }); move(200, 200); assert.deepEqual([at(), writes], [[984, 784], 0]);
+press(); move(500, 400); press(); assert.deepEqual(at(), [984, 784]); header.fire('pointerup', { pointerId: 1 }); assert.equal(writes, 0);
+// The window shrinks under a held card.
+press(); move(1000, 780); window.innerHeight = 500; window.fire('resize'); assert.deepEqual(at(), [984, 400]); window.innerHeight = 900; window.fire('resize'); header.fire('pointercancel', { pointerId: 1 });
+// Another tab collapses and moves the card mid-drag: nothing moves until the drop, which keeps the rest.
+const other = (runCard) => { stored.set('sonder-editor-settings', JSON.stringify({ version: 1, notifications: { runCard } })); window.fire('storage', { key: 'sonder-editor-settings' }); };
+press(); move(500, 400); other({ compact: true, position: { canvas: { corner: 'tl', dx: 5, dy: 5 }, editor: { corner: 'bl', dx: 7, dy: 7 } } });
+assert.deepEqual(at(), [484, 394]); assert.ok(byLabel(card, 'Collapse')); header.fire('pointerup', { pointerId: 1 });
+assert.ok(byLabel(card, 'Expand')); assert.deepEqual(S.getEditorSettings().notifications.runCard.position, { canvas: { corner: 'tl', dx: 484, dy: 394 }, editor: { corner: 'bl', dx: 7, dy: 7 } });
+press(); move(500, 400); other({ position: { canvas: { corner: 'tl', dx: 5, dy: 5 } } }); header.fire('pointercancel', { pointerId: 1 });
+assert.deepEqual(at(), [5, 5], 'a cancelled drag takes the other tab\'s');
+// The card leaves, or the editor opens, under the pointer: the drag is off.
+const n = writes; press(); move(500, 400); status.hideCard(); move(600, 500); header.fire('pointerup', { pointerId: 1 }); assert.equal(writes, n);
+status.showCard(); press(); move(500, 400); status.setSurface('editor'); assert.deepEqual(at(), [984, 784]); header.fire('pointerup', { pointerId: 1 }); assert.equal(writes, n);
+// A result held by a finger, which has no hover, does not expire until it is let go.
+d.applyRecord(done('a', 2)); press(); advance(20000); assert.ok(visible(card)); header.fire('pointerup', { pointerId: 1 }); advance(6000); assert.equal(visible(card), false);
+''',
+    "settings_panel": r'''
+// Run Status and its reset in the real Settings panel, over the real store.
+document.addEventListener = document.removeEventListener = () => {};
+const P = await import(url('editor_settings_panel.js'));
+const held = { _guideHoverPreviewSize: () => 1, _trashRetentionDays: () => 30, _keyboardConsumerId: () => 'panel', _updateSettings: S.updateEditorSettings,
+    get _settings() { return S.getEditorSettings(); } };
+// Everything else the panel asks its host for is not under test.
+const host = new Proxy(held, { get: (t, k) => k in t || !/^_(set(?!tings)|render|hide|toggle|open|reset)/.test(String(k)) ? t[k] : () => '' });
+const panel = P.mountEditorSettingsPanel(host); S.subscribeEditorSettings(() => panel.sync());
+const { runStatus: select, resetRunCardPosition: reset, toastDurationMs: toast } = panel.controls;
+const own = () => S.getEditorSettings().notifications;
+assert.deepEqual(select.children.map(o => [o.value, o.textContent]), [['card', 'Card'], ['pill', 'Pill Only'], ['off', 'Off']]);
+assert.equal(select.value, 'card'); assert.equal(reset.disabled, true, 'nothing to put back');
+const d = driver(); d.applyRecord(running('a', 1)); assert.ok(visible(card));
+S.updateEditorSettings({ notifications: { runCard: { compact: true, position: { canvas: { corner: 'tl', dx: 1, dy: 2 }, editor: { corner: 'tr', dx: 3, dy: 4 } } } } });
+assert.equal(reset.disabled, false);
+// The select changes the mode at once, for the run going on, and nothing else.
+select.value = 'off'; select.fire('change'); assert.equal(own().runCard.show, 'off'); assert.equal(visible(card), false); assert.equal(visible(chip), false);
+assert.equal(own().runCard.compact, true); assert.equal(own().runCard.position.canvas.corner, 'tl');
+select.value = 'card'; select.fire('change'); assert.ok(visible(card));
+reset.fire('click'); assert.deepEqual(own().runCard, { show: 'card', compact: true, position: { canvas: null, editor: null } }); assert.equal(reset.disabled, true);
+// Using the card leaves a number being typed alone.
+toast.value = '9000'; panel.syncRunCard(); assert.equal(toast.value, '9000');
+S.updateEditorSettings({ notifications: { errorToastDurationMs: 500 } }); assert.equal(panel.controls.errorToastDurationMs.value, '500');
+// The section reset covers all of it, and the open panel follows.
+S.updateEditorSettings({ notifications: { toastDurationMs: 9000, runCard: { show: 'pill', position: { editor: { corner: 'tr', dx: 3, dy: 4 } } } } });
+assert.equal(select.value, 'pill'); assert.equal(toast.value, '9000'); assert.equal(reset.disabled, false);
+const section = walk(panel.element).find(n => n.tagName === 'SECTION' && walk(n).includes(select));
+byText(section, 'Reset Section').fire('click');
+assert.deepEqual(own(), S.DEFAULT_EDITOR_SETTINGS.notifications); assert.equal(select.value, 'card'); assert.equal(toast.value, '4000'); assert.equal(reset.disabled, true);
 ''',
 }
 
@@ -163,7 +265,7 @@ const change = (patch) => {{ const next = structuredClone(base); patch(next.noti
 const collapsed = change(n => {{ n.runCard.compact = true; }});
 const editor = new (class {{
 {method}
-    _syncSettingsPanelControls() {{ this.synced = (this.synced || 0) + 1; }}
+    _settingsPanelHandle = {{ syncRunCard: () => {{ this.synced = (this.synced || 0) + 1; }} }};
     _activeTrackCollapseSignature() {{ throw new Error('full refresh'); }}
 }})();
 editor._settings = base;

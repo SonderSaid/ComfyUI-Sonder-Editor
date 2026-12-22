@@ -84,7 +84,7 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
     let surfaceFixed = false;
     let cardId = null;
     const choices = new Map(); // batch -> shown, the user's ✕ and pill clicks
-    let inset = 0;            // px the card or chip takes at the toasts' corner
+    let clearance = null;     // the room toasts have around the card or chip (`stackRoom`)
     let placed = null;
     let stopCore = null;
     let publishing = false;
@@ -93,7 +93,7 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
     function route() {
         placed = {
             ...routeRunItems(list, { mode, surface, cardId, choices }),
-            surface, inset,
+            surface, clearance,
         };
     }
 
@@ -168,6 +168,8 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
             const value = RUN_STATUS_MODES.includes(next) ? next : "card";
             if (value === mode) return;
             mode = value;
+            // The setting is the newer choice, for the runs going on too.
+            choices.clear();
             publish();
         },
         /** "canvas" or "editor". A mounted tab and the Sonder App are always "editor" (`fixed`). */
@@ -179,11 +181,11 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
             surface = value;
             publish();
         },
-        /** The height the card or chip takes at the toasts' corner; toasts start above it. */
-        setInset(px) {
-            const value = Math.max(0, Math.ceil(Number(px) || 0));
-            if (value === inset) return;
-            inset = value;
+        /** The room around the card or chip, from its presenter; the toast stack chooses its side. */
+        setClearance(room) {
+            const next = room || null;
+            if (JSON.stringify(next) === JSON.stringify(clearance)) return;
+            clearance = next;
             publish();
         },
     };

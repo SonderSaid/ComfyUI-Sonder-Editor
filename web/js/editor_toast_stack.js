@@ -13,7 +13,8 @@
 // through keyboard_ownership.js at PRIORITY.OVERLAY.
 
 import { pause, resume } from "./editor_notifications.js";
-import { TOAST_GAP, TOAST_MARGIN, TOAST_Z, createToastView, ensureToastStyle } from "./editor_toast_view.js";
+import { TOAST_GAP, TOAST_MARGIN, TOAST_MAX_WIDTH, TOAST_Z, createToastView, ensureToastStyle } from "./editor_toast_view.js";
+import { stackLift } from "./run_card_geometry.js";
 import { runStatus } from "./run_status_view.js";
 
 const EXIT_MS = 180;
@@ -34,7 +35,7 @@ export function mountToastStack(target = document.body, { status = runStatus() }
         gap: ${TOAST_GAP}px;
         z-index: ${TOAST_Z};
         pointer-events: none;
-        max-width: 360px;
+        max-width: ${TOAST_MAX_WIDTH}px;
     `;
     target.appendChild(container);
 
@@ -43,6 +44,8 @@ export function mountToastStack(target = document.body, { status = runStatus() }
     let clockTimer = null;
     let hoveredId = null;
     let inCard = null; // the item the run card last held
+    let room = null; // around the run card, while it stands in this column
+    let lift = 0; // px above the corner, to clear it
 
     function runClock(active) {
         if (active && clockTimer == null) {
@@ -62,7 +65,7 @@ export function mountToastStack(target = document.body, { status = runStatus() }
         // Hover pauses the auto-dismiss countdown (no-op for sticky tiers) and
         // expands long text; leaving collapses + resumes.
         view.el.addEventListener("mouseenter", () => { hoveredId = n.id; view.setExpanded(true); pause(n.id); });
-        view.el.addEventListener("mouseleave", () => { hoveredId = null; view.setExpanded(false); resume(n.id); });
+        view.el.addEventListener("mouseleave", () => { hoveredId = null; view.setExpanded(false); resume(n.id); settle(); });
         // Slide-in on next frame (reduced-motion forces fade-only via CSS).
         requestAnimationFrame(() => {
             view.el.style.opacity = "1";
@@ -81,9 +84,21 @@ export function mountToastStack(target = document.body, { status = runStatus() }
         window.setTimeout(() => { leaving.delete(view.el); view.el.remove(); }, EXIT_MS);
     }
 
-    function render({ toasts, inset, card }) {
-        const bottom = `${TOAST_MARGIN + (inset > 0 ? inset + TOAST_GAP : 0)}px`;
+    // Under the run card or above it, by the stack's own height. A toast grows under
+    // the pointer: until it leaves, the side stays, or the toast would jump away.
+    function settle(next = room) {
+        const held = hoveredId && room && next;
+        room = next;
+        lift = held ? (lift && room.lift) : stackLift(room, container.offsetHeight, lift > 0);
+        const bottom = `${TOAST_MARGIN + lift}px`;
         if (container.style.bottom !== bottom) container.style.bottom = bottom;
+    }
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => settle()) : null;
+    observer?.observe(container);
+
+    function render({ toasts, clearance = null, card }) {
+        // Reading the stack's height lays out the page: only when the room changed.
+        if (clearance !== room) settle(clearance);
         const seen = new Set();
         for (const n of toasts) {
             seen.add(n.id);
@@ -115,6 +130,7 @@ export function mountToastStack(target = document.body, { status = runStatus() }
 
     return function cleanup() {
         unsubscribe();
+        observer?.disconnect();
         runClock(false);
         container.remove();
         views.clear();

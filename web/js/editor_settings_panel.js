@@ -237,6 +237,7 @@ function createHandle(host) {
         renderModelTemplateSettings: () => host._renderModelTemplateSettings?.(),
         unregisterKeyboard: host._settingsPanelKeyOff,
         sync: () => syncSettingsPanelControls.call(host),
+        syncRunCard: () => syncRunCardControls.call(host),
         syncSdkSetup: () => syncSdkSetupControls.call(host),
         cleanup: () => hideSettingsPanel.call(host),
     };
@@ -249,6 +250,17 @@ function shownReferenceFraming(host) {
         fitMode: shown?.fitMode ?? host._referenceFitMode ?? DEFAULT_REFERENCE_FIT_MODE,
         cropPosition: shown?.cropPosition ?? host._referenceCropPosition ?? DEFAULT_REFERENCE_CROP_POSITION,
     };
+}
+
+/** The run card's own controls, alone: using the card must not reset a field being typed in. */
+function syncRunCardControls() {
+    const { runStatus, resetRunCardPosition } = this._settingsPanelControls || {};
+    const { show, position } = this._settings.notifications.runCard;
+    if (runStatus) {
+        runStatus.value = show;
+        runStatus._sonderSyncTitle?.();
+    }
+    if (resetRunCardPosition) resetRunCardPosition.disabled = !position.canvas && !position.editor;
 }
 
 function syncSettingsPanelControls() {
@@ -336,6 +348,9 @@ function syncSettingsPanelControls() {
     for (const sync of controls._syncPresetNumberControls || []) {
         sync();
     }
+    syncRunCardControls.call(this);
+    if (controls.toastDurationMs) controls.toastDurationMs.value = String(this._settings.notifications.toastDurationMs);
+    if (controls.errorToastDurationMs) controls.errorToastDurationMs.value = String(this._settings.notifications.errorToastDurationMs);
     if (controls.trashRetentionDays) controls.trashRetentionDays.value = String(this._trashRetentionDays());
     if (controls.galleryStickyFolderHeaders) controls.galleryStickyFolderHeaders.checked = this._settings.gallery?.stickyFolderHeaders !== false;
     if (controls.galleryPreloadFollowingAssets) controls.galleryPreloadFollowingAssets.value = String(this._settings.gallery.preloadFollowingAssets);
@@ -1536,8 +1551,33 @@ function showSettingsPanel() {
 
     const notificationsSection = createSection(
         "Notifications",
-        "Browser-local toast timing. Hovering a toast pauses its countdown."
+        "Browser-local run status and toast timing. Hovering a toast pauses its countdown."
     );
+    createSelect(
+        notificationsSection,
+        "runStatus",
+        "Run Status",
+        "Card gives a run its own card. Pill Only keeps to the pill at the top of the editor and shows results as toasts; the canvas has no pill. Off shows neither. A failed run always shows.",
+        [
+            { value: "card", label: "Card" },
+            { value: "pill", label: "Pill Only" },
+            { value: "off", label: "Off" },
+        ],
+        () => this._settings.notifications.runCard.show,
+        (value) => updateCategory("notifications", "runCard", { show: value })
+    );
+    const resetRunCardWrap = createRow(
+        notificationsSection,
+        "Reset Run Card Position",
+        "Puts the card back at the bottom right, on the canvas and in the editor."
+    );
+    const resetRunCardButton = document.createElement("button");
+    resetRunCardButton.type = "button";
+    resetRunCardButton.textContent = "Reset Position";
+    resetRunCardButton.style.cssText = chromeButtonCss({ variant: "subtle", padding: "5px 12px", fontSize: "11px", radius: "6px" });
+    resetRunCardButton.addEventListener("click", () => updateCategory("notifications", "runCard", { position: DEFAULT_EDITOR_SETTINGS.notifications.runCard.position }));
+    resetRunCardWrap.appendChild(resetRunCardButton);
+    controls.resetRunCardPosition = resetRunCardButton;
     createNumberInput(
         notificationsSection,
         "toastDurationMs",
@@ -1567,7 +1607,7 @@ function showSettingsPanel() {
     addSectionReset(
         notificationsSection,
         "Reset Notifications Section",
-        "Restore toast timing and the run card's defaults.",
+        "Restore toast timing, Run Status and the run card's size and position.",
         () => this._updateSettings({ notifications: DEFAULT_EDITOR_SETTINGS.notifications })
     );
 

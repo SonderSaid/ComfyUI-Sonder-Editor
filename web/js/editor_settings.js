@@ -8,6 +8,7 @@ import {
     normalizePromptAttachments,
     normalizePromptDocument,
 } from "./prompt_context_chips.js";
+import { normalizePlace } from "./run_card_geometry.js";
 import { RUN_STATUS_MODES } from "./run_status_view.js";
 import { normalizeLayoutMap } from "./views_model.js";
 
@@ -383,10 +384,11 @@ export const DEFAULT_EDITOR_SETTINGS = {
     notifications: {
         toastDurationMs: 4000,
         errorToastDurationMs: 0, // 0 = stay until dismissed
-        // The run card: where run status shows ("card", "pill", "off") and the
-        // size the card was last given. A change of this alone redraws nothing
-        // else (`onlyRunCardChanged`).
-        runCard: { show: "card", compact: false },
+        // The run card: where run status shows ("card", "pill", "off"), the size
+        // the card was last given, and where it stands on the canvas and in the
+        // editor views (`run_card_geometry.js`; null = bottom right). A change of
+        // this alone redraws nothing else (`onlyRunCardChanged`).
+        runCard: { show: "card", compact: false, position: { canvas: null, editor: null } },
     },
     appearance: {
         waveformAccent: "#89a4bc",
@@ -1469,6 +1471,10 @@ export function normalizeEditorSettings(source = null) {
                     ? stored.notifications.runCard.show
                     : defaults.notifications.runCard.show,
                 compact: stored?.notifications?.runCard?.compact === true,
+                position: {
+                    canvas: normalizePlace(stored?.notifications?.runCard?.position?.canvas),
+                    editor: normalizePlace(stored?.notifications?.runCard?.position?.editor),
+                },
             },
         },
         appearance: {

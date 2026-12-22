@@ -102,7 +102,7 @@ advance(6000);
 assert.equal(at.card, null, 'b expired'); assert.deepEqual(toastTexts(), ['Failed in VAEDecode']);
 ''',
     "modes": r'''
-// Pill Only and Off (the setting ships with Phase 2).
+// Pill Only and Off.
 N.configureNotifications({ warning: 0 });
 const d = driver(); status.setSurface('editor');
 d.applyRecord(running('a', 1));
@@ -110,6 +110,8 @@ status.setMode('pill');
 assert.equal(at.card, null); assert.equal(at.pill.verb, 'Rendering frames');
 status.toggleCard(); assert.equal(cardText(), 'Rendering frames', 'the pill shows it for this batch'); status.toggleCard();
 status.setSurface('canvas'); assert.equal(at.chip, null, 'the chip belongs to the card'); status.setSurface('editor');
+// The setting is a newer choice than ✕ or the pill.
+status.setMode('card'); status.hideCard(); status.setMode('pill'); status.setMode('card'); assert.equal(cardText(), 'Rendering frames'); status.setMode('pill'); assert.equal(at.card, null);
 N.notifyProgress({ verb: 'Exporting', message: 'x', foreground: true, source: 'export' });
 assert.equal(at.pill.verb, 'Rendering frames', 'a run leads an export'); assert.deepEqual(toastTexts(), ['Exporting']);
 status.setMode('off');
@@ -159,7 +161,8 @@ view.subscribe(p => { if (p.card && once) { once = false; view.hideCard(); } });
 let last = null; view.subscribe(p => { last = p; seen.push(!!p.card); });
 driver().applyRecord(running('a', 1));
 assert.equal(last.card, null); assert.equal(seen.at(-1), false);
-view.setInset(63.2); assert.equal(last.inset, 64);
+const room = { lift: 108, below: -8, above: 700 }, told = seen.length; view.setClearance(room); assert.equal(last.clearance, room);
+view.setClearance({ ...room }); assert.equal(seen.length, told + 1, 'the same room is not published again'); view.setClearance(null); assert.equal(last.clearance, null);
 ''',
 }
 

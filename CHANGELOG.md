@@ -19,11 +19,16 @@ a fresh `[Unreleased]` block.
 - Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
 - The gallery search takes `any:` followed by words, which finds assets where one field holds them all, prompts included: `any: lora cinematic 1 on`. Each `any:` starts another clause that must match too.
 - Plain words in the gallery search also find LoRA, model and sampler names.
-- A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; the pill at the top of the editor, or the small chip on the canvas, brings it back.
+- A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title to move it.
+- **Run Status**, in Settings under **Notifications**, chooses where runs show: **Card**, **Pill Only** or **Off**.
 
 ### Changed
 - The gallery search, and each side's search in **Compare**, now filters once you pause typing, or at once when you press Enter, instead of on every keystroke, which made typing lag in a large project.
 - Clicking a LoRA row in the gallery writes a filter you can read, such as `field:power_loras=H3\H3%20Cinematic.safetensors|strength=1|on`.
+
+### Fixed
+- **✕** and **Cancel** on a message no longer miss clicks while its progress is counting.
+- The progress pill no longer moves the toolbar's buttons: it is now at the top of the editor.
 
 ## [0.10.2] - 2026-12-17
 
@@ -31,8 +36,6 @@ a fresh `[Unreleased]` block.
 - The docs now set LTX latent masks with **LTXV Set Video Latent Noise Masks** for every edit, spatial or not ([Masking an audio-video latent](docs/generating.md#masking-an-audio-video-latent)). The earlier route through the Masks Bridge's time outputs still works.
 
 ### Fixed
-- **✕** and **Cancel** on a message no longer miss clicks while its progress is counting.
-- The progress pill no longer moves the toolbar's buttons: it is now at the top of the editor.
 - On ComfyUI 0.48 and newer, nodes after the **Sonder Editor** reuse unchanged results again instead of running every time.
 - Cancelling a run while the **Sonder Editor** prepares it no longer stalls ComfyUI's queue or lets the cancelled take finish when certain custom nodes are in the workflow.
 - Workflows with ComfyUI's **Generate Text** or **Chat Input**, or its Tripo, Meshy, Kling or ByteDance nodes, reuse unchanged results after the **Sonder Editor**.

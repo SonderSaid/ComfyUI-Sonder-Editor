@@ -1,22 +1,27 @@
 // The run card: this page's run, in a place and size of its own
-// (plans/feature-break-c-2026-12.md, Phase 1).
+// (plans/feature-break-c-2026-12.md, Phases 1 and 2).
 //
 // A presenter of the notification Core through `run_status_view.js`, mounted once
 // per page beside the toast stack. It shows the one item the router places in the
 // card, full or on one line, and on the canvas a chip while the card is hidden (the
-// editor views have the pill in their top bar). It owns its DOM and listeners and returns
+// editor views have the pill in their top bar). Dragged by its header, it keeps one
+// place for the canvas and one for the editor views (`run_card_geometry.js`); the
+// chip stands in the canvas place too. It owns its DOM and listeners and returns
 // cleanup; whether it shows, and for which batch, is the router's.
 
 import { formatProgress, pause, resume } from "./editor_notifications.js";
 import { getEditorSettings, subscribeEditorSettings, updateEditorSettings } from "./editor_settings.js";
 import {
-    TOAST_MARGIN, TOAST_Z, copyText, createProgressRow, elapsedText, ensureToastStyle, flashCopied, hasClock,
+    TOAST_GAP, TOAST_MARGIN, TOAST_MAX_WIDTH, TOAST_Z, copyText, createProgressRow, elapsedText, ensureToastStyle, flashCopied, hasClock,
     keepFocusOnPointer, makeIconButton, notificationText, setLiveRegion, setShown, setText, tierAccent,
 } from "./editor_toast_view.js";
 import { FONT, RADIUS, THEME, TYPE, statusPillCss } from "./editor_theme.js";
+import { insideViewport, stackRoom, toRect, toStored } from "./run_card_geometry.js";
 import { isRunFailure, runStatus } from "./run_status_view.js";
 
 export const RUN_CARD_WIDTH = 300;
+// Pointer travel before a press on the header is a drag.
+const DRAG_THRESHOLD = 4;
 
 const titleOf = (n) => n.verb || n.message || "";
 const waitingText = (n) => (n.run?.waiting > 0 ? `+${n.run.waiting} waiting` : "");
@@ -36,12 +41,12 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
     if (!target) return () => {};
     ensureToastStyle();
 
-    const corner = `position:fixed; right:${TOAST_MARGIN}px; bottom:${TOAST_MARGIN}px; z-index:${TOAST_Z}; box-sizing:border-box;`;
+    const fixed = `position:fixed; z-index:${TOAST_Z}; box-sizing:border-box;`;
 
     const card = document.createElement("div");
     card.setAttribute("data-sonder-run-card", "1");
     card.style.cssText = `
-        ${corner}
+        ${fixed}
         display: none;
         width: ${RUN_CARD_WIDTH}px;
         max-width: calc(100vw - ${TOAST_MARGIN * 2}px);
@@ -57,7 +62,9 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
     const bar = document.createElement("span");
     bar.style.cssText = `position:absolute; left:0; top:0; bottom:0; width:3px;`;
     const header = document.createElement("div");
-    header.style.cssText = `display:flex; align-items:flex-start; gap:6px;`;
+    // It reaches over the card's padding: all of the top edge takes the drag.
+    header.style.cssText = `display:flex; align-items:flex-start; gap:6px; margin:-9px -11px 0 -14px; padding:9px 11px 0 14px; cursor:grab; user-select:none; touch-action:none;`;
+    keepFocusOnPointer(header);
     const title = document.createElement("span");
     title.style.cssText = `flex:1 1 auto; min-width:0; font-size:${TYPE.t12}px; font-weight:${TYPE.fwBold}; color:${THEME.fg0}; overflow:hidden; text-overflow:ellipsis;`;
     const meta = document.createElement("span");
@@ -79,7 +86,7 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
     const chip = document.createElement("button");
     chip.type = "button";
     chip.setAttribute("data-sonder-run-chip", "1");
-    chip.style.cssText = `${statusPillCss({ state: "progress", padding: "4px 9px" })}${corner} display:none; cursor:pointer; font-variant-numeric:tabular-nums; max-width:${RUN_CARD_WIDTH}px;`;
+    chip.style.cssText = `${statusPillCss({ state: "progress", padding: "4px 9px" })}${fixed} display:none; cursor:pointer; font-variant-numeric:tabular-nums; max-width:${RUN_CARD_WIDTH}px;`;
     const dot = document.createElement("span");
     dot.style.cssText = `width:6px; height:6px; border-radius:999px; background:var(--sonder-status-color); flex:0 0 auto;`;
     const chipLabel = document.createElement("span");
@@ -97,6 +104,10 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
     let hovered = false;
     let pausedId = null;      // the result whose countdown the pointer holds
     let failureSize = null;   // { id, compact }: a failure the user resized
+    let surface = "canvas";
+    let places = { canvas: null, editor: null };
+    let drag = null;          // a press on the header; `rect` once it has moved
+    let settingsWaiting = false;
     let clockTimer = null;
     let tier = null;
 
@@ -118,10 +129,10 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
         updateEditorSettings({ notifications: { runCard: { compact } } });
     }
 
-    // The countdown the pointer holds is the shown item's, and no other's: an
+    // Held by a hover or a drag (touch has no hover). The countdown the pointer holds is the shown item's, and no other's: an
     // item that leaves the card while hovered must still expire.
     function holdCountdown() {
-        const id = hovered && shown ? shown.id : null;
+        const id = (hovered || drag) && shown ? shown.id : null;
         if (pausedId && pausedId !== id) resume(pausedId);
         pausedId = id;
         if (id) pause(id);
@@ -169,7 +180,8 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
             sizeButton.title = sizeLabel;
             closeButton.setAttribute("aria-label", live ? "Hide" : "Dismiss");
             closeButton.title = live ? "Hide until these runs finish" : "Dismiss";
-            const hint = compact ? `${notificationText(n)}\n\nRight-click to copy` : "Right-click to copy";
+            const gestures = "Drag the title to move, double-click it to put back · right-click to copy";
+            const hint = compact ? `${notificationText(n)}\n\n${gestures}` : gestures;
             if (card.title !== hint) card.title = hint;
         } else {
             // No mouseleave comes from an element that disappears.
@@ -195,35 +207,144 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
         flashCopied(card);
     });
 
-    // Toasts start above whatever stands in their corner.
-    const measure = () => status.setInset((shown && card.offsetHeight) || (chipItem && chip.offsetHeight) || 0);
-    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    const viewport = () => ({
+        width: document.documentElement?.clientWidth || window.innerWidth,
+        height: document.documentElement?.clientHeight || window.innerHeight,
+    });
+
+    // Anchored to the place's corner, so a card that grows does so inward.
+    function anchor(el, rect, corner, view) {
+        const right = view.width - rect.left - rect.width;
+        const bottom = view.height - rect.top - rect.height;
+        const [left, top] = [corner[1] === "l", corner[0] === "t"];
+        el.style.left = left ? `${rect.left}px` : "auto";
+        el.style.right = left ? "auto" : `${right}px`;
+        el.style.top = top ? `${rect.top}px` : "auto";
+        el.style.bottom = top ? "auto" : `${bottom}px`;
+    }
+
+    // Puts the card and the chip in their place, inside the window, and tells the
+    // toasts what to clear. Runs when a size, the window, the place or the surface
+    // changes, not on a run's updates. One that appears changes size, so it is
+    // placed then, before it is painted.
+    function place() {
+        if (observer && !shown && !chipItem) { status.setClearance(null); return; }
+        const view = viewport();
+        if (drag) Object.assign(drag, { view, size: { width: card.offsetWidth, height: card.offsetHeight } });
+        const stored = places[surface];
+        let room = null;
+        for (const [el, up] of [[card, !!shown], [chip, !!chipItem]]) {
+            if (el === card && drag?.rect) {
+                moveTo(drag.rect);
+                continue;
+            }
+            const size = { width: el.offsetWidth, height: el.offsetHeight };
+            const rect = toRect(stored, size, view, TOAST_MARGIN);
+            anchor(el, rect, stored?.corner || "br", view);
+            if (!up || !size.height) continue;
+            const edge = view.width - TOAST_MARGIN;
+            room = stackRoom(rect, { left: edge - TOAST_MAX_WIDTH, right: edge, bottom: view.height - TOAST_MARGIN }, TOAST_GAP);
+        }
+        // Toasts wait for the drop: moving them along would redraw every presenter.
+        if (!drag?.rect) status.setClearance(room);
+    }
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
     observer?.observe(card);
     observer?.observe(chip);
+    window.addEventListener("resize", place);
+
+    // ── Drag ──
+    // A moving card is only translated, from sizes read before it moved: a changed
+    // `left` or a size read makes the editor's whole page lay out again (about 9 ms).
+    function moveTo(to) {
+        drag.rect = insideViewport({ left: to.left, top: to.top, ...drag.size }, drag.view);
+        card.style.transform = `translate(${drag.rect.left - drag.left}px, ${drag.rect.top - drag.top}px)`;
+    }
+    const onButton = (event) => event.target === sizeButton || event.target === closeButton;
+    const savePlace = (next) => updateEditorSettings({ notifications: { runCard: { position: { [surface]: next } } } });
+
+    function endDrag(drop) {
+        if (!drag) return;
+        const { rect, pointerId, left, top } = drag;
+        drag = null;
+        card.style.transform = "";
+        header.style.cursor = "grab";
+        try { header.releasePointerCapture?.(pointerId); } catch (_) { /* already released */ }
+        const waiting = settingsWaiting;
+        settingsWaiting = false;
+        // The one write, which places the card through its subscription. A drop where
+        // it stood writes nothing: an unchanged setting redraws the gallery, and a
+        // card a small window holds inside would lose its place.
+        if (drop && rect && Math.hypot(rect.left - left, rect.top - top) >= 1) savePlace(toStored(rect, viewport()));
+        else if (waiting) applySettings();
+        else if (rect) place();
+        holdCountdown();
+    }
+
+    header.addEventListener("pointerdown", (event) => {
+        // The same pointer pressing again: its release was never heard.
+        if (event.pointerId === drag?.pointerId) endDrag(false);
+        if (drag || !shown || event.button !== 0 || onButton(event)) return;
+        const { left, top, width, height } = card.getBoundingClientRect();
+        drag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, left, top, size: { width, height }, view: viewport(), rect: null };
+        try { header.setPointerCapture?.(event.pointerId); } catch (_) { /* the pointer is gone */ }
+        holdCountdown();
+    });
+    header.addEventListener("pointermove", (event) => {
+        if (event.pointerId !== drag?.pointerId) return;
+        // Released where this page could not hear it, as over a browser dialog.
+        if (event.buttons === 0) { endDrag(false); return; }
+        const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+        if (!drag.rect) {
+            if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+            // Held by its top left, so a line added meanwhile does not move it.
+            anchor(card, { left: drag.left, top: drag.top, ...drag.size }, "tl", drag.view);
+            header.style.cursor = "grabbing";
+        }
+        moveTo({ left: drag.left + dx, top: drag.top + dy });
+    });
+    const onEnd = (drop) => (event) => { if (event.pointerId === drag?.pointerId) endDrag(drop); };
+    header.addEventListener("pointerup", onEnd(true));
+    header.addEventListener("pointercancel", onEnd(false));
+    header.addEventListener("lostpointercapture", onEnd(false));
+    header.addEventListener("dblclick", (event) => {
+        if (!onButton(event) && places[surface]) savePlace(null);
+    });
 
     function applySettings(settings = getEditorSettings()) {
+        // Another tab's change waits for the drop: nothing moves under the pointer.
+        if (drag) { settingsWaiting = true; return; }
         const own = settings?.notifications?.runCard;
         compactSetting = own?.compact === true;
+        places = own?.position || { canvas: null, editor: null };
         status.setMode(own?.show);
         draw();
+        place();
     }
 
     applySettings();
     const unsubscribeSettings = subscribeEditorSettings(applySettings);
     const unsubscribe = status.subscribe((placed) => {
+        // The card left, or the editor opened or closed around it: the drag is off.
+        if (drag && (!placed.card || placed.surface !== surface)) endDrag(false);
+        const moved = placed.surface !== surface;
+        surface = placed.surface;
         shown = placed.card;
         chipItem = placed.chip;
         draw();
+        if (moved) place();
     });
 
     return function cleanup() {
         unsubscribe();
         unsubscribeSettings();
+        window.removeEventListener("resize", place);
+        drag = null;
         observer?.disconnect();
         runClock(false);
         shown = null;
         holdCountdown();
-        status.setInset(0);
+        status.setClearance(null);
         card.remove();
         chip.remove();
     };
