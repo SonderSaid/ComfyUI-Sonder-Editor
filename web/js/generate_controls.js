@@ -19,6 +19,7 @@ import {
 } from "./editor_notifications.js";
 import { EDITOR_COLORS as COLORS, FONT, TYPE, setButtonDisabled } from "./editor_theme.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
+import { runLog } from "./run_log.js";
 
 export const GENERATE_MAX_COUNT = 8;
 export const GENERATE_MAX_UNFINISHED = 16;
@@ -141,6 +142,7 @@ export function createGenerateControls({
         page: "app",
         app: true,
         notify,
+        log: runLog(),
         timecodeMode,
         ownerMatch: (record) => Array.isArray(record?.run_ids) && record.run_ids.length > 0,
         // A failed take's detail arrives only on an owner-gated read.

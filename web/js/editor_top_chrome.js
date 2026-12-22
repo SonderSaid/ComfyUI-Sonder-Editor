@@ -1,6 +1,7 @@
 import { ASPECT_RATIO_PRESETS, MAX_SCENE_DURATION_FRAMES, getEditorSettings, renderCacheMaxBytes } from "./editor_settings.js";
 import { formatElapsed, formatProgress } from "./editor_notifications.js";
-import { keepFocusOnPointer } from "./editor_toast_view.js";
+import { keepFocusOnPointer, tierAccent } from "./editor_toast_view.js";
+import { markRunsButton, toggleRunList } from "./run_list_popover.js";
 import { runStatus } from "./run_status_view.js";
 import { createGenerateControls } from "./generate_controls.js";
 import {
@@ -187,11 +188,13 @@ function makeStatusPill({ text, state }) {
 // Foreground-progress pill: one pill showing the page's run, else the latest
 // export, import or repair. Coexists with — never replaces — the toolbar's
 // Idle/Running/Pending queue pills. The run router (run_status_view.js) names its
-// item. While it shows a run it is a button: the way to hide the run card and
-// back. The fullscreen overlay puts it in the editor's top bar, whose free space
+// item. Once this page had a run it is a button that opens the Runs list, and it
+// stays, reading "Runs", when nothing is going. The fullscreen overlay puts it in the editor's top bar, whose free space
 // takes it at a steady width: in the toolbar it added a row or two at common
 // widths, and the toolbar's groups go inert while a scene loads.
-// Its width follows the window, not its text; a narrow window keeps more for the scene picker.
+// While it shows progress its width follows the window, not its text; a narrow window
+// keeps more for the scene picker. Idle, it is as wide as "Runs". It grows to the
+// left, so Mount in Tab and Exit never move.
 const FOREGROUND_PILL_WIDTH = "clamp(110px, 15vw, 190px)";
 
 export function makeForegroundPill() {
@@ -200,37 +203,46 @@ export function makeForegroundPill() {
     pill.dataset.sonderForegroundPill = "1";
     pill.style.cssText = `${statusPillCss({ state: "progress", padding: "2px 7px" })}appearance:none;font-size:${TYPE.t10}px;line-height:1.35;flex:0 0 auto;width:${FOREGROUND_PILL_WIDTH};box-sizing:border-box;margin-right:8px;display:none;`;
     keepFocusOnPointer(pill);
-    pill.addEventListener("click", () => { if (pill._isRun) runStatus().toggleCard(); });
+    pill.addEventListener("click", (event) => { if (pill._hasRuns && !(event.detail > 1)) toggleRunList(pill, { event }); });
     const dot = document.createElement("span");
     dot.style.cssText = `width:6px;height:6px;border-radius:999px;background:var(--sonder-status-color);flex:0 0 auto;`;
     const label = document.createElement("span");
     label.style.cssText = `overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`;
     pill.append(dot, label);
     pill._label = label;
+    pill._dot = dot;
     return pill;
 }
 
-function updateForegroundPill(widget, item, cardShown = false) {
+function updateForegroundPill(widget, { pill: item, idle, hasRuns }) {
     const pill = widget._foregroundPill;
     if (!pill) return;
-    if (!item) {
-        if (pill._clock) window.clearInterval(pill._clock);
-        pill._clock = null;
-        pill._isRun = false;
+    if (pill._clock) window.clearInterval(pill._clock);
+    pill._clock = null;
+    pill._hasRuns = hasRuns;
+    if (!item && !idle) {
         pill.style.display = "none";
         return;
     }
-    pill._isRun = !!item.run;
-    pill.tabIndex = pill._isRun ? 0 : -1;
-    pill.style.cursor = pill._isRun ? "pointer" : "default";
-    if (pill._isRun) {
+    pill.tabIndex = hasRuns ? 0 : -1;
+    pill.style.cursor = hasRuns ? "pointer" : "default";
+    if (hasRuns) {
         pill.removeAttribute("aria-disabled");
-        pill.setAttribute("aria-pressed", String(cardShown));
+        markRunsButton(pill);
     } else {
         pill.setAttribute("aria-disabled", "true");
-        pill.removeAttribute("aria-pressed");
+        pill.removeAttribute("aria-haspopup");
+        pill.removeAttribute("aria-expanded");
     }
-    const action = !pill._isRun ? "" : cardShown ? "Click to hide the run card" : "Click to show the run card";
+    pill._dot.style.background = item ? "var(--sonder-status-color)" : tierAccent(idle.tier);
+    pill.style.width = item ? FOREGROUND_PILL_WIDTH : "auto";
+    pill.style.display = "inline-flex";
+    const action = hasRuns ? "Click for the list of runs" : "";
+    if (!item) {
+        pill._label.textContent = "Runs";
+        pill.title = `Last run: ${idle.title}\n${action}`;
+        return;
+    }
     const prog = formatProgress(item.progress);
     let text;
     if (item.verb) text = prog ? `${item.verb}: ${prog}` : `${item.verb}…`;
@@ -243,9 +255,7 @@ function updateForegroundPill(widget, item, cardShown = false) {
         pill.title = [item.detail ? `${shown} — ${item.detail}` : shown, action].filter(Boolean).join("\n");
     };
     paint();
-    if (pill._clock) window.clearInterval(pill._clock);
     pill._clock = item.startedAt ? window.setInterval(paint, 1000) : null;
-    pill.style.display = "inline-flex";
 }
 
 export function wireForegroundPill(widget) {
@@ -253,7 +263,7 @@ export function wireForegroundPill(widget) {
         widget._foregroundPillUnsub();
         widget._foregroundPillUnsub = null;
     }
-    const unsubscribe = runStatus().subscribe(({ pill, card }) => updateForegroundPill(widget, pill, !!card));
+    const unsubscribe = runStatus().subscribe((placed) => updateForegroundPill(widget, placed));
     widget._foregroundPillUnsub = () => {
         unsubscribe();
         const pill = widget._foregroundPill;

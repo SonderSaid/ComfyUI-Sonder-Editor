@@ -8,7 +8,8 @@
 // one per page: it keeps the records this page owns, follows the earliest
 // unfinished run with a single live notification updated only through its handle,
 // and turns each earlier run's outcome into a receipt toast. Its items carry a
-// `run` tag, by which `run_status_view.js` places them (card, pill or toasts). It
+// `run` tag, by which `run_status_view.js` places them (card, pill or toasts), and
+// it writes the same runs to the page's log for the Runs list (`run_log.js`). It
 // never touches the DOM; the notification Core and its presenters do.
 
 import { ambiguityText } from "./controls_modes_model.js";
@@ -243,6 +244,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {string} args.page              this page's name, for receipt sources
  * @param {Function} args.ownerMatch      (record) => whether this page shows it
  * @param {Function} args.notify          editor_notifications.notify
+ * @param {object} [args.log]             the page's `run_log.js`, for the Runs list
  * @param {boolean} [args.app]            the Sonder App: its runs are the state
  * @param {Function} [args.timecodeMode]  () => "frames" | "timecode"
  * @param {Function} [args.failureDetail] async (appRun) => detail text, for App failures
@@ -256,6 +258,7 @@ export function createRunFeedbackDriver({
     page,
     ownerMatch,
     notify,
+    log = null,
     app = false,
     timecodeMode = () => "frames",
     failureDetail = null,
@@ -336,6 +339,48 @@ export function createRunFeedbackDriver({
     const heldKeys = (scope = () => true) => [...items.values()]
         .filter((item) => !item.ended && item.shownLive && scope(recordOf(item), item)).map((item) => item.key);
 
+    // ── The Runs list ──
+
+    // A run's lines there: `first`, the App's workflow, then its receipt. The range
+    // follows its scene, for a list read later (a Render Queue job's line names its own).
+    function logLines(item, first = []) {
+        const record = recordOf(item);
+        const lines = receiptLines(record, { timecodeMode: mode() });
+        const scene = arr(record?.receipt?.jobs).length ? "" : arr(record?.receipt?.windows)[0]?.scene_name;
+        return [...first, appMode ? item.app?.template_name : "", [scene, ...lines.slice(0, 2)].filter(Boolean).join(" · "), ...lines.slice(2)].filter(Boolean);
+    }
+
+    function logActive(open, followed) {
+        const estimateMs = savingEstimate(recordOf(followed));
+        const rows = [followed, ...open.filter((item) => item !== followed)].map((item) => {
+            const own = item === followed;
+            const stage = stageLine(recordOf(item), appMode ? item.app : null, { estimateMs: own ? estimateMs : null });
+            return {
+                key: item.key, title: stage.verb, progress: stage.progress,
+                startedAt: (isRunning(item) && startedAtOf(item)) || null,
+                // "Waiting in ComfyUI's queue" is said once, not on every row.
+                lines: logLines(item, own ? [stage.note] : []),
+            };
+        });
+        log.publish(rows, countElsewhere());
+    }
+
+    // Runs this page stopped following (a workflow tab switch). A count, not rows: a
+    // batch of them would push the results out, and nothing here says how they end.
+    const countElsewhere = () => [...items.values()].filter((item) => item.detached).length;
+
+    function logResult(item, outcome, extra) {
+        // A run that never started left nothing to look up: "Cancel all", or ComfyUI
+        // stopping, would otherwise push every result out.
+        if (item.detached || ["removed", "cancelled:unstarted"].includes(outcome.kind)) return;
+        if (["unconfirmed", "ended"].includes(outcome.kind) && !startedAtOf(item)) return;
+        log.ended({
+            // No time for an end this page only read about later.
+            key: item.key, tier: outcome.tier, title: outcome.message, endedAt: item.endUnseen ? null : now(),
+            lines: logLines(item, [outcome.note, extra]),
+        });
+    }
+
     function receiptSummary(item) {
         const lines = receiptLines(recordOf(item), { timecodeMode: mode() });
         return lines.slice(0, 2).join(" · ");
@@ -386,6 +431,7 @@ export function createRunFeedbackDriver({
         item.ended = true;
         item.endedHere = true;
         const outcome = item.forcedOutcome || outcomeFor(recordOf(item), appMode ? item.app : null);
+        if (log) logResult(item, outcome, extra);
         const others = [...items.values()].some((other) => other !== item && unfinished(other));
         if (live && live.key === item.key && !others && live.handle.alive()) {
             // A single run: the one live toast resolves in place to its outcome.
@@ -408,7 +454,16 @@ export function createRunFeedbackDriver({
             const item = items.get(key);
             if (!item || item.ended) continue;
             item.forcedOutcome = outcome;
+            item.endUnseen = true;
             end(item);
+        }
+    }
+
+    // Runs left in another workflow died with their server process.
+    function forgetElsewhere(currentEpoch) {
+        for (const item of items.values()) {
+            const own = recordOf(item)?.epoch;
+            if (item.detached && own && own !== currentEpoch) item.detached = false;
         }
     }
 
@@ -453,9 +508,11 @@ export function createRunFeedbackDriver({
         if (!followed) {
             if (live?.handle?.alive()) live.handle.dismiss();
             live = null;
+            log?.publish([], countElsewhere());
             return;
         }
         if (followed.ending) return; // its outcome is on the way: keep the last line
+        if (log) logActive([...running, ...waitingItems], followed);
         const notice = noticeFor(recordOf(followed), appMode ? followed.app : null, {
             timecodeMode: mode(), waiting: open.length - 1, workflow: appMode ? followed.app?.template_name || "" : "",
             estimateMs: savingEstimate(recordOf(followed)),
@@ -497,6 +554,7 @@ export function createRunFeedbackDriver({
             if (epoch && record.epoch !== epoch && !appMode) {
                 forceEnd(heldKeys((held) => held?.epoch && held.epoch !== record.epoch), outcomeFor(null));
             }
+            if (epoch !== record.epoch) forgetElsewhere(record.epoch);
             epoch = record.epoch;
         }
         if (appMode) {
@@ -515,6 +573,7 @@ export function createRunFeedbackDriver({
         if (item.ended) return;
         if (TERMINAL.has(entry.record.state)) {
             if (quiet && !item.shownLive) { item.ended = true; return; }
+            item.endUnseen = quiet;
             end(item);
             return;
         }
@@ -539,11 +598,13 @@ export function createRunFeedbackDriver({
             applyRecord(record, { quiet: true, project });
         }
         if (appMode) return;
+        if (payload.epoch) forgetElsewhere(payload.epoch);
         const stale = (key) => {
             const recordEpoch = records.get(key)?.record?.epoch;
             return !!(payload.epoch && recordEpoch && recordEpoch !== payload.epoch);
         };
         forceEnd((held ?? heldKeys()).filter((key) => !present.has(key) || stale(key)), outcomeFor(null));
+        render();
     }
 
     /**
@@ -632,6 +693,7 @@ export function createRunFeedbackDriver({
             destroyed = true;
             if (live?.handle?.alive()) live.handle.dismiss();
             live = null;
+            log?.clear();
         },
     };
 }

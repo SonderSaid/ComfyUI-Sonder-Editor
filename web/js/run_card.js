@@ -1,12 +1,13 @@
 // The run card: this page's run, in a place and size of its own
-// (plans/feature-break-c-2026-12.md, Phases 1 and 2).
+// (plans/feature-break-c-2026-12.md, Phases 1 to 3).
 //
 // A presenter of the notification Core through `run_status_view.js`, mounted once
 // per page beside the toast stack. It shows the one item the router places in the
-// card, full or on one line, and on the canvas a chip while the card is hidden (the
-// editor views have the pill in their top bar). Dragged by its header, it keeps one
+// card, full or on one line, and on the canvas a chip while the card is hidden, or
+// while nothing runs and there are results to look up (the editor views have the
+// pill in their top bar). Dragged by its header, it keeps one
 // place for the canvas and one for the editor views (`run_card_geometry.js`); the
-// chip stands in the canvas place too. It owns its DOM and listeners and returns
+// chip follows a card that was moved. It owns its DOM and listeners and returns
 // cleanup; whether it shows, and for which batch, is the router's.
 
 import { formatProgress, pause, resume } from "./editor_notifications.js";
@@ -17,9 +18,14 @@ import {
 } from "./editor_toast_view.js";
 import { FONT, RADIUS, THEME, TYPE, statusPillCss } from "./editor_theme.js";
 import { insideViewport, stackRoom, toRect, toStored } from "./run_card_geometry.js";
+import { closeRunList, markRunsButton, toggleRunList } from "./run_list_popover.js";
+import { runLog } from "./run_log.js";
 import { isRunFailure, runStatus } from "./run_status_view.js";
 
 export const RUN_CARD_WIDTH = 300;
+// Where the chip stands until the card is moved: left of ComfyUI's canvas toolbar
+// (252 px wide in the corner, the minimap above it), which it would cover for good.
+const CHIP_PLACE = Object.freeze({ corner: "br", dx: 268, dy: TOAST_MARGIN });
 // Pointer travel before a press on the header is a drag.
 const DRAG_THRESHOLD = 4;
 
@@ -37,7 +43,7 @@ export function chipText(n, now = Date.now()) {
     return [formatProgress(n.progress) ?? titleOf(n), hasClock(n) ? elapsedText(n, now) : ""].filter(Boolean).join(" · ");
 }
 
-export function mountRunCard(target = document.body, { status = runStatus() } = {}) {
+export function mountRunCard(target = document.body, { status = runStatus(), log = runLog() } = {}) {
     if (!target) return () => {};
     ensureToastStyle();
 
@@ -70,9 +76,19 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
     const meta = document.createElement("span");
     meta.setAttribute("aria-live", "off");
     meta.style.cssText = `flex:0 0 auto; font-size:${TYPE.t10}px; line-height:16px; font-variant-numeric:tabular-nums; color:${THEME.fg2}; white-space:nowrap;`;
+    // Both open the Runs list, beside the whole card or chip.
+    const makeListButton = (anchor, options) => {
+        const button = makeIconButton("☰", "Runs", (event) => {
+            if (!(event.detail > 1)) toggleRunList(button, { anchor, event, status, log });
+        }, options);
+        button.title = "Runs";
+        markRunsButton(button);
+        return button;
+    };
+    const listButton = makeListButton(card, { padding: "2px 4px" });
     const sizeButton = makeIconButton("▾", "Collapse", () => toggleSize(), { size: TYPE.t16, padding: "0 5px" });
     const closeButton = makeIconButton("✕", "Hide", () => status.hideCard(), { padding: "2px 4px" });
-    header.append(title, meta, sizeButton, closeButton);
+    header.append(title, meta, listButton, sizeButton, closeButton);
     const body = document.createElement("div");
     body.style.cssText = `max-height:40vh; overflow-y:auto;`;
     const message = document.createElement("div");
@@ -83,24 +99,35 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
     const progress = createProgressRow();
     card.append(bar, header, body, progress.el);
 
-    const chip = document.createElement("button");
-    chip.type = "button";
+    const chip = document.createElement("div");
     chip.setAttribute("data-sonder-run-chip", "1");
-    chip.style.cssText = `${statusPillCss({ state: "progress", padding: "4px 9px" })}${fixed} display:none; cursor:pointer; font-variant-numeric:tabular-nums; max-width:${RUN_CARD_WIDTH}px;`;
+    chip.style.cssText = `${statusPillCss({ state: "progress", padding: "0 4px 0 0" })}${fixed} display:none; gap:0; max-width:${RUN_CARD_WIDTH}px;`;
+    const chipMain = document.createElement("button");
+    chipMain.type = "button";
+    chipMain.style.cssText = `appearance:none; display:inline-flex; align-items:center; gap:6px; min-width:0; background:transparent; border:none; color:inherit; font:inherit; font-variant-numeric:tabular-nums; padding:4px 4px 4px 9px; cursor:pointer;`;
     const dot = document.createElement("span");
-    dot.style.cssText = `width:6px; height:6px; border-radius:999px; background:var(--sonder-status-color); flex:0 0 auto;`;
+    dot.style.cssText = `width:6px; height:6px; border-radius:999px; flex:0 0 auto;`;
     const chipLabel = document.createElement("span");
     chipLabel.style.cssText = `overflow:hidden; text-overflow:ellipsis; white-space:nowrap;`;
-    chip.append(dot, chipLabel);
-    // The chip appears where the collapsed card's ✕ was: the second click of a
-    // double-click on it must not bring the card back.
-    chip.addEventListener("click", (event) => { if (!(event.detail > 1)) status.showCard(); });
-    keepFocusOnPointer(chip);
+    chipMain.append(dot, chipLabel);
+    const chipList = makeListButton(chip, { padding: "4px" });
+    // The chip of a moved card appears where the collapsed card's ✕ was: the second
+    // click of a double-click on it must neither bring the card back nor remove the chip.
+    chipMain.addEventListener("click", (event) => {
+        if (event.detail > 1) return;
+        if (chipItem) { closeRunList(); status.showCard(); }
+        else toggleRunList(chipMain, { anchor: chip, event, status, log });
+    });
+    const chipClose = makeIconButton("✕", "Remove until the next run", (event) => { if (!(event.detail > 1)) status.hideIdle(); }, { padding: "4px" });
+    chipClose.title = "Remove until the next run";
+    keepFocusOnPointer(chipMain);
+    chip.append(chipMain, chipList, chipClose);
     target.append(card, chip);
 
     let compactSetting = false;
     let shown = null;         // the item in the card
-    let chipItem = null;
+    let chipItem = null;      // the live run in the chip
+    let idle = null;          // the newest result, while the chip only leads to the list
     let hovered = false;
     let pausedId = null;      // the result whose countdown the pointer holds
     let failureSize = null;   // { id, compact }: a failure the user resized
@@ -191,9 +218,19 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
         if (chipItem) {
             setText(chipLabel, chipText(chipItem));
             const hint = `${notificationText(chipItem)}\n\nClick to show the run card`;
-            if (chip.title !== hint) chip.title = hint;
+            if (chipMain.title !== hint) chipMain.title = hint;
+            chipMain.removeAttribute("aria-haspopup");
+            chipMain.removeAttribute("aria-expanded");
+        } else if (idle) {
+            setText(chipLabel, "Runs");
+            chipMain.title = `Last run: ${idle.title}\nClick for the list of runs`;
+            markRunsButton(chipMain);
         }
-        setShown(chip, !!chipItem, "inline-flex");
+        const colour = tierAccent(chipItem ? "progress" : idle?.tier);
+        if (dot.style.background !== colour) dot.style.background = colour;
+        setShown(chipList, !!chipItem, "inline");
+        setShown(chipClose, !chipItem, "inline");
+        setShown(chip, !!(chipItem || idle), "inline-flex");
         holdCountdown();
         runClock([n, chipItem].some((item) => item && hasClock(item)));
     }
@@ -228,17 +265,17 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
     // changes, not on a run's updates. One that appears changes size, so it is
     // placed then, before it is painted.
     function place() {
-        if (observer && !shown && !chipItem) { status.setClearance(null); return; }
+        if (observer && !shown && !chipItem && !idle) { status.setClearance(null); return; }
         const view = viewport();
         if (drag) Object.assign(drag, { view, size: { width: card.offsetWidth, height: card.offsetHeight } });
-        const stored = places[surface];
         let room = null;
-        for (const [el, up] of [[card, !!shown], [chip, !!chipItem]]) {
+        for (const [el, up] of [[card, !!shown], [chip, !!(chipItem || idle)]]) {
             if (el === card && drag?.rect) {
                 moveTo(drag.rect);
                 continue;
             }
             const size = { width: el.offsetWidth, height: el.offsetHeight };
+            const stored = places[surface] || (el === chip ? CHIP_PLACE : null);
             const rect = toRect(stored, size, view, TOAST_MARGIN);
             anchor(el, rect, stored?.corner || "br", view);
             if (!up || !size.height) continue;
@@ -260,7 +297,7 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
         drag.rect = insideViewport({ left: to.left, top: to.top, ...drag.size }, drag.view);
         card.style.transform = `translate(${drag.rect.left - drag.left}px, ${drag.rect.top - drag.top}px)`;
     }
-    const onButton = (event) => event.target === sizeButton || event.target === closeButton;
+    const onButton = (event) => [listButton, sizeButton, closeButton].includes(event.target);
     const savePlace = (next) => updateEditorSettings({ notifications: { runCard: { position: { [surface]: next } } } });
 
     function endDrag(drop) {
@@ -331,6 +368,7 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
         surface = placed.surface;
         shown = placed.card;
         chipItem = placed.chip;
+        idle = placed.surface === "canvas" ? placed.idle : null;
         draw();
         if (moved) place();
     });
@@ -340,6 +378,7 @@ export function mountRunCard(target = document.body, { status = runStatus() } = 
         unsubscribeSettings();
         window.removeEventListener("resize", place);
         drag = null;
+        closeRunList();
         observer?.disconnect();
         runClock(false);
         shown = null;

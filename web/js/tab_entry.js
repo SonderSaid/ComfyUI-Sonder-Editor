@@ -6,6 +6,7 @@ import { runStatus } from "./run_status_view.js";
 import { configureNotifications, notify, notifySuccess, notifyWarning } from "./editor_notifications.js";
 import { getEditorSettings, notificationCoreConfig, subscribeEditorSettings } from "./editor_settings.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
+import { runLog } from "./run_log.js";
 import { LAUNCHER_WINDOW_NAME } from "./sdk_setup_client.js";
 import { modelMessage } from "./launcher_view.js";
 import { createMountedControlsHost } from "./controls_host_remote.js";
@@ -1460,6 +1461,7 @@ async function main() {
     const runFeedback = createRunFeedbackDriver({
         page: "mounted",
         notify,
+        log: runLog(),
         timecodeMode: () => getEditorSettings()?.timelineBehavior?.timecodeMode || "frames",
         // Runs started under a former host id are still this tab's (Phase 1b.1).
         ownerMatch: (record) => Array.isArray(record?.host_ids)

@@ -19,7 +19,8 @@ a fresh `[Unreleased]` block.
 - Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
 - The gallery search takes `any:` followed by words, which finds assets where one field holds them all, prompts included: `any: lora cinematic 1 on`. Each `any:` starts another clause that must match too.
 - Plain words in the gallery search also find LoRA, model and sampler names.
-- A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title to move it.
+- A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; **Show Card** in the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title to move it.
+- A **Runs** list shows what is running, what waits and the last 10 results. Open it from the pill, from **☰** on the run card, or from the **Runs** chip on the canvas.
 - **Run Status**, in Settings under **Notifications**, chooses where runs show: **Card**, **Pill Only** or **Off**.
 
 ### Changed

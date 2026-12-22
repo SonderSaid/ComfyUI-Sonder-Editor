@@ -29,6 +29,9 @@ class El {
     get options() { return this.children; }
     get firstChild() { return this.children[0] || null; }
     get nextSibling() { const a = this.parentNode?.children || []; return a[a.indexOf(this) + 1] || null; }
+    contains(node) { for (; node; node = node.parentNode) if (node === this) return true; return false; }
+    focus() { document.activeElement = this; }
+    getClientRects() { return this.isConnected && visible(this) ? [this.getBoundingClientRect()] : []; }
     get isConnected() { let n = this; while (n.parentNode) n = n.parentNode; return n === document.body; }
     get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
     set textContent(v) { this.replaceChildren(); this._text = String(v); this.textWrites += 1; }
@@ -64,10 +67,13 @@ const observers = new Set();
 const observed = (el = null) => { for (const o of [...observers]) if (!el || o.targets.has(el)) o.fn(); };
 globalThis.ResizeObserver = class { constructor(fn) { this.fn = fn; this.targets = new Set(); observers.add(this); } observe(el) { this.targets.add(el); } disconnect() { observers.delete(this); } };
 
+const ticking = () => [...timers.values()].filter(t => t.every).length;
+
 const url = name => new URL(name, JS_ROOT).href;
 const N = await import(url('editor_notifications.js'));
 const M = await import(url('run_feedback_notice.js'));
 const R = await import(url('run_status_view.js'));
+const L = await import(url('run_log.js'));
 const now = () => clock;
 const rec = (pid, seq, state, extra = {}) => ({ prompt_id: pid, seq, epoch: 'e1', state, purpose: 'run', host_ids: ['h1'], run_ids: [],
     stage: '', node: '', node_title: '', count: null, waited_ms: 0, elapsed_ms: 0, receipt_rev: 1, ...extra });

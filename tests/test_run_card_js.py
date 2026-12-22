@@ -15,7 +15,7 @@ const { mountRunCard } = await import(url('run_card.js'));
 const status = R.createRunStatusView();
 let writes = 0; S.subscribeEditorSettings(() => { writes += 1; });
 const unmount = mountRunCard(document.body, { status });
-const [card, chip] = document.body.children;
+const [card, chip] = document.body.children, chipMain = chip.children[0];
 // The pointer the header holds, so its moves and release arrive from anywhere.
 let captured = null; card.children[1].setPointerCapture = id => { captured = id; }; card.children[1].releasePointerCapture = () => { captured = null; };
 const compact = () => S.getEditorSettings().notifications.runCard.compact;
@@ -32,13 +32,13 @@ assert.ok(visible(card)); assert.equal(card.style.width, '300px'); assert.ok(byT
 assert.equal(close.fire('mousedown').defaultPrevented, true, 'a pointer click leaves focus where it was');
 close.fire('click');
 assert.equal(visible(card), false); assert.ok(visible(chip), 'the canvas has no pill: a chip');
-assert.match(chip.textContent, /^3\/49 · \d+s$/);
-advance(2000); assert.match(chip.textContent, /^3\/49 · 2s$/, 'its clock moves');
+assert.match(chipMain.textContent, /^3\/49 · \d+s$/);
+advance(2000); assert.match(chipMain.textContent, /^3\/49 · 2s$/, 'its clock moves');
 status.setSurface('editor'); assert.equal(visible(chip), false, 'the editor has the pill');
-status.setSurface('canvas'); chip.fire('click');
+status.setSurface('canvas'); chipMain.fire('click');
 assert.ok(visible(card)); assert.equal(visible(chip), false);
 d.applyRecord(rec('a', 200, 'running', { stage: 'saving', elapsed_ms: 100 })); byLabel(card, 'Hide').fire('click');
-assert.match(chip.textContent, /^Saving the take · /, 'nothing counted: what it does');
+assert.match(chipMain.textContent, /^Saving the take · /, 'nothing counted: what it does');
 unmount(); assert.equal(document.body.children.length, 0);
 ''',
     "sizes": r'''
@@ -72,22 +72,29 @@ d.applyRecord(running('c', 1)); card.fire('mouseenter'); byLabel(card, 'Hide').f
 status.showCard(); d.applyRecord(done('c', 2)); advance(6000); assert.equal(list.length, 0);
 ''',
     "pill": r'''
-// The editor's way back to a hidden card.
+// The editor's way to the Runs list, and through it back to a hidden card.
 const C = await import(url('editor_top_chrome.js'));
 const pill = C.makeForegroundPill(); document.body.append(pill);
 const page = R.runStatus(); const widget = { _foregroundPill: pill }; C.wireForegroundPill(widget);
 let shownCard; page.subscribe(p => { shownCard = p.card; }); page.setSurface('editor');
 assert.equal(visible(pill), false);
-const d = driver(); d.applyRecord(running('a', 1, 17));
+const list = () => document.body.children.find(n => n.getAttribute('data-sonder-run-list'));
+const d = driver({ log: L.runLog() }); d.applyRecord(running('a', 1, 17));
 assert.ok(visible(pill)); assert.match(pill.textContent, /^Rendering frames: 17\/49 · \d+s$/);
-assert.equal(pill.getAttribute('aria-pressed'), 'true'); assert.equal(pill.fire('mousedown').defaultPrevented, true);
-pill.fire('click'); assert.equal(shownCard, null); assert.equal(pill.getAttribute('aria-pressed'), 'false'); assert.ok(visible(pill));
-pill.fire('click'); assert.ok(shownCard);
+assert.equal(pill.getAttribute('aria-expanded'), 'false'); assert.equal(pill.fire('mousedown').defaultPrevented, true);
+pill.fire('click', { detail: 1 }); pill.fire('click', { detail: 2 }); assert.ok(shownCard, 'the card stays'); assert.equal(pill.getAttribute('aria-expanded'), 'true');
+d.applyRecord(running('a', 2, 18)); assert.equal(pill.getAttribute('aria-expanded'), 'true', 'an update leaves it');
+pill.fire('click'); assert.equal(list(), undefined, 'and a second click closes it'); pill.fire('click');
+byText(list(), 'Hide Card').fire('click'); assert.equal(shownCard, null); assert.equal(list(), undefined); assert.ok(visible(pill));
+pill.fire('click'); byText(list(), 'Show Card').fire('click'); assert.ok(shownCard);
 advance(3000); assert.match(pill.textContent, /3s$/);
-d.applyRecord(done('a', 2)); assert.equal(visible(pill), false);
+d.applyRecord(failed('a', 3)); assert.equal(pill.textContent, 'Runs', 'it stays'); assert.deepEqual([pill.style.width, pill.tabIndex], ['auto', 0]); assert.match(pill.title, /^Last run: Failed in VAEDecode/);
+const red = pill._dot.style.background; d.applyRecord(running('b', 1)); assert.notEqual(pill._dot.style.background, red); d.applyRecord(done('b', 2)); assert.notEqual(pill._dot.style.background, red);
 const job = N.notifyProgress({ verb: 'Exporting', message: 'x', foreground: true });
-assert.match(pill.textContent, /^Exporting/); assert.equal(pill.getAttribute('aria-disabled'), 'true'); assert.equal(pill.getAttribute('aria-pressed'), null);
-pill.fire('click'); assert.ok(visible(pill));
+assert.match(pill.textContent, /^Exporting/); pill.fire('click'); assert.ok(list(), 'an export does not close the way in'); pill.fire('click');
+// Without a run, and in Off, an export's pill leads nowhere.
+page.setMode('off'); assert.match(pill.textContent, /^Exporting/); assert.equal(pill.getAttribute('aria-disabled'), 'true'); assert.equal(pill.getAttribute('aria-expanded'), null);
+pill.fire('click'); assert.equal(list(), undefined);
 widget._foregroundPillUnsub(); const text = pill.textContent; advance(5000); assert.equal(pill.textContent, text, 'its clock stops with it');
 job.dismiss();
 ''',
@@ -102,12 +109,12 @@ let mode; status.subscribe(p => { mode = p; }); d.applyRecord(running('b', 1)); 
 S.updateEditorSettings({ notifications: { runCard: { show: 'pill' } } }); assert.equal(mode.card, null); assert.equal(mode.pill.verb, 'Rendering frames');
 // The second click of a double-click on ✕ lands on the chip that replaced it.
 S.updateEditorSettings({ notifications: { runCard: { show: 'card' } } }); byLabel(card, 'Hide').fire('click', { detail: 1 });
-chip.fire('click', { detail: 2 }); assert.ok(visible(chip)); chip.fire('click', { detail: 1 }); assert.ok(visible(card));
+chipMain.fire('click', { detail: 2 }); assert.ok(visible(chip)); chipMain.fire('click', { detail: 1 }); assert.ok(visible(card));
 ''',
     "corner": r'''
 let inset = null; status.subscribe(p => { inset = p.clearance ? p.clearance.lift - 8 : 0; });
 const d = driver(); d.applyRecord(running('a', 1)); card.offsetWidth = 300; card.offsetHeight = 96; observed(card); assert.equal(inset, 96);
-byLabel(card, 'Hide').fire('click'); card.offsetHeight = 0; card.offsetWidth = 0; chip.offsetWidth = 90; chip.offsetHeight = 26; observed(chip); assert.equal(inset, 26);
+byLabel(card, 'Hide').fire('click'); card.offsetHeight = 0; card.offsetWidth = 0; chip.offsetWidth = 90; chip.offsetHeight = 26; observed(chip); assert.equal(inset, 26); assert.deepEqual([chip.style.right, chip.style.bottom], ['268px', '16px'], 'left of the canvas toolbar');
 status.showCard(); d.applyRecord(done('a', 2)); advance(6000); chip.offsetHeight = 0; observed(); assert.equal(inset, 0);
 ''',
     "drag": r'''
@@ -122,7 +129,7 @@ const d = driver(); d.applyRecord(running('a', 1)); size(300, 100);
 assert.deepEqual(at(), [984, 784], 'bottom right'); assert.equal(inset, 100);
 // A click, a wobble, another button and a press on ▾ or ✕ are no drag.
 press(1000, 790); move(1002, 792); drop(); press(1000, 790, { button: 2 }); move(900, 700); drop();
-press(1000, 790, { target: byLabel(card, 'Collapse') }); move(900, 700); drop();
+press(1000, 790, { target: byLabel(card, 'Collapse') }); move(900, 700); drop(); press(1000, 790, { target: byLabel(card, 'Runs') }); move(900, 700); drop();
 assert.deepEqual([at(), writes], [[984, 784], 0]);
 press(1000, 790); move(1000, 794); assert.deepEqual(at(), [984, 788], 'four pixels are a drag'); header.fire('pointercancel', { pointerId: 1 });
 assert.equal(header.fire('mousedown').defaultPrevented, true, 'focus stays where it was'); assert.equal(header.style.touchAction, 'none');
@@ -142,7 +149,7 @@ press(100, 50); move(300, 300); move(100, 50); drop(); assert.equal(writes, 1, '
 status.setSurface('editor'); assert.deepEqual(at(), [984, 846]); press(1000, 850); move(1100, 60); drop();
 assert.deepEqual(places().editor, { corner: 'tr', dx: 0, dy: 56 });
 status.setSurface('canvas'); assert.deepEqual(at(), [40, 30]);
-byLabel(card, 'Hide').fire('click'); size(0, 0); chip.offsetWidth = 90; chip.offsetHeight = 26; observed(); assert.deepEqual(at(chip), [40, 30]); chip.fire('click'); size(300, 100);
+byLabel(card, 'Hide').fire('click'); size(0, 0); chip.offsetWidth = 90; chip.offsetHeight = 26; observed(); assert.deepEqual(at(chip), [40, 30]); chipMain.fire('click'); size(300, 100);
 // A smaller window clamps what is drawn, never what is stored.
 status.setSurface('editor'); const before = writes; window.innerHeight = 120; window.fire('resize'); assert.deepEqual(at(), [1000, 20]);
 // Dropped where the small window holds it: its own place is kept.

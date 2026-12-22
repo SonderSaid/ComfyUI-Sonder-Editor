@@ -26,6 +26,7 @@ import { mountToastStack } from "./editor_toast_stack.js";
 import { mountRunCard } from "./run_card.js";
 import { notify, notifyProgress, notifyInfo, notifyWarning, configureNotifications } from "./editor_notifications.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
+import { runLog } from "./run_log.js";
 import { mountNodeVideoPreview, unmountNodeVideoPreview } from "./node_video_preview.js";
 import { installRunRegistration, refuseBranchIntent } from "./run_registration.js";
 import { installControlsRunWait, noteGraphConfigured } from "./controls_run_wait.js";
@@ -1159,6 +1160,7 @@ function canvasRunFeedback() {
         canvasRunFeedbackDriver = createRunFeedbackDriver({
             page: "canvas",
             notify,
+            log: runLog(),
             estimate: () => getRunCutoff().saveEstimate(),
             timecodeMode: () => getEditorSettings()?.timelineBehavior?.timecodeMode || "frames",
             ownerMatch: (record) => {
