@@ -77,6 +77,6 @@ def test_the_tab_follows_the_switch_for_title_reclaim_and_exit():
     # The page-load name seeds only the first title and the host.
     assert sdk.count("stateResp.payload.template_name") == 2
     switch = sdk[sdk.index("host.onWorkflowChanged"):]
-    for needle in ("document.title = workflowTitle(change.name)", "editor.replaceControlsHost(host.getControlsHost())",
+    for needle in ("pageTitle().setBase(workflowTitle(change.name))", "editor.replaceControlsHost(host.getControlsHost())",
                    "Switched to", "still generating with", "will render with", "/requirements"):
         assert needle in switch, needle

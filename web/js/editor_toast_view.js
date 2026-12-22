@@ -30,9 +30,9 @@ export function tierAccent(tier) {
     }
 }
 
-export function ensureToastStyle() {
-    if (document.getElementById(STYLE_ID)) return;
-    const style = document.createElement("style");
+export function ensureToastStyle(doc = document) {
+    if (doc.getElementById(STYLE_ID)) return;
+    const style = doc.createElement("style");
     style.id = STYLE_ID;
     style.textContent = `
         @keyframes sonder-toast-indet {
@@ -45,7 +45,7 @@ export function ensureToastStyle() {
             .sonder-toast-indet-fill { animation: none !important; }
         }
     `;
-    (document.head || document.documentElement).appendChild(style);
+    (doc.head || doc.documentElement).appendChild(style);
 }
 
 export function setText(node, text) {
@@ -80,11 +80,12 @@ export function notificationText(n) {
     return [n.verb ? `${n.verb}: ${n.message}` : n.message, n.detail].filter(Boolean).join("\n");
 }
 
-export function copyText(text) {
+/** `view`: the window the user clicked in; only a focused one may copy. */
+export function copyText(text, view = globalThis) {
     if (!text) return;
     try {
-        if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(text);
+        if (view.navigator.clipboard?.writeText) {
+            view.navigator.clipboard.writeText(text);
             return;
         }
     } catch (_) {}

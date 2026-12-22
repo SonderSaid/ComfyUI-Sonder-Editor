@@ -32,6 +32,9 @@ export function markRunsButton(button) {
     button.setAttribute("aria-expanded", String(openList?.opener === button));
 }
 
+/** The runs left in another workflow, as one line; "" for none. */
+export const elsewhereText = (count) => (count > 0 ? `${count} run${count === 1 ? "" : "s"} went on in another workflow` : "");
+
 export function closeRunList() { openList?.close(); }
 
 /**
@@ -141,7 +144,7 @@ function mountRunList(opener, { anchor, status, log, takeFocus }) {
         };
         for (const [index, entry] of active.entries()) show(entry, index > 0 && !entry.startedAt);
         setShown(elsewhere, away > 0);
-        setText(elsewhere, away ? `${away} run${away === 1 ? "" : "s"} went on in another workflow` : "");
+        setText(elsewhere, elsewhereText(away));
         order.push(elsewhere);
         for (const entry of results) show(entry, false);
         for (const [key, row] of [...rows]) {

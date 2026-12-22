@@ -5,6 +5,8 @@ import {
     setButtonDisabled,
 } from "./editor_theme.js";
 import { describeSdkSetup, MACHINE_ONLY_MESSAGE } from "./sdk_setup_client.js";
+import { notifyWarning } from "./editor_notifications.js";
+import { askToNotify, canNotify, notifyAllowed } from "./run_system_notice.js";
 import {
     register as registerKeyboardConsumer,
     PRIORITY as KEY_PRIORITY,
@@ -349,6 +351,7 @@ function syncSettingsPanelControls() {
         sync();
     }
     syncRunCardControls.call(this);
+    if (controls.systemNotifications) controls.systemNotifications.checked = this._settings.notifications.systemNotifications && notifyAllowed();
     if (controls.toastDurationMs) controls.toastDurationMs.value = String(this._settings.notifications.toastDurationMs);
     if (controls.errorToastDurationMs) controls.errorToastDurationMs.value = String(this._settings.notifications.errorToastDurationMs);
     if (controls.trashRetentionDays) controls.trashRetentionDays.value = String(this._trashRetentionDays());
@@ -1578,6 +1581,30 @@ function showSettingsPanel() {
     resetRunCardButton.addEventListener("click", () => updateCategory("notifications", "runCard", { position: DEFAULT_EDITOR_SETTINGS.notifications.runCard.position }));
     resetRunCardWrap.appendChild(resetRunCardButton);
     controls.resetRunCardPosition = resetRunCardButton;
+    const notifyBox = createCheckbox(
+        notificationsSection,
+        "systemNotifications",
+        "Notify Me When a Run Finishes",
+        canNotify()
+            ? "Sends a browser notification when runs finish or one fails while you are not looking at them. Runs left in another workflow send none."
+            : "Not available here. Browsers allow notifications only on localhost and https addresses.",
+        () => this._settings.notifications.systemNotifications && notifyAllowed(),
+        async (on) => {
+            const allowed = !on || await askToNotify();
+            // Unticked while the browser was asking.
+            if (on && !notifyBox.checked) return;
+            if (!allowed) {
+                notifyBox.checked = false;
+                notifyWarning("The browser does not allow notifications from this page", {
+                    detail: "Allow them in the browser's settings for this page, then turn this on again.",
+                    source: "run-system-notice", transient: true,
+                });
+                return;
+            }
+            updateCategory("notifications", "systemNotifications", on);
+        }
+    );
+    notifyBox.disabled = !canNotify();
     createNumberInput(
         notificationsSection,
         "toastDurationMs",
@@ -1607,7 +1634,7 @@ function showSettingsPanel() {
     addSectionReset(
         notificationsSection,
         "Reset Notifications Section",
-        "Restore toast timing, Run Status and the run card's size and position.",
+        "Restore toast timing, Run Status, run notifications and the run card's size and position.",
         () => this._updateSettings({ notifications: DEFAULT_EDITOR_SETTINGS.notifications })
     );
 

@@ -27,6 +27,7 @@ import { mountRunCard } from "./run_card.js";
 import { notify, notifyProgress, notifyInfo, notifyWarning, configureNotifications } from "./editor_notifications.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { runLog } from "./run_log.js";
+import { installRunSystemNotice } from "./run_system_notice.js";
 import { mountNodeVideoPreview, unmountNodeVideoPreview } from "./node_video_preview.js";
 import { installRunRegistration, refuseBranchIntent } from "./run_registration.js";
 import { installControlsRunWait, noteGraphConfigured } from "./controls_run_wait.js";
@@ -1605,6 +1606,7 @@ app.registerExtension({
         // The run's own card beside it, for the same page lifetime.
         if (!document.querySelector("[data-sonder-run-card]")) {
             mountRunCard(document.body);
+            installRunSystemNotice();
         }
         installWorkflowTabIdStoreHooks(workflowTabIds(), app.extensionManager?.workflow);
         // A load that ran before these hooks existed settled nothing.

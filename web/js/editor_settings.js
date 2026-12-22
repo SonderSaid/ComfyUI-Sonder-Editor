@@ -389,6 +389,8 @@ export const DEFAULT_EDITOR_SETTINGS = {
         // editor views (`run_card_geometry.js`; null = bottom right). A change of
         // this alone redraws nothing else (`onlyRunCardChanged`).
         runCard: { show: "card", compact: false, position: { canvas: null, editor: null } },
+        // The browser's own notification when runs finish out of view (`run_system_notice.js`).
+        systemNotifications: false,
     },
     appearance: {
         waveformAccent: "#89a4bc",
@@ -1476,6 +1478,7 @@ export function normalizeEditorSettings(source = null) {
                     editor: normalizePlace(stored?.notifications?.runCard?.position?.editor),
                 },
             },
+            systemNotifications: stored?.notifications?.systemNotifications === true,
         },
         appearance: {
             waveformAccent: isHexColor(stored?.appearance?.waveformAccent)

@@ -240,15 +240,16 @@ const calls = []; const there = new Set();
 document.querySelector = s => there.has(s) || null;
 const mountToastStack = () => {{ calls.push('stack'); there.add('[data-sonder-toast-stack]'); }};
 const mountRunCard = () => {{ calls.push('card'); there.add('[data-sonder-run-card]'); }};
+const installRunSystemNotice = () => calls.push('notices');
 const runStatus = () => ({{ setSurface: (...a) => calls.push(a) }});
 const configureNotifications = () => {{}}, notificationCoreConfig = () => ({{}}), subscribeEditorSettings = () => {{}};
 const canvas = () => {{ {block} }};
-canvas(); canvas(); assert.deepEqual(calls, ['stack', 'card']);
+canvas(); canvas(); assert.deepEqual(calls, ['stack', 'card', 'notices']);
 calls.length = 0; there.clear();
 {mount}
 mountToastsOnce(); mountToastsOnce();
 const surface = ['editor', {{ fixed: true }}];
-assert.deepEqual(calls, ['stack', surface, 'card', surface]);
+assert.deepEqual(calls, ['stack', surface, 'card', 'notices', surface]);
 """, tmp_path, "mounts")
 
 

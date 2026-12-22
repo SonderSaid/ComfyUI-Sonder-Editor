@@ -63,7 +63,7 @@ log.ended({ key: 'r11', tier: 'success', title: 'again', endedAt: clock, lines: 
 log.ended({ key: 'x', tier: 'success', title: 'again', endedAt: clock, lines: [] });
 // A read that finds a run already ended lists nothing.
 d.applyRead({ ok: true, epoch: 'e1', records: [done('old', 5)] }); assert.equal(log.state().results[0].key, 'x');
-d.destroy(); assert.deepEqual(log.state(), { active: [], elsewhere: 0, results: [] });
+d.destroy(); assert.deepEqual(log.state(), { active: [], elsewhere: 0, results: [], cleared: 1 });
 ''',
     "elsewhere": r'''
 // A workflow tab switch: a count, not a row for each, and gone when they are followed again.
@@ -82,10 +82,10 @@ assert.deepEqual(log.state().results.map(r => r.key), ['a', 'r']); assert.equal(
 // Sonder App: the workflow is named, a failure has its fetched detail, and runs that left the session go.
 let answer; const d = make({ app: true, failureDetail: () => new Promise(r => { answer = r; }) });
 status.setSurface('editor', { fixed: true });
-const run = (id, state) => ({ run_id: id, prompt_id: id, state, template_name: 'My Flow' });
+const run = (id, state) => ({ run_id: id, prompt_id: `p-${id}`, state, template_name: 'My Flow' });
 d.applyAppRuns([run('old', 'landed')], { primed: false }); assert.equal(at.hasRuns, false, 'a reload replays nothing');
 d.applyAppRuns([run('a', 'running'), run('b', 'queued'), run('c', 'queued')]); assert.equal(log.state().active.length, 3);
-assert.deepEqual(log.state().active[1], { key: 'b', title: 'Queued', progress: null, startedAt: null, lines: ['My Flow'] });
+assert.deepEqual(log.state().active[1], { key: 'b', promptId: 'p-b', title: 'Queued', progress: null, startedAt: null, lines: ['My Flow'] });
 d.applyAppRuns([run('a', 'running'), run('b', 'queued')]); assert.equal(log.state().active.length, 2, 'c left the session');
 d.applyAppRuns([run('a', 'failed'), run('b', 'queued')]); answer('Out of memory'); for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
 assert.deepEqual([log.state().results[0].title, log.state().results[0].lines], ['Take failed', ['Out of memory', 'My Flow']]);

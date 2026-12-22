@@ -49,8 +49,11 @@ const listed = (log) => !!(log?.active.length || log?.elsewhere || log?.results.
  * `log` is the page's runs (`run_log.js`): `hasRuns` says there is a list to open,
  * `live` that a run can be shown or hidden, and `idle` is the newest result while
  * nothing else of the run holds the pill's or the chip's place.
+ *
+ * `poppedOut`: the card stands in its own window, where it takes every batch, and
+ * the page itself has none to show or hide.
  */
-export function routeRunItems(list, { mode = "card", surface = "canvas", cardId = null, choices = null, log = null, idleHidden = false } = {}) {
+export function routeRunItems(list, { mode = "card", surface = "canvas", cardId = null, choices = null, log = null, idleHidden = false, poppedOut = false } = {}) {
     const placed = { card: null, chip: null, pill: null, idle: null, live: false, hasRuns: false, toasts: [], drop: [] };
     let otherForeground = null;
     let liveRun = null;
@@ -58,7 +61,7 @@ export function routeRunItems(list, { mode = "card", surface = "canvas", cardId 
     // "Still running in another workflow" is over once a run of its batch has ended here.
     const overtaken = isDetached(own) && list.some((item) => item.run && !isLive(item) && !isDetached(item)
         && item.run.batch === own.run.batch && item.updatedAt > own.updatedAt);
-    const ownShown = !!own && !overtaken && batchShown(own.run.batch, { mode, choices });
+    const ownShown = !!own && !overtaken && (poppedOut ? mode !== "off" : batchShown(own.run.batch, { mode, choices }));
     if (ownShown) placed.card = own;
     for (const item of list) {
         if (!item.run) {
@@ -81,10 +84,10 @@ export function routeRunItems(list, { mode = "card", surface = "canvas", cardId 
         else placed.drop.push(item);
     }
     placed.pill = liveRun || otherForeground;
-    placed.live = !!liveRun;
+    placed.live = !!liveRun && !poppedOut;
     placed.hasRuns = mode !== "off" && listed(log);
     const free = surface === "editor" ? mode !== "off" && !placed.pill
-        : mode === "card" && !placed.card && !placed.chip && !idleHidden;
+        : mode === "card" && (!placed.card || poppedOut) && !placed.chip && !idleHidden;
     if (free) placed.idle = log?.results[0] || null;
     return placed;
 }
@@ -102,6 +105,7 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
     let placed = null;
     let lastResult;
     let idleHidden = false;   // ✕ on the canvas chip, until the next run
+    let poppedOut = false;    // the card is in its own window (`run_popout.js`)
     let stopCore = null;
     let stopLog = null;
     let publishing = false;
@@ -109,8 +113,8 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
 
     function route() {
         placed = {
-            ...routeRunItems(list, { mode, surface, cardId, choices, log: log.state(), idleHidden }),
-            surface, clearance,
+            ...routeRunItems(list, { mode, surface, cardId, choices, log: log.state(), idleHidden, poppedOut }),
+            mode, surface, clearance, poppedOut,
         };
     }
 
@@ -137,11 +141,10 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
 
     function onCore(next) {
         list = next;
-        for (const item of next) {
-            if (item.run?.role !== "live" || !isLive(item)) continue;
-            cardId = item.id;
-            idleHidden = false;
-        }
+        const before = cardId;
+        for (const item of next) if (item.run?.role === "live" && isLive(item)) cardId = item.id;
+        // Not on every update: beside a popped-out card the chip stands during a run too.
+        if (cardId !== before) idleHidden = false;
         publish();
     }
 
@@ -195,6 +198,12 @@ export function createRunStatusView({ subscribeCore = subscribe, dismissCore = d
         toggleCard() {
             const item = current();
             if (item) setShown(!batchShown(item.run.batch, { mode, choices }));
+        },
+        /** The card left for its own window, or came back. */
+        setPoppedOut(next) {
+            if (poppedOut === !!next) return;
+            poppedOut = !!next;
+            publish();
         },
         setMode(next) {
             const value = RUN_STATUS_MODES.includes(next) ? next : "card";

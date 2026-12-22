@@ -4,8 +4,8 @@
 // (`run_feedback_notice.js`) is the only writer and words every entry; the router
 // reads the newest result, and `run_list_popover.js` shows the whole.
 //
-// A run is { key, title, progress, startedAt, lines }, a result
-// { key, tier, title, endedAt, lines }.
+// A run is { key, promptId, title, progress, startedAt, lines }, a result
+// { key, promptId, kind, tier, title, endedAt, lines }.
 
 export const RESULTS_KEPT = 10;
 
@@ -38,7 +38,8 @@ export function createRunLog() {
                 results: [result, ...without(state.results, result.key)].slice(0, RESULTS_KEPT),
             });
         },
-        clear() { set({ active: [], elsewhere: 0, results: [] }); },
+        /** The page let its runs go: `cleared` tells that from having had none yet. */
+        clear() { set({ active: [], elsewhere: 0, results: [], cleared: (state.cleared || 0) + 1 }); },
         /** `fn(state)` on every change; read the current one with `state()`. */
         subscribe(fn) {
             listeners.add(fn);

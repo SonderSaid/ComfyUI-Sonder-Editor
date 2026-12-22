@@ -1,16 +1,17 @@
 // The run card: this page's run, in a place and size of its own
-// (plans/feature-break-c-2026-12.md, Phases 1 to 3).
+// (plans/feature-break-c-2026-12.md, Phases 1 to 4).
 //
 // A presenter of the notification Core through `run_status_view.js`, mounted once
 // per page beside the toast stack. It shows the one item the router places in the
 // card, full or on one line, and on the canvas a chip while the card is hidden, or
 // while nothing runs and there are results to look up (the editor views have the
-// pill in their top bar). Dragged by its header, it keeps one
-// place for the canvas and one for the editor views (`run_card_geometry.js`); the
-// chip follows a card that was moved. It owns its DOM and listeners and returns
+// pill in their top bar). Dragged by its header, it keeps one place for the canvas
+// and one for the editor views (`run_card_geometry.js`); the chip follows a card that
+// was moved. Popped out, the same card stands in a window of its own
+// (`run_popout.js`), also between runs. It owns its DOM and listeners and returns
 // cleanup; whether it shows, and for which batch, is the router's.
 
-import { formatProgress, pause, resume } from "./editor_notifications.js";
+import { formatProgress, notify, pause, resume } from "./editor_notifications.js";
 import { getEditorSettings, subscribeEditorSettings, updateEditorSettings } from "./editor_settings.js";
 import {
     TOAST_GAP, TOAST_MARGIN, TOAST_MAX_WIDTH, TOAST_Z, copyText, createProgressRow, elapsedText, ensureToastStyle, flashCopied, hasClock,
@@ -18,8 +19,9 @@ import {
 } from "./editor_toast_view.js";
 import { FONT, RADIUS, THEME, TYPE, statusPillCss } from "./editor_theme.js";
 import { insideViewport, stackRoom, toRect, toStored } from "./run_card_geometry.js";
-import { closeRunList, markRunsButton, toggleRunList } from "./run_list_popover.js";
+import { closeRunList, elsewhereText, endedText, markRunsButton, toggleRunList } from "./run_list_popover.js";
 import { runLog } from "./run_log.js";
+import { canPopOut, openRunWindow } from "./run_popout.js";
 import { isRunFailure, runStatus } from "./run_status_view.js";
 
 export const RUN_CARD_WIDTH = 300;
@@ -28,6 +30,8 @@ export const RUN_CARD_WIDTH = 300;
 const CHIP_PLACE = Object.freeze({ corner: "br", dx: 268, dy: TOAST_MARGIN });
 // Pointer travel before a press on the header is a drag.
 const DRAG_THRESHOLD = 4;
+// The card's own window at least: room for the lines a run gains.
+const POPOUT_MIN_HEIGHT = 130;
 
 const titleOf = (n) => n.verb || n.message || "";
 const waitingText = (n) => (n.run?.waiting > 0 ? `+${n.run.waiting} waiting` : "");
@@ -86,16 +90,21 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         return button;
     };
     const listButton = makeListButton(card, { padding: "2px 4px" });
+    const popButton = makeIconButton("⧉", "Pop out", () => popOut(), { padding: "2px 4px" });
+    popButton.title = "Pop out into a small window that stays on top";
     const sizeButton = makeIconButton("▾", "Collapse", () => toggleSize(), { size: TYPE.t16, padding: "0 5px" });
     const closeButton = makeIconButton("✕", "Hide", () => status.hideCard(), { padding: "2px 4px" });
-    header.append(title, meta, listButton, sizeButton, closeButton);
+    header.append(title, meta, listButton, popButton, sizeButton, closeButton);
     const body = document.createElement("div");
     body.style.cssText = `max-height:40vh; overflow-y:auto;`;
     const message = document.createElement("div");
     message.style.cssText = `margin-top:3px; font-size:${TYPE.t11}px; color:${THEME.fg1}; word-break:break-word; white-space:pre-line;`;
     const detail = document.createElement("div");
     detail.style.cssText = `margin-top:2px; font-size:${TYPE.t10}px; color:${THEME.fg2}; word-break:break-word; white-space:pre-line;`;
-    body.append(message, detail);
+    // The popped-out card only: an earlier run's failure stands in the page, unseen.
+    const failure = document.createElement("div");
+    failure.style.cssText = `display:none; margin-top:2px; font-size:${TYPE.t10}px; color:${tierAccent("error")}; word-break:break-word;`;
+    body.append(message, detail, failure);
     const progress = createProgressRow();
     card.append(bar, header, body, progress.el);
 
@@ -136,11 +145,18 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     let drag = null;          // a press on the header; `rect` once it has moved
     let settingsWaiting = false;
     let clockTimer = null;
+    let clockView = window;   // whose clock it is: a hidden page's own one stalls
+    let pop = null;           // the card's own window
+    let popping = false;
+    let popCleared = 0;       // `log.cleared` when it opened: more means the runs were let go
+    let failures = [];        // the failed runs the page shows as toasts, newest first
+    let mounted = true;
+    let drawn = null;         // what the card says: `shown`, or popped out the last run
     let tier = null;
 
     // A failure opens in full whatever the remembered size, and resizing it is
     // for that failure only.
-    const isCompact = (n) => (isRunFailure(n)
+    const isCompact = (n) => !pop && (isRunFailure(n)
         ? failureSize?.id === n.id && failureSize.compact
         : compactSetting);
 
@@ -156,10 +172,12 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         updateEditorSettings({ notifications: { runCard: { compact } } });
     }
 
-    // Held by a hover or a drag (touch has no hover). The countdown the pointer holds is the shown item's, and no other's: an
-    // item that leaves the card while hovered must still expire.
+    // Held by a hover or a drag (touch has no hover). The countdown the pointer holds is
+    // the shown item's, and no other's: an item that leaves the card while hovered must
+    // still expire. Not in the card's own window, which keeps the last run: Chrome
+    // reports the pointer that opened it as over the card there, and never as gone.
     function holdCountdown() {
-        const id = (hovered || drag) && shown ? shown.id : null;
+        const id = (hovered || drag) && shown && !pop ? shown.id : null;
         if (pausedId && pausedId !== id) resume(pausedId);
         pausedId = id;
         if (id) pause(id);
@@ -173,15 +191,27 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     }
 
     function runClock(active) {
-        if (active && clockTimer == null) clockTimer = window.setInterval(tick, 1000);
-        else if (!active && clockTimer != null) {
-            window.clearInterval(clockTimer);
+        if (active && clockTimer == null) {
+            clockView = pop || window;
+            clockTimer = clockView.setInterval(tick, 1000);
+        } else if (!active && clockTimer != null) {
+            clockView.clearInterval(clockTimer);
             clockTimer = null;
         }
     }
 
+    // Between runs the card's own window keeps the last one.
+    function lastRun() {
+        const { elsewhere, results: [last] } = log.state();
+        // Those are the page's newest: an older result would read as theirs.
+        if (elsewhere > 0) return { tier: "info", message: elsewhereText(elsewhere) };
+        if (!last) return { tier: "info", message: "No run going on" };
+        const lines = last.endedAt ? [`Ended ${endedText(last.endedAt)}`, ...last.lines] : last.lines;
+        return { tier: last.tier, message: last.title, detail: lines.join("\n") };
+    }
+
     function draw() {
-        const n = shown;
+        const n = drawn = shown || (pop ? lastRun() : null);
         if (n) {
             const compact = isCompact(n);
             const live = n.tier === "progress";
@@ -198,6 +228,9 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
             setText(detail, n.verb && n.detail ? n.detail : "");
             setShown(message, !!message.textContent);
             setShown(detail, !!detail.textContent);
+            const [failed, ...more] = pop ? failures : [];
+            setText(failure, failed ? `Earlier: ${titleOf(failed)}${more.length ? ` and ${more.length} more` : ""}` : "");
+            setShown(failure, !!failed);
             setShown(body, !compact);
             progress.update(n);
             if (compact) setShown(progress.el, false);
@@ -208,8 +241,10 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
             closeButton.setAttribute("aria-label", live ? "Hide" : "Dismiss");
             closeButton.title = live ? "Hide until these runs finish" : "Dismiss";
             const gestures = "Drag the title to move, double-click it to put back · right-click to copy";
-            const hint = compact ? `${notificationText(n)}\n\n${gestures}` : gestures;
+            const hint = pop ? "Right-click to copy" : compact ? `${notificationText(n)}\n\n${gestures}` : gestures;
             if (card.title !== hint) card.title = hint;
+            for (const button of [listButton, sizeButton, closeButton]) setShown(button, !pop, "inline");
+            setShown(popButton, !pop && !compact && canPopOut(), "inline");
         } else {
             // No mouseleave comes from an element that disappears.
             hovered = false;
@@ -239,8 +274,8 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     card.addEventListener("mouseleave", () => { hovered = false; holdCountdown(); });
     card.addEventListener("contextmenu", (event) => {
         event.preventDefault();
-        if (!shown) return;
-        copyText(notificationText(shown));
+        if (!drawn) return;
+        copyText(notificationText(drawn), pop || undefined);
         flashCopied(card);
     });
 
@@ -269,11 +304,12 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         const view = viewport();
         if (drag) Object.assign(drag, { view, size: { width: card.offsetWidth, height: card.offsetHeight } });
         let room = null;
-        for (const [el, up] of [[card, !!shown], [chip, !!(chipItem || idle)]]) {
+        for (const [el, up] of [[card, !!shown && !pop], [chip, !!(chipItem || idle)]]) {
             if (el === card && drag?.rect) {
                 moveTo(drag.rect);
                 continue;
             }
+            if (el === card && pop) continue;
             const size = { width: el.offsetWidth, height: el.offsetHeight };
             const stored = places[surface] || (el === chip ? CHIP_PLACE : null);
             const rect = toRect(stored, size, view, TOAST_MARGIN);
@@ -297,7 +333,7 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         drag.rect = insideViewport({ left: to.left, top: to.top, ...drag.size }, drag.view);
         card.style.transform = `translate(${drag.rect.left - drag.left}px, ${drag.rect.top - drag.top}px)`;
     }
-    const onButton = (event) => [listButton, sizeButton, closeButton].includes(event.target);
+    const onButton = (event) => [listButton, popButton, sizeButton, closeButton].includes(event.target);
     const savePlace = (next) => updateEditorSettings({ notifications: { runCard: { position: { [surface]: next } } } });
 
     function endDrag(drop) {
@@ -321,7 +357,7 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     header.addEventListener("pointerdown", (event) => {
         // The same pointer pressing again: its release was never heard.
         if (event.pointerId === drag?.pointerId) endDrag(false);
-        if (drag || !shown || event.button !== 0 || onButton(event)) return;
+        if (drag || pop || !shown || event.button !== 0 || onButton(event)) return;
         const { left, top, width, height } = card.getBoundingClientRect();
         drag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, left, top, size: { width, height }, view: viewport(), rect: null };
         try { header.setPointerCapture?.(event.pointerId); } catch (_) { /* the pointer is gone */ }
@@ -345,8 +381,64 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     header.addEventListener("pointercancel", onEnd(false));
     header.addEventListener("lostpointercapture", onEnd(false));
     header.addEventListener("dblclick", (event) => {
-        if (!onButton(event) && places[surface]) savePlace(null);
+        if (!onButton(event) && !pop && places[surface]) savePlace(null);
     });
+
+    // ── The card's own window ──
+    // The card itself moves over, so there is one of it. The window closes itself (its
+    // ✕, another Picture-in-Picture window, this page going) or by `popIn`.
+    function dress() {
+        const out = !!pop;
+        Object.assign(card.style, {
+            position: out ? "relative" : "fixed", left: "auto", top: "auto", right: "auto", bottom: "auto",
+            width: out ? "100%" : `${RUN_CARD_WIDTH}px`,
+            maxWidth: out ? "none" : `calc(100vw - ${TOAST_MARGIN * 2}px)`,
+            minHeight: out ? "100vh" : "",
+            borderWidth: out ? "0" : "1px",
+            borderRadius: out ? "0" : `${RADIUS.r3}px`,
+        });
+        header.style.cursor = out ? "default" : "grab";
+        body.style.maxHeight = out ? "none" : "40vh";
+    }
+
+    async function popOut() {
+        if (pop || popping) return;
+        popping = true;
+        let win = null;
+        try {
+            win = await openRunWindow({ width: RUN_CARD_WIDTH, height: Math.max(POPOUT_MIN_HEIGHT, card.offsetHeight) });
+        } catch (error) {
+            notify({ tier: "warning", message: "The browser did not open the run window", detail: error?.message, source: "run-popout", transient: true });
+        }
+        popping = false;
+        if (!win) return;
+        if (!mounted) { win.close(); return; }
+        endDrag(false);
+        closeRunList();
+        runClock(false);
+        pop = win;
+        popCleared = log.state().cleared || 0;
+        win.addEventListener("pagehide", () => { if (pop === win) popIn(); });
+        win.document.body.append(card);
+        dress();
+        status.setPoppedOut(true);
+    }
+
+    function popIn() {
+        const win = pop;
+        if (!win) return;
+        closeRunList();
+        runClock(false);
+        pop = null;
+        // No mouseleave came to the page when the card left it.
+        hovered = false;
+        popButton.style.color = THEME.fg2;
+        target.insertBefore(card, chip);
+        dress();
+        status.setPoppedOut(false);
+        place();
+        win.close();
+    }
 
     function applySettings(settings = getEditorSettings()) {
         // Another tab's change waits for the drop: nothing moves under the pointer.
@@ -369,15 +461,20 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         shown = placed.card;
         chipItem = placed.chip;
         idle = placed.surface === "canvas" ? placed.idle : null;
+        failures = placed.toasts.filter((n) => n.run && isRunFailure(n)).sort((a, b) => b.updatedAt - a.updatedAt);
         draw();
         if (moved) place();
+        // Off, or a page that let its runs go: nothing more will show in it.
+        if (pop && (placed.mode === "off" || (log.state().cleared || 0) > popCleared)) popIn();
     });
 
     return function cleanup() {
+        mounted = false;
         unsubscribe();
         unsubscribeSettings();
         window.removeEventListener("resize", place);
         drag = null;
+        popIn();
         closeRunList();
         observer?.disconnect();
         runClock(false);

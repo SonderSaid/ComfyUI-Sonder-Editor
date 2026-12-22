@@ -22,6 +22,9 @@ a fresh `[Unreleased]` block.
 - A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; **Show Card** in the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title to move it.
 - A **Runs** list shows what is running, what waits and the last 10 results. Open it from the pill, from **☰** on the run card, or from the **Runs** chip on the canvas.
 - **Run Status**, in Settings under **Notifications**, chooses where runs show: **Card**, **Pill Only** or **Off**.
+- **⧉** on the run card moves it into a small window that stays on top of other programs. It needs a browser that supports it, such as Chrome, Edge or a recent Firefox.
+- **Notify Me When a Run Finishes**, in Settings under **Notifications**, sends a browser notification when your runs finish or one fails while you are not looking at them. It is off by default.
+- With **Mount in Tab** and in a Sonder App, the browser tab's title shows the run's progress.
 
 ### Changed
 - The gallery search, and each side's search in **Compare**, now filters once you pause typing, or at once when you press Enter, instead of on every keystroke, which made typing lag in a large project.

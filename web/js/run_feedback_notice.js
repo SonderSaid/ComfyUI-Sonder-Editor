@@ -326,6 +326,7 @@ export function createRunFeedbackDriver({
 
     const recordOf = (item) => (appMode ? records.get(String(item.app?.prompt_id || ""))?.record : records.get(item.key)?.record) || null;
     const entryOf = (item) => (appMode ? records.get(String(item.app?.prompt_id || "")) : records.get(item.key)) || null;
+    const promptIdOf = (item) => String((appMode ? item.app?.prompt_id : item.key) || "");
     const startedAtOf = (item) => entryOf(item)?.startedAt || item.appStartedAt || null;
     const queuedSinceOf = (item) => entryOf(item)?.queuedSince || item.firstSeenAt || null;
     const unfinished = (item) => !item.ended && (item.ending
@@ -356,7 +357,7 @@ export function createRunFeedbackDriver({
             const own = item === followed;
             const stage = stageLine(recordOf(item), appMode ? item.app : null, { estimateMs: own ? estimateMs : null });
             return {
-                key: item.key, title: stage.verb, progress: stage.progress,
+                key: item.key, promptId: promptIdOf(item), title: stage.verb, progress: stage.progress,
                 startedAt: (isRunning(item) && startedAtOf(item)) || null,
                 // "Waiting in ComfyUI's queue" is said once, not on every row.
                 lines: logLines(item, own ? [stage.note] : []),
@@ -376,7 +377,7 @@ export function createRunFeedbackDriver({
         if (["unconfirmed", "ended"].includes(outcome.kind) && !startedAtOf(item)) return;
         log.ended({
             // No time for an end this page only read about later.
-            key: item.key, tier: outcome.tier, title: outcome.message, endedAt: item.endUnseen ? null : now(),
+            key: item.key, promptId: promptIdOf(item), kind: outcome.kind, tier: outcome.tier, title: outcome.message, endedAt: item.endUnseen ? null : now(),
             lines: logLines(item, [outcome.note, extra]),
         });
     }

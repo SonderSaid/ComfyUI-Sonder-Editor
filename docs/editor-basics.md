@@ -112,6 +112,21 @@ scene, range and time. Reloading the page clears it.
 After your first run, **Runs** stays in the header bar and, as a small chip, on
 the canvas. **✕** on the chip removes it until the next run.
 
+To follow a run while you use another program:
+
+- **⧉** on the card moves it into a small window that stays on top. Close that
+  window to bring the card back.
+- **Settings ▸ Notifications ▸ Notify Me When a Run Finishes** sends a browser
+  notification when your runs finish, or when one fails, while you are not
+  looking at them. The browser asks for your permission the first time. Keep
+  the workflow you ran open: runs left in another workflow tab send none.
+- With **Mount in Tab** and in a Sonder App, the browser tab's title shows the
+  progress.
+
+If **⧉** is missing, open the collapsed card with **▴**. If it is still missing,
+your browser does not support it, or you opened ComfyUI through a plain `http://`
+network address. Notifications don't work through such an address either.
+
 To see less, open **Settings ▸ Notifications ▸ Run Status**:
 
 - **Pill Only** shows no card. The editor keeps the progress pill, the canvas

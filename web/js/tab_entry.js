@@ -7,6 +7,8 @@ import { configureNotifications, notify, notifySuccess, notifyWarning } from "./
 import { getEditorSettings, notificationCoreConfig, subscribeEditorSettings } from "./editor_settings.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { runLog } from "./run_log.js";
+import { pageTitle } from "./page_title.js";
+import { installRunSystemNotice } from "./run_system_notice.js";
 import { LAUNCHER_WINDOW_NAME } from "./sdk_setup_client.js";
 import { modelMessage } from "./launcher_view.js";
 import { createMountedControlsHost } from "./controls_host_remote.js";
@@ -350,6 +352,7 @@ function mountToastsOnce() {
     runStatus().setSurface("editor", { fixed: true });
     if (!document.querySelector("[data-sonder-run-card]")) {
         mountRunCard(document.body);
+        installRunSystemNotice();
     }
     configureNotifications(notificationCoreConfig());
     subscribeEditorSettings(() => configureNotifications(notificationCoreConfig()));
@@ -546,7 +549,7 @@ async function runSdkTab() {
         return;
     }
     const workflowTitle = name => (name ? `${name} · Sonder App` : "Sonder App");
-    document.title = workflowTitle(String(stateResp.payload.template_name || ""));
+    pageTitle().setBase(workflowTitle(String(stateResp.payload.template_name || "")));
 
     const host = new sdk.SdkWidgetHost({
         sessionId: sdkSessionId,
@@ -693,7 +696,7 @@ async function runSdkTab() {
     // the Controls panel remounts for the new workflow.
     host.onWorkflowChanged((change) => {
         tabDiagRecord("sdk_workflow_changed", { from: change.previous?.template_id, to: change.template_id });
-        document.title = workflowTitle(change.name);
+        pageTitle().setBase(workflowTitle(change.name));
         editor.replaceControlsHost(host.getControlsHost());
         if (change.adopted) {
             notifyWarning(`This session now runs ${change.name || "another workflow"}`, {
@@ -1079,7 +1082,7 @@ async function main() {
         onFullscreenExit: () => { if (!displace.isDisplaced()) window.close(); },
         // The tab is named after its project, as the Sonder App names its workflow.
         onProjectIdentityChanged: name => {
-            document.title = name ? `${name} · Sonder Editor` : "Sonder Editor";
+            pageTitle().setBase(name ? `${name} · Sonder Editor` : "Sonder Editor");
         },
     });
     editor.updateProject(projectId);
