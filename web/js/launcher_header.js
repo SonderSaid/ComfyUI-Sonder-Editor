@@ -37,7 +37,8 @@ function logo(url, cls, fallback) {
     image.addEventListener('error', () => image.replaceWith(el('span', '', fallback)), { once: true });
     return image;
 }
-export function mountHeader(state, actions) {
+// `jobs`: the Jobs button (`launcher_jobs.js`), which outlives this header.
+export function mountHeader(state, actions, jobs = null) {
     const header = el('header', 'sl-header');
     const brand = el('div', 'sl-brand');
     const wordmark = el('div', 'sl-wordmark', 'SONDER'); wordmark.append(el('small', '', 'EDITOR'));
@@ -47,7 +48,8 @@ export function mountHeader(state, actions) {
     const env = environmentState(state.status), right = el('div', 'sl-row');
     const status = button('', e => actions.statusMenu(e.currentTarget), { title: 'ComfyUI connection and package versions' });
     status.classList.add('sl-status', `sl-${env.kind}`);
-    status.append(logo(`${comfyRoot(location.pathname)}assets/images/comfy-logo-mono.svg`, 'sl-status-icon', ''), el('span', '', 'ComfyUI'), el('span', `sl-status-dot sl-${env.kind}`), el('span', `sl-${env.kind}`, env.label));
+    status.append(logo(`${comfyRoot(location.pathname)}assets/images/comfy-logo-mono.svg`, 'sl-status-icon', ''), el('span', 'sl-status-name', 'ComfyUI'), el('span', `sl-status-dot sl-${env.kind}`), el('span', `sl-${env.kind}`, env.label));
+    if (jobs) right.append(jobs);
     right.append(status, button('⚙', e => actions.settingsMenu(e.currentTarget), { title: 'Launcher preferences' }));
     header.append(brand, right);
     return component(header);

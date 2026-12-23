@@ -380,7 +380,7 @@ def test_a_restart_brings_the_jobs_back_paused_with_the_interrupted_one_first(us
         assert second.comfy.bodies == [] and listing["paused"]["by"] == "restart"
         assert [row["state"] for row in listing["jobs"]] == ["waiting"] * 3
         assert listing["jobs"][0]["reason"]["code"] == "interrupted"
-        assert [listing["counts"][key] for key in ("waiting", "running", "failed")] == [3, 0, 0]
+        assert [listing["counts"][key] for key in ("waiting", "running", "failed", "restarted")] == [3, 0, 0, 3]
         # Resume without a page: the line holds the run itself.
         await second.line.resume()
         await line_idle(second.line)
@@ -389,6 +389,9 @@ def test_a_restart_brings_the_jobs_back_paused_with_the_interrupted_one_first(us
         second.queue.running = [(1, run.prompt_id, {}, {}, [])]
         await second.runner.presence_tick()
         assert run.state == RUNNING
+        # The Launcher's counts: of the waiting ones only, and without the jobs themselves.
+        summary = second.line.listing(summary=True)
+        assert (summary["counts"]["waiting"], summary["counts"]["restarted"]) == (2, 2) and "jobs" not in summary
         # A page opens the project and gets the run and the jobs.
         session = await second.open()
         status = second.runner.status(session)
@@ -1138,7 +1141,7 @@ def test_the_job_routes_read_pause_move_remove_and_run_again(world, monkeypatch)
                 return await response.json()
 
             # The list is opened by whoever asks first.
-            assert (await read("?summary=1"))["counts"] == {"waiting": 0, "running": 0, "failed": 0}
+            assert (await read("?summary=1"))["counts"] == {"waiting": 0, "running": 0, "failed": 0, "restarted": 0}
             ids = (await world.generate(session, 3))["job_ids"]
             await post("pause")
             listing = await read()
@@ -1164,7 +1167,7 @@ def test_the_job_routes_read_pause_move_remove_and_run_again(world, monkeypatch)
             assert [row["index"] for row in (await read())["jobs"]] == [2, 1]
             await post("resume")
             await line_idle(world.line)
-            assert (await read())["counts"] == {"waiting": 1, "running": 1, "failed": 0}
+            assert (await read())["counts"] == {"waiting": 1, "running": 1, "failed": 0, "restarted": 0}
             await post("cancel", {"ids": [ids[1], renamed[ids[0]]]})
             foreign = await http.get(base, headers={"Origin": "http://elsewhere.example"})
             return foreign.status, (await foreign.json())["code"]

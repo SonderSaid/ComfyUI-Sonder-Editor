@@ -71,6 +71,7 @@ globalThis.WebSocket = class { static OPEN = 1; constructor(url) { this.url = ur
 
 const host = await import(__HOST__);
 const gc = await import(__GC__);
+const panelWords = await import(__PANEL__);
 const notes = await import(__NOTES__);
 const queue = await import(__QUEUE__);
 const gallery = await import(__GALLERY__);
@@ -396,7 +397,7 @@ const gone = { ok: false, code: "invalid_sdk_session", status: 409 };
 
 // ── Generate controls: pure parts ─────────────────────────────────────────
 {
-    const face = (jobs) => { const { label, paused, title } = gc.jobsButtonState(jobs); return [label, paused, title]; };
+    const face = (jobs) => { const { label, paused, title } = panelWords.jobsButtonState(jobs); return [label, paused, title]; };
     out.jobs_button = {
         unknown: face(null), empty: face({ total: 0, failed: 0, paused: null }), one: face({ total: 1, waiting: 0 }),
         // Every project's jobs count, not only this page's.
@@ -804,6 +805,7 @@ def results():
     script = (SCRIPT
               .replace("__HOST__", _url("sdk_host.js"))
               .replace("__GC__", _url("generate_controls.js"))
+              .replace("__PANEL__", _url("jobs_panel.js"))
               .replace("__NOTES__", _url("editor_notifications.js"))
               .replace("__QUEUE__", _url("shared_render_queue.js"))
               .replace("__GALLERY__", _url("shared_asset_gallery.js"))

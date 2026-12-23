@@ -23,7 +23,7 @@ import {
 import { keepFocusOnPointer } from "./editor_toast_view.js";
 import { EDITOR_COLORS as COLORS, FONT, THEME, TYPE, setButtonDisabled } from "./editor_theme.js";
 import { createJobsNotice } from "./jobs_notice.js";
-import { mountJobsPanel } from "./jobs_panel.js";
+import { dressJobsButton, mountJobsPanel } from "./jobs_panel.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { setJobsOpener } from "./run_list_popover.js";
 import { runLog } from "./run_log.js";
@@ -34,18 +34,6 @@ const UNFINISHED_STATES = new Set(["submitting", "unconfirmed", "queued", "runni
 
 export function clampGenerateCount(value) {
     return Math.max(1, Math.min(GENERATE_MAX_COUNT, Math.round(Number(value) || 1)));
-}
-
-// Pure: what the Jobs button says, for the ``jobs`` of a status: every project's.
-export function jobsButtonState(jobs) {
-    const total = Number(jobs?.total) || 0, failed = Number(jobs?.failed) || 0, paused = !!jobs?.paused;
-    const count = total ? `${total} job${total === 1 ? "" : "s"} running or waiting` : "No jobs running or waiting";
-    return {
-        label: paused ? "Jobs · Paused" : total ? `Jobs · ${total}` : "Jobs",
-        paused,
-        title: jobs && jobs.ok === false && jobs.text ? jobs.text
-            : [count, failed ? `${failed} failed` : "", paused ? "paused" : ""].filter(Boolean).join(", "),
-    };
 }
 
 // Pure: the page's own unfinished runs that are no job of the list, for the Jobs panel: a
@@ -182,14 +170,8 @@ export function createGenerateControls({
     const jobsButton = makeButton("", "", buttonOptions.secondary, "white-space:nowrap;");
     jobsButton.type = "button";
     setVariant(jobsButton, "secondary");
-    // Wide enough for its longest text, so the buttons beside it never move.
-    jobsButton.style.minWidth = "96px";
-    jobsButton.style.textAlign = "center";
-    jobsButton.setAttribute("aria-haspopup", "dialog");
+    const sayJobs = dressJobsButton(jobsButton);
     keepFocusOnPointer(jobsButton);
-    // In an element of its own: the button's hover rewrites the button's colour.
-    const jobsLabel = document.createElement("span");
-    jobsButton.append(jobsLabel);
 
     const countLabel = document.createElement("span");
     countLabel.style.cssText = `
@@ -225,10 +207,7 @@ export function createGenerateControls({
         const takes = count === 1 ? "one take" : `${count} takes`;
         button.title = submitting ? "Adding the takes to the jobs"
             : `Run this workflow for ${takes} of the current selection`;
-        const jobs = jobsButtonState(latestJobs);
-        jobsLabel.textContent = jobs.label;
-        jobsLabel.style.color = jobs.paused ? THEME.statusPending : "";
-        jobsButton.title = jobs.title;
+        sayJobs(latestJobs);
     }
 
     // The failure text ComfyUI gave, while this page's session still has the run.

@@ -286,7 +286,7 @@ const say = extra => { status = { seq: (status?.seq ?? 0) + 1, runs: [{ run_id: 
 const plain = (text, title) => { const b = new El('button'); b.textContent = text; b.title = title; return b; };
 const controls = gc.createGenerateControls({ host, makeButton: plain, setVariant() {}, makeStepButtons: () => new El('span'), buttonOptions: {} }); document.body.append(controls.element);
 const jobsButton = controls.element.children[2], face = () => [jobsButton.textContent, jobsButton.getAttribute('aria-expanded')];
-say(); assert.deepEqual(face(), ['Jobs · 1', null]); jobsButton.focus(); jobsButton.fire('click'); await settle(); assert.deepEqual(face(), ['Jobs · 1', 'true']);
+say(); assert.deepEqual(face(), ['Jobs · 1', 'false']); jobsButton.focus(); jobsButton.fire('click'); await settle(); assert.deepEqual(face(), ['Jobs · 1', 'true']);
 // ComfyUI's own text needs a read of the page's session; the job's own run is not listed twice.
 assert.equal(fetched, 1); assert.ok(rowOf('x').textContent.includes('It broke.') && rowOf('x').textContent.includes('ValueError: size')); assert.equal(items().filter(r => r.textContent.startsWith('View run')).length, 1); assert.equal(items().length, 4);
 button('Cancel All').fire('click'); assert.ok(button('Cancel 2 jobs, 1 in other projects and 1 View run? Click again.'), 'the page names its project');

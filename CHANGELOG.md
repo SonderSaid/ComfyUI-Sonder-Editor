@@ -25,8 +25,8 @@ a fresh `[Unreleased]` block.
 - **⧉** on the run card moves it into a small window that stays on top of other programs. It needs a browser that supports it, such as Chrome, Edge or a recent Firefox.
 - **Notify Me When a Run Finishes**, in Settings under **Notifications**, sends a browser notification when your runs finish or one fails while you are not looking at them. It is off by default.
 - With **Mount in Tab** and in a Sonder App, the browser tab's title shows the run's progress.
-- Takes you generate in the Sonder App are **jobs** that wait their turn and survive closing ComfyUI: open the project again and click **Resume**. Before, a restart lost every unfinished take, and no more than 16 could wait.
-- The **Jobs** button, beside **Generate** in the Sonder App, lists the jobs of all projects: drag them into another order, pause, remove or cancel them, and run a failed one again.
+- Takes you generate in the Sonder App are **jobs** that wait their turn and survive closing ComfyUI: start it again and click **Resume** in the Launcher or the project. Before, a restart lost every unfinished take, and no more than 16 could wait.
+- The **Jobs** button, beside **Generate** in the Sonder App and at the top of its Launcher, lists the jobs of all projects: drag them into another order, pause, remove or cancel them, and run a failed one again.
 
 ### Changed
 - The gallery search, and each side's search in **Compare**, now filters once you pause typing, or at once when you press Enter, instead of on every keystroke, which made typing lag in a large project.

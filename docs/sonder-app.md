@@ -137,9 +137,11 @@ them, and you can click **Generate** again while others wait.
   [the timeline as it was when you clicked](generating.md#whats-frozen-vs-what-stays-live),
   with the workflow, Controls and seed of that moment.
 - If a job fails, the next one still runs.
-- **Exit** leaves the jobs running. Open the project again to follow them.
+- **Exit** leaves the jobs running. The Launcher says how many are left; open the
+  project again to see each one's progress.
 
-Click **Jobs**, beside **Generate**, to see the jobs of all your projects:
+Click **Jobs**, beside **Generate** or at the top right of the Launcher, to see
+the jobs of all your projects:
 
 - To change the order, drag a waiting job by the dots on its left. **Run Next**
   puts it first.
@@ -157,9 +159,13 @@ the failed job with **✕**.
 Waiting jobs survive closing ComfyUI. To go on with them:
 
 1. Start ComfyUI again, on the same port.
-2. In the Launcher, open the project.
-3. Click **Resume** in the notice that says how many jobs are waiting. The job
-   that was interrupted starts over, first.
+2. Open the Launcher.
+3. Click **Resume** in the notice that says how many jobs are waiting. To remove
+   or reorder some first, click **Open Jobs**. The job that was interrupted starts
+   over, first.
+
+If you had paused the jobs yourself, there is no notice: click **Jobs**, then
+**Resume**.
 
 If the jobs pause by themselves, a notice says why. Fix that, then click
 **Resume**; see

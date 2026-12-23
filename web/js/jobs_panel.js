@@ -97,6 +97,36 @@ export function stateText(list) {
     return list.counts?.running ? "Paused. The running job still finishes." : "Paused.";
 }
 
+/** What the Jobs button says, for the ``jobs`` of a status: every project's. */
+export function jobsButtonState(jobs) {
+    const total = Number(jobs?.total) || 0, failed = Number(jobs?.failed) || 0, paused = !!jobs?.paused;
+    const count = total ? `${plural(total, "job")} running or waiting` : "No jobs running or waiting";
+    return {
+        label: paused ? "Jobs · Paused" : total ? `Jobs · ${total}` : "Jobs",
+        paused,
+        title: jobs && jobs.ok === false && jobs.text ? jobs.text
+            : [count, failed ? `${failed} failed` : "", paused ? "paused" : ""].filter(Boolean).join(", "),
+    };
+}
+
+/** Makes a page's own button its Jobs button. Returns `(jobs) => void`, which words it. */
+export function dressJobsButton(button) {
+    // Wide enough for its longest text, in either page's size, so what is beside it never moves.
+    button.style.minWidth = "8.8em";
+    button.style.textAlign = "center";
+    button.setAttribute("aria-haspopup", "dialog");
+    button.setAttribute("aria-expanded", "false");
+    // In an element of its own: a button's hover rewrites the button's colour.
+    const label = document.createElement("span");
+    button.append(label);
+    return (jobs) => {
+        const words = jobsButtonState(jobs);
+        setText(label, words.label);
+        label.style.color = words.paused ? THEME.statusPending : "";
+        button.title = words.title;
+    };
+}
+
 // ── Rows ───────────────────────────────────────────────────────────────────
 
 const icon = (label, onClick) => {

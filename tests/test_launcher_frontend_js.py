@@ -103,7 +103,7 @@ console.log(JSON.stringify({defaults,invalid,valid,problems,visible,searched,exi
     assert exits['unreadable'] == [None, None, 1]
     assert value['exitTexts'] == [
         '3 takes are still generating in P with Alpha and Beta.', '1 take is still generating in P with Alpha.',
-        '1 take is waiting in P with Now. Jobs are paused.', 'The takes have finished in P.']
+        '1 take is waiting in P with Now. Jobs are paused.', 'No more takes are running or waiting in P.']
     assert f"({value['sample']})" in (ROOT / 'README.md').read_text(encoding='utf-8')
     # ComfyUI's logos resolve at its root however the Launcher was opened (#29).
     assert value['roots'] == ['/', '/', '/comfy/', '/comfy/']

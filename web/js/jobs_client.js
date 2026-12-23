@@ -28,6 +28,8 @@ export function createJobsClient(request) {
     }
     return {
         list: () => ask(BASE),
+        /** The list without its jobs: how many, whether paused, what it has to report. */
+        summary: () => ask(`${BASE}?summary=1`),
         /** The running job still finishes. */
         pause: () => ask(`${BASE}/pause`, {}),
         resume: () => ask(`${BASE}/resume`, {}),

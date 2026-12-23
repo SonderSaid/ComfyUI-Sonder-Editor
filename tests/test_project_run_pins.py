@@ -30,7 +30,9 @@ TIMEOUT = 400
 
 @pytest.fixture(autouse=True)
 def fresh_store(monkeypatch):
-    """Each test starts with no pins in this process, and lets go of what it took."""
+    """Each test starts with no pins in this process, and lets go of what it took. Nor with
+    the job list a test file before this one left by registering the routes."""
+    monkeypatch.setattr(pins, "_JOB_LIST", [None])
     monkeypatch.setattr(pins, "_PROJECTS", {})
     monkeypatch.setattr(pins, "_NAMES_CACHE", {})
     yield

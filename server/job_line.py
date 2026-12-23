@@ -670,7 +670,10 @@ class JobLine:
             "paused": self._paused(doc) if doc is not None else None,
             "running": self._running(),
             "counts": {"waiting": sum(state in (SAVING, WAITING) for state in states),
-                       "running": states.count(SENT), "failed": states.count(FAILED)},
+                       "running": states.count(SENT), "failed": states.count(FAILED),
+                       # Of the waiting: from before the restart, as in `session_status`.
+                       "restarted": sum(job["state"] in (SAVING, WAITING) and self.store.is_from_before(job_id)
+                                        for job_id, job in doc["jobs"].items()) if doc is not None else 0},
         }
         if summary or doc is None:
             return answer if summary else {**answer, "jobs": []}

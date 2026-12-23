@@ -121,7 +121,7 @@ export function nextExitNotice(previous, payload, { project = '', workflow = 'th
     return { generating, paused, project, workflow: names.length ? names.join(' and ') : workflow, ids: jobs.map(job => job.id), outputs: outputs.length };
 }
 export function exitNoticeText({ generating, paused, project, workflow }) {
-    if (!generating) return `The takes have finished in ${project}.`;
+    if (!generating) return `No more takes are running or waiting in ${project}.`; // landed, failed or canceled
     const takes = `${generating} ${generating === 1 ? 'take is' : 'takes are'}`;
     return paused ? `${takes} waiting in ${project} with ${workflow}. Jobs are paused.` : `${takes} still generating in ${project} with ${workflow}.`;
 }

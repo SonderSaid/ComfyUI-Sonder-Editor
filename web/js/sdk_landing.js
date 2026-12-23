@@ -3,7 +3,7 @@
 import { installComfyApiShim } from './comfy_api_shim.js';
 import { injectSonderFontFaces, applyNativeControlTheme } from './editor_theme.js';
 import { mountToastStack } from './editor_toast_stack.js';
-import { configureNotifications, notifyError, notifySuccess, notifyWarning } from './editor_notifications.js';
+import { configureNotifications, notify, notifyError, notifySuccess, notifyWarning } from './editor_notifications.js';
 import { getEditorSettings, updateEditorSettings, notificationCoreConfig, subscribeEditorSettings } from './editor_settings.js';
 import { createSonderProject } from './project_create.js';
 import { SDK_SECRET_HEADER, readSdkSecret, storeSdkSecret, takeSdkExitFlag } from './sdk_host.js';
@@ -15,12 +15,15 @@ import { downloadCuratedWorkflow } from './launcher_export.js';
 import { missingNodes, mountWorkflows, exitNoticeText, nextExitNotice } from './launcher_workflows.js';
 import { mountProjects, thumbnailMode } from './launcher_projects.js';
 import { mountOpenBar } from './launcher_open_bar.js';
+import { mountLauncherJobs } from './launcher_jobs.js';
 import { NODE_PACKS_PATH, fetchNodePackMappings } from './node_pack_mappings.js';
 import { mountDialog, mountPopup, mountProjectDialog } from './launcher_dialog.js';
 import { mountRepairDialog } from './launcher_repair.js';
 import { mountProjectFormatControls } from './project_format_controls.js';
 
-let api, root, views = [], popup = null, popupAnchor = null, dialog = null, exitPollTimer = null, exitFlag = null;
+let api, root, views = [], popup = null, popupAnchor = null, dialog = null, jobs = null, exitFlag = null;
+// Whether the takes left behind by an Exit may still be running or waiting.
+let followingExit = false;
 let active = true, refreshSerial = 0, requirementsSerial = 0, thumbTimer = null, thumbPollTimer = null, thumbWanted = [];
 let statusCheck = null, refreshing = null, listsSlowTimer = null;
 const thumbRequested = new Map(); // folder -> the key already asked for
@@ -395,8 +398,9 @@ function exitNotice() {
         let confirm = false;
         const cancel = button('Cancel', () => {
             if (!confirm) { confirm = true; cancel.textContent = 'Cancel takes? Click again'; return; }
-            void run(async () => { await cancelLeft(notice); await pollExitJobs(); });
-        }); node.append(cancel);
+            void run(async () => { await cancelLeft(notice); await jobs.read(); });
+        }), open = button('Open Jobs', () => jobs.open());
+        open.dataset.focusKey = 'exit-jobs'; cancel.dataset.focusKey = 'exit-cancel'; node.append(open, cancel);
     }
     return node;
 }
@@ -406,25 +410,20 @@ async function cancelLeft(notice) {
     const secret = notice.outputs ? readSdkSecret(exitFlag.session_id) : '';
     if (secret) await call(`/sonder-editor/sdk/session/${encodeURIComponent(exitFlag.session_id)}/cancel`, { method: 'POST', headers: { [SDK_SECRET_HEADER]: secret } });
 }
-async function pollExitJobs() {
-    clearTimeout(exitPollTimer); if (!active || !exitFlag?.project) return;
-    const noticeOf = payload => nextExitNotice(state.exitNotice, payload, { project: exitFlag.project, workflow: exitFlag.template_name || undefined });
-    try {
-        const payload = await call('/sonder-editor/sdk/jobs');
-        if (!active) return;
-        showExitNotice(noticeOf(payload));
-        if (state.exitNotice?.generating) exitPollTimer = setTimeout(() => void pollExitJobs(), 2000);
-    } catch (err) {
-        if (!active) return;
-        // An answer without a list: of the jobs nothing is known any more.
-        if (err.payload) showExitNotice(noticeOf(err.payload));
-        exitPollTimer = setTimeout(() => void pollExitJobs(), 5000);
-    }
+function readExitNotice({ ok, status, payload }) {
+    // Without any answer it keeps what it said. An answer asked for before it followed has no jobs.
+    if (!active || !followingExit || !status || (ok && !payload.jobs)) return;
+    // An answer without a list: of the jobs nothing is known any more.
+    showExitNotice(nextExitNotice(state.exitNotice, payload, { project: exitFlag.project, workflow: exitFlag.template_name || undefined }));
+    if (ok && !state.exitNotice?.generating) followingExit = false;
 }
 function showExitNotice(next) {
     // The first Cancel click must survive an unchanged polling result.
     if (JSON.stringify(next) === JSON.stringify(state.exitNotice)) return;
-    state.exitNotice = next; root.querySelector('[data-sonder-exit-notice]')?.replaceWith(exitNotice());
+    state.exitNotice = next;
+    const before = root.querySelector('[data-sonder-exit-notice]'), node = exitNotice(), held = before?.contains(document.activeElement) ? document.activeElement.dataset.focusKey : '';
+    before?.replaceWith(node);
+    if (held) (Array.from(node.querySelectorAll('[data-focus-key]')).find(n => n.dataset.focusKey === held) || jobs.button).focus({ preventScroll: true });
 }
 const actions = {
     statusMenu, settingsMenu, preference, workflowMenu, projectMenu, create: createProject, thumbnailsVisible, checkAgain: () => void run(checkAgain),
@@ -445,12 +444,18 @@ function render(preserveProjects = false) {
     const retained = preserveProjects ? views[2] : null;
     popup?.(); for (const view of views) if (view !== retained) view.cleanup(); views = [];
     const main = el('main', 'sl-main');
-    const header = mountHeader(state, actions), workflows = mountWorkflows(state, actions), projects = retained || mountProjects(state, actions), bar = mountOpenBar(state, actions);
+    const header = mountHeader(state, actions, jobs?.button), workflows = mountWorkflows(state, actions), projects = retained || mountProjects(state, actions), bar = mountOpenBar(state, actions);
     retained?.sync?.(state);
     views.push(header, workflows, projects, bar); main.append(workflows.element, projects.element);
     const env = environmentState(state.status), nodes = [header.element];
     if (env.message) nodes.push(el('div', `sl-notice sl-${env.kind}`, env.message));
-    nodes.push(exitNotice(), main, bar.element); root.replaceChildren(...nodes);
+    // The job notices are not taken out: that would cost their buttons the focus.
+    const kept = jobs?.notices, rest = [exitNotice(), main, bar.element];
+    if (kept?.parentNode === root) {
+        for (const node of Array.from(root.children)) if (node !== kept) node.remove();
+        for (const node of nodes) root.insertBefore(node, kept);
+        root.append(...rest);
+    } else root.replaceChildren(...nodes, ...(kept ? [kept] : []), ...rest);
     for (const [id, top] of offsets) Array.from(root.querySelectorAll('[data-scroll-key]')).find(n => n.dataset.scrollKey === id)?.scrollTo(0, top);
     if (key) { const target = Array.from(root.querySelectorAll('[data-focus-key]')).find(n => n.dataset.focusKey === key); target?.focus({ preventScroll: true }); if (typeof start === 'number') target?.setSelectionRange?.(start, end); }
 }
@@ -464,9 +469,18 @@ function boot() {
     const offKeys = register({ id: 'launcher', priority: PRIORITY.EDITOR, keydown(e) {
         if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || dialog || popup) return false;
         if (e.target?.closest?.('input,textarea,select,button,[contenteditable="true"],[data-workflow-id],.sl-new')) return false;
-        if (e.key === 'Enter') { void openEditor(); return true; } return false;
+        // A held Enter began on something else, such as a notice that is gone by now.
+        if (e.key === 'Enter') { if (!e.repeat) void openEditor(); return true; } return false;
     } });
     exitFlag = takeSdkExitFlag(); if (exitFlag) { state.selectedProject = exitFlag.project || ''; state.selectedTemplateId = exitFlag.template_id || ''; }
+    followingExit = !!exitFlag?.project;
+    jobs = mountLauncherJobs({
+        request: (path, init) => fetch(api.apiURL(path), init), notify,
+        wantsList: () => followingExit, onAnswer: readExitNotice, onOpen: () => popup?.(),
+        // Run Again can bring takes back to the project left behind.
+        onChange: name => { if (name === 'retry' && state.exitNotice) followingExit = true; },
+        timecodeMode: () => getEditorSettings().timelineBehavior.timecodeMode,
+    });
     statusCheck = statusChecker({
         request: () => call('/sonder-editor/sdk/status', {}, STATUS_TIMEOUT_MS), slowMs: STATUS_SLOW_MS,
         waiting: () => !state.status || !!state.status.slow,
@@ -474,8 +488,8 @@ function boot() {
         apply: status => { if (active) { state.status = status; render(true); } },
     });
     window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload(); });
-    window.addEventListener('pagehide', () => { active = false; clearTimeout(exitPollTimer); statusCheck.stop(); clearTimeout(listsSlowTimer); clearTimeout(thumbTimer); clearTimeout(thumbPollTimer); popup?.(); dialog?.(); offKeys(); unsubscribe(); removeStyle(); for (const view of views) view.cleanup(); }, { once: true });
-    document.body.classList.add('ready'); render(); void run(async () => { await refresh(); if (exitFlag) void pollExitJobs(); });
+    window.addEventListener('pagehide', () => { active = false; jobs.destroy(); statusCheck.stop(); clearTimeout(listsSlowTimer); clearTimeout(thumbTimer); clearTimeout(thumbPollTimer); popup?.(); dialog?.(); offKeys(); unsubscribe(); removeStyle(); for (const view of views) view.cleanup(); }, { once: true });
+    document.body.classList.add('ready'); render(); void run(() => refresh());
     // Edits the Sonder App's Exit could not confirm (Run cutoff Part 1.4): said once; the flag is already taken.
     if (exitFlag?.notice?.title) notifyWarning(String(exitFlag.notice.title), { detail: exitFlag.notice.detail || undefined, source: 'sdk-exit-notice' });
 }
