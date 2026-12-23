@@ -89,7 +89,11 @@ def open_session(world):
 
 
 def generate(world, session):
-    return asyncio.run(world.runner.generate(session, tab_session_id="tab-1", count=1))
+    async def go():
+        result = await world.generate(session, count=1)
+        await world.run_all()
+        return result
+    return asyncio.run(go())
 
 
 def by_id(view, key, identity):
@@ -111,7 +115,7 @@ def test_a_switch_mutes_its_node_in_the_run_and_its_settings_stay_editable(world
     change(world, session, {"binding:steps:value": "31"})
     seed_before = sdk_templates.read_control_values(world.template_id)["bindings"].get("seed")
     generate(world, session)
-    graph = world.client.submitted[-1]
+    graph = world.comfy.submitted[-1]
     assert "6" not in graph and "latent_image" not in graph["7"]["inputs"] and graph["3"]["inputs"]["samples"] == ["7", 0]
     # Its seed did not run, so it neither advanced nor was written.
     stored = sdk_templates.read_control_values(world.template_id)["bindings"]
@@ -119,7 +123,7 @@ def test_a_switch_mutes_its_node_in_the_run_and_its_settings_stay_editable(world
     # Enabled again: the edited value runs.
     change(world, session, {"execution:pass:mode": "enabled"})
     generate(world, session)
-    graph = world.client.submitted[-1]
+    graph = world.comfy.submitted[-1]
     assert graph["6"]["inputs"]["steps"] == 31 and graph["7"]["inputs"]["latent_image"] == ["6", 0]
     assert sdk_templates.read_control_values(world.template_id)["node_modes"] == {}
 
@@ -150,7 +154,7 @@ def test_bypass_routes_through_and_a_group_sets_every_node(world):
     assert sdk_templates.read_control_values(world.template_id)["node_modes"] == {"6": {"mode": "bypassed", "class_type": "KSampler"},
                                                                          "7": {"mode": "bypassed", "class_type": "KSampler"}}
     generate(world, session)
-    graph = world.client.submitted[-1]
+    graph = world.comfy.submitted[-1]
     # Pass 2 bypassed passes its LATENT input; Pass 1 bypassed has none to pass.
     assert "6" not in graph and "7" not in graph and "samples" not in graph["3"]["inputs"]
 
@@ -191,7 +195,7 @@ def test_hidden_switches_run_as_exported_and_structure_stays_on_the_canvas(world
     # also a visible switch's, which still shows and applies its mode.
     assert by_id(view, "execution", "pass")["mode"] == "muted"
     generate(world, session)
-    assert "6" not in world.client.submitted[-1] and "7" in world.client.submitted[-1]
+    assert "6" not in world.comfy.submitted[-1] and "7" in world.comfy.submitted[-1]
     with pytest.raises(SdkError) as refused:
         change(world, session, {"execution:new:expose": {"candidate": {"kind": "node", "path": "3"}}})
     assert refused.value.payload()["rejected"][0]["reason"] == ce.SDK_STRUCTURAL_REASON
@@ -250,7 +254,7 @@ def test_a_reimport_that_renumbers_nodes_never_moves_a_mode(world):
     view = asyncio.run(world.runner.controls_view(session))["view"]
     assert by_id(view, "execution", "pass")["mode"] == "enabled"
     generate(world, session)
-    assert "6" in world.client.submitted[-1]
+    assert "6" in world.comfy.submitted[-1]
 
 
 def test_an_app_export_drops_hidden_switches_from_presets_and_cleanup_repairs_old_ones(world):
@@ -323,7 +327,7 @@ def test_retained_legacy_group_choice_follows_growth_and_rejects_a_rebind(world)
     exported = sdk_templates.control_manifest_of(json.loads(sdk_templates.export_curated(world.template_id)))
     assert exported["presets"]["skip"]["execution"]["both"]["group_id"] == 4
     generate(world, session)
-    assert not {"6", "7", "9"} & set(world.client.submitted[-1])
+    assert not {"6", "7", "9"} & set(world.comfy.submitted[-1])
     changed = grown()
     manifest = json.loads(changed["8"]["inputs"]["manifest"])
     manifest["execution"]["controls"]["both"]["target"]["group_id"] = 5
@@ -343,7 +347,7 @@ def test_a_node_added_to_a_switch_follows_its_recorded_state(world):
     view = asyncio.run(world.runner.controls_view(session))["view"]
     assert by_id(view, "execution", "both")["mode"] == "muted"
     generate(world, session)
-    graph = world.client.submitted[-1]
+    graph = world.comfy.submitted[-1]
     assert not {"6", "7", "9"} & set(graph)
 
 

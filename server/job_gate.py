@@ -73,12 +73,15 @@ def _refusal(record: dict[str, Any], item: Any) -> str:
             or sdk_runs.cutoff_stamp(editor) is None
             or prompt_graph.node_inputs(prompt, editor_key).get("project") != record["project"]):
         return REFUSED_CHANGED
+    return "" if runs_a_save(prompt, editor_key, outputs) else REFUSED_NO_SAVE
+
+
+def runs_a_save(prompt: dict, editor_key: str, outputs: Any) -> bool:
+    """Whether running these outputs runs a Sonder save of this Editor."""
     if not isinstance(outputs, (list, tuple, set, frozenset)):
-        return REFUSED_NO_SAVE
+        return False
     scope = prompt_graph.upstream_set(prompt, outputs)
-    if not prompt_graph.nodes_reaching(prompt, editor_key, prompt_graph.SONDER_SAVE_CLASS_TYPES, scope):
-        return REFUSED_NO_SAVE
-    return ""
+    return bool(prompt_graph.nodes_reaching(prompt, editor_key, prompt_graph.SONDER_SAVE_CLASS_TYPES, scope))
 
 
 def put_failed(item: Any, prompt_queue: Any) -> None:

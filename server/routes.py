@@ -18257,8 +18257,8 @@ if routes is not None:
     # Sonder App (SDK mode): status, templates, sessions (server/sdk_routes.py)
     # -----------------------------------------------------------------------
 
-    async def _sdk_resolve_project(folder: str) -> tuple[str, list]:
-        """A project folder name to its directory and event aliases, or ("", []).
+    async def _sdk_locate_project(folder: str) -> str:
+        """A project folder name to its directory, or "". Reads no project.
 
         SDK mode names projects by folder, the editor's `project` choice: so only a
         folder the editor would list (a linked one only while links are trusted).
@@ -18266,7 +18266,7 @@ if routes is not None:
         try:
             token = _safe_route_token(folder, "project")
         except ValueError:
-            return "", []
+            return ""
 
         def locate() -> str:
             base_dir = _configured_base_dir()
@@ -18279,7 +18279,11 @@ if routes is not None:
                 return ""
             return project_dir
 
-        project_dir = await asyncio.to_thread(locate)
+        return await asyncio.to_thread(locate)
+
+    async def _sdk_resolve_project(folder: str) -> tuple[str, list]:
+        """The directory and the event aliases, or ("", [])."""
+        project_dir = await _sdk_locate_project(folder)
         if not project_dir:
             return "", []
         project = await run_project_io(load_project, project_dir)
@@ -18308,6 +18312,7 @@ if routes is not None:
         register_sdk_routes(
             routes,
             resolve_project=_sdk_resolve_project,
+            locate_project=_sdk_locate_project,
             pending_jobs=_sdk_pending_jobs,
             remember_event_loop=remember_event_loop,
             projects_dir=_configured_base_dir,

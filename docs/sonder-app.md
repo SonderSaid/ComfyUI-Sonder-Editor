@@ -1,13 +1,12 @@
 # Sonder App
 
-The Sonder App runs exported ComfyUI workflows through the **Comfy SDK**
-(`comfy-sdk`) and a local **API proxy** (`comfy-api-proxy`).
+The Sonder App runs exported ComfyUI workflows from a page of its own.
 
 When you click **Generate**, Sonder combines the workflow's API JSON with your
-current editor and Controls settings, then submits it through the SDK. The
-proxy translates those requests into jobs for your running ComfyUI instance,
-which executes the workflow using its installed nodes and models. **Sonder
-Save Video** or **Sonder Save Bridge** returns the results to your project.
+current editor and Controls settings into a [job](#jobs), and sends it to your
+running ComfyUI, which executes the workflow using its installed nodes and
+models. **Sonder Save Video** or **Sonder Save Bridge** returns the results to
+your project.
 
 The canvas is where you build and wire the workflow. Once exported and
 imported, the app provides its working interface: the timeline, Controls,
@@ -26,7 +25,8 @@ https://github.com/user-attachments/assets/6740db96-dc0f-438b-9512-52261e1405af
 
 ## Set it up
 
-Do this once, in a browser on the ComfyUI machine.
+Do this once, in a browser on the ComfyUI machine. **Generate** needs ComfyUI
+0.42.0 or newer.
 
 1. On the ComfyUI canvas, double-click an empty spot, type **Sonder Editor** and
    pick it. On its card, create a project (or pick one), then click **Open
@@ -126,6 +126,32 @@ Start with a short selection. For a personal workflow, check that the
 result returns to the project and that its picture, sound and dimensions
 match your intended setup.
 
+<a id="the-local-connection"></a>
+
+## Jobs
+
+Each take you generate is a job. Jobs run one at a time, in the order you added
+them, and you can click **Generate** again while others wait.
+
+- You can keep editing: a job uses
+  [the timeline as it was when you clicked](generating.md#whats-frozen-vs-what-stays-live),
+  with the workflow, Controls and seed of that moment.
+- If a job fails, the next one still runs.
+- **Cancel all**, beside **Generate**, cancels the running job and the waiting
+  ones of this page.
+- **Exit** leaves the jobs running. Open the project again to follow them.
+
+Waiting jobs survive closing ComfyUI. To go on with them:
+
+1. Start ComfyUI again, on the same port.
+2. In the Launcher, open the project.
+3. Click **Resume** in the notice that says how many jobs are waiting. The job
+   that was interrupted starts over, first.
+
+If the jobs pause by themselves, a notice says why. Fix that, then click
+**Resume**; see
+[Troubleshooting](troubleshooting.md#the-sonder-app-says-jobs-are-paused).
+
 ## Use Controls and Views
 
 Open **Controls** in the editor's left sidebar to change workflow settings.
@@ -141,14 +167,6 @@ copy its frame ([Frames from a pane](generating.md#frames-from-a-pane)).
 See [Controls](controls.md) and [Output Views](generating.md#output-views)
 for the full instructions. The **Workflow** menu at the top of Controls
 [switches workflows in place](controls.md#in-the-sonder-app).
-
-## The local connection
-
-When you open a workflow from the Launcher, Sonder starts a local connection to
-ComfyUI (`comfy-api-proxy`). ComfyUI started with its own TLS options
-(`--tls-keyfile`, `--tls-certfile`) isn't supported. If Generate can't
-connect, see
-[Troubleshooting](troubleshooting.md#generate-says-the-sonder-app-couldnt-connect-to-comfyui).
 
 ## Takes made in the app
 

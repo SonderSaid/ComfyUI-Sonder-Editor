@@ -260,31 +260,40 @@ and listed. It refuses while Sonder App takes are still generating (it waits up
 to 30 seconds for them first): wait for them or cancel them, then uninstall. A
 package that was already loaded stays in memory until ComfyUI restarts.
 
-### Generate says "The Sonder App couldn't connect to ComfyUI"
+<a id="generate-says-the-sonder-app-couldnt-connect-to-comfyui"></a>
 
-Generate runs through a small local proxy (`comfy-api-proxy`) that Sonder starts
-on demand on the first free port from 8189 to 8198, or reuses if one there
-already serves this ComfyUI. The detail under the message gives the reason:
+<a id="the-sonder-app-says-jobs-are-paused"></a>
 
-- **"Could not start the SDK proxy on ports 8189–8198"**: either every port in
-  that range is taken by something else, or the proxy Sonder started didn't
-  come up within 15 seconds. Check the proxy log (below); if the ports are the
-  problem, free one and Generate again.
-- **"Sonder App does not support ComfyUI over HTTPS yet"**: ComfyUI was started
+### The Sonder App says "Jobs are paused" or "Generate isn't possible right now"
+
+The notice gives the reason. Fix it, then click **Generate** or **Resume** again:
+
+- **"Generate needs ComfyUI 0.42 or newer."**: update ComfyUI.
+- **"Sonder App does not support ComfyUI over HTTPS yet."**: ComfyUI was started
   with `--tls-keyfile`/`--tls-certfile`. Start it without them to use the
   Sonder App.
-- Anything else: a proxy that Sonder started logs to your ComfyUI user folder
-  under `sonder-editor/logs/sdk_proxy.log`.
+- **"Another node pack replaced ComfyUI's queue, so Sonder can't send jobs."**:
+  disable node packs one at a time, restarting ComfyUI each time, until
+  **Generate** works.
+- **"Sonder couldn't reach ComfyUI to send the next job."** or **"ComfyUI didn't
+  take the next job."**: check the window where ComfyUI runs for an error. A
+  login or proxy pack that also guards ComfyUI's own address (`127.0.0.1`) stops
+  jobs too.
+- **"The project folders of the waiting jobs can't be read."**: reconnect the
+  drive, or give the project folder its old name back.
+- **"Another ComfyUI server on this port is using the job list."**: a ComfyUI you
+  started earlier is still running. Close it.
+- **"Sonder can't save the job list."**: check that ComfyUI's user folder can be
+  written and its drive has free space.
 
-To use a proxy you run yourself, set `SONDER_SDK_PROXY_URL` (and
-`SONDER_SDK_PROXY_TOKEN` if it needs one) before starting ComfyUI. It must be on
-this machine unless you also set `SONDER_SDK_ALLOW_REMOTE=1`, and it must serve
-this same ComfyUI.
+<a id="generate-says-comfyui-didnt-accept-the-run"></a>
 
-### Generate says "ComfyUI didn't accept the run"
+### Generate says "ComfyUI can't run these settings"
 
 ComfyUI refused the workflow before running it. The message names what it
-refused, usually a sampler or scheduler this ComfyUI doesn't have.
+refused, usually a sampler or scheduler this ComfyUI doesn't have. With some
+node packs installed the job is refused only when its turn comes, and says
+"ComfyUI didn't accept this job."
 
 - **LTX 2.5 Edit & VFX or Refine & Upscale:** install RES4LYF, even if the
   Launcher reads **Ready**

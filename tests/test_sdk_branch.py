@@ -8,6 +8,7 @@ import pytest
 
 from server import model_requirements, run_control, sdk_runs, sdk_templates
 from server.sdk_runner import CANCELED, COMPLETED, LANDED, QUEUED, UNCONFIRMED, SdkError
+from job_fakes import line_idle
 from test_sdk_runner import World, editor_values, stored_seed, user_dir  # noqa: F401 - fixtures
 
 OUTPUTS = {"SonderSaveVideo"}
@@ -69,7 +70,7 @@ def test_a_branch_posts_its_own_ids_and_targets_and_advances_seeds(world):
     run = session.runs[0]
     assert (run.purpose, run.state, run.prompt_id) == ("branch", QUEUED, first["prompt_id"])
     assert run.public()["purpose"] == "branch"
-    assert world.client.submitted == []  # never through the proxy
+    assert world.comfy.submitted == [] and not (world.store.view() or {}).get("jobs")  # no job
 
 
 def test_a_branch_notes_its_modes_under_its_token(world, monkeypatch):
@@ -240,7 +241,7 @@ def test_with_no_save_noted_a_branch_completes_and_a_generate_still_lands(world)
         world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
                                          "leased_job_ids": [], "returned_job_ids": [], "take_saved": False,
                                          "placed_count": 0, "gallery_count": 0})
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         generate = session.runs[1]
         world.runner.apply_run_finished({"run_token": generate.token, "prompt_id": generate.prompt_id,
                                          "outcome": "success", "leased_job_ids": [], "returned_job_ids": [],
@@ -262,7 +263,7 @@ def test_a_save_that_committed_no_output_completes_a_branch_and_a_generate(world
         world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
                                          "leased_job_ids": [], "returned_job_ids": [], "take_saved": True,
                                          "placed_count": 0, "gallery_count": 0})
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         generate = session.runs[1]
         world.runner.apply_run_finished({"run_token": generate.token, "prompt_id": generate.prompt_id,
                                          "outcome": "success", "leased_job_ids": [], "returned_job_ids": [],
@@ -288,7 +289,7 @@ def test_a_run_lands_only_when_a_save_placed_a_take(world, placed, gallery, stat
         world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
                                          "leased_job_ids": [], "returned_job_ids": [], "take_saved": True,
                                          "placed_count": placed, "gallery_count": gallery})
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         generate = session.runs[1]
         world.runner.apply_run_finished({"run_token": generate.token, "prompt_id": generate.prompt_id,
                                          "outcome": "success", "leased_job_ids": [], "returned_job_ids": [],
@@ -641,7 +642,9 @@ def test_the_generate_route_passes_the_cutoff_and_cancel_waiting_only_spares_sub
         base = f"/sonder-editor/sdk/session/{session.session_id}"
         async with TestClient(TestServer(app)) as http:
             done = await http.post(f"{base}/generate", headers=mine, json={"count": 1, "template_id": world.template_id})
-            submitted = (await done.json())["run_ids"]
+            assert done.status == 202 and len((await done.json())["job_ids"]) == 1
+            await line_idle(world.line)
+            submitted = [run.run_id for run in session.runs]
             waiting = asyncio.create_task(http.post(f"{base}/generate", headers=mine, json={
                 "count": 1, "template_id": world.template_id, "cutoff": {"submission": sub, "pending": True}}))
             await until(lambda: any(run.waiting for run in session.runs))
@@ -650,6 +653,7 @@ def test_the_generate_route_passes_the_cutoff_and_cancel_waiting_only_spares_sub
             return session, submitted, await cancel.json(), answer.status, await answer.json()
 
     session, submitted, cancel, status, body = asyncio.run(go())
+    assert len(submitted) == 1 and cancel["removed"] == []
     assert cancel["ok"] is True and len(cancel["canceling"]) == 1 and cancel["canceling"][0] not in submitted
     assert status == 409 and body["code"] == "canceled_before_submit"
     assert [run.run_id for run in session.runs] == submitted and not session.runs[0].cancel_requested

@@ -9,11 +9,11 @@ import types
 
 import pytest
 
-from server import sdk_runner, sdk_runs, sdk_templates, session_registry
-from server.sdk_proxy import ProxyTarget
+from server import run_control, sdk_runner, sdk_runs, sdk_templates, session_registry
 from server.sdk_runner import (
-    CANCELED, ENDED, FAILED, FINISHING, LANDED, QUEUED, RUNNING, UNCONFIRMED, SdkError, SdkRunner,
+    CANCELED, ENDED, FAILED, FINISHING, LANDED, QUEUED, RUNNING, SdkError, SdkRunner,
 )
+from job_fakes import FakeComfy, FakePins, line_idle
 
 PROJECT = "Testground"
 ALIASES = ["canon-id", "Testground"]
@@ -51,72 +51,16 @@ def stored_seed(value=None, **entry):
     return {**entry, "sig": {"class_type": "KSampler", "input": "seed", "kind": "SEED"}}
 
 
-class FakeJob:
-    def __init__(self, job_id, events=None):
-        self.id = job_id
-        self.status = "queued"
-        self.canceled = False
-        self._events = events
-
-    async def cancel(self):
-        self.canceled = True
-        return self
-
-    async def events(self):
-        if self._events is None:
-            return
-        for event in self._events:
-            if isinstance(event, Exception):
-                raise event
-            yield event
-
-
-class Refused(Exception):
-    """Like comfy-sdk's errors: carries the proxy's HTTP status, and its details."""
-
-    def __init__(self, message, http_status, details=None):
-        super().__init__(message)
-        self.http_status = http_status
-        self.details = details
-
-
-# ComfyUI's /prompt refusal as comfy-api-proxy forwards it (422 details).
+# ComfyUI's own words for a wrong setting (`execution.validate_prompt`).
 NODE_ERRORS = {"5": {"errors": [{"type": "value_bigger_than_max", "message": "Value 99 bigger than max of 50",
                                  "details": "seed", "extra_info": {"input_name": "seed", "input_config": ["INT", {"max": 50}],
                                                                    "received_value": 99}}],
                      "dependent_outputs": ["2"], "class_type": "KSampler"}}
 
 
-class FakeClient:
-    def __init__(self):
-        self.workflows = types.SimpleNamespace(from_json=lambda graph: graph)
-        self.jobs = types.SimpleNamespace(get=self._get_job)
-        self.submitted = []
-        self.fail_on = {}
-        self.on_submit = None
-        self.jobs_fetched = []
-
-    async def _get_job(self, job_id):
-        job = FakeJob(job_id)
-        self.jobs_fetched.append(job)
-        return job
-
-    async def submit(self, graph):
-        index = len(self.submitted) + 1
-        if index in self.fail_on:
-            self.submitted.append(json.loads(json.dumps(graph)))
-            raise self.fail_on[index]
-        self.submitted.append(json.loads(json.dumps(graph)))
-        if self.on_submit:
-            result = self.on_submit(graph)
-            if asyncio.iscoroutine(result):
-                await result
-        return FakeJob(f"prompt-{index}")
-
-
 class FakeQueue:
     def __init__(self):
-        self.running, self.queued, self.history = [], [], set()
+        self.running, self.queued, self.history, self.interrupted = [], [], set(), []
 
     def get_current_queue_volatile(self):
         return list(self.running), list(self.queued)
@@ -125,10 +69,21 @@ class FakeQueue:
         assert map_function is not None  # never deep-copy history entries
         return {prompt_id: True} if prompt_id in self.history else {}
 
+    def delete_queue_item(self, matches):
+        kept = [item for item in self.queued if not matches(item)]
+        found, self.queued = len(kept) < len(self.queued), kept
+        return found
+
+    def interrupt_if_running(self, prompt_id):
+        self.interrupted.append(prompt_id)
+        return any(item[1] == prompt_id for item in self.running)
+
 
 class World:
     def __init__(self):
-        self.client = FakeClient()
+        self.comfy = FakeComfy()
+        self.pins = FakePins()
+        self.settings_errors = {}
         self.queue = FakeQueue()
         self.events = []
         self.owners = {}
@@ -137,8 +92,7 @@ class World:
         self.relay = {"status": "ok", "key": "9", "error": None}
         self.runner = SdkRunner(
             resolve_project=self.resolve,
-            client_factory=lambda url, token: self.client,
-            ensure_proxy=self.ensure_proxy,
+            locate_project=self.locate,
             queue_provider=lambda: self.queue,
             emit=lambda alias, event: self.events.append((alias, event)),
             get_owner=self.get_owner,
@@ -148,7 +102,14 @@ class World:
             # Every node of the test workflows counts as installed unless a test
             # names some in ``missing_classes``.
             node_lookup=lambda name: None if name in self.missing_classes else object(),
+            jobs_folder=lambda: os.path.join(sys.modules["folder_paths"].get_user_directory(), "jobs"),
+            job_pins=self.pins,
+            job_submit=self.comfy.post,
+            job_capability=lambda: {"ok": True, "reason": ""},
+            gate_in_place=lambda queue: True,
+            settings_errors=self.check_settings,
         )
+        self.line, self.store = self.runner.line, self.runner.line.store
         self.missing_classes = set()
         validation = {"ok": True, "errors": [], "blocking": [], "warnings": []}
         self.template_id = sdk_templates.import_template(
@@ -170,8 +131,31 @@ class World:
     async def resolve(self, project):
         return (f"C:/projects/{project}", list(ALIASES)) if project == PROJECT else ("", [])
 
-    async def ensure_proxy(self):
-        return ProxyTarget(url="http://127.0.0.1:8189", token="", managed=True)
+    async def locate(self, project):
+        return (await self.runner._resolve_project(project))[0]  # what a test put there
+
+    async def check_settings(self, prompt, editor_key):
+        return self.settings_errors
+
+    async def generate(self, session, count=1, tab="tab-1", **kwargs):
+        """Generate, and wait until its first job is sent or waits for another."""
+        result = await self.runner.generate(session, tab_session_id=tab, count=count, **kwargs)
+        await line_idle(self.line)
+        return result
+
+    def finish(self, run, outcome="success", **payload):
+        self.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": outcome,
+                                        "leased_job_ids": [], "returned_job_ids": [], **payload})
+
+    async def run_all(self, outcome="success"):
+        """Let every job run to its end, one after the other: their runs."""
+        runs = []
+        await line_idle(self.line)
+        while self.line._current is not None:
+            runs.append(self.line._current.run)
+            self.finish(runs[-1], outcome)
+            await line_idle(self.line)
+        return runs
 
     async def get_owner(self, project, host_id=""):
         owner = self.owners.get(host_id)
@@ -188,8 +172,9 @@ class World:
 
 
 @pytest.fixture
-def world():
+def world(monkeypatch):
     world = World()
+    monkeypatch.setattr(run_control, "_prompt_queue", lambda: world.queue)
     yield world
     world.runner.close()
 
@@ -201,32 +186,47 @@ def editor_values():
 
 # ── Generate ─────────────────────────────────────────────────────────────────
 
-def test_generate_n_submits_n_runs_with_tokens_values_and_advancing_seeds(world):
+def test_generate_n_makes_n_jobs_with_tokens_values_and_advancing_seeds(world):
     sdk_templates.update_control_values(world.template_id, lambda d: d["bindings"].update(
         {"abcd1234": stored_seed(seed_mode="increment")}))
 
     async def go():
         session = await world.open()
-        return session, await world.runner.generate(session, tab_session_id="tab-1", count=3, editor_values=editor_values(), editor_values_seq=1,
-                                                    render_cache_max_bytes=-1)
+        result = await world.generate(session, 3, editor_values=editor_values(), editor_values_seq=1,
+                                      render_cache_max_bytes=-1)
+        # Only the first is in ComfyUI; every seed is taken, and the next one saved.
+        first = (len(world.comfy.submitted), [run.state for run in session.runs],
+                 world.runner.status(session)["jobs"]["waiting"],
+                 sdk_templates.read_control_values(world.template_id)["bindings"]["abcd1234"]["value"])
+        registered = []
+        while world.line._current is not None:
+            run = world.line._current.run
+            registered.append(sdk_runs.token_state(run.token)["project_ids"])
+            world.finish(run)
+            await line_idle(world.line)
+        return session, result, first, registered
 
-    session, result = asyncio.run(go())
-    assert len(result["run_ids"]) == 3 and result["error"] is None
+    session, result, first, registered = asyncio.run(go())
+    assert first == (1, [QUEUED], 2, 13)
+    assert len(result["job_ids"]) == 3 and result["run_ids"] == [] and result["error"] is None
     assert result["seeds_used"] == [{"abcd1234": "10"}, {"abcd1234": "11"}, {"abcd1234": "12"}]
+    assert registered == [sorted(ALIASES)] * 3
     tokens = set()
-    for graph, seed in zip(world.client.submitted, (10, 11, 12)):
+    assert len(world.comfy.submitted) == 3
+    for graph, seed in zip(world.comfy.submitted, (10, 11, 12)):
         editor = graph["1"]["inputs"]
         assert editor["project"] == PROJECT and editor["render_cache_max_bytes"] == -1
         assert editor["scene_id"] == "scene-a" and editor["selection_start"] == 40
         assert graph["5"]["inputs"]["seed"] == seed
-        token = graph["1"]["_meta"]["sonder_run"]
-        assert sdk_runs.token_state(token)["project_ids"] == sorted(ALIASES)
-        tokens.add(token)
+        tokens.add(graph["1"]["_meta"]["sonder_run"])
     assert len(tokens) == 3
+    assert len({body["prompt_id"] for body in world.comfy.bodies}) == 3
+    assert all("partial_execution_targets" not in body and body["client_id"] for body in world.comfy.bodies)
     stored = sdk_templates.read_control_values(world.template_id)["bindings"]["abcd1234"]
     assert stored["value"] == 13 and stored["sig"] == stored_seed()["sig"]
     assert sdk_templates.read_editor_state(PROJECT)["pre_context_frames"] == 17
-    assert [run.state for run in session.runs] == [QUEUED] * 3
+    assert [(run.state, run.index, run.count) for run in session.runs] == [(LANDED, n, 3) for n in (1, 2, 3)]
+    assert world.store.view()["jobs"] == {}
     assert {alias for alias, _ in world.events} == set(ALIASES)
 
 
@@ -240,10 +240,11 @@ def test_generate_notes_each_takes_modes_from_its_one_projected_view(world, monk
 
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1", count=2)
+        await world.generate(session, 2)
+        await world.run_all()
 
     asyncio.run(go())
-    tokens = [graph["1"]["_meta"]["sonder_run"] for graph in world.client.submitted]
+    tokens = [graph["1"]["_meta"]["sonder_run"] for graph in world.comfy.submitted]
     assert len(views) == 1 and isinstance(views[0], dict)
     assert notes == [([{"id": "task"}], "", token) for token in tokens]
 
@@ -256,13 +257,14 @@ def test_seeds_default_to_randomize_and_fixed_never_changes(world, monkeypatch):
 
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1", count=2)
+        await world.generate(session, 2)
         sdk_templates.update_control_values(world.template_id, lambda d: d["bindings"]["abcd1234"].update(seed_mode="fixed"))
-        await world.runner.generate(session, tab_session_id="tab-1", count=2)
+        await world.generate(session, 2)
+        await world.run_all()
 
     asyncio.run(go())
     assert modes == ["randomize", "randomize"]
-    fixed_seeds = [graph["5"]["inputs"]["seed"] for graph in world.client.submitted[2:]]
+    fixed_seeds = [graph["5"]["inputs"]["seed"] for graph in world.comfy.submitted[2:]]
     assert fixed_seeds[0] == fixed_seeds[1]
 
 
@@ -277,7 +279,7 @@ def test_generate_refuses_a_relay_that_cannot_be_read(world):
 
     error = asyncio.run(go())
     assert error.code == "generate_refused" and "more than one" in error.details["problems"][0]
-    assert world.client.submitted == []
+    assert world.comfy.submitted == []
 
 
 @pytest.mark.parametrize("status", ["missing", "duplicate", "linked", "no_widget", "unsupported", "denied"])
@@ -290,53 +292,50 @@ def test_a_binding_that_is_off_skips_its_override_and_never_blocks_generate(worl
 
     async def go():
         session = await world.open()
-        return await world.runner.generate(session, tab_session_id="tab-1", count=2)
+        result = await world.generate(session, 2)
+        await world.run_all()
+        return result
 
     result = asyncio.run(go())
-    assert len(result["run_ids"]) == 2 and result["seeds_used"] == [{}, {}]
-    assert [g["5"]["inputs"]["seed"] for g in world.client.submitted] == [10, 10]
+    assert len(result["job_ids"]) == 2 and result["seeds_used"] == [{}, {}]
+    assert [g["5"]["inputs"]["seed"] for g in world.comfy.submitted] == [10, 10]
     assert sdk_templates.read_control_values(world.template_id)["bindings"]["abcd1234"]["value"] == 3
 
 
-def test_a_refused_submit_stops_the_batch_and_forgets_its_token(world):
-    world.client.fail_on = {2: Refused("invalid workflow", 422)}
+def test_a_job_comfyui_refuses_fails_and_the_next_one_runs(world):
+    world.comfy.answers = {1: (400, {"error": {"type": "prompt_outputs_failed_validation"}, "node_errors": NODE_ERRORS})}
 
     async def go():
         session = await world.open()
-        return session, await world.runner.generate(session, tab_session_id="tab-1", count=3)
+        await world.generate(session, 3)
+        return session, list(session.runs), world.store.view()
 
-    session, result = asyncio.run(go())
-    assert len(result["run_ids"]) == 1 and result["error"]["code"] == "submit_failed"
-    assert len(session.runs) == 1
-    assert len(world.runner._runs_by_token) == 1
-    assert len(sdk_runs._TOKENS) == 1  # only the accepted run's token remains
-
-
-def test_a_refusal_with_node_errors_names_the_setting_by_its_control(world):
-    world.client.fail_on = {1: Refused("Prompt outputs failed validation", 422, {"node_errors": NODE_ERRORS})}
-
-    async def go():
-        session = await world.open()
-        return await world.runner.generate(session, tab_session_id="tab-1", count=2)
-
-    result = asyncio.run(go())
-    assert result["ok"] is False and result["run_ids"] == []
-    error = result["error"]
-    assert error["code"] == "submit_invalid" and error["error"] == "ComfyUI didn't accept the run."
-    assert error["problems"] == ["“Seed”: 99 is above its maximum, 50."]
-    assert "node_errors" not in error
+    session, runs, doc = asyncio.run(go())
+    refused, running = runs
+    assert refused.state == FAILED and refused.note == "ComfyUI didn't accept this job."
+    assert refused.detail == "“KSampler · seed”: 99 is above its maximum, 50."
+    assert (running.state, running.index) == (QUEUED, 2)
+    assert list(sdk_runs._TOKENS) == [running.token]  # only the accepted run's token remains
+    states = sorted(job["state"] for job in doc["jobs"].values())
+    assert states == ["failed", "sent", "waiting"]
 
 
-def test_a_later_take_refused_with_node_errors_carries_the_lines(world):
-    world.client.fail_on = {2: Refused("Prompt outputs failed validation", 422, {"node_errors": NODE_ERRORS})}
+def test_a_wrong_setting_refuses_the_generate_naming_its_control(world):
+    """ComfyUI's own check at the click: no seed moves and no job is made."""
+    world.settings_errors = NODE_ERRORS
 
     async def go():
         session = await world.open()
-        return await world.runner.generate(session, tab_session_id="tab-1", count=2)
+        before = sdk_templates.read_control_values(world.template_id)
+        with pytest.raises(SdkError) as raised:
+            await world.generate(session, 2)
+        return raised.value, before == sdk_templates.read_control_values(world.template_id)
 
-    result = asyncio.run(go())
-    assert result["ok"] is True and len(result["run_ids"]) == 1
-    assert result["error"]["code"] == "submit_invalid" and result["error"]["problems"]
+    error, unchanged = asyncio.run(go())
+    assert error.code == "submit_invalid" and error.status == 409 and unchanged
+    assert error.details["problems"] == ["“Seed”: 99 is above its maximum, 50."]
+    assert "node_errors" not in error.payload()
+    assert world.comfy.submitted == [] and world.store.view()["jobs"] == {}
 
 
 def test_a_refusal_the_formatter_cannot_word_stays_the_plain_refusal(world, monkeypatch):
@@ -346,57 +345,51 @@ def test_a_refusal_the_formatter_cannot_word_stays_the_plain_refusal(world, monk
         raise RuntimeError("bad shape")
 
     monkeypatch.setattr(validation_refusal, "describe_node_errors", boom)
-    world.client.fail_on = {1: Refused("Prompt outputs failed validation", 422, {"node_errors": NODE_ERRORS})}
+    world.settings_errors = NODE_ERRORS
 
     async def go():
         session = await world.open()
-        return await world.runner.generate(session, tab_session_id="tab-1")
+        with pytest.raises(SdkError) as raised:
+            await world.generate(session)
+        return raised.value
 
-    error = asyncio.run(go())["error"]
-    assert error["code"] == "submit_failed" and "problems" not in error
-    assert error["error"] == "ComfyUI did not accept the run: Prompt outputs failed validation"
-
-
-def test_comfy_sdk_carries_the_proxys_node_errors_where_the_runner_reads_them():
-    """The real exception chain: comfy-api-proxy's 422 envelope → comfy_low's
-    ApiError → comfy-sdk's InvalidWorkflow."""
-    errors = pytest.importorskip("comfy_low.errors")
-    exceptions = pytest.importorskip("comfy_sdk.exceptions")
-    envelope = {"error": {"code": "invalid_workflow", "message": "Prompt outputs failed validation",
-                          "details": {"node_errors": NODE_ERRORS}}}
-    exc = exceptions.to_sdk_error(errors.error_from_envelope(422, envelope))
-    assert type(exc).__name__ == "InvalidWorkflow" and sdk_runner._definitely_rejected(exc)
-    assert sdk_runner._exception_node_errors(exc) == NODE_ERRORS
+    error = asyncio.run(go())
+    assert str(error) == "ComfyUI can't run these settings." and error.details["problems"] == []
 
 
 # ── Outcome authority ────────────────────────────────────────────────────────
 
 def test_run_finished_inside_submit_is_not_lost(world):
-    # ComfyUI can fail a prompt before the proxy's reply gets back.
-    def finish_early(graph):
+    # ComfyUI can fail a prompt before its answer gets back.
+    real = world.comfy.arrive
+
+    def finish_early(body):
+        real(body)
         world.runner.apply_run_finished({
-            "run_token": graph["1"]["_meta"]["sonder_run"], "prompt_id": "",
+            "run_token": body["prompt"]["1"]["_meta"]["sonder_run"], "prompt_id": "",
             "outcome": "error", "note": "The run failed in KSampler before this job completed.",
             "leased_job_ids": [], "returned_job_ids": [],
         })
 
-    world.client.on_submit = finish_early
+    world.comfy.arrive = finish_early
 
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         return session
 
     session = asyncio.run(go())
     run = session.runs[0]
-    assert run.state == FAILED and "KSampler" in run.note and run.prompt_id == "prompt-1"
+    assert run.state == FAILED and "KSampler" in run.note and len(session.runs) == 1
+    [job] = world.store.view()["jobs"].values()
+    assert job["state"] == "failed" and "KSampler" in job["reason"]["text"]
     assert sdk_runs._TOKENS == {}
 
 
 def test_the_listener_hands_off_from_the_worker_thread(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         payload = {"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
                    "leased_job_ids": ["job-1"], "returned_job_ids": []}
@@ -415,7 +408,7 @@ def test_the_listener_hands_off_from_the_worker_thread(world):
 def test_a_consumed_job_is_reported_from_the_claim_not_the_settled_lease(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
                                          "leased_job_ids": [], "claimed_job_id": "job-7", "returned_job_ids": []})
@@ -425,16 +418,18 @@ def test_a_consumed_job_is_reported_from_the_claim_not_the_settled_lease(world):
     assert run.state == LANDED and run.job_id == "job-7"
 
 
-def test_presence_tracks_queue_running_and_finishing_and_ignores_sdk_status(world):
+def test_presence_tracks_queue_running_and_finishing(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1", count=2)
-        first, second = session.runs
-        first.job.status = "expired"  # the proxy's completion race; the runner never reads SDK status
-        world.queue.running = [(1, first.prompt_id, {}, {}, [])]
-        world.queue.queued = [(2, second.prompt_id, {}, {}, [])]
+        await world.generate(session)
+        [first] = session.runs
+        world.queue.running = [(1, "a canvas run", {}, {}, [])]
+        world.queue.queued = [(2, "another", {}, {}, []), (3, first.prompt_id, {}, {}, [])]
         await world.runner.presence_tick()
-        assert (first.state, second.state, second.position) == (RUNNING, QUEUED, 1)
+        assert (first.state, first.position) == (QUEUED, 2)
+        world.queue.running, world.queue.queued = [(1, first.prompt_id, {}, {}, [])], []
+        await world.runner.presence_tick()
+        assert (first.state, first.position) == (RUNNING, None)
 
         # First leaves the queue for history and its release record is open:
         # finishing, even after ComfyUI's history is wiped.
@@ -453,7 +448,7 @@ def test_presence_tracks_queue_running_and_finishing_and_ignores_sdk_status(worl
 def test_absent_and_never_taken_means_canceled_after_the_grace(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         await world.runner.presence_tick()
         assert run.state == QUEUED  # just absent: grace period
@@ -468,115 +463,77 @@ def test_absent_and_never_taken_means_canceled_after_the_grace(world):
     asyncio.run(go())
 
 
-def test_cancel_all_requests_cancel_and_an_interrupt_reads_as_canceled(world):
+def test_cancel_all_removes_the_waiting_jobs_and_an_interrupt_reads_as_canceled(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1", count=2)
-        result = await world.runner.cancel(session)
-        assert len(result["canceling"]) == 2
-        assert all(run.job.canceled and run.cancel_requested for run in session.runs)
-        run = session.runs[0]
-        world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id,
-                                         "outcome": "interrupted", "leased_job_ids": ["job-9"],
-                                         "returned_job_ids": ["job-9"], "note": "The run was interrupted."})
-        assert run.state == CANCELED and run.job_id == "job-9"
-        assert session.runs[1].public()["canceling"] is True
-
-    asyncio.run(go())
-
-
-def test_missing_progress_observer_keeps_state_only_status(world):
-    async def go():
-        session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
-        run = session.runs[0]
-        run.job._events = [RuntimeError("429 too_many_streams")]
+        await world.generate(session, 2)
+        [run] = session.runs
         world.queue.running = [(1, run.prompt_id, {}, {}, [])]
-        await world.runner.presence_tick()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert run.state == RUNNING
-        assert "progress_node" not in run.public()  # what it does is run feedback's
+        result = await world.runner.cancel(session)
+        assert result["canceling"] == [run.run_id] and len(result["removed"]) == 1 and result["saved"] is True
+        assert run.prompt_id in world.queue.interrupted and run.cancel_requested
+        assert session.runs[0].public()["canceling"] is True
+        world.finish(run, "interrupted", leased_job_ids=["job-9"], returned_job_ids=["job-9"],
+                     note="The run was interrupted.")
+        assert run.state == CANCELED and run.job_id == "job-9"
+        await line_idle(world.line)
+        assert world.store.view()["jobs"] == {} and len(world.comfy.submitted) == 1
 
     asyncio.run(go())
 
 
-def test_a_submit_with_an_unknown_outcome_waits_and_is_adopted_from_the_queue(world):
-    # The proxy's 503 upstream_unreachable: ComfyUI may already hold the prompt.
-    world.client.fail_on = {1: Refused("Could not reach ComfyUI", 503)}
-
+def test_a_queued_job_taken_out_of_the_queue_ends_at_once(world):
     async def go():
         session = await world.open()
-        result = await world.runner.generate(session, tab_session_id="tab-1", count=2)
-        run = session.runs[0]
-        assert result["error"]["code"] == "submit_unconfirmed" and len(session.runs) == 1
-        assert run.state == UNCONFIRMED and sdk_runs.token_state(run.token) is not None
-        # Its token is found in ComfyUI's queue: tracked like any other run.
-        graph = world.client.submitted[0]
-        world.queue.queued = [(7, "prompt-late", graph, {}, [])]
-        await world.runner.presence_tick()
+        await world.generate(session, 1)
+        [run] = session.runs
+        world.queue.queued = [(1, run.prompt_id, {}, {}, [])]
+        await world.runner.cancel_run(session, run.run_id)
         return run
 
     run = asyncio.run(go())
-    assert (run.state, run.prompt_id, run.position) == (QUEUED, "prompt-late", 1)
+    assert (run.state, run.note) == (CANCELED, "Canceled before it started.") and world.queue.interrupted == []
 
 
-def test_an_unconfirmed_submit_that_never_appears_fails_after_a_grace(world):
-    world.client.fail_on = {1: asyncio.TimeoutError()}
-
-    async def go():
-        session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
-        run = session.runs[0]
-        await world.runner.presence_tick()
-        assert run.state == UNCONFIRMED
-        world.now[0] += sdk_runner.UNCONFIRMED_SUBMIT_GRACE_SEC + 1
-        await world.runner.presence_tick()
-        return run
-
-    run = asyncio.run(go())
-    assert run.state == FAILED and sdk_runs.token_state(run.token) is None
-
-
-def test_a_seed_save_failure_does_not_lose_the_runs(world, monkeypatch):
+def test_seeds_that_cannot_be_saved_refuse_the_generate(world, monkeypatch):
+    """A seed that is used again later would be a repeat nobody sees."""
     def locked(*args, **kwargs):
         raise PermissionError("antivirus holds the file")
 
-    monkeypatch.setattr(sdk_templates, "update_control_values", locked)
-
     async def go():
         session = await world.open()
-        world.events.clear()
-        result = await world.runner.generate(session, tab_session_id="tab-1", count=2)
-        return session, result
+        monkeypatch.setattr(sdk_templates, "update_control_values", locked)
+        with pytest.raises(SdkError) as raised:
+            await world.generate(session, 2)
+        return raised.value
 
-    session, result = asyncio.run(go())
-    assert len(result["run_ids"]) == 2 and [run.state for run in session.runs] == [QUEUED, QUEUED]
-    assert world.events  # the tab was told
+    assert asyncio.run(go()).code == "seeds_not_saved"
+    assert world.store.view()["jobs"] == {} and world.comfy.submitted == []
 
 
-def test_cancel_all_during_a_batch_stops_further_submits_and_cancels_the_accepted_one(world):
+def test_cancel_all_while_a_job_is_being_sent_stops_it_and_the_rest(world):
     async def go():
         session = await world.open()
 
         async def cancel_now(graph):
-            if len(world.client.submitted) == 1:
+            if len(world.comfy.submitted) == 1:
                 await world.runner.cancel(session)
 
-        world.client.on_submit = cancel_now
-        result = await world.runner.generate(session, tab_session_id="tab-1", count=4)
-        return session, result
+        world.comfy.on_submit = cancel_now
+        await world.generate(session, 4)
+        return session
 
-    session, result = asyncio.run(go())
-    assert len(world.client.submitted) == 1 and len(result["run_ids"]) == 1
-    run = session.runs[0]
-    assert run.cancel_requested and run.job.canceled
+    session = asyncio.run(go())
+    # Given up before it reached the queue: ComfyUI never has it.
+    assert len(world.comfy.submitted) == 1 and world.comfy.admitted == []
+    assert [run.state for run in session.runs] == [CANCELED]
+    assert world.store.view()["jobs"] == {} and world.store.view()["order"] == []
 
 
 def test_run_finished_from_another_prompt_with_the_same_token_is_ignored(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
                                          "leased_job_ids": [], "returned_job_ids": []})
@@ -591,7 +548,7 @@ def test_run_finished_from_another_prompt_with_the_same_token_is_ignored(world):
 def test_success_that_returned_its_job_is_not_reported_as_a_landed_take(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         world.runner.apply_run_finished({"run_token": run.token, "prompt_id": run.prompt_id, "outcome": "success",
                                          "note": "The run finished without completing this job.",
@@ -605,7 +562,7 @@ def test_success_that_returned_its_job_is_not_reported_as_a_landed_take(world):
 def test_a_released_run_whose_run_finished_never_comes_ends_after_a_while(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         sdk_runs.open_release("k9", run.prompt_id)
         sdk_runs.close_release("k9")
@@ -621,10 +578,10 @@ def test_a_released_run_whose_run_finished_never_comes_ends_after_a_while(world)
 def test_generate_starts_from_editor_defaults_not_the_authors_position(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")  # no editor values, no stored position
+        await world.generate(session)  # no editor values, no stored position
 
     asyncio.run(go())
-    editor = world.client.submitted[0]["1"]["inputs"]
+    editor = world.comfy.submitted[0]["1"]["inputs"]
     assert editor["scene_id"] == "" and editor["selection_start"] == 0
 
 
@@ -644,10 +601,10 @@ def test_stored_values_are_applied_and_rechecked(world):
 
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1", render_cache_max_bytes=-5)  # out of range: Off
+        await world.generate(session, render_cache_max_bytes=-5)  # out of range: Off
 
     asyncio.run(go())
-    graph = world.client.submitted[0]
+    graph = world.comfy.submitted[0]
     assert graph["2"]["inputs"]["mark_queue_complete"] is True
     assert graph["5"]["inputs"]["seed"] == 3
     assert graph["1"]["inputs"]["render_cache_max_bytes"] == 0
@@ -664,12 +621,12 @@ def test_a_value_saved_for_another_target_resets_instead_of_applying(world):
     async def go():
         session = await world.open()
         view = (await world.runner.controls_view(session))["view"]
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         return view
 
     view = asyncio.run(go())
     assert view["bindings"][0]["reset"] is True and "Reset" in view["bindings"][0]["reason"]
-    assert world.client.submitted[0]["5"]["inputs"]["seed"] == 10
+    assert world.comfy.submitted[0]["5"]["inputs"]["seed"] == 10
 
 
 def test_an_out_of_range_stored_value_resets_and_is_not_applied(world):
@@ -679,12 +636,12 @@ def test_an_out_of_range_stored_value_resets_and_is_not_applied(world):
     async def go():
         session = await world.open()
         view = (await world.runner.controls_view(session))["view"]
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         return view
 
     view = asyncio.run(go())
     assert view["bindings"][0]["reset"] is True
-    assert world.client.submitted[0]["5"]["inputs"]["seed"] == 10
+    assert world.comfy.submitted[0]["5"]["inputs"]["seed"] == 10
 
 
 def test_a_promoted_seed_writes_every_consumer_from_one_binding(world):
@@ -699,11 +656,13 @@ def test_a_promoted_seed_writes_every_consumer_from_one_binding(world):
 
     async def go():
         session = await world.open()
-        return await world.runner.generate(session, tab_session_id="tab-1", count=2)
+        result = await world.generate(session, 2)
+        await world.run_all()
+        return result
 
     result = asyncio.run(go())
     assert result["seeds_used"] == [{"abcd1234": "20"}, {"abcd1234": "21"}]
-    assert [(g["5"]["inputs"]["seed"], g["7:5"]["inputs"]["seed"]) for g in world.client.submitted] == [(20, 20), (21, 21)]
+    assert [(g["5"]["inputs"]["seed"], g["7:5"]["inputs"]["seed"]) for g in world.comfy.submitted] == [(20, 20), (21, 21)]
     assert sdk_templates.read_control_values(world.template_id)["bindings"]["abcd1234"]["value"] == 22
 
 
@@ -818,10 +777,7 @@ def test_eviction_takes_an_idle_ownerless_session_and_never_a_busy_one(world, mo
     asyncio.run(go())
 
 
-def test_housekeeping_keeps_a_backgrounded_tabs_session_and_drops_an_abandoned_one(world, monkeypatch):
-    stopped = []
-    monkeypatch.setattr(sdk_runner.sdk_proxy, "stop_owned_proxy", lambda: stopped.append(True))
-
+def test_housekeeping_keeps_a_backgrounded_tabs_session_and_drops_an_abandoned_one(world):
     async def go():
         session = await world.open()
         world.owners[session.session_id] = {"session_id": "tab-1", "status": "orphaned"}
@@ -831,11 +787,8 @@ def test_housekeeping_keeps_a_backgrounded_tabs_session_and_drops_an_abandoned_o
         world.owners.pop(session.session_id)
         await world.runner.housekeeping()
         assert session.session_id not in world.runner._sessions
-        world.now[0] += sdk_runner.PROXY_IDLE_STOP_SEC + 1
-        await world.runner.housekeeping()
 
     asyncio.run(go())
-    assert stopped == [True]
 
 
 def test_a_session_with_a_run_in_flight_is_never_evicted_even_without_a_tab(world, monkeypatch):
@@ -843,7 +796,7 @@ def test_a_session_with_a_run_in_flight_is_never_evicted_even_without_a_tab(worl
 
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         world.owners.pop(session.session_id)  # its tab is gone, its run is not
         other = sdk_templates.import_template(json.dumps(template_prompt()).encode(),
                                               validate=lambda p: {"ok": True, "errors": []})["template_id"]
@@ -857,44 +810,31 @@ def test_a_session_with_a_run_in_flight_is_never_evicted_even_without_a_tab(worl
 def test_status_events_are_throttled_and_sequenced(world):
     async def go():
         session = await world.open()
+        await world.line.ensure_open()  # the Open has it opened, which is told too
+        await line_idle(world.line)
+        await asyncio.sleep(sdk_runner.STATUS_MIN_INTERVAL_SEC + 0.05)
         world.events.clear()
+        before = session.seq
         world.runner._emit(session, force=True)
         world.runner._emit(session)
         world.runner._emit(session)
         immediate = len(world.events)
         await asyncio.sleep(sdk_runner.STATUS_MIN_INTERVAL_SEC + 0.05)
-        return immediate, [event["seq"] for _, event in world.events]
+        return immediate, [event["seq"] - before for _, event in world.events]
 
     immediate, seqs = asyncio.run(go())
     assert immediate == len(ALIASES)  # one snapshot per alias, the rest deferred
     assert seqs == [1, 1, 2, 2]
 
 
-# ── The SDK client ───────────────────────────────────────────────────────────
-
-def test_the_client_is_built_without_touching_the_environment(monkeypatch):
-    pytest.importorskip("comfy_sdk")
-    monkeypatch.setenv("COMFY_BASE_URL", "https://cloud.comfy.org")
-    monkeypatch.setenv("COMFY_API_KEY", "ambient-key")
-    before = dict(os.environ)
-    client = sdk_runner._make_client("http://127.0.0.1:8189", "")
-    try:
-        assert dict(os.environ) == before
-        assert client._low.base_url.startswith("http://127.0.0.1:8189")
-        assert client._low.authenticated is False  # the ambient key is not sent
-        assert client._http._trust_env is False
-    finally:
-        asyncio.run(client.aclose())
-
-
 def test_stale_generate_keeps_newer_position_but_runs_click_snapshot(world):
     async def go():
         session = await world.open()
         sdk_templates.write_editor_state(PROJECT, {"selection_start": 80}, writer={"tab": "tab-1", "seq": 2})
-        result = await world.runner.generate(session, tab_session_id="tab-1", editor_values={"selection_start": 40}, editor_values_seq=1)
+        result = await world.generate(session, editor_values={"selection_start": 40}, editor_values_seq=1)
         assert result["stale"] is True
         assert sdk_templates.read_editor_state(PROJECT)["selection_start"] == 80
-        assert world.client.submitted[0]["1"]["inputs"]["selection_start"] == 40
+        assert world.comfy.submitted[0]["1"]["inputs"]["selection_start"] == 40
     asyncio.run(go())
 
 
@@ -908,7 +848,7 @@ def test_generate_rechecks_owner_after_template_lock(world):
         with pytest.raises(SdkError) as exc:
             await pending
         assert exc.value.code == "not_owner"
-        assert not world.client.submitted
+        assert not world.comfy.submitted
         assert not sdk_templates.read_editor_state(PROJECT)
     asyncio.run(go())
 
@@ -916,7 +856,7 @@ def test_generate_rechecks_owner_after_template_lock(world):
 def test_run_detail_is_memory_only_and_progress_ignores_late_events(world):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         snapshot = {"run_token": run.token, "prompt_id": run.prompt_id, "node_id": "5", "display_node_id": "5", "count": {"value": 1, "max": 4}}
         before = len(world.events)
@@ -945,7 +885,7 @@ def test_cancel_while_generate_waits_saves_position_without_submitting(world):
             await pending
         assert exc.value.code == "canceled_before_submit"
         assert sdk_templates.read_editor_state(PROJECT)["selection_start"] == 40
-        assert not world.client.submitted
+        assert not world.comfy.submitted
     asyncio.run(go())
 
 
@@ -955,22 +895,27 @@ def test_generate_invalid_count(world, count):
         session = await world.open()
         with pytest.raises(SdkError) as exc:
             await world.runner.generate(session, tab_session_id="tab-1", count=count)
-        assert exc.value.code == "invalid_count" and not world.client.submitted
+        assert exc.value.code == "invalid_count" and not world.comfy.submitted
     asyncio.run(go())
 
 
-def test_capacity_across_generate_requests(world):
+def test_capacity_across_generate_requests(world, monkeypatch):
+    monkeypatch.setattr("server.job_store.MAX_WAITING", 16)
+
     async def go():
         session = await world.open()
+        world.pins.hold = True
         for _ in range(2):
             await world.runner.generate(session, tab_session_id="tab-1", count=8)
+        before = sdk_templates.read_control_values(world.template_id)
         with pytest.raises(SdkError) as exc:
             await world.runner.generate(session, tab_session_id="tab-1")
-        assert exc.value.code == "too_many_runs" and exc.value.status == 429
-        assert len(world.client.submitted) == 16
-        world.runner._finish(session.runs[0], LANDED)
+        assert exc.value.code == "jobs_full" and exc.value.status == 429
+        assert before == sdk_templates.read_control_values(world.template_id)
+        assert world.runner.status(session)["jobs"]["waiting"] == 16
+        await world.line.remove([world.store.view()["order"][0]])
         await world.runner.generate(session, tab_session_id="tab-1")
-        assert len(world.client.submitted) == 17
+        assert world.runner.status(session)["jobs"]["waiting"] == 16
     asyncio.run(go())
 
 
@@ -981,8 +926,8 @@ def test_progress_metadata_cannot_prevent_generate(world, meta):
     sdk_templates.replace_template(world.template_id, json.dumps(graph).encode(), validate=lambda p: {"ok": True})
     async def go():
         session = await world.open()
-        result = await world.runner.generate(session, tab_session_id="tab-1")
-        assert result["run_ids"]
+        assert (await world.generate(session))["job_ids"]
+        assert [run.state for run in session.runs] == [QUEUED]
     asyncio.run(go())
 
 
@@ -998,10 +943,12 @@ def test_generate_stamps_the_apps_controls_delta_for_provenance(world):
 
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1", count=2)
+        await world.generate(session, 2)
+        await world.run_all()
 
     asyncio.run(go())
-    for graph in world.client.submitted:
+    assert len(world.comfy.submitted) == 2
+    for graph in world.comfy.submitted:
         delta = graph["1"]["_meta"]["sonder_controls"]
         assert delta["hidden"] == ["steps001"]
         assert delta["seed_modes"] == {"abcd1234": "fixed"}
@@ -1016,12 +963,19 @@ def import_other(name="Detailing"):
 
 
 async def left_mid_batch(world, count=2):
-    """A claimed session whose tab Exited while its takes still generate."""
+    """A claimed session whose tab Exited while its takes still generate: one runs, the
+    others wait."""
     session = await world.open()
     world.runner.note_claim(session.session_id)
-    await world.runner.generate(session, tab_session_id="tab-1", count=count)
+    await world.generate(session, count)
     world.owners.pop(session.session_id)
     return session
+
+
+def work_of(world, session):
+    """``(unfinished runs, waiting jobs)`` as the session's page is told."""
+    status = world.runner.status(session)
+    return len(session.unfinished()), status["jobs"]["waiting"]
 
 
 async def open_pair(world, template_id, tab="tab-2"):
@@ -1036,7 +990,8 @@ def test_an_open_takes_over_a_departed_sessions_unfinished_takes(world):
     async def go():
         old = await left_mid_batch(world, count=3)
         landed = old.runs[0]
-        world.runner.apply_run_finished({"run_token": landed.token, "prompt_id": landed.prompt_id, "outcome": "success"})
+        world.finish(landed)
+        await line_idle(world.line)
         moving = old.unfinished()
         world.events.clear()
         new = await open_pair(world, import_other())
@@ -1045,6 +1000,7 @@ def test_an_open_takes_over_a_departed_sessions_unfinished_takes(world):
     old, new, landed, moving = asyncio.run(go())
     assert old.session_id not in world.runner._sessions
     assert new.runs == moving and all(run.session_id == new.session_id for run in moving)
+    assert len(moving) == 1 and work_of(world, new) == (1, 1)
     assert landed not in new.runs  # already announced where it landed
     # Still tracked: by token, by progress watch, and in the new session's status.
     assert all(world.runner._runs_by_token[run.token] is run for run in moving)
@@ -1053,6 +1009,7 @@ def test_an_open_takes_over_a_departed_sessions_unfinished_takes(world):
     assert snapshot["session_id"] == new.session_id
     assert [run["run_id"] for run in snapshot["runs"]] == [run.run_id for run in moving]
     assert {run["template_name"] for run in snapshot["runs"]} == {"i2va"}
+    assert snapshot["jobs"]["waiting"] == 1
 
 
 @pytest.mark.parametrize("status", ["active", "orphaned"])
@@ -1064,7 +1021,8 @@ def test_a_session_a_tab_still_holds_is_never_absorbed(world, status):
         return old, new
 
     old, new = asyncio.run(go())
-    assert old.session_id in world.runner._sessions and len(old.unfinished()) == 2 and not new.runs
+    assert old.session_id in world.runner._sessions and work_of(world, old) == (1, 1)
+    assert work_of(world, new) == (0, 0) and not new.runs
 
 
 def test_a_reopened_pair_keeps_its_takes_until_its_page_claims_or_the_grace_passes(world):
@@ -1074,15 +1032,15 @@ def test_a_reopened_pair_keeps_its_takes_until_its_page_claims_or_the_grace_pass
         assert (await world.runner.open_session(world.template_id, PROJECT))["session_id"] == old.session_id
         other = import_other()
         first = await open_pair(world, other)
-        kept = (len(old.unfinished()), len(first.runs))
+        kept = (work_of(world, old), work_of(world, first))
         world.owners.pop(first.session_id)
         world.now[0] += sdk_runner.SWITCH_PAIR_GRACE_SEC + 1
         second = await open_pair(world, other)
         return old, first, second, kept
 
     old, first, second, kept = asyncio.run(go())
-    assert kept == (2, 0)
-    assert first is second and len(second.unfinished()) == 2
+    assert kept == ((1, 1), (0, 0))
+    assert first is second and work_of(world, second) == (1, 1)
     assert old.session_id not in world.runner._sessions
 
 
@@ -1094,21 +1052,25 @@ def test_a_claim_since_the_reopen_makes_the_takes_absorbable_at_once(world):
         return old, await open_pair(world, import_other())
 
     old, new = asyncio.run(go())
-    assert len(new.unfinished()) == 2 and old.session_id not in world.runner._sessions
+    assert work_of(world, new) == (1, 1) and old.session_id not in world.runner._sessions
 
 
-def test_a_generate_still_sending_is_never_absorbed(world):
+def test_a_generate_still_being_added_is_never_absorbed(world):
     async def go():
         old = await world.open()
         world.runner.note_claim(old.session_id)
-        gate = asyncio.Event()
-        world.client.on_submit = lambda graph: gate.wait() if len(world.client.submitted) == 1 else None
-        generating = asyncio.create_task(world.runner.generate(old, tab_session_id="tab-1", count=2))
-        for _ in range(500):
-            if old.runs:
-                break
-            await asyncio.sleep(0.005)
-        world.owners.pop(old.session_id)  # Exit while the batch is still submitting
+        await world.generate(old)  # one job already: the session has work to absorb
+        gate, reached = asyncio.Event(), asyncio.Event()
+
+        async def hold(prompt, editor_key):
+            reached.set()
+            await gate.wait()
+            return {}
+
+        world.runner._settings_errors = hold
+        generating = asyncio.create_task(world.runner.generate(old, tab_session_id="tab-1", count=1))
+        await reached.wait()
+        world.owners.pop(old.session_id)  # Exit while the Generate is still being built
         world.now[0] += sdk_runner.SWITCH_PAIR_GRACE_SEC + 1
         other = import_other()
         new = await open_pair(world, other)
@@ -1121,7 +1083,7 @@ def test_a_generate_still_sending_is_never_absorbed(world):
 
     old, again, during = asyncio.run(go())
     assert during == (True, 0)
-    assert len(again.unfinished()) == 2 and all(run.session_id == again.session_id for run in again.runs)
+    assert work_of(world, again) == (1, 1) and all(run.session_id == again.session_id for run in again.runs)
     assert old.session_id not in world.runner._sessions
 
 
@@ -1129,7 +1091,7 @@ def test_absorbed_takes_finish_progress_and_cancel_in_their_new_session(world):
     async def go():
         await left_mid_batch(world)
         new = await open_pair(world, import_other())
-        first, second = new.unfinished()
+        [first] = new.unfinished()
         world.queue.running = [(0, first.prompt_id, {})]
         await asyncio.sleep(sdk_runner.STATUS_MIN_INTERVAL_SEC + 0.05)  # past the open's own snapshot
         world.events.clear()
@@ -1138,6 +1100,8 @@ def test_absorbed_takes_finish_progress_and_cancel_in_their_new_session(world):
         assert world.events and world.events[-1][1]["session_id"] == new.session_id
         world.runner.apply_run_finished({"run_token": first.token, "prompt_id": first.prompt_id, "outcome": "success"})
         landed_event = world.events[-1][1]
+        await line_idle(world.line)
+        [second] = new.unfinished()
         canceled = await world.runner.cancel(new)
         return new, first, second, running, landed_event, canceled
 
@@ -1146,22 +1110,6 @@ def test_absorbed_takes_finish_progress_and_cancel_in_their_new_session(world):
     assert landed_event["session_id"] == new.session_id
     assert next(r for r in landed_event["runs"] if r["run_id"] == first.run_id)["state"] == LANDED
     assert canceled["canceling"] == [second.run_id] and second.cancel_requested
-
-
-def test_absorbed_takes_may_exceed_the_cap_and_generate_waits_under_it(world):
-    async def go():
-        old = await world.open()
-        world.runner.note_claim(old.session_id)
-        for _ in range(2):
-            await world.runner.generate(old, tab_session_id="tab-1", count=8)
-        world.owners.pop(old.session_id)
-        new = await open_pair(world, import_other())
-        await world.runner.generate(new, tab_session_id="tab-2")  # 16 + 1 absorbed would be refused
-        return new
-
-    with pytest.raises(SdkError) as exc:
-        asyncio.run(go())
-    assert exc.value.code == "too_many_runs"
 
 
 def test_an_open_absorbs_before_the_session_cap(world, monkeypatch):
@@ -1173,7 +1121,7 @@ def test_an_open_absorbs_before_the_session_cap(world, monkeypatch):
         return old, new
 
     old, new = asyncio.run(go())
-    assert list(world.runner._sessions) == [new.session_id] and len(new.unfinished()) == 2
+    assert list(world.runner._sessions) == [new.session_id] and work_of(world, new) == (1, 1)
 
 
 def test_a_claim_during_the_owner_read_keeps_the_siblings_takes(world):
@@ -1192,7 +1140,7 @@ def test_a_claim_during_the_owner_read_keeps_the_siblings_takes(world):
         return old, new
 
     old, new = asyncio.run(go())
-    assert old.session_id in world.runner._sessions and len(old.unfinished()) == 2 and not new.runs
+    assert old.session_id in world.runner._sessions and work_of(world, old) == (1, 1) and not new.runs
 
 
 def test_housekeeping_during_a_reopen_never_hands_out_a_dropped_session(world):
@@ -1274,7 +1222,7 @@ def test_generate_names_nodes_missing_since_a_replace(world):
 
     error = asyncio.run(go())
     assert error.code == "missing_nodes" and error.details["missing_nodes"] == ["KSampler"]
-    assert not world.client.submitted
+    assert not world.comfy.submitted
 
 
 # ── Run cutoff Part 1.4: a Generate waits for the session edits made before it ──
@@ -1327,7 +1275,7 @@ def import_uuid():
     return str(uuid.uuid4())
 
 
-def test_a_generate_waits_for_its_session_items_then_submits_stamped_children(world, quick_poll):
+def test_a_generate_waits_for_its_session_items_then_adds_jobs_with_its_stamp(world, quick_poll):
     item = import_uuid()
     page, sub = sealed_page(item)
 
@@ -1339,24 +1287,31 @@ def test_a_generate_waits_for_its_session_items_then_submits_stamped_children(wo
         await until(lambda: session.runs and session.runs[0].waiting == WAITING_CONTROLS)
         waiting = session.runs[0]
         public = waiting.public()
-        # Reserved against the cap: the parent plus one more take.
-        state = (len(session.runs), session.reserved, public["state"], public["waiting"], list(world.client.submitted),
-                 sdk_runs.cutoff_held(sub))
+        # Room for both in the list is held meanwhile.
+        state = (len(session.runs), sum(world.store._rooms.values()), public["state"], public["waiting"],
+                 list(world.comfy.submitted), sdk_runs.cutoff_held(sub))
         # The position was written before the wait.
         position = sdk_templates.read_editor_state(PROJECT)["selection_start"]
+        world.pins.hold = True
         commit_item(page, item)
         result = await task
-        return session, waiting, state, position, result
+        # The jobs stand where the parent stood, in the same message.
+        told = [(len(event["runs"]), event["jobs"]["waiting"]) for alias, event in world.events if alias == PROJECT]
+        [number] = world.pins.asked
+        await asyncio.to_thread(world.pins.keep, number)
+        runs = await world.run_all()
+        return waiting, state, position, result, told, runs
 
-    session, parent, state, position, result = asyncio.run(go())
-    assert state == (1, 1, "submitting", WAITING_CONTROLS, [], 2)
+    parent, state, position, result, told, runs = asyncio.run(go())
+    assert state == (1, 2, "submitting", WAITING_CONTROLS, [], 1)
     assert position == 40
-    assert result["run_ids"][0] == parent.run_id and len(result["run_ids"]) == 2
-    stamps = [graph["1"]["_meta"]["sonder_cutoff"] for graph in world.client.submitted]
-    assert stamps == [{"id": sub, "p": 1, "child": 1}, {"id": sub, "p": 1, "child": 2}]
-    assert parent.token and parent.waiting is None and "waiting" not in parent.public()
-    assert session.reserved == 0 and sdk_runs.cutoff_held(sub) == 0
-    assert [run.state for run in session.runs] == [QUEUED, QUEUED]
+    assert len(result["job_ids"]) == 2 and parent.run_id not in [run.run_id for run in runs]
+    # The click's stamp goes with the timeline all of them read; the sends need none.
+    assert list(world.pins.stamps.values()) == [{"id": sub, "p": 1, "child": 1}]
+    assert [graph["1"]["_meta"]["sonder_cutoff"] for graph in world.comfy.submitted] == [{"p": 0}, {"p": 0}]
+    assert set(told[told.index((1, 0)):]) == {(1, 0), (0, 2)}
+    assert parent.waiting is None and world.store._rooms == {} and sdk_runs.cutoff_held(sub) == 0
+    assert [run.state for run in runs] == [LANDED, LANDED]
 
 
 @pytest.mark.parametrize("category, code", [("controls", "controls_not_saved"), ("workflow switch", "edits_not_saved")])
@@ -1382,7 +1337,7 @@ def test_a_refused_session_item_refuses_the_generate_and_keeps_the_position(worl
     session, error = asyncio.run(go())
     assert error.code == code and error.status == 409
     assert "made before this Generate" in str(error) and "nothing was generated" in str(error)
-    assert world.client.submitted == [] and session.runs == [] and session.reserved == 0
+    assert world.comfy.submitted == [] and session.runs == []
     assert sdk_templates.read_editor_state(PROJECT)["selection_start"] == 40
     # Nothing was bound: the last unhold released the submission.
     assert sdk_runs.cutoff_held(sub) == 0 and sub not in sdk_runs._CUTOFF_SUBMISSIONS
@@ -1391,43 +1346,37 @@ def test_a_refused_session_item_refuses_the_generate_and_keeps_the_position(worl
 def test_a_generate_with_nothing_pending_does_not_wait_or_make_a_parent(world):
     async def go():
         session = await world.open()
-        return await world.runner.generate(session, tab_session_id="tab-1", count=1,
-                                           cutoff={"submission": None, "pending": False})
+        return await world.generate(session, cutoff={"submission": None, "pending": False})
 
     result = asyncio.run(go())
-    assert len(result["run_ids"]) == 1
-    # Part 2.3: still stamped, so the run reads a pin; with no id the server makes
-    # its submission at put.
-    assert world.client.submitted[0]["1"]["_meta"]["sonder_cutoff"] == {"p": 0}
+    assert len(result["job_ids"]) == 1
+    # Part 2.3: still stamped, so its timeline is kept; with no id the server makes the
+    # submission.
+    assert list(world.pins.stamps.values()) == [{"p": 0}]
 
 
-def test_a_generate_count_with_nothing_pending_keeps_the_pages_id_for_one_pin(world):
-    """Part 2.3: with nothing pending the page's pool id stamps every child `{id, p: 0,
-    child}`, and the Generate holds the submission while it submits, so the count
-    shares one run pin even when child 1 ends before child 2 is put."""
+def test_a_generate_count_with_nothing_pending_keeps_the_pages_id_for_one_timeline(world):
+    """Part 2.3: with nothing pending the page's pool id is the Generate's stamp, held
+    until it is bound, and the whole count shares one timeline."""
     sub = sdk_runs.cutoff_hello("", "", ())["ids"][0]
     held = []
-    real_hold = sdk_runs.cutoff_hold
+    real = world.pins.keep_for_job
 
-    def hold(sub_id, count=1):
-        held.append((sub_id, count))
-        return real_hold(sub_id, count)
+    def keep(*args):
+        held.append(sdk_runs.cutoff_held(sub))
+        return real(*args)
+
+    world.pins.keep_for_job = keep
 
     async def go():
         session = await world.open()
-        sdk_runner.sdk_runs.cutoff_hold = hold
-        try:
-            return await world.runner.generate(session, tab_session_id="tab-1", count=3,
-                                               cutoff={"submission": sub, "pending": False})
-        finally:
-            sdk_runner.sdk_runs.cutoff_hold = real_hold
+        return await world.generate(session, 3, cutoff={"submission": sub, "pending": False})
 
     result = asyncio.run(go())
-    assert len(result["run_ids"]) == 3
-    stamps = [prompt["1"]["_meta"]["sonder_cutoff"] for prompt in world.client.submitted]
-    assert stamps == [{"id": sub, "p": 0, "child": n} for n in (1, 2, 3)]
-    assert held == [(sub, 3)]
-    # A page-made id the server never issued is not kept: those children get `{p: 0}`.
+    assert len(result["job_ids"]) == 3
+    assert list(world.pins.stamps.values()) == [{"id": sub, "p": 0, "child": 1}]
+    assert held == [1] and sdk_runs.cutoff_held(sub) == 0
+    # A page-made id the server never issued is not kept: those jobs get `{p: 0}`.
     assert sdk_runner._Cutoff.of({"submission": "page.0f0f", "pending": False}, 0).stamp(1) == {"p": 0}
 
 
@@ -1440,7 +1389,7 @@ def test_an_unconfirmed_channel_id_fails_at_once(world, quick_poll):
         return session, raised.value
 
     session, error = asyncio.run(go())
-    assert error.code == "edits_not_saved" and session.runs == [] and world.client.submitted == []
+    assert error.code == "edits_not_saved" and session.runs == [] and world.comfy.submitted == []
 
 
 @pytest.mark.parametrize("how", ["waiting_only", "cancel_all", "cancel_run"])
@@ -1466,28 +1415,27 @@ def test_cancel_ends_a_waiting_generate_before_it_is_sent(world, quick_poll, how
     session, error, answer = asyncio.run(go())
     assert error.code == "canceled_before_submit"
     assert len(answer["canceling"]) == 1
-    assert world.client.submitted == [] and session.runs == [] and session.reserved == 0
+    assert world.comfy.submitted == [] and session.runs == []
     assert sdk_runs.cutoff_held(sub) == 0
 
 
 def test_leave_anyway_after_the_wait_but_before_the_submit_sends_nothing(world, quick_poll):
-    """Audit finding 5: the wait has ended (`waiting` is None) but child 1 is not sent
-    yet; Leave anyway still cancels it."""
+    """Audit finding 5: the wait has ended (`waiting` is None) but no job is added yet;
+    Leave anyway still cancels it."""
     item = import_uuid()
     page, sub = sealed_page(item)
     seen = {}
 
     async def go():
         session = await world.open()
-        original = world.runner._ensure_proxy
 
-        async def leave_then_proxy():
-            # Between the wait and the submit: the parent no longer waits.
+        async def leave_then_check(prompt, editor_key):
+            # Between the wait and the jobs: the parent no longer waits.
             seen["waiting"] = session.runs[0].waiting
             seen["answer"] = await world.runner.cancel_waiting(session)
-            return await original()
+            return {}
 
-        world.runner._ensure_proxy = leave_then_proxy
+        world.runner._settings_errors = leave_then_check
         task = asyncio.create_task(world.runner.generate(
             session, tab_session_id="tab-1", count=2, cutoff={"submission": sub, "pending": True}))
         await until(lambda: bool(session.runs))
@@ -1499,19 +1447,34 @@ def test_leave_anyway_after_the_wait_but_before_the_submit_sends_nothing(world, 
     session, error = asyncio.run(go())
     assert seen["waiting"] is None and len(seen["answer"]["canceling"]) == 1
     assert error.code == "canceled_before_submit"
-    assert world.client.submitted == [] and session.runs == [] and session.reserved == 0
+    assert world.comfy.submitted == [] and session.runs == []
     assert sdk_runs.cutoff_held(sub) == 0
 
 
 def test_leave_anyway_leaves_submitted_takes_alone(world, quick_poll):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1", count=1)
+        await world.generate(session, 2)
         answer = await world.runner.cancel_waiting(session)
         return session, answer
 
     session, answer = asyncio.run(go())
-    assert answer["canceling"] == [] and not session.runs[0].cancel_requested
+    assert (answer["canceling"], answer["removed"]) == ([], []) and not session.runs[0].cancel_requested
+    assert work_of(world, session) == (1, 1)
+
+
+def test_leave_anyway_removes_jobs_whose_edits_are_not_saved_yet(world):
+    async def go():
+        session = await world.open()
+        await world.generate(session, 2)
+        world.pins.hold = True
+        saving = (await world.generate(session, 2))["job_ids"]
+        answer = await world.runner.cancel_waiting(session)
+        return session, saving, answer
+
+    session, saving, answer = asyncio.run(go())
+    assert answer["removed"] == saving and world.pins.canceled == ["2"]
+    assert work_of(world, session) == (1, 1)
 
 
 def test_another_tabs_claim_ends_the_wait_but_this_tabs_released_claim_does_not(world, quick_poll):
@@ -1542,12 +1505,13 @@ def test_another_tabs_claim_ends_the_wait_but_this_tabs_released_claim_does_not(
         return session, survived, raised.value
 
     session, survived, error = asyncio.run(go())
-    assert len(survived["run_ids"]) == 1
+    assert len(survived["job_ids"]) == 1
     assert error.code == "not_owner"
-    assert len(session.runs) == 1 and len(world.client.submitted) == 1
+    assert len(session.runs) == 1 and len(world.comfy.submitted) == 1
 
 
-def test_waiting_generates_reserve_their_takes_against_the_cap(world, quick_poll):
+def test_waiting_generates_hold_their_room_in_the_list(world, quick_poll, monkeypatch):
+    monkeypatch.setattr("server.job_store.MAX_WAITING", 16)
     first, second = import_uuid(), import_uuid()
     _page1, sub1 = sealed_page(first)
     _page2, sub2 = sealed_page(second)
@@ -1567,8 +1531,8 @@ def test_waiting_generates_reserve_their_takes_against_the_cap(world, quick_poll
         return session, raised.value
 
     session, error = asyncio.run(go())
-    assert error.code == "too_many_runs"
-    assert session.reserved == 0 and session.runs == []
+    assert error.code == "jobs_full"
+    assert world.store._rooms == {} and session.runs == []
 
 
 def test_a_workflow_switch_during_the_wait_refuses_the_generate(world, quick_poll):
@@ -1587,7 +1551,7 @@ def test_a_workflow_switch_during_the_wait_refuses_the_generate(world, quick_pol
         return session, raised.value
 
     session, error = asyncio.run(go())
-    assert error.code == "workflow_changed" and session.runs == [] and world.client.submitted == []
+    assert error.code == "workflow_changed" and session.runs == [] and world.comfy.submitted == []
 
 
 def test_comfyui_does_not_cancel_a_handler_whose_client_left():

@@ -62,9 +62,10 @@ def test_starter_opens_controls_reads_changes_seed_advances_and_generates(starte
         assert view
         st.store_binding_changes(identity, {'binding:abcd1234:value': 27, 'binding:abcd1234:seed_mode': 'increment'},
                                  view['view'])
-        result = await world.runner.generate(session, tab_session_id="tab-1", count=2)
-        assert len(result['run_ids']) == 2
-        assert [p['5']['inputs']['seed'] for p in world.client.submitted] == [27, 28]
+        result = await world.generate(session, count=2)
+        assert len(result['job_ids']) == 2
+        await world.run_all()
+        assert [p['5']['inputs']['seed'] for p in world.comfy.submitted] == [27, 28]
         assert st.read_control_values(identity)['bindings']['abcd1234']['value'] == 29
     try: asyncio.run(scenario())
     finally: world.runner.close()
@@ -84,7 +85,7 @@ def test_secret_cancel_refuses_live_owner_and_wrong_secret_then_cancels_after_de
     monkeypatch.setitem(sys.modules, 'folder_paths', types.SimpleNamespace(get_user_directory=lambda: str(tmp_path)))
     world = World()
     async def scenario():
-        session = await world.open(); await world.runner.generate(session, tab_session_id="tab-1")
+        session = await world.open(); await world.generate(session)
         with pytest.raises(SdkError) as exc:
             await world.runner.cancel_by_secret(session.session_id, session.secret)
         assert exc.value.code == 'not_owner' and not session.runs[0].cancel_requested

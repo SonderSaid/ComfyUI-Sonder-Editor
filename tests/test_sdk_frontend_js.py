@@ -203,10 +203,10 @@ async function refusedGenerate(response) {
 out.generate_restore = {
     not_installed: await refusedGenerate({ status: 409, body: { ok: false, code: "sdk_not_installed" } }),
     not_owner: await refusedGenerate({ status: 409, body: { ok: false, code: "not_owner" } }),
-    busy: await refusedGenerate({ status: 429, body: { ok: false, code: "too_many_runs" } }),
+    busy: await refusedGenerate({ status: 429, body: { ok: false, code: "jobs_full" } }),
+    seeds: await refusedGenerate({ status: 500, body: { ok: false, code: "seeds_not_saved" } }),
     network: await refusedGenerate(new Error("down")),
     refused_workflow: await refusedGenerate({ status: 409, body: { ok: false, code: "generate_refused", problems: [] } }),
-    unconfirmed: await refusedGenerate({ status: 502, body: { ok: false, run_ids: [], error: { code: "submit_failed" } } }),
 };
 {
     const { h, timers, calls, fire } = harness(() => ({ status: 409, body: { ok: false, code: "not_owner" } }));
@@ -403,27 +403,28 @@ out.faces = {
     active_while_sending: gc.generateButtonState([{ state: "submitting" }], { submitting: true }),
     canceling: gc.generateButtonState([{ state: "running", canceling: true }, { state: "queued", canceling: true }]),
     partly_canceling: gc.generateButtonState([{ state: "running", canceling: true }, { state: "queued" }]),
+    // Takes that wait for their turn are no runs yet, and Cancel all covers them.
+    waiting: gc.generateButtonState([], { waiting: 2 }),
+    canceling_with_waiting: gc.generateButtonState([{ state: "running", canceling: true }], { waiting: 1 }),
 };
 out.notices = {
-    ok: gc.generateResultNotice({ ok: true, status: 202, payload: { run_ids: ["a", "b"], error: null } }, 2),
-    partial: gc.generateResultNotice({ ok: true, status: 202, payload: { run_ids: ["a"], error: { error: "ComfyUI did not confirm this run." } } }, 3),
+    ok: gc.generateResultNotice({ ok: true, status: 202, payload: { run_ids: [], job_ids: ["a", "b"], error: null } }),
     refused: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "generate_refused", problems: ["“Seed”: bad.", "“Steps”: worse."] } }, 1),
     not_owner: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "not_owner" } }, 1),
     ended: gc.generateResultNotice({ ok: false, status: 404, payload: { code: "session_ended" } }, 1),
     not_installed: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "sdk_not_installed" } }, 1),
-    proxy_not_installed: gc.generateResultNotice({ ok: false, status: 503, payload: { code: "proxy_not_installed", error: "The comfy-api-proxy package is not installed." } }, 1),
     uninstalling: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "sdk_uninstalling", error: "The Sonder App packages are being removed." } }, 1),
-    busy: gc.generateResultNotice({ ok: false, status: 429, payload: { code: "too_many_runs", error: "Too many takes are already waiting." } }, 1),
-    proxy: gc.generateResultNotice({ ok: false, status: 503, payload: { code: "proxy_unavailable", error: "No free port." } }, 1),
+    full: gc.generateResultNotice({ ok: false, status: 429, payload: { code: "jobs_full", error: "No more than 256 jobs can wait at once." } }),
+    clear_failed: gc.generateResultNotice({ ok: false, status: 429, payload: { code: "jobs_clear_failed", error: "Clear some." } }),
+    unavailable: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "jobs_unavailable", reason: "in_use", error: "Another server." } }),
+    seeds: gc.generateResultNotice({ ok: false, status: 500, payload: { code: "seeds_not_saved", error: "The seeds could not be saved." } }),
     network: gc.generateResultNotice({ ok: false, status: 0, payload: { code: "network", error: "Failed to fetch" } }, 1),
     missing_nodes: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "missing_nodes", error: "This workflow needs nodes that aren't installed: X." } }, 1),
-    submit_failed: gc.generateResultNotice({ ok: false, status: 502, payload: { ok: false, run_ids: [], error: { code: "submit_failed", error: "Invalid prompt." } } }, 1),
-    // ComfyUI's refusal worded per setting by the server (UX pass Phase 5).
-    submit_invalid: gc.generateResultNotice({ ok: false, status: 502, payload: { ok: false, run_ids: [], error: { code: "submit_invalid",
-        error: "ComfyUI didn't accept the run.", problems: ["“Sampler”: “res_2s” isn't one of its choices.", "“Latent · width”: 7 is below its minimum, 16."] } } }, 1),
-    partial_invalid: gc.generateResultNotice({ ok: true, status: 202, payload: { run_ids: ["a"], error: { code: "submit_invalid",
-        error: "ComfyUI didn't accept the run.", problems: ["“Seed”: 99 is above its maximum, 50."] } } }, 2),
-    empty_problems: gc.generateResultNotice({ ok: false, status: 502, payload: { ok: false, run_ids: [], error: { code: "submit_invalid", error: "x", problems: [] } } }, 1),
+    unknown: gc.generateResultNotice({ ok: false, status: 500, payload: {} }),
+    // ComfyUI's own check, worded per setting by the server (UX pass Phase 5).
+    submit_invalid: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "submit_invalid", error: "x",
+        problems: ["“Sampler”: “res_2s” isn't one of its choices.", "“Latent · width”: 7 is below its minimum, 16."] } }),
+    empty_problems: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "submit_invalid", error: "x", problems: [] } }),
 };
 out.clamp = [gc.clampGenerateCount(0), gc.clampGenerateCount(3.4), gc.clampGenerateCount(99), gc.clampGenerateCount("x")];
 
@@ -457,6 +458,21 @@ out.clamp = [gc.clampGenerateCount(0), gc.clampGenerateCount(3.4), gc.clampGener
     const before = calls.length;
     const canceled = await h.generate(1, { signal: aborted.signal });
     out.sync_abort = { code: canceled.payload.code, generated: calls.slice(before).some(c => c.url.endsWith("/generate")) };
+}
+
+{
+    // What the job list or the seed save refused added nothing, also with a 5xx: its
+    // sealed submission is let go. An answer that says nothing keeps it.
+    const cutoff = (await import(new URL("run_cutoff.js", __HOST__))).getRunCutoff();
+    const { seal, release } = cutoff, freed = [];
+    cutoff.seal = () => ({ submission: "s1", pending: false }); cutoff.release = (id) => freed.push(id);
+    out.let_go = {};
+    for (const [name, status, body] of [["seeds", 500, { code: "seeds_not_saved" }], ["list", 500, { code: "jobs_not_saved" }],
+        ["closed", 503, { code: "jobs_unavailable" }], ["full", 429, { code: "jobs_full" }], ["crash", 500, { code: "" }]]) {
+        const { h } = harness(() => ({ status, body: { ok: false, ...body } }));
+        freed.length = 0; await h.generate(1); out.let_go[name] = freed.length;
+    }
+    Object.assign(cutoff, { seal, release });
 }
 
 // ── Generate controls: fake DOM ───────────────────────────────────────────
@@ -557,10 +573,60 @@ function mount(fake, order, before = null) {
     const sending = {disabled:button.disabled,label:button.textContent,cancel:cancelButton.textContent,count:countGroup.children[0].textContent};
     cancelButton.click(); await settle();
     release({ok:true,payload:{run_ids:["b"]}}); await settle();
+    // Sixteen unfinished takes and forty waiting: Generate stays, the list has the limit.
     const sixteen = Array.from({length:16},(_,i)=>({run_id:`cap${i}`,state:"queued"}));
-    fake.emit({seq:2,runs:sixteen});
-    out.side_by_side = {sending,cancels:fake.cancels,capacityDisabled:button.disabled,reason:button.title};
+    fake.emit({seq:2,runs:sixteen,jobs:{waiting:40,total:40,paused:null,running:null}});
+    out.side_by_side = {sending,cancels:fake.cancels,disabled:button.disabled};
+    fake.emit({seq:3,runs:[],jobs:{waiting:1,total:1,paused:{by:"user",code:"",text:""},running:null}});
+    out.side_by_side.waitingOnly = [cancelButton.style.display, cancelButton.textContent];
+    fake.emit({seq:4,runs:[],jobs:null});
+    out.side_by_side.none = cancelButton.style.display;
     controls.destroy();
+}
+{
+    // The jobs' own notices: paused, before the restart, added while paused, and a
+    // failed Resume. One toast each while it stands, gone with its reason.
+    const calls = [], jobs = (waiting, paused, extra = {}) => ({waiting, total: waiting, paused, running: null, notice: null, ...extra});
+    const fake = Object.assign(fakeGenerationHost({seq:0,runs:[],jobs:jobs(3,{by:"restart",code:"",text:""},{total:6,others:2,restarted:3})}), {
+        jobs: { resume: async () => { calls.push("resume"); return {ok:false,payload:{error:"Sonder can't save the job list."}}; },
+                dismissNotice: async () => { calls.push("dismiss"); return {ok:true}; } },
+        generate: async () => ({ok:true,status:202,payload:{run_ids:[],job_ids:["j"],paused:{by:"user",text:""}}}),
+    });
+    for (const n of [...live]) notes.dismiss(n.id);
+    const shown = () => live.filter(n => String(n.source).startsWith("jobs-")).map(n => [n.tier, n.message, n.detail || null, (n.actions || []).map(a => a.label).join()]);
+    const controls = mount(fake, []);
+    out.jobs_notices = {restart: shown()};
+    const id = live.find(n => n.source === "jobs-restart").id;
+    // Two of the page's four are new: only the old ones are "from before the restart".
+    fake.emit({seq:1,runs:[],jobs:jobs(4,{by:"restart",code:"",text:""},{total:5,others:1,restarted:2})});
+    out.jobs_notices.fewer = shown(); out.jobs_notices.same = live.some(n => n.id === id);
+    notes.dismiss(id); fake.emit({seq:2,runs:[],jobs:jobs(1,{by:"restart",code:"",text:""})});
+    out.jobs_notices.closed = shown();
+    // The words behind the message are kept current too; a job of this page that is
+    // being taken back is in the total, and is nobody else's.
+    const why = {by:"sonder",code:"no_gate",text:"why"};
+    fake.emit({seq:2.1,runs:[],jobs:jobs(2,why,{total:4,others:1})}); fake.emit({seq:2.2,runs:[],jobs:jobs(3,why,{total:3,others:0})});
+    out.jobs_notices.current = shown();
+    fake.emit({seq:3,runs:[],jobs:jobs(2,{by:"user",code:"",text:""})});
+    controls.element.children[0].click(); await settle();
+    out.jobs_notices.added = shown();
+    // The same after a restart that left this page nothing: its new jobs are not old.
+    fake.emit({seq:3.1,runs:[],jobs:jobs(2,{by:"restart",code:"",text:""},{total:7,others:5,restarted:0})});
+    out.jobs_notices.addedAfterRestart = shown();
+    await live.find(n => n.source === "jobs-added").actions[0].fn(); await settle();
+    out.jobs_notices.failed = shown(); for (const n of [...live]) if (n.source === "jobs-action") notes.dismiss(n.id);
+    fake.emit({seq:4,runs:[],jobs:jobs(2,{by:"sonder",code:"unreachable",text:"Sonder couldn't reach ComfyUI."})});
+    out.jobs_notices.sonder = shown();
+    fake.emit({seq:5,runs:[],jobs:jobs(2,null)});
+    out.jobs_notices.resumed = shown();
+    fake.emit({seq:6,runs:[],jobs:jobs(0,{by:"sonder",code:"unreachable",text:"x"},{notice:{code:"list_damaged",text:"The job list was damaged."}})});
+    out.jobs_notices.notice = shown();
+    await live.find(n => n.source === "jobs-notice").actions[0].fn(); out.jobs_notices.calls = calls;
+    controls.destroy(); out.jobs_notices.destroyed = shown();
+    // A page opened on jobs that were added after the restart, the list still paused.
+    const later = Object.assign(fakeGenerationHost({seq:0,runs:[],jobs:jobs(2,{by:"restart",code:"",text:""},{total:7,others:5,restarted:0})}), {jobs: fake.jobs});
+    const reopened = mount(later, []);
+    out.jobs_notices.reloaded = shown(); reopened.destroy();
 }
 {
     const fake = fakeGenerationHost({seq:0,runs:[]});
@@ -822,6 +888,7 @@ def test_generate_button_faces(results):
         "submitting": {"generate": "sending", "cancel": "hidden"},
         "active": {"generate": "idle", "cancel": "active"}, "active_while_sending": {"generate": "sending", "cancel": "active"},
         "canceling": {"generate": "idle", "cancel": "canceling"}, "partly_canceling": {"generate": "idle", "cancel": "active"},
+        "waiting": {"generate": "idle", "cancel": "active"}, "canceling_with_waiting": {"generate": "idle", "cancel": "active"},
     }
     assert results["clamp"] == [1, 3, 8, 1]
 
@@ -834,25 +901,41 @@ def test_a_missing_node_refusal_says_so(results):
 def test_refusal_notices_put_the_sentence_in_message_and_the_reason_in_detail(results):
     notices = results["notices"]
     assert notices["ok"] is None
-    assert notices["partial"] == {"tier": "warning", "message": "Only 1 of 3 takes were sent.",
-                                  "detail": "ComfyUI did not confirm this run."}
     assert notices["refused"] == {"tier": "error", "message": "This workflow can't generate yet.",
                                   "detail": "“Seed”: bad.\n“Steps”: worse."}
     assert notices["not_owner"] is None and notices["ended"] is None
     assert notices["not_installed"]["message"] == "The Sonder App packages are not installed."
     assert "Settings → Sonder App" in notices["not_installed"]["detail"]
-    assert notices["proxy_not_installed"] == notices["not_installed"]
     assert notices["uninstalling"]["tier"] == "warning"
     assert notices["uninstalling"]["message"] == "The Sonder App packages are being removed."
-    assert notices["busy"]["tier"] == "warning"
-    assert notices["proxy"] == {"tier": "error", "message": "The Sonder App couldn't connect to ComfyUI.", "detail": "No free port."}
+    assert notices["full"] == {"tier": "warning", "message": "The job list is full.", "detail": "No more than 256 jobs can wait at once."}
+    assert notices["clear_failed"] == {"tier": "warning", "message": "The job list is full.", "detail": "Clear some."}
+    assert notices["unavailable"] == {"tier": "error", "message": "Generate isn't possible right now.", "detail": "Another server."}
+    assert notices["seeds"] == {"tier": "error", "message": "Generate isn't possible right now.", "detail": "The seeds could not be saved."}
     assert notices["network"]["message"] == "Couldn't reach ComfyUI to generate."
-    assert notices["submit_failed"] == {"tier": "error", "message": "ComfyUI didn't accept the run.", "detail": "Invalid prompt."}
-    assert notices["submit_invalid"] == {"tier": "error", "message": "ComfyUI didn't accept the run.",
+    assert notices["unknown"] == {"tier": "error", "message": "Generate didn't start.", "detail": None}
+    assert notices["submit_invalid"] == {"tier": "error", "message": "ComfyUI can't run these settings.",
                                          "detail": "“Sampler”: “res_2s” isn't one of its choices.\n“Latent · width”: 7 is below its minimum, 16."}
-    assert notices["partial_invalid"] == {"tier": "warning", "message": "Only 1 of 2 takes were sent.",
-                                          "detail": "“Seed”: 99 is above its maximum, 50."}
-    assert notices["empty_problems"] == {"tier": "error", "message": "ComfyUI didn't accept the run.", "detail": "x"}
+    assert notices["empty_problems"] == {"tier": "error", "message": "ComfyUI can't run these settings.", "detail": None}
+
+
+def test_the_jobs_say_why_they_wait(results):
+    n = results["jobs_notices"]
+    more = "2 jobs of other pages and projects will start too."
+    assert n["restart"] == [["warning", "3 jobs are waiting from before the restart", more, "Resume"]]
+    # The same toast counts down, and one the user closed stays closed.
+    assert n["fewer"] == [["warning", "2 jobs are waiting from before the restart",
+                           "1 job of other pages and projects will start too.", "Resume"]] and n["same"] is True
+    assert n["closed"] == []
+    assert n["current"] == [["error", "Jobs are paused", "why", "Resume"]]
+    assert n["added"] == n["addedAfterRestart"] == [["warning", "Added. Jobs are paused.", None, "Resume"]]
+    assert n["reloaded"] == [["warning", "Jobs are paused since the restart",
+                              "5 jobs of other pages and projects will start too.", "Resume"]]
+    assert ["error", "Couldn't resume the jobs.", "Sonder can't save the job list.", ""] in n["failed"]
+    assert ["error", "Jobs are paused", "Sonder couldn't reach ComfyUI.", "Resume"] in n["sonder"]
+    assert n["resumed"] == []
+    assert n["notice"] == [["warning", "The job list was damaged.", None, "Dismiss"]]  # nothing waits: no pause to tell
+    assert n["calls"] == ["resume", "dismiss"] and n["destroyed"] == []
 
 
 def test_generate_controls_drive_the_host(results):
@@ -898,7 +981,7 @@ def test_generate_keeps_edits_it_did_not_save(results):
     assert restore["network"]["unsaved"] is True and restore["network"]["timers"] == 0
     # Saved by the server before it refused the workflow or tried to submit.
     assert restore["refused_workflow"]["unsaved"] is False
-    assert restore["unconfirmed"]["unsaved"] is False
+    assert restore["seeds"]["unsaved"] is False
 
 
 def test_a_refused_save_keeps_its_edits_unless_they_were_invalid(results):
@@ -1031,14 +1114,19 @@ def test_failure_details_survive_newer_snapshots_and_fetch_once(results):
     assert results["failure_detail"] == {"reads": 1, "detail": "The run failed.\nValueError: private detail"}
 
 
-def test_generate_and_cancel_are_independent_with_capacity_feedback(results):
+def test_generate_and_cancel_are_independent_and_nothing_waits_for_a_free_place(results):
     assert results["side_by_side"]["sending"] == {"disabled": True, "label": "Sending…", "cancel": "Cancel all", "count": "×1"}
     assert results["side_by_side"]["cancels"] == 1
-    assert results["side_by_side"]["capacityDisabled"] is True
-    assert "16" in results["side_by_side"]["reason"]
+    assert results["side_by_side"]["disabled"] is False
+    assert results["side_by_side"]["waitingOnly"][1] == "Cancel all" and results["side_by_side"]["waitingOnly"][0] != "none"
+    assert results["side_by_side"]["none"] == "none"
     assert results["trimmed"] == {"live": 1, "verb": "Running", "landed": [49]}
     assert results["canceled_saved"] is True
     assert results["canceled_notice"] == {"tier": "info", "message": "Canceled before it was sent."}
+
+
+def test_a_generate_the_list_refused_lets_its_submission_go(results):
+    assert results["let_go"] == {"seeds": 1, "list": 1, "closed": 1, "full": 1, "crash": 0}
 
 
 def test_generate_sends_in_the_click_task_and_cancel_reaches_the_server(results):

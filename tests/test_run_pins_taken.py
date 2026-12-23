@@ -1200,3 +1200,141 @@ def test_a_take_landed_since_joins_a_job(jobs_world, monkeypatch):
     prompt = _job_prompt(mods)
     mods.queue.put(_entry(JOB, prompt))
     assert _start(mods, prompt, JOB, monkeypatch) == {"user-clip": 0, "the-take-before": 24}
+
+
+def test_the_list_hears_what_a_generate_waits_for(keeps):
+    page = hello()
+    pid, sub = page["page_id"], page["ids"][0]
+    runs.cutoff_items(pid, sub, [item(eid()), item(eid())])
+    assert run_cutoff.keep_waiting("7") is None
+    _keep([], stamp={"id": sub, "p": 1})
+    assert run_cutoff.keep_waiting("7") is None  # not looked at yet
+    work()
+    waits = run_cutoff.keep_waiting("7")
+    assert waits["left"] == 2 and "2" in waits["text"]
+    run_cutoff.cancel_keep("7")
+    work()
+    assert run_cutoff.keep_waiting("7") is None
+
+
+# -- jobs and the Render Queue: decision 7 of Plan D, "as a queued run does today" -----------
+
+@pytest.fixture
+def queue_world(jobs_world, monkeypatch):
+    """The jobs of one Generate with ``i1``…``i3`` waiting in the Render Queue at its click.
+    ``run()`` executes the next one and returns the frames it rendered."""
+    mods = jobs_world
+
+    def edit(change):
+        live = mods.pm.load_project(mods.project_dir)
+        change(live)
+        mods.pm.save_project(live)
+
+    def queued(item_id, start, **extra):
+        return mods.state.GenerationJob(job_id=item_id, scene_id="scene-1", selection_start=start,
+                                        selection_end=start + 8, scene_width=32, scene_height=32, scene_fps=24.0,
+                                        **extra)
+    edit(lambda live: live.generation_queue.extend([queued("i1", 0), queued("i2", 8), queued("i3", 16)]))
+    name = mods.pins.new_kept_name("0123456789ab", 2)
+    mods.cutoff.keep_for_job("2", EDITOR, mods.folder, {"p": 0}, name,
+                             lambda kept, error: mods.kept.append((kept, error)) or True)
+    mods.cutoff.pin_work_once()
+    rendered, tries = [], []
+    real_render = mods.editor.SonderEditor._render_scene_frames
+
+    def render(self, proj, scene, start, end, **kwargs):
+        rendered.append((start, end))
+        return real_render(self, proj, scene, start, end, **kwargs)
+    monkeypatch.setattr(mods.editor.SonderEditor, "_render_scene_frames", render)
+
+    def run(ends="completed"):
+        tries.append(1)
+        prompt_id, token = str(uuid.uuid4()), uuid.uuid4().hex
+        _register(mods, prompt_id, token, mods.kept[1][0])
+        prompt = _job_prompt(mods, token)
+        prompt["9"]["inputs"]["mark_queue_complete"] = True
+        mods.queue.put(_entry(prompt_id, prompt))
+        entry, item_id = mods.queue.get()
+        mods.cutoff.pin_work_once()
+        rendered.clear()
+        mods.editor.SonderEditor().execute(
+            project=mods.folder, project_name="Ignored", fps=24.0, width=32, height=32, scene_id="scene-1",
+            selection_start=0, selection_end=24, prompt=prompt, unique_id=EDITOR)
+        took = [q.job_id for q in statuses("running")]
+        if ends == "completed":  # what the Save does with the item its run took
+            edit(lambda live: [setattr(q, "status", "completed") for q in live.generation_queue
+                               if q.job_id in took])
+        if ends != "killed":
+            mods.queue.task_done(item_id, {}, status=types.SimpleNamespace(
+                status_str="success", completed=True, messages=[]))
+        assert len(took) <= 1
+        return (took or ["selection"])[0], rendered[-1]
+
+    def statuses(state):
+        return [q for q in mods.pm.load_project(mods.project_dir).generation_queue if q.status == state]
+    mods.edit, mods.run, mods.queued, mods.statuses = edit, run, queued, statuses
+    return mods
+
+
+def test_jobs_take_the_items_in_order_and_then_the_selection(queue_world):
+    assert [queue_world.run()[0] for _ in range(5)] == ["i1", "i2", "i3", "selection", "selection"]
+    assert [q.job_id for q in queue_world.statuses("completed")] == ["i1", "i2", "i3"]
+
+
+def test_with_no_items_a_job_renders_the_selection_of_its_click(jobs_world, monkeypatch):
+    # The same job as above, from the list made before anything was queued.
+    mods = jobs_world
+    live = mods.pm.load_project(mods.project_dir)
+    live.generation_queue.append(mods.state.GenerationJob(job_id="later", scene_id="scene-1", selection_end=8))
+    mods.pm.save_project(live)
+    _register(mods)
+    prompt = _job_prompt(mods)
+    mods.queue.put(_entry(JOB, prompt))
+    assert _start(mods, prompt, JOB, monkeypatch) == {"user-clip": 0}
+    assert [q.status for q in mods.pm.load_project(mods.project_dir).generation_queue] == ["pending"]
+
+
+def test_a_restart_during_a_job_gives_its_item_back(queue_world):
+    mods = queue_world
+    assert mods.run()[0] == "i1"
+    assert mods.run(ends="killed")[0] == "i2"  # the process dies: its claim is saved, its lease is gone
+    mods.runs.reset_for_tests()
+    mods.queue.currently_running.clear()
+    assert [mods.run()[0] for _ in range(3)] == ["i2", "i3", "selection"]
+
+
+def test_a_restart_after_a_take_landed_takes_the_next_item(queue_world):
+    # The one case of a job that runs twice: its take is there, so the item is gone.
+    mods = queue_world
+    assert mods.run()[0] == "i1"
+    mods.runs.reset_for_tests()
+    assert mods.run()[0] == "i2"
+
+
+def test_items_changed_after_the_click(queue_world):
+    mods = queue_world
+
+    def change(live):
+        one, two, three = live.generation_queue
+        two.selection_start, two.selection_end = 40, 48  # edited: runs with what it had
+        live.generation_queue[:] = [mods.queued("new", 30), three, two]  # added, reordered, i1 removed
+    mods.edit(change)
+    assert [mods.run() for _ in range(3)] == [("i2", (8, 16)), ("i3", (16, 24)), ("selection", (0, 24))]
+    assert [q.job_id for q in mods.statuses("pending")] == ["new"]
+
+
+def test_items_a_canvas_run_took_are_passed_over(queue_world):
+    mods = queue_world
+    mods.edit(lambda live: setattr(live.generation_queue[0], "status", "completed"))
+    assert [mods.run()[0] for _ in range(3)] == ["i2", "i3", "selection"]
+
+
+def test_a_failed_item_stays_failed_and_run_again_takes_the_next(queue_world):
+    mods = queue_world
+    assert mods.run()[0] == "i1"
+
+    def fail(live):
+        live.generation_queue[1].status = "failed"
+    mods.edit(fail)  # the second job's item failed with it
+    assert mods.run()[0] == "i3"
+    assert [q.job_id for q in mods.statuses("failed")] == ["i2"]

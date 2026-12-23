@@ -12,6 +12,7 @@ owner tab.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import logging
 import os
@@ -22,7 +23,8 @@ from aiohttp import web
 from . import control_descriptors, launcher_state, model_requirements, run_output_routes, sdk_install, sdk_proxy, sdk_runs, sdk_templates, write_request
 from .request_locality import is_loopback_request, local_only_response
 from .sdk_install import install_state
-from .sdk_runner import SdkError, await_template_io, get_runner
+from .job_store import JobStoreError
+from .sdk_runner import SdkError, await_template_io, get_runner, job_error
 
 logger = logging.getLogger("sonder_editor")
 
@@ -124,12 +126,13 @@ def register_sdk_routes(
     routes,
     *,
     resolve_project: Callable[[str], Awaitable[tuple[str, list]]],
+    locate_project: Callable[[str], Awaitable[str]] | None = None,
     remember_event_loop: Callable[[], None],
     pending_jobs: Callable[[str], Awaitable[int]] | None = None,
     projects_dir: Callable[[], str] = lambda: "",
     app=None,
 ) -> None:
-    runner = get_runner(resolve_project=resolve_project)
+    runner = get_runner(resolve_project=resolve_project, locate_project=locate_project)
 
     def write_shortcut() -> str:
         return sdk_install.write_shortcut(projects_dir(), _upstream_or_empty())
@@ -151,6 +154,11 @@ def register_sdk_routes(
 
         app.on_startup.append(refresh_shortcut)
 
+        app.on_startup.append(runner.line.start)
+        app.on_cleanup.append(runner.line.stop)
+        # Standalone ComfyUI skips cleanup on Ctrl-C.
+        atexit.register(runner.line.store.close)
+
     def handle(func):
         async def wrapper(request: web.Request) -> web.StreamResponse:
             remember_event_loop()
@@ -160,6 +168,8 @@ def register_sdk_routes(
                 return _template_error(exc)
             except SdkError as exc:
                 return _sdk_error(exc)
+            except JobStoreError as exc:
+                return _sdk_error(job_error(exc))
             except Exception:
                 logger.exception("Sonder App route %s failed", request.path)
                 return web.json_response({"ok": False, "code": "internal", "error": "Something went wrong."}, status=500)
@@ -235,7 +245,6 @@ def register_sdk_routes(
             if not await runner.wait_idle(UNINSTALL_DRAIN_SEC) or runner.has_unfinished_runs():
                 return _refused(sdk_install.InstallRefused(
                     "Takes are still generating. Wait for them or cancel them, then uninstall.", "runs_active"))
-            await runner.aclose_clients()
             job = sdk_install.launch_job("uninstall", lambda: sdk_install.uninstall(
                 stop_proxy=sdk_proxy.stop_owned_proxy,
                 proxy_running_elsewhere=proxy_running_elsewhere,
@@ -446,7 +455,7 @@ def register_sdk_routes(
             # Generate with pending edits waits for the session's before it builds.
             cutoff=body.get("cutoff"),
         )
-        return web.json_response(result, status=202 if result.get("run_ids") else 502)
+        return web.json_response(result, status=202)
 
     @routes.post("/sonder-editor/sdk/session/{session_id}/branch")
     @handle
@@ -465,6 +474,70 @@ def register_sdk_routes(
             cutoff=body.get("cutoff"),
         )
         return web.json_response(result, status=202 if result.get("run_ids") else 502)
+
+    # ── Jobs (`job_line`): one list for all projects of this server ──────────
+
+    def _ids(body: dict) -> list:
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not all(isinstance(job_id, str) for job_id in ids):
+            raise SdkError("Which jobs?", "invalid_ids")
+        return ids
+
+    async def _open_list() -> None:
+        status = await runner.line.ensure_open()
+        if not status["ok"]:
+            raise SdkError(status["text"], "jobs_unavailable", 503, reason=status["code"])
+
+    @routes.get("/sonder-editor/sdk/jobs")
+    @handle
+    async def api_sdk_jobs(request: web.Request) -> web.Response:
+        """The jobs, or with ``?summary=1`` how many. A list that cannot be used says why."""
+        from .routes import _same_origin_request, _cross_origin_blocked_response
+        if not _same_origin_request(request):
+            return _cross_origin_blocked_response(request)
+        await runner.line.ensure_open()
+        answer = runner.line.listing(summary=request.query.get("summary") == "1")
+        return web.json_response({**answer, "output_runs": runner.output_runs()}, headers={"Cache-Control": "no-store"})
+
+    @routes.post("/sonder-editor/sdk/jobs/{action}")
+    @handle
+    async def api_sdk_jobs_action(request: web.Request) -> web.Response:
+        """``cancel``, ``remove`` and ``retry`` take the ids the user saw, so a job added
+        since is never touched."""
+        action = request.match_info.get("action", "")
+        body = await _json_body(request)
+        await _open_list()
+        line = runner.line
+        if action == "pause":
+            await line.pause()
+        elif action == "resume":
+            await line.resume()
+        elif action == "dismiss":
+            await await_template_io(line.store.dismiss_notice)
+        elif action == "cancel":
+            return web.json_response({"ok": True, **await line.cancel(_ids(body))})
+        elif action == "retry":
+            return web.json_response({"ok": True, "renamed": await line.retry(_ids(body))})
+        elif action == "remove":
+            result = await line.remove(_ids(body))
+            if result["running"] and not result["removed"]:
+                raise SdkError("This job has already started.", "job_running", 409)
+            return web.json_response({"ok": True, **result})
+        else:
+            raise SdkError("No such action.", "invalid_action", 404)
+        return web.json_response({"ok": True})
+
+    @routes.post("/sonder-editor/sdk/jobs/{job_id}/move")
+    @handle
+    async def api_sdk_move_job(request: web.Request) -> web.Response:
+        """Before another job, or last (``before: null``)."""
+        body = await _json_body(request)
+        before = body.get("before")
+        if before is not None and not isinstance(before, str):
+            raise SdkError("Before which job?", "invalid_ids")
+        await _open_list()
+        await runner.line.move(request.match_info.get("job_id", ""), before)
+        return web.json_response({"ok": True})
 
     # ── Observed run outputs (shared builders in run_output_routes) ──────────
 

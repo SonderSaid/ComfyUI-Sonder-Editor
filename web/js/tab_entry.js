@@ -655,10 +655,10 @@ async function runSdkTab() {
     async function appExitDone({ leftAnyway = false, unconfirmed = [], told = [] } = {}) {
         let canceled = false;
         if (leftAnyway) {
-            // Runs already submitted keep going; only Generates waiting for edits stop (R6).
+            // Takes already added keep going; only what waits for edits stops (R6).
             const result = await Promise.race([host.cancelWaiting({ keepalive: true }),
                 new Promise(resolve => setTimeout(() => resolve(null), 1500))]);
-            canceled = Array.isArray(result?.payload?.canceling) && result.payload.canceling.length > 0;
+            canceled = [result?.payload?.canceling, result?.payload?.removed].some(ids => Array.isArray(ids) && ids.length > 0);
         }
         const edits = [
             ...(Array.isArray(told) ? told : []).map(toldText),

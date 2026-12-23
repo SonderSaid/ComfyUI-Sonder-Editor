@@ -6,8 +6,10 @@
 // server's run records add the stage, count and receipt.
 //
 // Module contract: the host (`generationHost`) owns state and networking —
-// `subscribe(fn)`, `activeRuns()`, `generate(count, opts)`, `cancelAll()`, and
-// optionally `subscribeRunFeedback(fn)`, `refreshStatus()`, `details`.
+// `subscribe(fn)`, `activeRuns()`, `generate(count, opts)`, `cancelAll()`, `jobs`
+// (`jobs_client.js`), and optionally `subscribeRunFeedback(fn)`, `refreshStatus()`,
+// `details`. A Generate's takes are jobs of the server's list, sent to ComfyUI one at a
+// time: a status names this page's waiting ones in `jobs`, beside its `runs`.
 // This module owns the DOM and listeners and returns `destroy()`.
 
 import {
@@ -18,11 +20,11 @@ import {
     notifyWarning,
 } from "./editor_notifications.js";
 import { EDITOR_COLORS as COLORS, FONT, TYPE, setButtonDisabled } from "./editor_theme.js";
+import { createJobsNotice } from "./jobs_notice.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
 import { runLog } from "./run_log.js";
 
 export const GENERATE_MAX_COUNT = 8;
-export const GENERATE_MAX_UNFINISHED = 16;
 
 const UNFINISHED_STATES = new Set(["submitting", "unconfirmed", "queued", "running", "finishing"]);
 
@@ -31,34 +33,23 @@ export function clampGenerateCount(value) {
 }
 
 // Pure: which face the button shows for a status snapshot.
-export function generateButtonState(runs, { submitting = false, count = 1 } = {}) {
+export function generateButtonState(runs, { submitting = false, waiting = 0 } = {}) {
     const active = (runs || []).filter((run) => UNFINISHED_STATES.has(String(run?.state || "")));
     return {
-        generate: submitting ? "sending" : active.length + count > GENERATE_MAX_UNFINISHED ? "full" : "idle",
-        cancel: !active.length ? "hidden" : active.every(run => run.canceling) ? "canceling" : "active",
+        generate: submitting ? "sending" : "idle",
+        cancel: waiting > 0 ? "active" : !active.length ? "hidden" : active.every(run => run.canceling) ? "canceling" : "active",
     };
 }
 
-// Pure: the notification for a Generate request the server refused or only
-// partly accepted, or null when nothing needs saying.
-export function generateResultNotice(result, requested) {
+// Pure: the notification for a Generate request the server refused, or null when
+// nothing needs saying. Its takes are added together or not at all.
+export function generateResultNotice(result) {
+    if (result?.ok) return null;
     const payload = result?.payload || {};
     const code = String(payload.code || "");
-    // ComfyUI's refusal worded per setting by the server (submit_invalid), one per line.
-    const failure = payload.error && typeof payload.error === "object" ? payload.error : null;
-    const refused = Array.isArray(failure?.problems) ? failure.problems.filter(p => typeof p === "string" && p) : [];
-    if (result?.ok) {
-        const submitted = Array.isArray(payload.run_ids) ? payload.run_ids.length : 0;
-        if (payload.error && submitted < requested) {
-            return {
-                tier: "warning",
-                message: `Only ${submitted} of ${requested} takes were sent.`,
-                detail: refused.length ? refused.join("\n") : payload.error?.error || null,
-            };
-        }
-        return null;
-    }
-    if (refused.length) return { tier: "error", message: "ComfyUI didn't accept the run.", detail: refused.join("\n") };
+    const lines = (Array.isArray(payload.problems) ? payload.problems : []).filter(p => typeof p === "string" && p).join("\n") || null;
+    // ComfyUI's own check, worded per setting by the server.
+    if (code === "submit_invalid") return { tier: "error", message: "ComfyUI can't run these settings.", detail: lines };
     if (code === "not_owner" || code === "session_ended") return null; // the page blocker says it
     if (code === "canceled_before_submit") return { tier: "info", message: "Canceled before it was sent." };
     // An edit made before the click was not saved (Run cutoff Part 1.4): the
@@ -68,13 +59,12 @@ export function generateResultNotice(result, requested) {
             ? payload.error : "An edit made before this Generate was not saved, so nothing was generated." };
     }
     if (code === "generate_refused") {
-        const problems = Array.isArray(payload.problems) ? payload.problems : [];
-        return { tier: "error", message: "This workflow can't generate yet.", detail: problems.join("\n") || null };
+        return { tier: "error", message: "This workflow can't generate yet.", detail: lines };
     }
     if (code === "missing_nodes") {
         return { tier: "error", message: "This workflow needs nodes that aren't installed.", detail: payload.error || null };
     }
-    if (code === "sdk_not_installed" || code === "proxy_not_installed") {
+    if (code === "sdk_not_installed") {
         return {
             tier: "error",
             message: "The Sonder App packages are not installed.",
@@ -88,17 +78,16 @@ export function generateResultNotice(result, requested) {
     if (code === "workflow_changed" || code === "workflow_switching") {
         return { tier: "warning", message: "The workflow changed before this Generate was sent.", detail: "Nothing was generated. Generate again on the workflow now shown." };
     }
-    if (code === "too_many_runs") {
-        return { tier: "warning", message: "Too many takes are already waiting.", detail: payload.error || null };
+    if (code === "jobs_full" || code === "jobs_clear_failed") {
+        return { tier: "warning", message: "The job list is full.", detail: payload.error || null };
+    }
+    if (code === "seeds_not_saved" || code.startsWith("jobs_")) {
+        return { tier: "error", message: "Generate isn't possible right now.", detail: payload.error || null };
     }
     if (code === "network") {
         return { tier: "error", message: "Couldn't reach ComfyUI to generate.", detail: payload.error || null };
     }
-    if (result?.status === 503) {
-        return { tier: "error", message: "The Sonder App couldn't connect to ComfyUI.", detail: payload.error || null };
-    }
-    const nested = payload.error && typeof payload.error === "object" ? payload.error.error : payload.error;
-    return { tier: "error", message: "ComfyUI didn't accept the run.", detail: nested || code || null };
+    return { tier: "error", message: "Generate didn't start.", detail: payload.error || code || null };
 }
 
 function notifyTier(notice, opts = {}) {
@@ -134,7 +123,9 @@ export function createGenerateControls({
     let pendingGenerate = null;
     let destroyed = false;
     let latestRuns = [];
+    let waitingJobs = 0;
     let primed = false;
+    const jobsNotice = host.jobs ? createJobsNotice({ notify, client: host.jobs }) : null;
     // The App's runs drive the shared notice; a record joins its run by prompt
     // id, so any record with App run ids is kept (the driver shows only this
     // session's runs).
@@ -164,7 +155,7 @@ export function createGenerateControls({
     const button = makeButton("Generate", "", buttonOptions.primary, "white-space:nowrap;");
     button.type = "button";
     setVariant(button, "primary");
-    const cancelButton = makeButton("Cancel all", "Stop every take that is still queued or running", buttonOptions.secondary, "white-space:nowrap;");
+    const cancelButton = makeButton("Cancel all", "Stop every take that is still waiting or running", buttonOptions.secondary, "white-space:nowrap;");
     cancelButton.type = "button";
     setVariant(cancelButton, "secondary");
 
@@ -196,18 +187,17 @@ export function createGenerateControls({
     function render() {
         if (destroyed) return;
         countLabel.textContent = `×${count}`;
-        const state = generateButtonState(latestRuns, { submitting, count });
+        const state = generateButtonState(latestRuns, { submitting, waiting: waitingJobs });
         button.textContent = state.generate === "sending" ? "Sending…" : "Generate";
         // A Sonder App workflow switch in flight: the click would land on neither.
         setButtonDisabled(button, state.generate !== "idle" || !!host.switching);
         const takes = count === 1 ? "one take" : `${count} takes`;
-        button.title = state.generate === "sending" ? "Sending the takes to ComfyUI"
-            : state.generate === "full" ? `Only ${GENERATE_MAX_UNFINISHED} takes may be unfinished. Lower the count, wait, or cancel some.`
+        button.title = state.generate === "sending" ? "Adding the takes to the jobs"
             : `Run this workflow for ${takes} of the current selection`;
         cancelButton.style.display = state.cancel === "hidden" ? "none" : "";
         cancelButton.textContent = state.cancel === "canceling" ? "Canceling…" : "Cancel all";
         cancelButton.title = state.cancel === "canceling" ? "Waiting for ComfyUI to stop the takes"
-            : "Stop every take that is still queued or running";
+            : "Stop every take that is still waiting or running";
     }
 
     const unsubscribe = host.subscribe((status) => {
@@ -215,14 +205,17 @@ export function createGenerateControls({
         latestRuns = Array.isArray(status?.runs) ? status.runs : [];
         // The first snapshot (a reload, a reopen) reports finished runs that
         // were already announced, or that ended while nobody was looking.
-        feedback.applyAppRuns(latestRuns, { primed });
+        const jobs = status?.jobs || null;
+        waitingJobs = Number(jobs?.waiting) || 0;
+        feedback.applyAppRuns(latestRuns, { primed, jobs });
+        jobsNotice?.apply(jobs);
         if (status && Number(status.seq) >= 0) primed = true;
         render();
     });
 
     button.addEventListener("click", async () => {
         if (destroyed) return;
-        const state = generateButtonState(latestRuns, { submitting, count });
+        const state = generateButtonState(latestRuns, { submitting });
         if (state.generate !== "idle") return;
         submitting = true;
         pendingGenerate = new AbortController();
@@ -235,7 +228,8 @@ export function createGenerateControls({
             // Nothing is awaited before generate(): it seals the edits made before
             // this click in this task, and the server waits for them (Run cutoff Part 1.4).
             const result = await host.generate(requested, { renderCacheMaxBytes: renderCacheMaxBytes(), signal: pendingGenerate.signal, templateId });
-            notifyTier(generateResultNotice(result, requested));
+            if (result?.ok && result.payload?.paused) jobsNotice?.added(result.payload.paused);
+            notifyTier(generateResultNotice(result));
         } catch (err) {
             notifyError("Generate failed.", { detail: String(err?.message || err), source: "sdk-generate-request" });
         } finally {
@@ -260,6 +254,11 @@ export function createGenerateControls({
                     detail: result?.payload?.error || code || null,
                     source: "sdk-cancel",
                 });
+            } else if (result?.payload?.saved === false) {
+                notifyWarning("Sonder couldn't save that these jobs were canceled.", {
+                    detail: "They may come back after a restart. They wait for Resume then.",
+                    source: "sdk-cancel",
+                });
             }
         } catch (err) {
             notifyError("Couldn't cancel the takes.", { detail: String(err?.message || err), source: "sdk-cancel" });
@@ -275,6 +274,7 @@ export function createGenerateControls({
             unsubscribe();
             unsubscribeFeedback();
             feedback.destroy();
+            jobsNotice?.destroy();
         },
     };
 }

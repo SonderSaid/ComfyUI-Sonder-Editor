@@ -558,13 +558,6 @@ def _client(user_dir, monkeypatch, runner_has_runs=False):
                                    projects_dir=lambda: str(user_dir / "output" / "sonder-projects"))
     runner = sdk_runner.get_runner()
     monkeypatch.setattr(runner, "has_unfinished_runs", lambda: runner_has_runs)
-    closed = []
-
-    async def aclose():
-        closed.append(1)
-
-    monkeypatch.setattr(runner, "aclose_clients", aclose)
-    started.closed = closed
     app = web.Application()
     app.add_routes(routes)
     return TestClient(TestServer(app)), started
@@ -599,7 +592,7 @@ def test_uninstall_is_refused_while_takes_are_generating(user_dir, monkeypatch):
         async with client:
             resp = await client.post("/sonder-editor/sdk/uninstall", headers={"Host": "127.0.0.1:8888"})
             assert resp.status == 409 and (await resp.json())["code"] == "runs_active"
-        assert started == [] and started.closed == []
+        assert started == []
         # The reservation was given back: nothing is marked, and a job can start.
         assert sdk_install.uninstall_running() is False and sdk_install.job_snapshot()["state"] == "idle"
         assert not sdk_install._busy.locked()
@@ -607,13 +600,13 @@ def test_uninstall_is_refused_while_takes_are_generating(user_dir, monkeypatch):
     asyncio.run(run())
 
 
-def test_uninstall_closes_the_clients_and_launches_while_reserved(user_dir, monkeypatch):
+def test_uninstall_launches_while_reserved(user_dir, monkeypatch):
     async def run():
         client, started = _client(user_dir, monkeypatch)
         async with client:
             resp = await client.post("/sonder-editor/sdk/uninstall", headers={"Host": "127.0.0.1:8888"})
             assert resp.status == 202
-        assert started == [("uninstall", True)] and started.closed == [1]
+        assert started == [("uninstall", True)]
 
     asyncio.run(run())
 
@@ -665,13 +658,15 @@ def test_startup_refreshes_the_shortcut_through_the_app(user_dir, monkeypatch):
     monkeypatch.setattr(sdk_install, "refresh_shortcut", lambda projects, upstream: calls.append((projects, upstream)))
     monkeypatch.setattr(sdk_routes, "_upstream_or_empty", lambda: "http://127.0.0.1:8888")
     sdk_runner.reset_runner_for_tests()
-    app = types.SimpleNamespace(on_startup=[])
+    app = types.SimpleNamespace(on_startup=[], on_cleanup=[])
     sdk_routes.register_sdk_routes(types.SimpleNamespace(get=lambda *a, **k: (lambda f: f), post=lambda *a, **k: (lambda f: f),
                                                          put=lambda *a, **k: (lambda f: f), patch=lambda *a, **k: (lambda f: f),
                                                          delete=lambda *a, **k: (lambda f: f)),
                                    resolve_project=lambda p: None, remember_event_loop=lambda: None,
                                    projects_dir=lambda: "P", app=app)
-    assert len(app.on_startup) == 1
+    # The Sonder App's jobs are opened and closed with the server too.
+    line = sdk_runner.get_runner().line
+    assert app.on_startup[1:] == [line.start] and app.on_cleanup == [line.stop]
     asyncio.run(app.on_startup[0](app))
     assert calls == [("P", "http://127.0.0.1:8888")]
 

@@ -6,6 +6,11 @@
 //
 // A run is { key, promptId, title, progress, startedAt, lines }, a result
 // { key, promptId, kind, tier, title, endedAt, lines }.
+//
+// The Sonder App's jobs run one at a time, and between two of them nothing is active.
+// `waiting` counts the page's jobs that still wait (behind the followed row, when that
+// stands for the next one); `more` says that one of them comes next, so the batch is
+// not over. Both change in the same step as a result.
 
 export const RESULTS_KEPT = 10;
 
@@ -13,7 +18,7 @@ export function createRunLog() {
     const listeners = new Set();
     // `active`: the followed run, then those after it. `elsewhere`: how many went on
     // in a workflow this page no longer follows. `results`: newest first.
-    let state = { active: [], elsewhere: 0, results: [] };
+    let state = { active: [], elsewhere: 0, results: [], waiting: 0, more: false };
 
     function set(next) {
         state = next;
@@ -26,20 +31,21 @@ export function createRunLog() {
     return {
         state: () => state,
         /** The unfinished runs, as they are now. */
-        publish(active, elsewhere = 0) {
-            if (!active.length && !state.active.length && elsewhere === state.elsewhere) return;
-            set({ ...state, active, elsewhere });
+        publish(active, elsewhere = 0, { waiting = 0, more = false } = {}) {
+            if (!active.length && !state.active.length && elsewhere === state.elsewhere
+                && waiting === state.waiting && more === state.more) return;
+            set({ ...state, active, elsewhere, waiting, more });
         },
         /** A run ended with something to look up. */
-        ended(result) {
+        ended(result, { waiting = 0, more = false } = {}) {
             set({
-                ...state,
+                ...state, waiting, more,
                 active: without(state.active, result.key),
                 results: [result, ...without(state.results, result.key)].slice(0, RESULTS_KEPT),
             });
         },
         /** The page let its runs go: `cleared` tells that from having had none yet. */
-        clear() { set({ active: [], elsewhere: 0, results: [], cleared: (state.cleared || 0) + 1 }); },
+        clear() { set({ active: [], elsewhere: 0, results: [], waiting: 0, more: false, cleared: (state.cleared || 0) + 1 }); },
         /** `fn(state)` on every change; read the current one with `state()`. */
         subscribe(fn) {
             listeners.add(fn);

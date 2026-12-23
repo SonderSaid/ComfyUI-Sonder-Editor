@@ -317,6 +317,8 @@ SDK_ROUTES: dict[str, WriteRoute] = {
     f"POST {SDK_SESSION}/runs/release": _none(_SDK_RUN, run_reads=False),
     f"POST {SDK_SESSION}/runs/{{run_id}}/cancel": _none(_SDK_RUN, run_reads=False),
     f"POST {SDK_SESSION}/cancel": _none(_SDK_RUN, run_reads=False),
+    f"POST {SDK}/jobs/{{action}}": _none(_SDK_RUN, run_reads=False),
+    f"POST {SDK}/jobs/{{job_id}}/move": _none(_SDK_RUN, run_reads=False),
 }
 
 

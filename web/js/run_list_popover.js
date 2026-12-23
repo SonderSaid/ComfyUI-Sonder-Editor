@@ -35,6 +35,9 @@ export function markRunsButton(button) {
 /** The runs left in another workflow, as one line; "" for none. */
 export const elsewhereText = (count) => (count > 0 ? `${count} run${count === 1 ? "" : "s"} went on in another workflow` : "");
 
+/** The Sonder App's waiting jobs, as one line; "" for none. */
+export const waitingJobsText = (count) => (count > 0 ? `${count} job${count === 1 ? "" : "s"} waiting` : "");
+
 export function closeRunList() { openList?.close(); }
 
 /**
@@ -125,16 +128,21 @@ function mountRunList(opener, { anchor, status, log, takeFocus }) {
     list.setAttribute("role", "list");
     list.tabIndex = -1;
     list.style.cssText = `flex:1 1 auto; min-height:0; overflow-y:auto; outline:none;`;
-    const elsewhere = document.createElement("div");
-    elsewhere.setAttribute("role", "listitem");
-    elsewhere.style.cssText = `padding:7px 12px; border-top:1px solid ${THEME.line1}; font-size:${TYPE.t10}px; color:${THEME.fg2};`;
-    list.append(elsewhere);
+    const countLine = () => {
+        const line = document.createElement("div");
+        line.setAttribute("role", "listitem");
+        line.style.cssText = `padding:7px 12px; border-top:1px solid ${THEME.line1}; font-size:${TYPE.t10}px; color:${THEME.fg2};`;
+        list.append(line);
+        return line;
+    };
+    const jobs = countLine();
+    const elsewhere = countLine();
     el.append(header, list);
 
     const rows = new Map(); // key -> row
     let surface = null;
 
-    function draw({ active, elsewhere: away, results }) {
+    function draw({ active, elsewhere: away, results, waiting }) {
         const order = [];
         const show = (entry, waits) => {
             let row = rows.get(entry.key);
@@ -143,6 +151,9 @@ function mountRunList(opener, { anchor, status, log, takeFocus }) {
             order.push(row.el);
         };
         for (const [index, entry] of active.entries()) show(entry, index > 0 && !entry.startedAt);
+        setShown(jobs, waiting > 0);
+        setText(jobs, waitingJobsText(waiting));
+        order.push(jobs);
         setShown(elsewhere, away > 0);
         setText(elsewhere, elsewhereText(away));
         order.push(elsewhere);

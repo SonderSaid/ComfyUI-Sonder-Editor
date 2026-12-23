@@ -402,7 +402,7 @@ def test_sdk_manage_lists_root_candidates_and_exposes_an_app_only_seed_that_gene
             response = await put(client, session, {"binding:app1:value": 4.5, "binding:app1:label": "Guidance",
                                                    "binding:app1:note": "Lower is looser."})
             assert response.status == 200
-            await world.runner.generate(session, tab_session_id="tab-1", count=1)
+            await world.generate(session)
         return session
 
     asyncio.run(run())
@@ -410,7 +410,7 @@ def test_sdk_manage_lists_root_candidates_and_exposes_an_app_only_seed_that_gene
     assert stored["local"]["app1"]["label"] == "Guidance" and stored["local"]["app1"]["note"] == "Lower is looser."
     assert stored["local"]["app1"]["targets"] == [{"path": "6", "input": "cfg", "class_type": "KSampler"}]
     assert "binding:app1" not in stored["labels"]          # app-only presentation is not an overlay
-    assert world.client.submitted[-1]["6"]["inputs"]["cfg"] == 4.5
+    assert world.comfy.submitted[-1]["6"]["inputs"]["cfg"] == 4.5
 
 
 def test_hidden_bindings_run_the_workflow_value_do_not_advance_and_unhide_restores(world, monkeypatch):
@@ -424,14 +424,16 @@ def test_hidden_bindings_run_the_workflow_value_do_not_advance_and_unhide_restor
             assert binding_of(hidden["view"], "seed")["hidden"] is True and hidden["view"]["notes"][0]["hidden"]
             response = await put(client, session, {"binding:seed:remove": True})
             assert response.status == 400 and "hidden here" in (await response.json())["rejected"][0]["reason"]
-            await world.runner.generate(session, tab_session_id="tab-1", count=2)
+            await world.generate(session, 2)
+            await world.run_all()
             assert sdk_templates.read_control_values(world.template_id)["bindings"]["seed"]["value"] == 77
             shown = await (await put(client, session, {"binding:seed:unhide": True})).json()
             assert not binding_of(shown["view"], "seed").get("hidden")
             assert binding_of(shown["view"], "seed")["value"] == "77"
 
     asyncio.run(run())
-    for graph in world.client.submitted:
+    assert len(world.comfy.submitted) == 2
+    for graph in world.comfy.submitted:
         assert graph["6"]["inputs"]["seed"] == 9007199254740993   # the workflow's own seed
         assert graph["6"]["inputs"]["steps"] == 31
 

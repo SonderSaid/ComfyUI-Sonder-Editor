@@ -479,11 +479,13 @@ DAMAGE = {
     "state": _broken(lambda d: _first(d, "jobs").update(state="done")),
     "two sent": _broken(lambda d: [job.update(state="sent") for job in d["jobs"].values()]),
     "seeds": _broken(lambda d: _first(d, "jobs").update(seeds={"seed": 5})),
+    "seed words": _broken(lambda d: _first(d, "jobs").update(seeds={"seed": "five"})),
     "job of no Generate": _broken(lambda d: _first(d, "jobs").update(generate="7")),
     "waiting without a pin": _broken(lambda d: _first(d, "generates").update(pin=None)),
     "pin name": _broken(lambda d: _first(d, "generates")["pin"].update(name="../../project.json")),
     "another list's pin": _broken(lambda d: _first(d, "generates")["pin"].update(
         name="p-000000000000-1-1-1.json")),
+    "aliases": _broken(lambda d: _first(d, "generates").update(aliases="Project")),
     "no project": _broken(lambda d: _first(d, "generates").pop("project_dir")),
 }
 
@@ -745,3 +747,72 @@ def test_a_real_second_process_is_locked_out(make, folder):
     process = subprocess.run([sys.executable, str(WORKER), folder, "peek", "-"],
                              capture_output=True, text=True, timeout=300)
     assert process.returncode == 0 and process.stdout.strip().endswith("in_use"), process.stdout + process.stderr
+
+
+# -- what the line and the pages use (Phase 2) ----------------------------------------------
+
+def test_every_change_is_told_inside_it_and_a_broken_listener_stops_nothing(folder):
+    told = []
+    store = js.JobStore(folder, pins=Pins(), on_change=lambda: told.append(store.status()["revision"]))
+    store.open()
+    try:
+        told.clear()
+        _, ids = add(store, 2)
+        assert told and told[-1] == store.status()["revision"]
+        for change in (lambda: store.pause(), lambda: store.resume(), lambda: store.move(ids[1], ids[0]),
+                       lambda: store.remove([ids[0]])):
+            before = len(told)
+            change()
+            assert len(told) > before
+        store._on_change = lambda: 1 / 0
+        store.remove([ids[1]])
+        assert store.snapshot()["order"] == []
+    finally:
+        crash(store)
+
+
+def test_remove_where_takes_only_what_it_is_asked_for_and_spares_the_running_job(make):
+    store = make()
+    _, one = add(store, 2, project_dir="/p/one")
+    _, two = add(store, 1, project_dir="/p/two")
+    store.mark_sent(one[0])
+    result = store.remove_where(lambda job, generate: generate["project_dir"] == "/p/one")
+    assert result["removed"] == [one[1]] and result["running"] == [one[0]]
+    assert [job_id for job_id, _ in states(store)] == [one[0], two[0]]
+
+
+def test_the_published_list_never_changes_under_its_reader(make, folder):
+    assert js.JobStore(folder, pins=Pins()).view() is None
+    store = make()
+    _, ids = add(store, 2)
+    seen = store.view()
+    order = list(seen["order"])
+    store.remove([ids[0]])
+    assert seen["order"] == order and store.view()["order"] == [ids[1]]
+
+
+def test_saving_an_unsaved_end_again_leaves_the_published_list_alone(make, monkeypatch):
+    store = make()
+    _number, ids = add(store)
+    store.mark_sent(ids[0])
+    failing_saves(monkeypatch, times=1)
+    store.end(ids[0])
+    seen = store.view()
+    before = json.dumps(seen)
+    assert store.flush() is True and store.view() is not seen and json.dumps(seen) == before
+
+
+def test_only_what_waited_at_the_load_is_from_before(make):
+    store = make()
+    _number, old = add(store, 2)
+    assert not store.is_from_before(old[0])
+    crash(store)
+    again = make()
+    _number, new = add(again)
+    assert [again.is_from_before(job_id) for job_id in [*old, *new]] == [True, True, False]
+
+
+def test_every_reason_the_line_and_the_routes_use_has_a_sentence():
+    for code in ("full", "clear_failed", "canceled", "running", "gone", "unreachable", "comfyui_error", "no_gate",
+                 "unsupported", "comfyui_too_old", "tls_unsupported", "projects_missing", "line_error", js.NOTICE_DAMAGED, js.NOTICE_COPIED):
+        assert js.has_sentence(code) and js.sentence(code).endswith(".")

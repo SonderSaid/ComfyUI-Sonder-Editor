@@ -382,7 +382,12 @@ edits affect a queued job and which don't.
 
 A run uses the project as it was when you pressed **Run** (or **Generate**).
 You can keep editing while it waits or renders; those edits go into the next
-run. Takes that land before it starts are included.
+run. Takes that land before it starts are included. Media files are not copied:
+if you replace or delete one, a waiting run finds it replaced or gone.
+
+The same goes for the Render Queue: with **Queue Active** on, a waiting run
+doesn't see jobs you add or change after pressing **Run**. Press it again to
+render those.
 
 If the **Sonder Editor**'s `project` comes from a link, wait until the run
 starts before you edit: it reads the project then.

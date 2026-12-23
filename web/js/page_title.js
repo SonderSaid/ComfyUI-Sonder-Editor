@@ -43,11 +43,14 @@ export function createPageTitle({ doc = document, log = runLog(), status = runSt
         else if (timer == null) timer = setTimeout(write, wait);
     }
 
-    const stopLog = log.subscribe(({ active, results }) => {
+    const stopLog = log.subscribe(({ active, results, more }) => {
         const result = results[0] || null;
         const over = result !== newest;
         newest = result;
         if (over) ended = doc.visibilityState === "hidden" ? newest : null;
+        // Between two jobs of one batch the title waits for the next one, instead of
+        // going back to the page's name for a moment.
+        if (more && !active.length) return;
         if (over || !active.length) write();
         else refresh();
     });

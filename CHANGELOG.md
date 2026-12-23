@@ -25,9 +25,11 @@ a fresh `[Unreleased]` block.
 - **⧉** on the run card moves it into a small window that stays on top of other programs. It needs a browser that supports it, such as Chrome, Edge or a recent Firefox.
 - **Notify Me When a Run Finishes**, in Settings under **Notifications**, sends a browser notification when your runs finish or one fails while you are not looking at them. It is off by default.
 - With **Mount in Tab** and in a Sonder App, the browser tab's title shows the run's progress.
+- Takes you generate in the Sonder App are **jobs** that wait their turn and survive closing ComfyUI: open the project again and click **Resume**. Before, a restart lost every unfinished take, and no more than 16 could wait.
 
 ### Changed
 - The gallery search, and each side's search in **Compare**, now filters once you pause typing, or at once when you press Enter, instead of on every keystroke, which made typing lag in a large project.
+- The Sonder App's **Generate** now sends takes straight to ComfyUI, one at a time, instead of through the Comfy SDK, and needs ComfyUI 0.42.0 or newer.
 - Clicking a LoRA row in the gallery writes a filter you can read, such as `field:power_loras=H3\H3%20Cinematic.safetensors|strength=1|on`.
 
 ### Fixed

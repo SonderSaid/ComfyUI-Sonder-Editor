@@ -1,15 +1,17 @@
-"""SDK sessions and runs: Generate through comfy-sdk → comfy-api-proxy → this ComfyUI.
+"""SDK sessions and runs: Generate as jobs of this ComfyUI, one at a time.
 
 An SDK *session* is one editor tab opened from the Launcher on one workflow
 (template) and one project. Its host id is claimable in the session registry
 only with its secret. Generate builds the workflow from the stored template, the
-tab's editor values and the template's Control values, then submits it N times
-through the SDK, advancing seeds after each accepted submit as ComfyUI's batch
-count does. It never picks a job: the editor chooses live, peek or consume when
-it executes, exactly as for a canvas Run.
+tab's editor values and the template's Control values, works out the seeds of its
+N takes as ComfyUI's batch count does, and adds N jobs to the server's list
+(``job_store``). The line (``job_line``) sends them to ComfyUI's own ``/prompt``,
+one at a time, and each send is a run here. A Generate never picks a Render Queue
+item: the editor chooses live, peek or consume when it executes, exactly as for a
+canvas Run. An Output View's own run (`run_branch`) is posted at once.
 
-**Outcome authority.** An SDK or proxy status is never trusted alone (the proxy
-can report a spurious ``expired`` at completion). A run is final when:
+**Outcome authority.** An answer to a submit is never trusted alone (it can get
+lost, or come after the run ended). A run is final when:
 
 - ``run_finished`` arrives (``sdk_runs`` listener, from ComfyUI's prompt-worker
   thread, marshalled onto the loop) — this overrides anything inferred; or
@@ -21,29 +23,25 @@ A prompt whose release record is open or closed without ``run_finished`` yet is
 *finishing* (bridges are finalizing), even if ComfyUI's history was wiped.
 
 ComfyUI's in-process send_sync observer supplies node progress for registered
-SDK prompts; the proxy remains the submit/cancel transport.
+SDK prompts.
 
-**A submit whose outcome is unknown** (the proxy's 503 ``upstream_unreachable``,
-a timeout, a dropped connection) may still have reached ComfyUI's queue. Such a
-run keeps its token and waits *unconfirmed*: presence looks for its token in
-ComfyUI's queue and adopts the prompt it finds; ``run_finished`` matches it by
-token; only when neither appears does it fail. A definite rejection (a 4xx from
-the proxy, such as an invalid workflow) forgets the token at once.
+**An output run whose submit has no answer** (a timeout, a dropped connection) may
+still have reached ComfyUI's queue. Such a run keeps its token and waits
+*unconfirmed*: presence looks for its token in ComfyUI's queue and adopts the prompt
+it finds; ``run_finished`` matches it by token; only when neither appears does it
+fail. A definite rejection (a 4xx) forgets the token at once. A job's run is never
+unconfirmed: the gate says whether it arrived.
 
 **Run Marks the Cutoff** (Part 1.4). A Generate sealed with pending edits
-(``cutoff: {submission, pending}``) writes its position, creates child 1's run
-in ``submitting`` with a ``waiting`` field (the *parent*, cancellable like any
-run), holds its submission (``sdk_runs.cutoff_hold``) and waits, outside the
-template lock, until every session item (Controls, a workflow switch) made
-before the click committed. It then builds from the stored Controls (R1) and
-stamps each child's Editor ``_meta.sonder_cutoff {id, p: 1, child}``, so each
-child's read waits for the project edits. With nothing pending nothing of this
-happens.
-
-**The run pin** (Part 2.3). Every child is stamped, so each reads the project as it
-was once its pre-click edits committed. With nothing pending the page's pool id is
-kept and held while the children are put (``{id, p: 0, child}``), so a Generate count
-shares one pin; with no id each child gets a submission the server makes.
+(``cutoff: {submission, pending}``) writes its position, creates a run in
+``submitting`` with a ``waiting`` field (the *parent*, cancellable like any run),
+holds its submission (``sdk_runs.cutoff_hold``) and waits, outside the template
+lock, until every session item (Controls, a workflow switch) made before the click
+committed. It then builds from the stored Controls (R1). The click's stamp
+(`_Cutoff.stamp`) goes with its jobs: they wait for the project edits made before the
+click, and then all of them read the one copy of the project kept for this Generate
+(``run_cutoff.keep_for_job``). An output run carries the stamp itself. With nothing
+pending nobody waits, and the page's pool id is held until the stamp is bound.
 """
 
 from __future__ import annotations
@@ -61,7 +59,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import control_descriptors, control_expectations, controls_snapshot, launcher_state, prompt_graph, run_control, run_cutoff, run_feedback, sdk_proxy, sdk_progress, sdk_runs, sdk_templates, session_registry, validation_refusal, write_request
+from . import control_descriptors, control_expectations, controls_snapshot, job_gate, job_line, job_store, launcher_state, project_run_pins, prompt_graph, run_control, run_cutoff, run_feedback, sdk_proxy, sdk_progress, sdk_runs, sdk_templates, session_registry, validation_refusal, write_request
 from .control_manifest import RELAY_CLASS_TYPE
 from .editor_inputs import clean_editor_value, clean_editor_values, editor_optional_inputs
 from .sdk_install import install_state, uninstall_running
@@ -95,7 +93,7 @@ async def await_template_io(func, *args, **kwargs):
 
 MAX_SESSIONS = 8
 MAX_COUNT = 8
-MAX_UNFINISHED_PER_SESSION = 16
+MAX_OUTPUT_RUNS_PER_SESSION = 16  # an Output View's own runs; jobs have the list's limit
 FINISHED_RUNS_KEPT = 24
 # Run ids a session's Output Views still read after their runs left `runs`
 # (the canvas keeps 256 finished runs too).
@@ -106,7 +104,6 @@ UNCONFIRMED_SUBMIT_GRACE_SEC = 10.0
 CLOSED_WITHOUT_FINISH_SEC = 60.0
 PRESENCE_INTERVAL_SEC = 1.0
 STATUS_MIN_INTERVAL_SEC = 0.2
-PROXY_IDLE_STOP_SEC = 30 * 60
 SESSION_IDLE_SEC = 30 * 60
 # A session another tab opened this recently may still be loading its page:
 # a switch never takes its (workflow, project) pair away from it.
@@ -144,7 +141,6 @@ class SdkRun:
     count: int
     state: str = SUBMITTING
     prompt_id: str = ""
-    job: Any = None
     position: int | None = None
     detail: str = ""
     cancel_requested: bool = False
@@ -159,14 +155,16 @@ class SdkRun:
     closed_since: float = 0.0
     unconfirmed_since: float = 0.0
     finished_at: float = 0.0
-    client: Any = None
+    # The job this run is a send of (`job_line`), "" for an output run. ``job_id`` is
+    # the Render Queue item it took.
+    app_job_id: str = ""
     # The workflow this run was submitted with: a session can switch workflows
     # while earlier runs are still generating.
     template_id: str = ""
     template_name: str = ""
     # "branch": one output node and what it needs (run_branch), else a Generate.
     purpose: str = PURPOSE_RUN
-    # A branch's own prompt id, sent with its submit: cancel can reach it before
+    # The run's own prompt id, sent with its submit: cancel can reach it before
     # ComfyUI's reply makes it ``prompt_id``.
     pending_prompt_id: str = ""
     # What the run's saves did (run_finished): outputs whose take landed on the
@@ -197,6 +195,7 @@ class SdkRun:
             "position": self.position,
             "prompt_id": self.prompt_id,
             "job_id": self.job_id,
+            "app_job_id": self.app_job_id,
             "outcome": self.outcome,
             "note": self.note,
             "template_id": self.template_id,
@@ -233,9 +232,6 @@ class SdkSession:
     opened_stamp: int = 0
     claimed_stamp: int = 0
     generating: int = 0  # Generates of this session between arrival and their last submit
-    # Takes Generates waiting for edits will add (Part 1.4): counted against the
-    # unfinished cap, so two waiting Generates cannot pass it together.
-    reserved: int = 0
     # Advanced by Exit's Leave anyway: the Generates still waiting then do not run.
     wait_cancel_epoch: int = 0
 
@@ -257,67 +253,30 @@ class SdkSession:
         }
 
 
-# ── The SDK client (built without touching os.environ) ───────────────────────
-
-def _make_client(url: str, token: str):
-    """An ``AsyncComfy`` aimed at ``url``.
-
-    comfy-sdk 0.4.0's ``AsyncComfy`` reads its base URL from ``COMFY_BASE_URL``
-    only; mutating the process environment is unsafe in a multithreaded server,
-    so this builds the same object around an explicit ``AsyncComfyLow``. The
-    httpx client ignores system proxy settings (``trust_env=False``), which
-    could otherwise route loopback traffic through a corporate proxy.
-    Expiry: remove when comfy-sdk accepts a base URL (pinned 0.4.x).
-    """
-    import httpx
-    from comfy_low.transport import AsyncComfyLow
-    from comfy_sdk.assets import AsyncAssetFactory
-    from comfy_sdk.client import AsyncComfy
-    from comfy_sdk.jobs import AsyncJobFactory
-    from comfy_sdk.models import AsyncModels
-    from comfy_sdk.retry import DEFAULT_RETRY
-    from comfy_sdk.workflows import WorkflowFactory
-
-    class SonderComfyClient(AsyncComfy):
-        def __init__(self) -> None:  # noqa: D401 - deliberately skips AsyncComfy.__init__
-            self._http = httpx.AsyncClient(timeout=30.0, follow_redirects=True, trust_env=False)
-            self._low = AsyncComfyLow(url, token or None, client=self._http, timeout=30.0)
-            self.assets = AsyncAssetFactory(self._low)
-            self.workflows = WorkflowFactory()
-            self.jobs = AsyncJobFactory(self._low)
-            self.models = AsyncModels(self._low, DEFAULT_RETRY)
-
-        async def aclose(self) -> None:
-            await self._low.aclose()
-            await self._http.aclose()
-
-    return SonderComfyClient()
-
+# ── Posting to this ComfyUI ─────────────────────────────────────────────────
 
 class BranchNotSent(Exception):
-    """A branch submit that certainly never reached ComfyUI (no address, no connection)."""
+    """A submit that certainly never reached ComfyUI (no address, no connection)."""
 
     def __init__(self, message: str, code: str):
         super().__init__(message)
         self.code = code
 
 
-async def post_prompt_locally(body: dict) -> tuple[int, dict]:
-    """POST ``/prompt`` to this ComfyUI at the address a proxy would use. ``(status, payload)``.
-
-    For branch runs only: ComfyUI's ``/prompt`` takes ``partial_execution_targets``
-    and a client-chosen ``prompt_id``, which the proxy cannot pass on. Raises
-    ``BranchNotSent`` when nothing was sent (TLS, connection refused); any other
-    failure after connecting leaves the outcome unknown.
+async def post_prompt_locally(body: dict, timeout: float = 30.0) -> tuple[int, dict]:
+    """POST ``/prompt`` to this ComfyUI. ``(status, payload)``, the payload {} unless it
+    is a JSON object; a redirect is an answer, not followed. Raises ``BranchNotSent``
+    when nothing was sent (TLS, connection refused); any other failure after connecting
+    leaves the outcome unknown.
     """
     import aiohttp
     try:
         url = sdk_proxy.own_upstream_url() + "/prompt"
     except sdk_proxy.ProxyUnavailable as exc:
         raise BranchNotSent(str(exc), exc.code) from exc
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), trust_env=False) as http:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout), trust_env=False) as http:
         try:
-            response = await http.post(url, json=body)
+            response = await http.post(url, json=body, allow_redirects=False)
         except aiohttp.ClientConnectorError as exc:
             raise BranchNotSent("Sonder could not reach this ComfyUI to run the output.", "upstream_unreachable") from exc
         async with response as resp:
@@ -380,16 +339,6 @@ def presence_snapshot(queue, prompt_ids: list[str], tokens: list[str] = ()) -> d
     return found
 
 
-def _definitely_rejected(exc: Exception) -> bool:
-    """Whether a failed submit certainly never reached ComfyUI's queue.
-
-    A 4xx answer (invalid workflow, queue full after retries, bad request) is a
-    refusal; a 5xx, a timeout or a transport error may follow an enqueue.
-    """
-    status = getattr(exc, "http_status", None)
-    return isinstance(status, int) and 400 <= status < 500
-
-
 # How often a waiting Generate rechecks what its wakes cannot announce: its tab
 # still owns the session, the workflow, an uninstall, a page gone by time.
 CUTOFF_WAIT_POLL_SEC = 1.0
@@ -399,7 +348,7 @@ class _Cutoff:
     """One Generate's cutoff (Run Marks the Cutoff, Part 1.4): what the page sealed at
     the click and what this request holds for it while it waits and submits."""
 
-    __slots__ = ("submission", "pending", "wait_epoch", "position", "parent", "holds", "reserved")
+    __slots__ = ("submission", "pending", "wait_epoch", "position", "parent", "holds")
 
     def __init__(self, submission: str, pending: bool, wait_epoch: int) -> None:
         self.submission = submission
@@ -407,15 +356,13 @@ class _Cutoff:
         self.wait_epoch = wait_epoch
         self.position: tuple[dict, bool] | None = None  # (values, stale), written before the wait
         self.parent: SdkRun | None = None
-        self.holds = 0       # submission holds not yet handed to a child or let go
-        self.reserved = 0    # takes still reserved in ``session.reserved``
+        self.holds = 0       # submission holds not yet handed to a run or let go
 
     @classmethod
     def of(cls, raw: Any, wait_epoch: int) -> "_Cutoff":
         """The request body's ``cutoff: {submission, pending}``. Only ``pending: true``
         waits; its submission is checked by the wait (a ``page.`` id fails there).
-        With nothing pending the page's pool id is kept (Part 2.3): the children share
-        it, and its one run pin."""
+        With nothing pending the page's pool id is kept (Part 2.3)."""
         submission = raw.get("submission") if isinstance(raw, dict) else None
         submission = submission[:96] if isinstance(submission, str) else ""
         if isinstance(raw, dict) and raw.get("pending") is True:
@@ -423,10 +370,9 @@ class _Cutoff:
         return cls(submission if sdk_runs.is_cutoff_id(submission) else "", False, wait_epoch)
 
     def stamp(self, index: int) -> dict:
-        """Child ``index``'s Editor stamp. Every child is stamped (Part 2.3), so each
-        reads a run pin: with pending edits ``{id, p: 1, child}``; with nothing pending
-        the page's id, ``{id, p: 0, child}``; with no id ``{p: 0}``, for which the
-        server makes a submission per child."""
+        """This Generate's (or output run's) stamp, ``index`` 1: with pending edits
+        ``{id, p: 1, child}``; with nothing pending the page's id, ``{id, p: 0, child}``;
+        with no id ``{p: 0}``, for which the server makes a submission."""
         if self.pending:
             return {"id": self.submission, "p": 1, "child": index}
         if self.submission:
@@ -439,8 +385,8 @@ class SdkRunner:
         self,
         *,
         resolve_project: Callable[[str], Any] | None = None,
-        client_factory: Callable[[str, str], Any] = _make_client,
-        ensure_proxy: Callable[[], Any] = sdk_proxy.ensure_proxy,
+        # The same folder without reading the project, for the line's look at every job.
+        locate_project: Callable[[str], Any] | None = None,
         queue_provider: Callable[[], Any] = _default_queue,
         emit: Callable[[str, dict], None] = session_registry.schedule_project_event,
         get_owner: Callable[..., Any] = session_registry.get_owner,
@@ -454,11 +400,18 @@ class SdkRunner:
         # switch and Generate; ComfyUI's registry by default.
         node_lookup: Callable[[str], Any] | None = None,
         branch_submit: Callable[[dict], Any] = post_prompt_locally,
+        # The jobs: where their list lies, who works on their timelines (`run_cutoff` by
+        # default), how one is sent, and whether the queue's gate is in place.
+        jobs_folder: Callable[[], str] = job_store.jobs_folder,
+        job_pins: Any = None,
+        job_submit: Callable[[dict], Any] = lambda body: post_prompt_locally(body, job_line.SUBMIT_TIMEOUT_SEC),
+        job_capability: Callable[[], dict] | None = None,
+        gate_in_place: Callable[[Any], bool] = job_gate.in_place,
+        settings_errors: Callable[[dict, str], Any] = run_control.settings_errors,
     ) -> None:
         self._branch_submit = branch_submit
         self._resolve_project = resolve_project
-        self._client_factory = client_factory
-        self._ensure_proxy = ensure_proxy
+        self._locate_project = locate_project
         self._queue_provider = queue_provider
         self._emit_event = emit
         self._get_owner = get_owner
@@ -472,15 +425,19 @@ class SdkRunner:
         self._clock = clock
         self._sessions: dict[str, SdkSession] = {}
         self._runs_by_token: dict[str, SdkRun] = {}
-        self._clients: dict[tuple[str, str], Any] = {}
         self._template_locks: dict[str, asyncio.Lock] = {}
         self._template_names: dict[str, str] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._presence_task: asyncio.Task | None = None
         self._housekeeping_task: asyncio.Task | None = None
         self._open_lock = asyncio.Lock()
-        self._idle_since = self._clock()
         self._stamp = 0
+        self._settings_errors = settings_errors
+        store = job_store.JobStore(jobs_folder(), pins=job_pins, clock=clock, on_change=self._on_jobs_changed)
+        # Before the list is opened: the sweep of run pins asks it from now on.
+        project_run_pins.set_job_list(store)
+        self.line = job_line.JobLine(self, store, submit=job_submit, gate=gate_in_place,
+                                     capability=job_capability)
         self._remove_listener = sdk_runs.add_run_finished_listener(self._on_run_finished_threadsafe)
         self._remove_progress_listener = sdk_progress.add_listener(self._on_progress_threadsafe)
         session_registry.set_sdk_secret_resolver(self.secret_for_host)
@@ -489,6 +446,8 @@ class SdkRunner:
     def close(self) -> None:
         self._remove_listener()
         self._remove_progress_listener()
+        self.line.store.close()
+        project_run_pins.set_job_list(None)
         for run in self._runs_by_token.values():
             sdk_progress.unwatch(run.prompt_id, run.token)
         session_registry.set_sdk_secret_resolver(None)
@@ -526,26 +485,20 @@ class SdkRunner:
                 logger.exception("SDK housekeeping failed")
 
     async def housekeeping(self) -> None:
-        """Drop sessions idle for SESSION_IDLE_SEC (no run in flight, no tab
-        holding them), and stop the proxy Sonder started once no session has
-        existed for PROXY_IDLE_STOP_SEC."""
-        now = self._clock()
+        """Drop sessions idle for SESSION_IDLE_SEC (no run in flight, no tab holding
+        them). Waiting jobs do not keep one: they go on without, until an Open."""
         for session in list(self._sessions.values()):
             if not self._idle(session):
                 continue
             owner = await self._get_owner(session.project, host_id=session.session_id)
             if owner and owner.get("status") in ("active", "orphaned"):
                 continue  # a tab still holds it, perhaps throttled in the background
-            # Rechecked after the owner read: an Open may have reused it, absorbed
+            # Under the open lock, so it never goes while its jobs are being handed
+            # over. Rechecked after the owner read: an Open may have reused it, absorbed
             # takes into it or started a Generate meanwhile.
-            if self._sessions.get(session.session_id) is session and self._idle(session):
-                self._drop_session(session)
-        if self._sessions:
-            self._idle_since = 0.0
-        elif self._idle_since and now - self._idle_since > PROXY_IDLE_STOP_SEC:
-            self._idle_since = 0.0
-            await asyncio.to_thread(sdk_proxy.stop_owned_proxy)
-            await self.aclose_clients()
+            async with self._open_lock:
+                if self._sessions.get(session.session_id) is session and self._idle(session):
+                    self._drop_session(session)
 
     def _idle(self, session: SdkSession) -> bool:
         return (not session.unfinished() and not session.generating
@@ -604,20 +557,32 @@ class SdkRunner:
             if len(self._sessions) >= MAX_SESSIONS:
                 await self._evict_one()
             self._sessions[session.session_id] = session
-            self._idle_since = 0.0
-            asyncio.ensure_future(self._warm_proxy())
-        if absorbed:
+        # Jobs no session has (from before a restart, or of a dropped session). A list that
+        # is not open yet hands them out when it is (`hand_out_jobs`).
+        self.line.open_soon()
+        if await self.line.take_over(session.session_id, project_dir, self._sessions.__contains__) or absorbed:
             self._emit(session, force=True)
         await self._record_open(session)
         return self._open_result(session)
 
+    async def hand_out_jobs(self) -> None:
+        """The job list opened after pages did: each project's jobs go to the page that
+        opened it last."""
+        async with self._open_lock:
+            for session in sorted(self._sessions.values(), key=lambda item: item.opened_stamp, reverse=True):
+                if await self.line.take_over(session.session_id, session.project_dir, self._sessions.__contains__):
+                    self._emit(session, force=True)
+
     # ── Absorbing a sibling session's unfinished takes ───────────────────────
+
+    def _has_work(self, session: SdkSession) -> bool:
+        return bool(session.unfinished() or self.line.session_jobs(session.session_id))
 
     def _absorbable(self, sibling: SdkSession, claimed_stamp: int) -> bool:
         """Checked with no await before the move. The owner read (done earlier)
         found no tab; a claim since that read, a Generate still sending into
         the sibling, or an Open whose page may still be loading keeps it."""
-        if self._sessions.get(sibling.session_id) is not sibling or not sibling.unfinished():
+        if self._sessions.get(sibling.session_id) is not sibling or not self._has_work(sibling):
             return False
         if sibling.claimed_stamp != claimed_stamp or sibling.generating:
             return False
@@ -625,11 +590,11 @@ class SdkRunner:
                 or self._clock() - sibling.opened_at > SWITCH_PAIR_GRACE_SEC)
 
     async def _absorb_candidates(self, project: str, exclude: SdkSession | None = None) -> list:
-        """Sibling sessions on this project with unfinished takes and no live tab,
+        """Sibling sessions on this project with unfinished takes or jobs and no live tab,
         each with the claim stamp seen before its owner read."""
         found = []
         for sibling in list(self._sessions.values()):
-            if sibling is exclude or sibling.project != project or not sibling.unfinished():
+            if sibling is exclude or sibling.project != project or not self._has_work(sibling):
                 continue
             claimed_stamp = sibling.claimed_stamp
             owner = await self._get_owner(sibling.project, host_id=sibling.session_id)
@@ -639,29 +604,29 @@ class SdkRunner:
         return found
 
     def _absorb(self, session: SdkSession, candidates: list) -> int:
-        """Move each absorbable sibling's unfinished runs into ``session`` and drop
-        the sibling. Synchronous: nothing can claim, submit into or open the
+        """Move each absorbable sibling's jobs and unfinished runs into ``session`` and
+        drop the sibling. Synchronous: nothing can claim, submit into or open the
         sibling between the checks and the move. Finished runs stay behind (their
-        outcomes were already announced). The unfinished cap does not apply;
-        Generate stays refused until the count is under it."""
+        outcomes were already announced). The output runs' cap does not apply."""
         moved = 0
         for sibling, claimed_stamp in candidates:
             if sibling is session or not self._absorbable(sibling, claimed_stamp):
                 continue
-            moved += self._move_unfinished(session, sibling)
+            self._move_unfinished(session, sibling)
+            moved += 1
         return moved
 
-    def _move_unfinished(self, session: SdkSession, sibling: SdkSession) -> int:
+    def _move_unfinished(self, session: SdkSession, sibling: SdkSession) -> None:
         runs = sibling.unfinished()
         for run in runs:
             sibling.runs.remove(run)
             run.session_id = session.session_id
             session.runs.append(run)
+        self.line.hand_over(sibling.session_id, session.session_id)
         # Only the sibling's finished runs remain for the drop to unwatch.
         self._drop_session(sibling)
         logger.info("Sonder App session %s took %d unfinished takes from %s", session.session_id, len(runs),
                     sibling.session_id)
-        return len(runs)
 
     async def _record_open(self, session: SdkSession) -> None:
         """The Launcher preselects this workflow for this project next time. Only an open
@@ -693,8 +658,8 @@ class SdkRunner:
         as ``workflow_changed``; then ``_open_lock``, held only for the check and
         the change, so no open creates the same pair meanwhile and a long Generate
         never stalls other Opens. Only this path takes both locks, always in this
-        order. Earlier runs keep their own workflow. Queued Sonder jobs record
-        none: each renders with the workflow whose Generate takes it.
+        order. Earlier runs and waiting jobs keep their own workflow. Render Queue
+        items record none: each renders with the workflow whose take it becomes.
         """
         self._remember_loop()
         new_id = sdk_templates.check_template_id(template_id)
@@ -755,7 +720,7 @@ class SdkRunner:
                 # Its Generate may still add runs: neither take them nor drop it.
                 raise SdkError("That workflow is still starting takes. Try again in a moment.",
                                "workflow_open_elsewhere", 409)
-            if other.unfinished():
+            if self._has_work(other):
                 if not self._absorbable(other, claimed_stamp):
                     raise just_opened
                 self._move_unfinished(session, other)
@@ -763,14 +728,6 @@ class SdkRunner:
             if self._clock() - other.last_activity < SWITCH_PAIR_GRACE_SEC:
                 raise just_opened
             self._drop_session(other)
-
-    async def _warm_proxy(self) -> None:
-        if self._uninstalling():
-            return  # the packages are going; Generate reports it
-        try:
-            await self._ensure_proxy()
-        except Exception as exc:  # reported again, with its reason, by Generate
-            logger.info("SDK proxy not ready at session open: %s", exc)
 
     async def _evict_one(self) -> None:
         candidates = []
@@ -791,11 +748,10 @@ class SdkRunner:
 
     def _drop_session(self, session: SdkSession) -> None:
         self._sessions.pop(session.session_id, None)
+        self.line.hand_over(session.session_id, "")
         for run in session.runs:
             sdk_progress.unwatch(run.prompt_id, run.token)
             self._runs_by_token.pop(run.token, None)
-        if not self._sessions:
-            self._idle_since = self._clock()
 
     def session_for(self, session_id: str, secret: str) -> SdkSession:
         session = self._sessions.get(str(session_id or ""))
@@ -817,7 +773,13 @@ class SdkRunner:
         return self._template_names.get(session.template_id, "")
 
     def status(self, session: SdkSession) -> dict:
-        return {"ok": True, **session.public(self.template_name(session))}
+        return {"ok": True, **self._public(session)}
+
+    def _public(self, session: SdkSession) -> dict:
+        """The session's runs and jobs at one moment: a job is counted in one of the two."""
+        carried = {run.app_job_id for run in session.runs if run.app_job_id}
+        return {**session.public(self.template_name(session)),
+                "jobs": self.line.session_status(session.session_id, carried)}
 
     def _controls_snapshot(self, session: SdkSession, manage: bool = False, query: str = "",
                            template_id: str | None = None) -> dict:
@@ -909,15 +871,6 @@ class SdkRunner:
             lock = self._template_locks[template_id] = asyncio.Lock()
         return lock
 
-    async def _client(self, target) -> Any:
-        key = (target.url, target.token)
-        client = self._clients.get(key)
-        if client is None:
-            # Off the loop: the first one imports comfy-sdk.
-            client = await asyncio.to_thread(self._client_factory, target.url, target.token)
-            client = self._clients.setdefault(key, client)
-        return client
-
     async def generate(
         self,
         session: SdkSession,
@@ -959,7 +912,7 @@ class SdkRunner:
             raise SdkError("The Sonder App packages are being removed.", "sdk_uninstalling", 409)
 
     async def wait_idle(self, timeout: float) -> bool:
-        """Wait until no Generate is between its gate and its submit; False on timeout."""
+        """Wait until no Generate is being added or sent; False on timeout."""
         deadline = time.monotonic() + timeout
         while self._generating:
             if time.monotonic() >= deadline:
@@ -979,33 +932,98 @@ class SdkRunner:
             render_cache_max_bytes = 0
 
         writer = sdk_templates.clean_editor_writer({"tab": tab_session_id, "seq": editor_values_seq}) if editor_values is not None else None
-        async with self._generate_section(session, template_id, tab_session_id, epoch, count, editor_values, writer,
-                                          cutoff, PURPOSE_RUN):
-            build = await asyncio.to_thread(self._build_base, session, editor_values, render_cache_max_bytes, writer,
-                                           template_id, None, cutoff.position)
-            self._check_submit_epoch(session, epoch, build)
-            # The one judge (Launcher, Generate, branch run) on what will run:
-            # nodes this ComfyUI lacks are named rather than left to ComfyUI.
-            readiness = await asyncio.to_thread(
-                sdk_templates.run_readiness, build["prompt"], editor_key=build["editor_key"],
-                node_lookup=self._node_lookup, class_lookup=self._class_lookup)
-            if readiness["missing_nodes"] or readiness["missing_models"]:
-                readiness = await asyncio.to_thread(self._name_needed_by, template_id, readiness)
-            if readiness["missing_nodes"]:
-                missing_nodes = readiness["missing_nodes"]
-                raise SdkError(self._missing_nodes_text(readiness), "missing_nodes", 409,
-                               missing_nodes=missing_nodes, stale=build["stale"])
-            refusals = [*sdk_templates.generate_refusals(build["view"]), *readiness["problems"],
-                        *self._missing_model_texts(readiness)]
-            if refusals:
-                raise SdkError("This workflow can't generate yet.", "generate_refused", 409, problems=refusals, stale=build["stale"])
+        room = await self._job_room(count)
+        try:
+            async with self._generate_section(session, template_id, tab_session_id, epoch, count, editor_values, writer,
+                                              cutoff, PURPOSE_RUN):
+                build = await asyncio.to_thread(self._build_base, session, editor_values, render_cache_max_bytes,
+                                               writer, template_id, None, cutoff.position)
+                self._check_submit_epoch(session, epoch, build)
+                # The one judge (Launcher, Generate, branch run) on what will run:
+                # nodes this ComfyUI lacks are named rather than left to ComfyUI.
+                readiness = await asyncio.to_thread(
+                    sdk_templates.run_readiness, build["prompt"], editor_key=build["editor_key"],
+                    node_lookup=self._node_lookup, class_lookup=self._class_lookup)
+                if readiness["missing_nodes"] or readiness["missing_models"]:
+                    readiness = await asyncio.to_thread(self._name_needed_by, template_id, readiness)
+                if readiness["missing_nodes"]:
+                    missing_nodes = readiness["missing_nodes"]
+                    raise SdkError(self._missing_nodes_text(readiness), "missing_nodes", 409,
+                                   missing_nodes=missing_nodes, stale=build["stale"])
+                refusals = [*sdk_templates.generate_refusals(build["view"]), *readiness["problems"],
+                            *self._missing_model_texts(readiness)]
+                if refusals:
+                    raise SdkError("This workflow can't generate yet.", "generate_refused", 409, problems=refusals, stale=build["stale"])
+                # A job is sent later, so a wrong setting is told now, not then.
+                errors = await self._settings_errors(build["prompt"], build["editor_key"])
+                if errors:
+                    raise SdkError("ComfyUI can't run these settings.", "submit_invalid", 409, stale=build["stale"],
+                                   problems=_refusal_lines(errors, build["prompt"], build["view"]))
+                return {**await self._add_jobs(session, build, count, epoch, cutoff, room), "stale": build["stale"]}
+        finally:
+            self.line.store.release_room(room)
+
+    async def _job_room(self, count: int) -> str:
+        """Room in the job list for this Generate, held from before its first wait."""
+        status = await self.line.ensure_open()
+        if not status["ok"]:
+            raise SdkError(status["text"], "jobs_unavailable", 503, reason=status["code"])
+        problem = await self.line.cannot_send()
+        if problem:
+            raise SdkError(job_store.sentence(problem), "jobs_unavailable", 409, reason=problem)
+        try:
+            return self.line.store.reserve_room(count)
+        except job_store.JobStoreError as exc:
+            raise job_error(exc) from exc
+
+    async def _add_jobs(self, session: SdkSession, build: dict, count: int, epoch: int, cutoff: _Cutoff,
+                        room: str) -> dict:
+        """This Generate's takes, as jobs. All seeds are worked out, and the next one
+        saved, before the first job exists: a crash between the two skips seeds and never
+        repeats one."""
+        bindings = build["seed_bindings"]
+        seeds, advanced = [], {}
+        for _index in range(count):
+            seeds.append({b["binding_id"]: str(b["seed"]) for b in bindings})
+            advanced = self._next_seeds(bindings)
+        try:
+            payload = await asyncio.to_thread(job_store.graph_payload, build["prompt"], build["editor_key"], bindings,
+                                              build.get("controls_delta"))
+        except job_store.JobStoreError as exc:
+            raise job_error(exc) from exc
+        self._check_submit_epoch(session, epoch, build)
+        self._check_waiting_canceled(session, epoch, cutoff)
+        if advanced:
             try:
-                target = await self._ensure_proxy()
-            except sdk_proxy.ProxyUnavailable as exc:
-                raise SdkError(str(exc), exc.code, 503) from exc
-            client = await self._client(target)
-            self._check_submit_epoch(session, epoch, build)
-            return {**await self._submit_runs(session, client, build, count, epoch, cutoff), "stale": build["stale"]}
+                await self._save_seeds(build["template_id"], advanced)
+            except Exception as exc:
+                logger.exception("Could not save the advanced seeds of workflow %s", build["template_id"])
+                raise SdkError("Sonder can't save this workflow's next seed.", "seeds_not_saved", 500) from exc
+
+        def wanted() -> bool:
+            parent = cutoff.parent
+            return (session.cancel_epoch == epoch and session.wait_cancel_epoch == cutoff.wait_epoch
+                    and not (parent is not None and parent.cancel_requested))
+
+        editor = build["prompt"][build["editor_key"]]["inputs"]
+        generate = {
+            "project": session.project, "project_dir": session.project_dir, "aliases": list(session.aliases),
+            "scene": str(editor.get("scene_id") or ""),
+            "selection": [editor.get("selection_start"), editor.get("selection_end")],
+            "queue_active": bool(editor.get("render_queue_active")),
+            "workflow": build["template_name"], "template_id": build["template_id"],
+            "modes": run_feedback.view_modes(build.get("view")),
+        }
+        try:
+            job_ids = await self.line.add(session.session_id, generate, payload, seeds, room=room,
+                                          editor_key=build["editor_key"], stamp=cutoff.stamp(1), wanted=wanted)
+        except job_store.JobStoreError as exc:
+            if exc.code == "canceled":
+                self._check_waiting_canceled(session, epoch, cutoff)
+            raise job_error(exc) from exc
+        jobs = self._public(session)["jobs"]
+        return {"ok": True, "run_ids": [], "job_ids": job_ids, "seeds_used": seeds, "error": None,
+                "paused": jobs["paused"]}
 
     def _name_needed_by(self, template_id: str, readiness: dict) -> dict:
         """``readiness`` with the Mode choice each missing item is needed by.
@@ -1042,21 +1060,23 @@ class SdkRunner:
 
     @staticmethod
     def _check_cap(session: SdkSession, count: int) -> None:
-        if len(session.unfinished()) + session.reserved + count > MAX_UNFINISHED_PER_SESSION:
-            raise SdkError("Too many takes are already waiting. Wait or cancel some.", "too_many_runs", 429)
+        waiting = sum(run.purpose == PURPOSE_BRANCH for run in session.unfinished())
+        if waiting + count > MAX_OUTPUT_RUNS_PER_SESSION:
+            raise SdkError("Too many outputs are already waiting to run. Wait or cancel some.", "too_many_runs", 429)
 
     @contextlib.asynccontextmanager
     async def _generate_section(self, session: SdkSession, template_id: str, tab_session_id: str, epoch: int,
                                 count: int, editor_values: Any, writer, cutoff: _Cutoff, purpose: str):
-        """The template lock around a Generate's build and submit, with its cutoff wait.
+        """The template lock around a Generate's build and its jobs, or an output run's
+        build and submit, with the cutoff wait.
 
         With nothing pending this is the lock and today's checks. Otherwise, under the
-        lock: the checks, the takes reserved against the cap, the position written (so
-        it persists through Cancel and refusals), the parent created and the
-        submission held. Then the lock is let go for the wait (a Controls write the
-        wait needs takes it), taken again, and ownership, workflow and epoch are
-        checked again. On the way out, a parent never submitted is removed (a refusal
-        is the reply only), and holds and reservations not handed on are let go.
+        lock: the checks, the position written (so it persists through Cancel and
+        refusals), the parent created and the submission held. Then the lock is let go
+        for the wait (a Controls write the wait needs takes it), taken again, and
+        ownership, workflow and epoch are checked again. On the way out, a parent never
+        submitted is removed (a refusal is the reply only; a Generate's jobs stand in
+        its place), and a hold not handed on is let go.
         """
         lock = self.template_lock(template_id)
         await lock.acquire()
@@ -1065,11 +1085,11 @@ class SdkRunner:
             await self.authorized(session.session_id, session.secret, tab_session_id)
             # A switch queued ahead of this Generate moved the session on.
             self._check_workflow(session, template_id)
-            self._check_cap(session, count)
+            branch = purpose == PURPOSE_BRANCH
+            if branch:
+                self._check_cap(session, count)
             if cutoff.pending:
                 cutoff.position = await asyncio.to_thread(self._write_position, session, editor_values, writer)
-                session.reserved += count
-                cutoff.reserved = count
                 parent = SdkRun(
                     run_id=f"run-{uuid.uuid4().hex[:12]}", token="", session_id=session.session_id, index=1,
                     count=count, template_id=template_id, template_name=self._template_names.get(template_id, ""),
@@ -1077,11 +1097,8 @@ class SdkRunner:
                 )
                 cutoff.parent = parent
                 session.runs.append(parent)
-                # The parent is unfinished now: it counts there, not as reserved.
-                session.reserved -= 1
-                cutoff.reserved -= 1
-                if sdk_runs.cutoff_hold(cutoff.submission, count):
-                    cutoff.holds = count
+                if sdk_runs.cutoff_hold(cutoff.submission):
+                    cutoff.holds = 1
                 self._emit(session, force=True)
                 lock.release()
                 locked = False
@@ -1092,11 +1109,9 @@ class SdkRunner:
                 self._check_workflow(session, template_id)
                 self._check_waiting_canceled(session, epoch, cutoff)
                 parent.waiting = None
-            elif cutoff.submission and sdk_runs.cutoff_hold(cutoff.submission, count):
-                # Nothing pending, but the page's id (Part 2.3): held while the
-                # children are put, so one that finishes early does not release the
-                # submission (and its pin) before the next binds.
-                cutoff.holds = count
+            elif cutoff.submission and sdk_runs.cutoff_hold(cutoff.submission):
+                # Nothing pending, but the page's id (Part 2.3): held until it is bound.
+                cutoff.holds = 1
             yield
         finally:
             if locked:
@@ -1104,9 +1119,6 @@ class SdkRunner:
             self._end_cutoff(session, cutoff)
 
     def _end_cutoff(self, session: SdkSession, cutoff: _Cutoff) -> None:
-        if cutoff.reserved:
-            session.reserved = max(0, session.reserved - cutoff.reserved)
-            cutoff.reserved = 0
         parent = cutoff.parent
         if parent is not None and not parent.token and parent in session.runs:
             # Refused or canceled before it was submitted: the reply says so, once.
@@ -1296,10 +1308,9 @@ class SdkRunner:
         """Run one output node of the session's workflow and what it needs.
 
         Built exactly as Generate builds (template lock, ownership, epoch, the
-        unfinished cap, the session's position and Controls), seeds advanced per
-        run as native partial queueing does. The proxy cannot carry partial
-        targets, so this posts to this ComfyUI's own ``/prompt`` with its own
-        prompt id and client id (``executed`` needs one); Generate keeps the proxy.
+        session's position and Controls), seeds advanced per run as native partial
+        queueing does. It is no job: posted at once to this ComfyUI's ``/prompt``, with
+        its own prompt id and client id (``executed`` needs one).
         """
         epoch = session.cancel_epoch
         wait_epoch = getattr(session, "wait_cancel_epoch", 0)
@@ -1487,108 +1498,6 @@ class SdkRunner:
             self._ensure_presence_loop()
             self._emit(session, force=True)
 
-    async def _submit_runs(self, session: SdkSession, client, build: dict, count: int, epoch: int,
-                           cutoff: _Cutoff | None = None) -> dict:
-        seed_bindings = build["seed_bindings"]
-        run_ids, seeds_used, failure = [], [], None
-        # A Generate that waited submits its parent as child 1 (Part 1.4 R4).
-        parent = cutoff.parent if cutoff is not None else None
-        # The receipt's Modes: one projected view serves every take of this Generate.
-        modes = run_feedback.view_modes(build.get("view"))
-        try:
-            for index in range(1, count + 1):
-                if session.cancel_epoch != epoch:
-                    if not run_ids:
-                        self._check_submit_epoch(session, epoch, build)
-                    break  # Cancel all arrived during this batch: submit no more.
-                seeds = {b["binding_id"]: b["seed"] for b in seed_bindings}
-                graph = await asyncio.to_thread(self._graph_for_run, build, seeds)
-                if session.cancel_epoch != epoch:
-                    if not run_ids:
-                        self._check_submit_epoch(session, epoch, build)
-                    break
-                if index == 1 and parent is not None:
-                    # Its own Cancel or Leave anyway arrived after the wait: nothing is sent.
-                    self._check_waiting_canceled(session, epoch, cutoff)
-                token = secrets.token_urlsafe(24)
-                run_feedback.note_modes(modes, key=token)
-                if index == 1 and parent is not None:
-                    run = parent
-                    run.token, run.seeds, run.submitted_at, run.client = token, seeds, self._clock(), client
-                    run.template_id, run.template_name = build["template_id"], build["template_name"]
-                    run.waiting = None
-                else:
-                    run = SdkRun(
-                        run_id=f"run-{uuid.uuid4().hex[:12]}", token=token, session_id=session.session_id,
-                        index=index, count=count, seeds=seeds, submitted_at=self._clock(), client=client,
-                        template_id=build["template_id"], template_name=build["template_name"],
-                    )
-                editor_meta = graph[build["editor_key"]].setdefault("_meta", {})
-                editor_meta["sonder_run"] = token
-                # This child's Editor waits for the project edits made before the
-                # click, then reads the run's pin (Part 2.3).
-                editor_meta["sonder_cutoff"] = (cutoff or _Cutoff.of(None, 0)).stamp(index)
-                # The run exists before the submit: ComfyUI can finish (or fail) a
-                # prompt before the proxy's reply comes back, and run_finished must
-                # find it.
-                sdk_runs.register_token(token, session.aliases, session_id=session.session_id, run_id=run.run_id,
-                                        template_id=build["template_id"])
-                if run is not parent:
-                    session.runs.append(run)
-                    if cutoff is not None and cutoff.reserved:
-                        session.reserved = max(0, session.reserved - 1)
-                        cutoff.reserved -= 1
-                self._runs_by_token[token] = run
-                try:
-                    job = await client.submit(client.workflows.from_json(graph))
-                except asyncio.CancelledError:
-                    self._mark_unconfirmed(run)
-                    self._hand_hold(cutoff, run)
-                    raise
-                except Exception as exc:
-                    if _definitely_rejected(exc):
-                        self._let_go_hold(cutoff)
-                        sdk_runs.forget_token(token)
-                        if run in session.runs:
-                            session.runs.remove(run)
-                        self._runs_by_token.pop(token, None)
-                        problems = _refusal_lines(_exception_node_errors(exc), graph, build.get("view"))
-                        failure = (SdkError("ComfyUI didn't accept the run.", "submit_invalid", 502, problems=problems)
-                                   if problems else SdkError(_submit_error_message(exc), "submit_failed", 502)).payload()
-                        logger.warning("SDK submit refused: %s", exc)
-                    else:
-                        self._mark_unconfirmed(run)
-                        # Its put may still come: the hold stays until presence decides.
-                        self._hand_hold(cutoff, run)
-                        run_ids.append(run.run_id)
-                        seeds_used.append({cid: str(value) for cid, value in seeds.items()})
-                        await self._advance_seeds(build["template_id"], seed_bindings)
-                        failure = SdkError(
-                            "ComfyUI did not confirm this run. It will show here if it started.",
-                            "submit_unconfirmed", 502,
-                        ).payload()
-                        logger.warning("SDK submit outcome unknown: %s", exc)
-                    break
-                # Admitted: its put has bound to the submission.
-                self._let_go_hold(cutoff)
-                run.job = job
-                run.prompt_id = str(getattr(job, "id", "") or "")
-                run.accepted_at = self._clock()
-                if not run.final:
-                    sdk_progress.watch(run.prompt_id, run.token)
-                    if run.state != RUNNING:
-                        run.state = QUEUED
-                run_ids.append(run.run_id)
-                seeds_used.append({cid: str(value) for cid, value in seeds.items()})
-                if run.cancel_requested or session.cancel_epoch != epoch:
-                    await self._cancel_run(run)
-                await self._advance_seeds(build["template_id"], seed_bindings)
-        finally:
-            self._trim_finished(session)
-            self._ensure_presence_loop()
-            self._emit(session, force=True)
-        return {"ok": failure is None or bool(run_ids), "run_ids": run_ids, "seeds_used": seeds_used, "error": failure}
-
     def _mark_unconfirmed(self, run: SdkRun) -> None:
         if not run.final:
             run.state = UNCONFIRMED
@@ -1596,14 +1505,14 @@ class SdkRunner:
 
     @staticmethod
     def _let_go_hold(cutoff: _Cutoff | None) -> None:
-        """One child was put (or definitely refused): its hold on the submission ends."""
+        """The run was put (or definitely refused): its hold on the submission ends."""
         if cutoff is not None and cutoff.holds:
             cutoff.holds -= 1
             sdk_runs.cutoff_unhold(cutoff.submission)
 
     @staticmethod
     def _hand_hold(cutoff: _Cutoff | None, run: SdkRun) -> None:
-        """A child whose admission is unknown keeps its hold until presence or
+        """A run whose admission is unknown keeps its hold until presence or
         run_finished resolves it (R5, audit M16)."""
         if cutoff is not None and cutoff.holds and not run.cutoff_hold:
             cutoff.holds -= 1
@@ -1635,7 +1544,10 @@ class SdkRunner:
             meta[controls_snapshot.SDK_META_KEY] = copy.deepcopy(delta)
         return graph
 
-    async def _advance_seeds(self, template_id: str, seed_bindings: list) -> None:
+    @staticmethod
+    def _next_seeds(seed_bindings: list) -> dict:
+        """Move every seed on by one run: ``{binding id: (seed, sig)}`` of those that
+        moved."""
         changed = {}
         for binding in seed_bindings:
             if binding["mode"] == "fixed":
@@ -1645,9 +1557,9 @@ class SdkRunner:
                 minimum=binding["min"], maximum=binding["max"], step=binding["step"],
             )
             changed[binding["binding_id"]] = (binding["seed"], binding["sig"])
-        if not changed:
-            return
+        return changed
 
+    async def _save_seeds(self, template_id: str, changed: dict) -> None:
         def mutate(data: dict) -> None:
             for binding_id, (seed, sig) in changed.items():
                 entry = data["bindings"].get(binding_id)
@@ -1656,13 +1568,20 @@ class SdkRunner:
                 entry["value"] = seed
                 entry["sig"] = sig
 
+        await await_template_io(sdk_templates.update_control_values, template_id, mutate)
+
+    async def _advance_seeds(self, template_id: str, seed_bindings: list) -> None:
+        """An output run's own: it is in ComfyUI's queue already."""
+        changed = self._next_seeds(seed_bindings)
+        if not changed:
+            return
         try:
-            await await_template_io(sdk_templates.update_control_values, template_id, mutate)
+            await self._save_seeds(template_id, changed)
         except sdk_templates.TemplateError:
-            logger.info("Workflow %s was deleted during Generate; seeds not saved.", template_id)
+            logger.info("Workflow %s was deleted during an output run; seeds not saved.", template_id)
         except Exception:
-            # The run is already in ComfyUI's queue: tracking it matters more
-            # than this seed write. The next Generate starts from the old seed.
+            # Tracking the run matters more than this seed write. The next Generate
+            # starts from the old seed.
             logger.exception("Could not save the advanced seeds of workflow %s", template_id)
 
     def _trim_finished(self, session: SdkSession) -> None:
@@ -1676,19 +1595,30 @@ class SdkRunner:
     # ── Cancel ───────────────────────────────────────────────────────────────
 
     async def cancel(self, session: SdkSession) -> dict:
-        """Cancel every unfinished run, and stop a Generate batch still submitting."""
+        """Cancel every unfinished run and every waiting job of the session, and a
+        Generate still being added."""
         session.cancel_epoch += 1
         pending = session.unfinished()
         for run in pending:
             run.cancel_requested = True
             self._wake(run)
         self._emit(session, force=True)
+        # The jobs first, so none of them is sent when the running one ends.
+        jobs = await self._cancel_session_jobs(session)
         # Queued ones first, so ComfyUI does not start the next while the running
         # one is being interrupted.
         for run in sorted(pending, key=lambda r: r.state == RUNNING):
             await self._cancel_run(run)
         self._ensure_presence_loop()
-        return {"ok": True, "canceling": [run.run_id for run in pending]}
+        return {"ok": True, "canceling": [run.run_id for run in pending], **jobs}
+
+    async def _cancel_session_jobs(self, session: SdkSession, *, saving_only: bool = False) -> dict:
+        """``{removed, saved}``. ``saved`` False: they may come back after a restart."""
+        try:
+            result = await self.line.cancel_session(session.session_id, saving_only=saving_only)
+        except job_store.JobStoreError:
+            return {"removed": [], "saved": True}  # no list, so no jobs either
+        return {"removed": result["removed"], "saved": result["saved"]}
 
     async def cancel_run(self, session: SdkSession, run_id: Any) -> dict:
         """Cancel one unfinished run of this session (an Output View's own run),
@@ -1707,7 +1637,7 @@ class SdkRunner:
 
     async def cancel_waiting(self, session: SdkSession) -> dict:
         """Exit's Leave anyway (Part 1.4 R6): the Generates still waiting for edits do
-        not run. Takes already admitted are left to ComfyUI's queue."""
+        not run, nor the jobs whose edits are not saved yet. The others go on."""
         session.wait_cancel_epoch += 1
         # Still waiting, or done waiting and not yet submitted (a parent has no token
         # until child 1 is sent, and child 1 checks this epoch first).
@@ -1716,7 +1646,8 @@ class SdkRunner:
             run.cancel_requested = True
             self._wake(run)
         self._emit(session, force=True)
-        return {"ok": True, "canceling": [run.run_id for run in waiting]}
+        jobs = await self._cancel_session_jobs(session, saving_only=True)
+        return {"ok": True, "canceling": [run.run_id for run in waiting], **jobs}
 
     @staticmethod
     def _wake(run: SdkRun) -> None:
@@ -1735,25 +1666,23 @@ class SdkRunner:
         return await self.cancel(session)
 
     async def _cancel_run(self, run: SdkRun) -> None:
-        if run.purpose == PURPOSE_BRANCH:
-            # Branches went to ComfyUI directly, with their own prompt id: cancel it
-            # there, even before ComfyUI's reply (the put hook deletes it on arrival).
-            prompt_id = run.prompt_id or run.pending_prompt_id
-            if not run.final and prompt_id:
-                try:
-                    await asyncio.to_thread(run_control.cancel_prompt, prompt_id)
-                except Exception as exc:  # the run still ends through run_finished or presence
-                    logger.info("Branch cancel of %s failed: %s", prompt_id, exc)
+        """Cancel a run with ComfyUI's own queue operations, by the prompt id it was sent
+        with: even before the reply (the put hook deletes it on arrival)."""
+        if run.final:
             return
-        if run.final or not run.prompt_id:
-            return  # a submitting or unconfirmed run is canceled when presence adopts it
+        if run.app_job_id and sdk_runs.withdraw_attempt(run.pending_prompt_id) == sdk_runs.ATTEMPT_WITHDRAWN:
+            self.end_job_run(run, canceled=True)  # it never gets into the queue
+            return
+        prompt_id = run.prompt_id or run.pending_prompt_id
+        if not prompt_id or (run.app_job_id and sdk_runs.attempt_of(prompt_id) is None):
+            return  # not sent yet: whoever sends it looks at ``cancel_requested``
         try:
-            if run.job is None and run.client is not None:
-                run.job = await run.client.jobs.get(run.prompt_id)
-            if run.job is not None:
-                await run.job.cancel()
+            how = await asyncio.to_thread(run_control.cancel_prompt, prompt_id)
         except Exception as exc:  # the run still ends through run_finished or presence
-            logger.info("SDK cancel of %s failed: %s", run.prompt_id, exc)
+            logger.info("Canceling %s failed: %s", prompt_id, exc)
+            return
+        if run.app_job_id and how == run_control.CANCEL_DEQUEUED and not run.final:
+            self.end_job_run(run, canceled=True)  # taken out unrun: the next job need not wait
 
     # ── Outcome ──────────────────────────────────────────────────────────────
 
@@ -1767,7 +1696,7 @@ class SdkRunner:
         run = self._runs_by_token.get(str(payload.get("run_token") or ""))
         if run is None:
             prompt_id = str(payload.get("prompt_id") or "")
-            run = next((r for s in self._sessions.values() for r in s.runs if prompt_id and r.prompt_id == prompt_id), None)
+            run = next((r for r in self._all_runs() if prompt_id and r.prompt_id == prompt_id), None)
         if run is None:
             return
         payload_prompt = str(payload.get("prompt_id") or "")
@@ -1826,6 +1755,15 @@ class SdkRunner:
         session = self._sessions.get(run.session_id)
         if session is not None:
             self._emit(session, force=True)
+        if run.app_job_id:
+            self.line.kick()
+
+    def _all_runs(self) -> list:
+        """Every run: the sessions', and that of a job no session has (`job_line`)."""
+        return [*(run for session in self._sessions.values() for run in session.runs), *self.line.own_runs()]
+
+    def _unfinished_runs(self) -> list:
+        return [run for run in self._all_runs() if not run.final]
 
     def _ensure_presence_loop(self) -> None:
         if self._presence_task is None or self._presence_task.done():
@@ -1833,8 +1771,7 @@ class SdkRunner:
 
     async def _presence_loop(self) -> None:
         while True:
-            pending = [run for s in self._sessions.values() for run in s.unfinished()]
-            if not pending:
+            if not self._unfinished_runs():
                 return
             await asyncio.sleep(PRESENCE_INTERVAL_SEC)
             try:
@@ -1843,7 +1780,7 @@ class SdkRunner:
                 logger.exception("SDK presence check failed")
 
     async def presence_tick(self) -> None:
-        pending = [run for s in self._sessions.values() for run in s.unfinished()]
+        pending = self._unfinished_runs()
         accepted = [run for run in pending if run.prompt_id]
         unconfirmed = [run for run in pending if not run.prompt_id and run.state == UNCONFIRMED]
         if not accepted and not unconfirmed:
@@ -1959,7 +1896,7 @@ class SdkRunner:
             return
         session.last_emit = now
         session.seq += 1
-        snapshot = session.public(self.template_name(session))
+        snapshot = self._public(session)
         for alias in session.aliases:
             self._emit_event(alias, {"type": "generation_status", "project_id": alias, **snapshot})
 
@@ -1970,24 +1907,156 @@ class SdkRunner:
         session.emit_scheduled = False
         self._emit(session, force=True)
 
-    async def aclose_clients(self) -> None:
-        clients, self._clients = list(self._clients.values()), {}
-        for client in clients:
-            try:
-                await client.aclose()
-            except Exception:
-                logger.debug("Closing an SDK client failed", exc_info=True)
-
     def has_unfinished_runs(self) -> bool:
-        return any(session.unfinished() for session in self._sessions.values())
+        return bool(self._unfinished_runs())
+
+    # ── What the line needs (`job_line`) ─────────────────────────────────────
+
+    def remember_loop(self) -> None:
+        self._remember_loop()
+
+    def call_on_loop(self, function: Callable[[], None]) -> None:
+        """From any thread. Nothing when no loop was seen yet, or it is gone."""
+        if self._loop is None or self._loop.is_closed():
+            return
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(function)
+
+    def _on_jobs_changed(self) -> None:
+        self.line.changed()
+
+    def emit_all(self) -> None:
+        """The list concerns every page: its total, its pause, what runs."""
+        for session in self._sessions.values():
+            self._emit(session)
+
+    def uninstalling(self) -> bool:
+        return bool(self._uninstalling())
+
+    @contextlib.contextmanager
+    def busy(self):
+        """An uninstall waits for what happens inside (`wait_idle`)."""
+        self._generating += 1
+        try:
+            yield
+        finally:
+            self._generating -= 1
+
+    async def find_project(self, project: str) -> str:
+        """The project's folder, or "" when it is not there."""
+        return await self._locate_project(project) if self._locate_project is not None else ""
+
+    def prompt_queue(self) -> Any:
+        return self._queue_provider()
+
+    @staticmethod
+    def job_graph(data: dict, seeds: dict) -> dict:
+        """What a job sends, from its saved workflow and its own seeds."""
+        return SdkRunner._graph_for_run(
+            {"prompt": data["prompt"], "editor_key": data["editor_key"], "seed_bindings": data["seed_targets"],
+             "controls_delta": data.get("controls_delta")}, seeds)
+
+    @staticmethod
+    def refusal_lines(node_errors: Any, graph: dict) -> list[str]:
+        return _refusal_lines(node_errors, graph, None)
+
+    def new_job_run(self, job_id: str, job: dict, generate: dict, seeds: dict, token: str, prompt_id: str,
+                    owner: str) -> SdkRun:
+        """The run of one send of a job, in its session's list or held by the line."""
+        session = self._sessions.get(owner)
+        run = SdkRun(
+            run_id=f"run-{uuid.uuid4().hex[:12]}", token=token, session_id=session.session_id if session else "",
+            index=job["index"], count=job["count"], seeds=seeds, submitted_at=self._clock(),
+            template_id=str(generate.get("template_id") or ""), template_name=str(generate.get("workflow") or ""),
+            pending_prompt_id=prompt_id, app_job_id=job_id)
+        self._runs_by_token[token] = run
+        if session is not None:
+            session.runs.append(run)
+        return run
+
+    def give_job_run(self, run: SdkRun, session_id: str) -> None:
+        """An Open takes the run the line held."""
+        run.session_id = session_id
+        self._sessions[session_id].runs.append(run)
+
+    async def follow_job_run(self, run: SdkRun) -> None:
+        """The run is in ComfyUI's queue, or was: `run_finished` and presence end it."""
+        if not run.final:
+            run.prompt_id, run.accepted_at = run.pending_prompt_id, self._clock()
+            sdk_progress.watch(run.prompt_id, run.token)
+            if run.state != RUNNING:
+                run.state = QUEUED
+            self._ensure_presence_loop()
+            if run.cancel_requested:
+                await self._cancel_run(run)
+        self._emit_run(run)
+
+    def end_job_run(self, run: SdkRun, *, canceled: bool = False, note: str = "", detail: str = "") -> None:
+        """A send that never ran."""
+        if run.final:
+            return
+        run.outcome = "canceled" if canceled else "error"
+        run.note, run.detail = ("Canceled before it started." if canceled else note), detail[:2000]
+        self._finish(run, CANCELED if canceled else FAILED)
+
+    @staticmethod
+    def job_run_is_done(run: SdkRun) -> bool:
+        """Whether its job leaves the list, instead of staying as failed."""
+        return run.state in (LANDED, COMPLETED, CANCELED)
+
+    def job_run_settled(self, run: SdkRun) -> None:
+        session = self._sessions.get(run.session_id)
+        if session is not None:
+            self._trim_finished(session)
+        else:
+            self._runs_by_token.pop(run.token, None)
+        self._emit_run(run)
+
+    def drop_job_run(self, run: SdkRun) -> None:
+        """A send that did not get in: its job waits again, or is gone."""
+        sdk_progress.unwatch(run.prompt_id, run.token)
+        self._runs_by_token.pop(run.token, None)
+        session = self._sessions.get(run.session_id)
+        if session is not None and run in session.runs:
+            session.runs.remove(run)
+        self._emit_run(run)
+
+    async def cancel_job_run(self, run: SdkRun) -> None:
+        run.cancel_requested = True
+        self._emit_run(run)
+        await self._cancel_run(run)
+        self._ensure_presence_loop()
+
+    def tell_failed_job(self, job_id: str, job: dict, generate: dict, owner: str) -> None:
+        """A job that failed without having been sent, shown on its page as a failed run."""
+        session = self._sessions.get(owner)
+        if session is None or any(run.app_job_id == job_id for run in session.runs):
+            return
+        run = self.new_job_run(job_id, job, generate, {}, secrets.token_urlsafe(24), "", owner)
+        run.pending_prompt_id = ""
+        self.end_job_run(run, note=str((job["reason"] or {}).get("text") or "The run failed."))
+        self._trim_finished(session)
+
+    def _emit_run(self, run: SdkRun) -> None:
+        session = self._sessions.get(run.session_id)
+        if session is not None:
+            self._emit(session, force=True)
+
+    def output_runs(self) -> list[dict]:
+        """The Output Views' own unfinished runs, for the Launcher's exit notice."""
+        return [{"project": session.project, "workflow": run.template_name}
+                for session in self._sessions.values() for run in session.unfinished()
+                if run.purpose == PURPOSE_BRANCH]
 
 
-def _exception_node_errors(exc: Exception) -> Any:
-    """ComfyUI's ``node_errors`` from a refused SDK submit: comfy-api-proxy sends
-    them in its 422 ``invalid_workflow`` details, and comfy-sdk keeps those
-    details on the exception (``InvalidWorkflow.details``)."""
-    details = getattr(exc, "details", None)
-    return details.get("node_errors") if isinstance(details, dict) else None
+_JOB_ERROR_STATUS = {"gone": 409, "running": 409, "busy": 409, "canceled": 409, "full": 429, "clear_failed": 429,
+                     "too_large": 413, "not_saved": 500, "graph_damaged": 500}
+
+
+def job_error(exc: job_store.JobStoreError) -> SdkError:
+    """What the job list refused, for a page."""
+    code = "job_running" if exc.code == "running" else f"jobs_{exc.code}"
+    return SdkError(str(exc), code, _JOB_ERROR_STATUS.get(exc.code, 503))
 
 
 def _refusal_lines(node_errors: Any, graph: dict, view: dict | None) -> list[str]:
@@ -2000,13 +2069,6 @@ def _refusal_lines(node_errors: Any, graph: dict, view: dict | None) -> list[str
     except Exception:
         logger.warning("Wording ComfyUI's validation refusal failed", exc_info=True)
         return []
-
-
-def _submit_error_message(exc: Exception) -> str:
-    text = str(exc).strip()
-    if len(text) > 300:
-        text = text[:300] + "…"
-    return f"ComfyUI did not accept the run: {text}" if text else "ComfyUI did not accept the run."
 
 
 _runner: SdkRunner | None = None

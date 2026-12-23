@@ -97,13 +97,25 @@ _SENTENCES = {
     "graph_damaged": "This job's saved workflow is missing or damaged.",
     "graph_unreadable": "Sonder can't read this job's saved workflow right now.",
     "not_kept": "Sonder couldn't keep this job's timeline.",
+    # Why the line paused itself (`job_line`).
+    "unreachable": "Sonder couldn't reach ComfyUI to send the next job.",
+    "comfyui_error": "ComfyUI didn't take the next job.",
+    "no_gate": "Another node pack replaced ComfyUI's queue, so Sonder can't send jobs.",
+    "unsupported": "This ComfyUI can't run Sonder's jobs.",
+    "comfyui_too_old": "Generate needs ComfyUI 0.42 or newer.",
+    "tls_unsupported": "Sonder App does not support ComfyUI over HTTPS yet.",
+    "projects_missing": "The project folders of the waiting jobs can't be read.",
+    "line_error": "Something went wrong while sending the next job.",
     REASON_INTERRUPTED: "Interrupted. It may have finished.",
     REASON_RESTART_SAVING: "ComfyUI closed before this job's timeline was kept.",
     REASON_COPIED: "This job came with a copied user folder; its timeline belongs to the original.",
+    NOTICE_DAMAGED: "The job list was damaged, so the jobs that waited are lost.",
+    NOTICE_COPIED: "The job list came with a copied user folder, so its jobs can't run here.",
 }
 
 _LIST_ID = re.compile(r"[0-9a-f]{12}")
 _JOB_ID = re.compile(r"j-[0-9a-f]{12}")
+_SEED = re.compile(r"-?[0-9]{1,40}")
 _GRAPH_NAME = re.compile(r"g-([1-9][0-9]{0,14})\.json")
 _READ_RETRY_DELAYS = (0.025, 0.05, 0.1, 0.2, None)
 
@@ -121,13 +133,21 @@ def sentence(code: str) -> str:
     return _SENTENCES.get(code, "Sonder can't use its job list.")
 
 
+def has_sentence(code: str) -> bool:
+    return code in _SENTENCES
+
+
 def jobs_folder() -> str:
     """This server's folder, by port (two servers can run from one install), or ""."""
     base = sdk_paths.sonder_user_dir()
     if not base:
         return ""
     from .sdk_proxy import own_port
-    return os.path.join(base, "jobs", str(own_port()))
+    try:
+        port = own_port()
+    except ImportError:  # not inside ComfyUI (tests)
+        return ""
+    return os.path.join(base, "jobs", str(port))
 
 
 def _off_loop() -> None:
@@ -230,6 +250,9 @@ def _problem(doc: Any) -> str:
         if not isinstance(generate, dict) or any(
                 not isinstance(generate.get(key), str) or not generate[key] for key in ("project", "project_dir")):
             return "generate"
+        aliases = generate.get("aliases", [])  # the ids the project's events go to
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
+            return "generate"
         if not isinstance(generate.get("added"), (int, float)) or isinstance(generate.get("added"), bool):
             return "generate"
         if "pin" not in generate or _pin_problem(generate["pin"], doc["id"], number):
@@ -243,7 +266,7 @@ def _problem(doc: Any) -> str:
         if not _is_int(job.get("index"), 1) or not _is_int(job.get("count"), 1):
             return "job"
         seeds, reason = job.get("seeds"), job.get("reason")
-        if not isinstance(seeds, dict) or not all(isinstance(v, str) for v in seeds.values()):
+        if not isinstance(seeds, dict) or not all(isinstance(v, str) and _SEED.fullmatch(v) for v in seeds.values()):
             return "seeds"
         if reason is not None and not (isinstance(reason, dict) and isinstance(reason.get("code"), str)
                                        and isinstance(reason.get("text"), str)):
@@ -289,9 +312,13 @@ def _pin_names(doc: dict) -> dict[str, str]:
 class JobStore:
     """One server's job list. One instance per folder; thread-safe."""
 
-    def __init__(self, folder: str, *, pins: Any = None, clock: Callable[[], float] = time.time):
+    def __init__(self, folder: str, *, pins: Any = None, clock: Callable[[], float] = time.time,
+                 on_change: Callable[[], None] | None = None):
         self._folder = folder
         self._clock = clock
+        # Told after every change, on the thread that made it, inside the change: it may
+        # only pass the word on.
+        self._on_change = on_change
         # Who works on pin files, on its own thread: `run_cutoff`, or a test's stand-in.
         self._pins = pins
         self._change = threading.RLock()  # one change at a time, its disk write included
@@ -306,6 +333,7 @@ class JobStore:
         self._rooms: dict[str, int] = {}
         self._revision = 0
         self._code = "closed"
+        self._from_before: frozenset[str] = frozenset()  # what waited when the list was loaded
 
     # -- opening ------------------------------------------------------------------
 
@@ -329,6 +357,7 @@ class JobStore:
             with self._guard:
                 self._saved_names = dict(names)
                 self._known.update(names)
+            self._from_before = frozenset(doc["order"])
             self._publish(doc, saved=not changed)
             if changed:
                 self._commit(doc, required=False, pause=False)
@@ -481,6 +510,16 @@ class JobStore:
             raise JobStoreError(self.status()["code"] or "closed")
         return {"revision": revision, **{key: copy.deepcopy(doc[key])
                                          for key in ("id", "paused", "order", "generates", "jobs")}}
+
+    def view(self) -> dict | None:
+        """The published list itself, or None while there is none: to read, never to
+        change. A later change publishes another one."""
+        with self._guard:
+            return self._doc
+
+    def is_from_before(self, job_id: str) -> bool:
+        """Whether the job waited already when this server loaded the list."""
+        return job_id in self._from_before
 
     @property
     def list_id(self) -> str:
@@ -693,22 +732,33 @@ class JobStore:
 
     def remove(self, job_ids: Iterable[str]) -> dict:
         """Remove jobs that are not running: ``{removed, running, saved}``. ``running``
-        ones are left alone; canceling those is the runner's."""
+        ones are left alone; canceling those is the line's."""
         with self._changing() as doc:
-            removed, running = [], []
-            for job_id in dict.fromkeys(job_ids):
-                job = doc["jobs"].get(job_id)
-                if job is None:
-                    continue
-                if job["state"] == SENT:
-                    running.append(job_id)
-                    continue
-                del doc["jobs"][job_id]
-                if job_id in doc["order"]:
-                    doc["order"].remove(job_id)
-                removed.append(job_id)
-            saved = self._commit(doc, required=False) if removed else self._saved
-            return {"removed": removed, "running": running, "saved": saved}
+            return self._remove_jobs(doc, job_ids)
+
+    def remove_where(self, unwanted: Callable[[dict, dict], bool]) -> dict:
+        """`remove` every job for which ``unwanted(job, its Generate)`` holds. Asked under
+        the list's lock, like `add`'s ``wanted``: a Generate being added is refused by
+        that one or found by this one."""
+        with self._changing() as doc:
+            return self._remove_jobs(doc, [job_id for job_id, job in doc["jobs"].items()
+                                           if unwanted(job, doc["generates"][job["generate"]])])
+
+    def _remove_jobs(self, doc: dict, job_ids: Iterable[str]) -> dict:
+        removed, running = [], []
+        for job_id in dict.fromkeys(job_ids):
+            job = doc["jobs"].get(job_id)
+            if job is None:
+                continue
+            if job["state"] == SENT:
+                running.append(job_id)
+                continue
+            del doc["jobs"][job_id]
+            if job_id in doc["order"]:
+                doc["order"].remove(job_id)
+            removed.append(job_id)
+        saved = self._commit(doc, required=False) if removed else self._saved
+        return {"removed": removed, "running": running, "saved": saved}
 
     def pause(self, by: str = BY_USER, code: str = "") -> None:
         """Send nothing more. A pause by the user is never replaced by Sonder's own."""
@@ -739,9 +789,13 @@ class JobStore:
         with self._change:
             if self._doc is None or self._saved:
                 return self._saved
-            return self._commit(self._doc, required=False, pause=False)
+            return self._commit(copy.deepcopy(self._doc), required=False, pause=False)
 
     # -- kept pins --------------------------------------------------------------------
+
+    def waiting_for(self, number: str) -> dict | None:
+        """What a Generate still ``saving`` waits for: ``{left, kinds, text}``, or None."""
+        return self._pin_worker().keep_waiting(number)
 
     def keep_timeline(self, number: str, editor_key: str, stamp: dict) -> None:
         """Have the timeline of a Generate just added kept, once the edits made before its
@@ -857,6 +911,11 @@ class JobStore:
             self._known.update(names)
             if saved:
                 self._saved_names = names
+        if self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:
+                logger.exception("Telling of a change to the Sonder job list failed")
 
     # -- the folder ----------------------------------------------------------------------
 

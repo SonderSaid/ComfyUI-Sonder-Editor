@@ -63,7 +63,7 @@ log.ended({ key: 'r11', tier: 'success', title: 'again', endedAt: clock, lines: 
 log.ended({ key: 'x', tier: 'success', title: 'again', endedAt: clock, lines: [] });
 // A read that finds a run already ended lists nothing.
 d.applyRead({ ok: true, epoch: 'e1', records: [done('old', 5)] }); assert.equal(log.state().results[0].key, 'x');
-d.destroy(); assert.deepEqual(log.state(), { active: [], elsewhere: 0, results: [], cleared: 1 });
+d.destroy(); assert.deepEqual(log.state(), { active: [], elsewhere: 0, results: [], waiting: 0, more: false, cleared: 1 });
 ''',
     "elsewhere": r'''
 // A workflow tab switch: a count, not a row for each, and gone when they are followed again.

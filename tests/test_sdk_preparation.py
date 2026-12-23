@@ -120,18 +120,18 @@ def test_generate_refuses_naming_the_choice_then_runs_the_cut_prompt(world):
     async def go():
         session = await world.open()
         with pytest.raises(SdkError) as refused:
-            await world.runner.generate(session, tab_session_id="tab-1")
+            await world.generate(session)
         choose(world, "clean")
-        result = await world.runner.generate(session, tab_session_id="tab-1")
+        result = await world.generate(session)
         return refused.value, result
 
     refused, result = asyncio.run(go())
     assert refused.code == "missing_nodes" and "NotInstalledNode is needed by Task → Edit." in str(refused)
-    submitted = world.client.submitted[0]
+    submitted = world.comfy.submitted[0]
     # The execution copy: the Edit branch and what only it needs are gone.
     assert set(submitted) == {"1", "5", "sw", "s", "2", "9"}
     assert set(submitted["sw"]["inputs"]) == {"select", "branches.item1"}
-    assert result["run_ids"]
+    assert result["job_ids"]
 
 
 def test_a_missing_model_alone_refuses_with_its_choice(world):
@@ -140,7 +140,7 @@ def test_a_missing_model_alone_refuses_with_its_choice(world):
     async def go():
         session = await world.open()
         with pytest.raises(SdkError) as refused:
-            await world.runner.generate(session, tab_session_id="tab-1")
+            await world.generate(session)
         return refused.value
 
     refused = asyncio.run(go())

@@ -78,7 +78,7 @@ export function createRunSystemNotice({ log = runLog(), enabled, inView, show, h
         return true;
     }
 
-    const stop = log.subscribe(({ active, results }) => {
+    const stop = log.subscribe(({ active, results, more }) => {
         const result = results[0] || null;
         const ended = result && result !== newest ? result : null;
         newest = result;
@@ -90,7 +90,8 @@ export function createRunSystemNotice({ log = runLog(), enabled, inView, show, h
             if (ended.tier === "error") batch.failed += 1;
             batch.untold = ended;
         }
-        if (active.length) {
+        // Between two jobs nothing is active, and the batch goes on.
+        if (active.length || more) {
             // Only its first failure is told at once: a missing model fails them all.
             const own = batch;
             if (ended?.tier !== "error" || own.failureTold) return;
@@ -102,7 +103,8 @@ export function createRunSystemNotice({ log = runLog(), enabled, inView, show, h
         const { ended: count, failed, untold } = batch;
         batch = newBatch();
         if (!untold) return;
-        if (count === 1) tell(untold, untold.title, untold.lines[0] || "", true);
+        // The pause is the news, not how many ended before it.
+        if (count === 1 || untold.kind === "jobs_paused") tell(untold, untold.title, untold.lines[0] || "", true);
         else tell(untold, `${count} runs ended${failed ? `, ${failed} failed` : ""}`, `Last: ${[untold.title, untold.lines[0]].filter(Boolean).join("\n")}`, true);
     });
 

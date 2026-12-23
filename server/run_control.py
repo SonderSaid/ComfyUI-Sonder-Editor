@@ -15,16 +15,23 @@ ComfyUI itself would miss it, and the cancel flag ``sdk_runs`` keeps closes both
 **Branch runs** (``partial_execution_targets``) are offered only where the
 verified behaviour holds: ComfyUI 0.42.0 or later, the atomic queue operations
 present, and a ``validate_prompt`` that takes partial targets. A preassigned
-prompt id that comes back different turns the capability off for the process.
+prompt id that comes back different turns the capability off for the process. The
+Sonder App's jobs need the same of ComfyUI (``job_line``).
+
+**Settings at the click** (`settings_errors`): a job is sent long after its Generate, so
+Generate asks ComfyUI's own validation first, on a copy of the prompt.
 """
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import inspect
 import logging
+import uuid
 from typing import Any
 
-from . import sdk_runs
+from . import job_gate, sdk_runs
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +83,48 @@ def branch_capability() -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "reason": str(getattr(exc, "code", "") or "no_local_address")}
     return {"ok": True, "reason": ""}
+
+
+# A node that is missing or a value that is wrong. Not in it: a validator that crashed,
+# and a node's own check (a missing file, a drive that is away), which may pass later.
+_SETTING_ERRORS = frozenset({
+    "missing_node_type", "required_input_missing", "value_not_in_list", "value_smaller_than_min",
+    "value_bigger_than_max", "invalid_input_type", "return_type_mismatch",
+})
+
+
+async def settings_errors(prompt: dict, editor_key: str) -> dict:
+    """ComfyUI's ``node_errors`` for settings that keep this prompt from saving a take, or
+    {}. Only what is certain: {} too when its validation is not the one known here, when
+    another pack may still change the prompt on its way in, or on any fault."""
+    try:
+        import execution
+        from server import PromptServer  # ComfyUI's module
+        if list(inspect.signature(execution.validate_prompt).parameters) != ["prompt_id", "prompt",
+                                                                             "partial_execution_list"]:
+            return {}
+        instance = PromptServer.instance
+        if getattr(instance, "on_prompt_handlers", None):
+            return {}
+        checked = await asyncio.to_thread(copy.deepcopy, prompt)
+        replacements = getattr(instance, "node_replace_manager", None)
+        if replacements is not None:
+            replacements.apply_replacements(checked)
+        valid, error, outputs, node_errors = await execution.validate_prompt(str(uuid.uuid4()), checked, None)
+        if valid and job_gate.runs_a_save(checked, editor_key, outputs):
+            return {}
+        if not node_errors and isinstance(error, dict):
+            info = error.get("extra_info") or {}
+            node_errors = {str(info.get("node_id")): {"errors": [error], "class_type": info.get("class_type")}}
+        known = {}
+        for node_id, entry in (node_errors or {}).items():
+            errors = [reason for reason in entry.get("errors") or [] if reason.get("type") in _SETTING_ERRORS]
+            if errors:
+                known[node_id] = {**entry, "errors": errors}
+        return known
+    except Exception:
+        logger.warning("Checking a Generate's settings failed; ComfyUI checks them when a job is sent", exc_info=True)
+        return {}
 
 
 def disable_branch_runs(reason: str) -> None:

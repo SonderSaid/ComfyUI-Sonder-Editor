@@ -111,15 +111,16 @@ def test_http_auth_atomic_refusal_and_saved_values_reach_generate_but_presentati
             assert response.status == 200 and result['seq'] == before['seq'] + 1
             reloaded = await client.get(path, headers=headers(session))
             assert (await reloaded.json()) == result
-            await world.runner.generate(session, tab_session_id="tab-1", count=2)
+            await world.generate(session, count=2)
+            await world.run_all()
         return result
     result = asyncio.run(run())
     seed = binding_of(result['view'], 'seed')
     assert seed['note'] == '**SDK note**' and seed['seed_mode'] == 'fixed' and seed['label'] == 'My seed'
     assert seed['value'] == '9007199254740995'
     assert result['view']['notes'][0]['text'] == '# SDK intro'
-    assert len(world.client.submitted) == 2
-    for graph in world.client.submitted:
+    assert len(world.comfy.submitted) == 2
+    for graph in world.comfy.submitted:
         assert graph['6']['inputs']['steps'] == 31
         assert graph['6']['inputs']['seed'] == 9007199254740995
         assert graph['2']['inputs']['mark_queue_complete'] is True
@@ -175,20 +176,21 @@ def test_selector_choice_and_a_new_choice_list_save_and_route_together(world):
         result = await world.runner.change_controls(session.session_id, session.secret, 'tab-1', {
             'binding:list:value': 'Base\nGlow', 'binding:choice:value': 'Glow'})
         assert binding_of(result['view'], 'choice')['options'] == ['Base', 'Glow']
-        await world.runner.generate(session, tab_session_id='tab-1')
+        await world.generate(session)
     asyncio.run(run())
-    assert world.client.submitted[0]['5']['inputs'] == {'choice': 'Glow', 'choice_list': 'Base\nGlow'}
+    assert world.comfy.submitted[0]['5']['inputs'] == {'choice': 'Glow', 'choice_list': 'Base\nGlow'}
 
 
 def test_generate_holds_control_writes_until_the_batch_finishes(world):
     async def run():
         session = await world.open()
         entered, release = asyncio.Event(), asyncio.Event()
-        async def submit(graph):
+        async def check(prompt, editor_key):  # the last look at the workflow before its jobs are added
             entered.set()
             await release.wait()
-        world.client.on_submit = submit
-        generating = asyncio.create_task(world.runner.generate(session, tab_session_id="tab-1", count=2))
+            return {}
+        world.runner._settings_errors = check
+        generating = asyncio.create_task(world.generate(session, count=2))
         await asyncio.wait_for(entered.wait(), 3)
         saving = asyncio.create_task(world.runner.change_controls(session.session_id, session.secret, 'tab-1',
                                                                  {'binding:steps:value': 44}))
@@ -200,9 +202,10 @@ def test_generate_holds_control_writes_until_the_batch_finishes(world):
         result = await asyncio.wait_for(saving, 3)
         await asyncio.wait_for(viewing, 3)
         assert binding_of(result['view'], 'steps')['value'] == 44
+        await world.run_all()  # the second job is sent after the change, with what it had
     asyncio.run(run())
-    assert [g['6']['inputs']['steps'] for g in world.client.submitted] == [20, 20]
-    assert [g['6']['inputs']['seed'] for g in world.client.submitted] == [9007199254740993, 1125899906842624]  # native frontend clamps advances to 2**50
+    assert [g['6']['inputs']['steps'] for g in world.comfy.submitted] == [20, 20]
+    assert [g['6']['inputs']['seed'] for g in world.comfy.submitted] == [9007199254740993, 1125899906842624]  # native frontend clamps advances to 2**50
 
 
 def test_owner_takeover_while_waiting_refuses_the_old_tab(world):
@@ -229,9 +232,9 @@ def test_seed_mode_fallback_and_a_corrupt_stored_seed_resets_without_blocking(wo
             seed={'seed_mode': 'invalid', 'value': -1, 'sig': sig}))
         seed = binding_of((await world.runner.controls_view(session))['view'], 'seed')
         assert seed['seed_mode'] == 'increment' and seed['reset'] is True
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
     asyncio.run(run())
-    assert world.client.submitted[0]['6']['inputs']['seed'] == 9007199254740993
+    assert world.comfy.submitted[0]['6']['inputs']['seed'] == 9007199254740993
 
 
 def test_reimport_clears_presentation_keeps_values_and_reports_count(world):
@@ -311,7 +314,7 @@ def test_problem_bindings_and_an_unreadable_manifest_refuse_writes_and_keep_the_
             view = (await world.runner.controls_view(session))['view']
             assert view['relay']['status'] == 'error' and '4000' in view['error']
             with pytest.raises(SdkError) as refused:
-                await world.runner.generate(session, tab_session_id='tab-1')
+                await world.generate(session)
             assert refused.value.code == 'generate_refused'
     asyncio.run(run())
     assert sdk_templates.load_template(world.template_id)[0] == graph
@@ -354,12 +357,13 @@ def test_a_promoted_input_keeps_every_consumers_bounds_and_an_out_of_range_value
             await world.runner.change_controls(session.session_id, session.secret, 'tab-1', {'binding:steps:value': 31})
         sdk_templates.store_binding_changes(world.template_id, {'binding:steps:value': 35}, view)
         assert binding_of((await world.runner.controls_view(session))['view'], 'steps')['reset'] is True
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
+        await world.run_all()
         result = await world.runner.change_controls(session.session_id, session.secret, 'tab-1', {'binding:steps:value': 30})
         assert binding_of(result['view'], 'steps')['error'] is None
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
     asyncio.run(run())
-    assert [(g['6']['inputs']['steps'], g['9']['inputs']['steps']) for g in world.client.submitted] == [(20, 20), (30, 30)]
+    assert [(g['6']['inputs']['steps'], g['9']['inputs']['steps']) for g in world.comfy.submitted] == [(20, 20), (30, 30)]
 
 
 def test_an_editor_binding_writes_only_its_own_instance_and_a_linked_one_is_skipped(world):
@@ -369,16 +373,17 @@ def test_an_editor_binding_writes_only_its_own_instance_and_a_linked_one_is_skip
     async def run():
         session = await world.open()
         await world.runner.change_controls(session.session_id, session.secret, 'tab-1', {'binding:advance:value': True})
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
+        await world.run_all()
         graph['2']['inputs']['mark_queue_complete'] = ['6', 0]
         install(world, graph)
         view = (await world.runner.controls_view(session))['view']
         assert binding_of(view, 'advance')['status'] == 'linked'
         with pytest.raises(SdkError):
             await world.runner.change_controls(session.session_id, session.secret, 'tab-1', {'binding:advance:value': False})
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
     asyncio.run(run())
-    first, second = world.client.submitted
+    first, second = world.comfy.submitted
     assert first['2']['inputs']['mark_queue_complete'] is True and first['10']['inputs']['mark_queue_complete'] is False
     assert second['2']['inputs']['mark_queue_complete'] == ['6', 0]
 
@@ -444,7 +449,7 @@ def test_cancelled_generate_finishes_its_seed_advance_before_a_later_control_sav
     monkeypatch.setattr(sdk_templates, 'update_control_values', paused_advance)
     async def run():
         session = await world.open()
-        generating = asyncio.create_task(world.runner.generate(session, tab_session_id="tab-1"))
+        generating = asyncio.create_task(world.generate(session))
         assert await asyncio.to_thread(entered.wait, 5)
         generating.cancel()
         saving = asyncio.create_task(world.runner.change_controls(session.session_id, session.secret, 'tab-1',
@@ -486,8 +491,8 @@ def test_layout_is_atomic_view_only_preserves_unknown_storage_and_resets_on_reim
         sdk_templates.update_control_values(world.template_id, unknown)
         await world.runner.change_controls(session.session_id, session.secret, 'tab-1', {'binding:steps:value': 31})
         assert sdk_templates.read_control_values(world.template_id)['layout']['binding:steps']['future'] == {'keep': True}
-        await world.runner.generate(session, tab_session_id="tab-1", count=1)
-        assert world.client.submitted[-1]['8'] == prompt()['8']
+        await world.generate(session, count=1)
+        assert world.comfy.submitted[-1]['8'] == prompt()['8']
         replaced = sdk_templates.replace_template(world.template_id, json.dumps(prompt()).encode(), validate=lambda p: {'ok': True})
         assert replaced['layout_reset'] == 3
         view = (await world.runner.controls_view(session))['view']
@@ -527,7 +532,7 @@ def test_values_route_rejects_older_save_after_server_delay(world, monkeypatch):
 def test_status_details_only_for_owner_tab(world, monkeypatch):
     async def go():
         session = await world.open()
-        await world.runner.generate(session, tab_session_id="tab-1")
+        await world.generate(session)
         run = session.runs[0]
         run.detail = "ValueError: private/path"
         async with client_for(world, monkeypatch) as client:
@@ -559,9 +564,9 @@ def test_more_than_64_stored_values_apply_and_a_refused_one_resets_alone(world):
         session = await world.open()
         view = (await world.runner.controls_view(session))['view']
         assert binding_of(view, 'b3')['reset'] is True and binding_of(view, 'b69')['value'] == 69
-        await world.runner.generate(session, tab_session_id='tab-1')
+        await world.generate(session)
     asyncio.run(run())
-    inputs = world.client.submitted[0]['9']['inputs']
+    inputs = world.comfy.submitted[0]['9']['inputs']
     assert inputs['v3'] == 1 and inputs['v69'] == 69 and inputs['v64'] == 64
     assert sdk_templates.list_templates()  # the Launcher still lists it
     assert sdk_templates.check_template(world.template_id, class_lookup={**CLASSES, 'Wide': Wide}.get,
@@ -588,8 +593,8 @@ def test_advanced_is_view_only_for_authored_and_local_and_marks_changed_values(w
         with pytest.raises(SdkError):
             await world.runner.change_controls(session.session_id, session.secret, 'tab-1',
                                                {'binding:steps:advanced': 'yes'})
-        await world.runner.generate(session, tab_session_id='tab-1', count=1)
-        submitted = world.client.submitted[-1]
+        await world.generate(session, count=1)
+        submitted = world.comfy.submitted[-1]
         assert submitted['6']['inputs']['steps'] == 31  # an Advanced value still runs
         assert submitted['8'] == prompt()['8']          # presentation never reaches the prompt
         # An app-only binding keeps its own flag in its local entry.
@@ -678,8 +683,8 @@ def test_sdk_group_authoring_lands_in_one_mutation_and_survives_reread(world):
             await change(session, {'group:Look:rename': 'Empty'})
         assert 'already exists' in refused.value.details['rejected'][0]['reason']
         # Group authoring is presentation: the submitted prompt is the export's.
-        await world.runner.generate(session, tab_session_id='tab-1', count=1)
-        assert world.client.submitted[-1]['8'] == grouped_prompt()['8']
+        await world.generate(session, count=1)
+        assert world.comfy.submitted[-1]['8'] == grouped_prompt()['8']
         # Replace resets the app's group overlays (counted) but keeps app-only membership.
         before = sdk_templates.read_control_values(world.template_id)
         group_entries = sum(key.startswith('group:') for key in before['layout'])
@@ -770,13 +775,13 @@ def test_bridge_selection_pickers_are_host_in_the_app_and_their_values_reach_gen
         hints = {b['binding_id']: b.get('picker') for b in view['bindings']}
         await world.runner.change_controls(session.session_id, session.secret, 'tab-1', {
             'binding:lanes:value': '0, 2', 'binding:lane:value': '1', 'binding:folder:value': 'Shots/App'})
-        await world.runner.generate(session, tab_session_id='tab-1')
+        await world.generate(session)
         return hints
     hints = asyncio.run(run())
     assert hints == {'lanes': {'kind': 'reference_lanes', 'source': 'host'},
                      'lane': {'kind': 'driver_lane', 'source': 'host'},
                      'folder': {'kind': 'asset_folder', 'source': 'host'}}
-    submitted = world.client.submitted[-1]
+    submitted = world.comfy.submitted[-1]
     assert submitted['20']['inputs']['reference_lanes'] == '0, 2'
     assert submitted['21']['inputs']['driver_lane_index'] == 1
     assert submitted['22']['inputs']['target_folder'] == 'Shots/App'

@@ -60,6 +60,7 @@ RAW_WRITES = {
     ("run_outputs_client.js", "fetchImpl("): "runs routes: process state, never project.json (`none`)",
     ("run_registration.js", "fetchImpl("): "run registration: process state (`none`)",
     ("sdk_host.js", "this._fetch("): "Sonder App session routes: not project.json",
+    ("sdk_host.js", "fetchImpl(apiURL(path)"): "Sonder App job routes (`jobs_client.js`): the job list, never project.json",
     ("sdk_host.js", "globalThis.fetch("): "Sonder App transport for its session routes",
     ("sdk_landing.js", "fetch(api.apiURL(path), controller"): "the launcher's transport (`call`): its callers are listed",
     ("sdk_setup_client.js", "globalThis.fetch("): "SDK setup transport: not a project",

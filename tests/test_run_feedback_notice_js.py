@@ -78,7 +78,7 @@ assert.deepEqual(M.receiptLines(rec('a', 1, 'queued', {receipt: {...RECEIPT, req
 const peeked ={...consumed, modes: null, jobs: [{...consumed.jobs[0], mode: 'peek', batch_total: 1}]};
 assert.equal(M.receiptLines(rec('a', 1, 'running', {receipt: peeked}))[1], 'Render Queue job: Scene 1 — previewed, not consumed');
 const empty = {...consumed, modes: null, jobs: [], windows: [{...consumed.windows[0], queue: 'live', frame_count_padding: 0}]};
-assert.equal(M.receiptLines(rec('a', 1, 'running', {receipt: empty}))[1], 'Render Queue had no pending job — the live selection ran');
+assert.equal(M.receiptLines(rec('a', 1, 'running', {receipt: empty}))[1], 'Render Queue had no pending job — the selection ran');
 
 // Outcomes: one classification from the server's terminal, App states for App runs.
 const out = (state, terminal, extra = {}) => M.outcomeFor(rec('a', 2, state, {terminal, ...extra}));

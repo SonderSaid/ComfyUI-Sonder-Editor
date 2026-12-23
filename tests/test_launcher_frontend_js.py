@@ -29,8 +29,6 @@ const state = {projects:[{folder:'a',name:'Same',modified_at:'2026-10-01',hidden
 const visible = modules.launcher_projects.visibleProjects(state).map(p=>p.folder);
 state.prefs.showHidden=true;state.projectSearch='b';
 const searched = modules.launcher_projects.visibleProjects(state).map(p=>p.folder);
-const names = modules.launcher_workflows.generatingWorkflows;
-const exitNames = [names([{template_name:'Alpha'},{template_name:'Beta'},{template_name:'Alpha'}], 'Now'), names([{}], 'Now'), names([], 'Now')];
 const lw = modules.launcher_workflows, mappings = {
     'comfyui-kjnodes': [['VAELoaderKJ', 'LTXVAudioVideoMask'], {title_aux: 'KJNodes for ComfyUI'}],
     'rgthree-comfy': [['Seed (rgthree)'], {title_aux: 'rgthree-comfy', nodename_pattern: ' \\(rgthree\\)$'}],
@@ -66,9 +64,21 @@ const missingCases = {
 };
 const roots = ['/sonder-editor/app', '/api/sonder-editor/app', '/comfy/api/sonder-editor/app', '/comfy/sonder-editor/app/'].map(modules.launcher_header.comfyRoot);
 const next = modules.launcher_workflows.nextExitNotice;
-const generating = {runs:[{state:'running',template_name:'Alpha'},{state:'landed',template_name:'Beta'}],project:'P'};
-const exitNotices = [next(null, generating), next({generating:1}, {runs:[{state:'landed'}]}, {project:'Q'}), next(null, {runs:[]}), next({generating:2,project:'P',workflow:'Alpha'}, null)];
-console.log(JSON.stringify({defaults,invalid,valid,problems,visible,searched,exitNames,exitNotices,missingCases,roots,sample:modules.launcher_workflows.SAMPLE_PROJECTS_URL}));
+// The server's jobs after an Exit from P: one runs, one waits in the gap behind it, one
+// failed, one of another project, and an Output View's own run.
+const job = (id, state, extra = {}) => ({id, state, project: 'P', workflow: 'Alpha', ...extra});
+const all = [job('j1', 'sent'), job('j2', 'waiting', {workflow: 'Beta'}), job('j3', 'failed'), job('j4', 'waiting', {project: 'Q'})];
+const read = (jobs, extra = {}) => next(null, {ok: true, jobs, output_runs: [], ...extra}, {project: 'P', workflow: 'Now'});
+const exitNotices = {
+    all: read(all, {output_runs: [{project: 'P', workflow: 'Alpha'}, {project: 'Q', workflow: 'Alpha'}]}),
+    gap: read([job('j2', 'waiting')]), paused: read([job('j2', 'waiting', {workflow: ''})], {paused: {by: 'restart'}}),
+    pausedRunning: read([job('j1', 'sent')], {paused: {by: 'user'}}),
+    over: next({generating: 1}, {ok: true, jobs: [all[2]]}, {project: 'P'}), never: read([all[2], all[3]]),
+    unreadable: [next({generating: 2}, null, {project: 'P'}), next({generating: 2}, {ok: false}, {project: 'P'}),
+        next(null, {ok: false, output_runs: [{project: 'P', workflow: 'Alpha'}]}, {project: 'P'})?.generating],
+};
+const exitTexts = ['all', 'gap', 'paused', 'over'].map(k => modules.launcher_workflows.exitNoticeText(exitNotices[k]));
+console.log(JSON.stringify({defaults,invalid,valid,problems,visible,searched,exitNotices,exitTexts,missingCases,roots,sample:modules.launcher_workflows.SAMPLE_PROJECTS_URL}));
 '''.replace('__BASE__', json.dumps(JS.as_uri() + '/'))
     result = subprocess.run(['node', '--input-type=module', '-e', script], capture_output=True, text=True, encoding='utf-8', timeout=30)
     assert result.returncode == 0, result.stderr
@@ -79,12 +89,21 @@ console.log(JSON.stringify({defaults,invalid,valid,problems,visible,searched,exi
     assert 'prompt history' in value['problems'][4]['text'] and '0.4.0' in value['problems'][4]['text']
     assert value['visible'] == ['c','a','broken']
     assert value['searched'] == ['b','broken']
-    # The exit notice names each running take's own workflow (a session can switch).
-    assert value['exitNames'] == ['Alpha and Beta', 'Now', 'Now']
-    # A session that ended (or whose takes another Open absorbed) leaves no stale
-    # "still generating… Cancel" notice behind.
-    assert value['exitNotices'] == [{'generating': 1, 'project': 'P', 'workflow': 'Alpha'},
-                                    {'generating': 0, 'project': 'Q', 'workflow': 'the workflow'}, None, None]
+    # The exit notice counts what of the project is still to come, waiting takes too, so
+    # it does not end between two of them, and names each one's own workflow.
+    exits = value['exitNotices']
+    assert exits['all'] == {'generating': 3, 'paused': False, 'project': 'P', 'workflow': 'Alpha and Beta',
+                            'ids': ['j1', 'j2'], 'outputs': 1}
+    assert (exits['gap']['generating'], exits['gap']['ids']) == (1, ['j2'])
+    assert exits['paused']['paused'] is True and exits['paused']['workflow'] == 'Now'
+    assert exits['pausedRunning']['paused'] is False  # the running one still ends
+    assert exits['over']['generating'] == 0 and exits['never'] is None
+    # A list that can't be read leaves no stale "still generating… Cancel" notice behind,
+    # but an Output View's own run is not in it and still counts.
+    assert exits['unreadable'] == [None, None, 1]
+    assert value['exitTexts'] == [
+        '3 takes are still generating in P with Alpha and Beta.', '1 take is still generating in P with Alpha.',
+        '1 take is waiting in P with Now. Jobs are paused.', 'The takes have finished in P.']
     assert f"({value['sample']})" in (ROOT / 'README.md').read_text(encoding='utf-8')
     # ComfyUI's logos resolve at its root however the Launcher was opened (#29).
     assert value['roots'] == ['/', '/', '/comfy/', '/comfy/']

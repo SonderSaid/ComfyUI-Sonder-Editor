@@ -1,8 +1,11 @@
-"""The local comfy-api-proxy that SDK runs go through: find, reuse, start and stop it.
+"""The local comfy-api-proxy: find, reuse, start and stop it.
+
+Nothing starts one any more: the App's jobs go to ComfyUI's own ``/prompt``
+(`job_line`). In use are ``own_port``, ``own_upstream_url`` and the status the setup
+shows. The rest goes with the SDK packages, whose removal is decided separately.
 
 comfy-sdk talks to the Comfy API v2 shape, which ComfyUI serves only through
-``comfy-api-proxy``. Sonder runs one against its own ComfyUI on demand (session
-open or Generate), never at startup:
+``comfy-api-proxy``. `ensure_proxy` runs one against this ComfyUI:
 
 - **Reuse** a proxy on 8189–8198 whose health reports our ComfyUI as upstream and
   whose jobs API answers (a token-gated proxy we hold no token for is skipped).

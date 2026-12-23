@@ -423,6 +423,14 @@ def cancel_keep(number: str) -> None:
     _end_keep(str(number), request)
 
 
+def keep_waiting(number: str) -> dict[str, Any] | None:
+    """What `keep_for_job` last found this Generate waiting for: ``{left, kinds, text}``
+    as `await_read` notes it. None when it is not being kept, or not looked at yet."""
+    with _KEEP_GUARD:
+        request = _KEEPS.get(str(number))
+        return request.get("waiting") if request is not None else None
+
+
 def request_drop(project_dir: str, name: str) -> None:
     """Have the worker delete a kept pin. Returns at once."""
     with _KEEP_GUARD:
@@ -482,6 +490,8 @@ def _keep_one(request: dict[str, Any]) -> bool:
         return False
     state = sdk_runs.cutoff_read_state(binding, editor_key, directory)
     if state["state"] == sdk_runs.READ_WAIT:
+        left, kinds = state.get("left"), dict(state.get("kinds") or {})
+        request["waiting"] = {"left": left, "kinds": kinds, "text": waiting_notice(left, kinds, state.get("tab"))}
         return False
     if state["state"] != sdk_runs.READ_READY:
         _tell(request, None, str(state.get("message") or NOT_BOUND_MESSAGE))
@@ -491,6 +501,7 @@ def _keep_one(request: dict[str, Any]) -> bool:
         return True
     answer = sdk_runs.cutoff_read_pin(binding, editor_key, directory)
     if answer["state"] == sdk_runs.PIN_WAIT:
+        request["waiting"] = {"left": 0, "kinds": {}, "text": PIN_WAIT_TEXT}
         return False
     if answer["state"] != sdk_runs.PIN_READY:
         _tell(request, None, pin_failed_message(answer.get("code")))

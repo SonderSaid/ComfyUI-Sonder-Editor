@@ -10,6 +10,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from server import launcher_routes, launcher_state, sdk_routes, sdk_runner, sdk_templates
 from server.sdk_runner import SdkError
+from job_fakes import line_idle
 from test_sdk_runner import PROJECT, World, template_prompt, user_dir  # noqa: F401 (fixture)
 
 VALID = {"ok": True, "errors": [], "blocking": [], "warnings": []}
@@ -41,16 +42,20 @@ def test_switch_keeps_the_session_and_each_run_names_its_own_workflow(world):
     async def go():
         session = await world.open()
         first = session.template_id
-        await world.runner.generate(session, tab_session_id="tab-1", count=1, expected_template_id=first)
+        await world.generate(session, 2, expected_template_id=first)
         result = await switch(world, session, world.other_id)
-        await world.runner.generate(session, tab_session_id="tab-1", count=1, expected_template_id=world.other_id)
+        await world.generate(session, expected_template_id=world.other_id)
+        # The jobs stay with the page: one runs, one of the old and the new one wait.
+        assert world.runner.status(session)["jobs"]["waiting"] == 2
+        await world.run_all()
         return session, first, result
 
     session, first, result = asyncio.run(go())
     assert result == {"ok": True, "template_id": world.other_id, "template_name": "Detailing"}
     assert session.template_id == world.other_id and session.project == PROJECT
     runs = session.public("x")["runs"]
-    assert [(run["template_id"], run["template_name"]) for run in runs] == [(first, "i2va"), (world.other_id, "Detailing")]
+    assert [(run["template_id"], run["template_name"]) for run in runs] == [
+        (first, "i2va"), (first, "i2va"), (world.other_id, "Detailing")]
     # The Launcher preselects it next time, and the owner's label follows it.
     assert launcher_state.read_state()["last_workflow"]["by_project"][PROJECT]["template_id"] == world.other_id
     assert world.labels == [(PROJECT, session.session_id, "tab-1", "Sonder App · Detailing")]
@@ -76,7 +81,7 @@ def test_requests_queued_behind_a_switch_never_land_on_the_new_workflow(world):
 
     session, first, results = asyncio.run(go())
     assert [getattr(r, "code", r) for r in results] == ["workflow_changed", "workflow_changed"]
-    assert not world.client.submitted
+    assert not world.comfy.submitted
     assert "abcd1234" not in sdk_templates.read_control_values(world.other_id)["bindings"]
     assert "abcd1234" not in sdk_templates.read_control_values(first)["bindings"]
 
@@ -99,10 +104,11 @@ def test_a_generate_queued_before_the_switch_runs_on_the_old_workflow(world):
             await asyncio.sleep(0.02)
         result = await generating
         await switching
+        await line_idle(world.line)
         return session, first, result
 
     session, first, result = asyncio.run(go())
-    assert result["run_ids"] and session.runs[0].template_id == first
+    assert result["job_ids"] and session.runs[0].template_id == first
     assert session.template_id == world.other_id
 
 
@@ -122,7 +128,7 @@ def test_a_page_that_meant_another_workflow_is_refused(world):
         return session
 
     session = asyncio.run(go())
-    assert session.template_id == world.template_id and not world.client.submitted
+    assert session.template_id == world.template_id and not world.comfy.submitted
 
 
 def test_only_the_owner_tab_switches(world):

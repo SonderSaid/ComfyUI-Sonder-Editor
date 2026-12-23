@@ -1,6 +1,5 @@
 import { renderPanelMarkdown } from './panel_markdown.js';
 import { el, button, component, badge, date, input, modelMessage, listState, listNotice, plural } from './launcher_view.js';
-import { isUnfinishedRun } from './sdk_host.js';
 import { missingNodePacks } from './node_pack_mappings.js';
 import { SETUP_GUIDE_URL, namesAFile } from './docs_links.js';
 export const SAMPLE_PROJECTS_URL = 'https://huggingface.co/datasets/SonderSaid/Sonder-Editor-Projects';
@@ -43,12 +42,6 @@ export function controlsLine(controls) {
     if (!controls.length) return 'No Controls exposed in this workflow.';
     const shown = controls.filter(c => !c.advanced), advanced = controls.length - shown.length;
     return `Controls: ${[...shown.map(c => c.label), ...(advanced ? [`+${advanced} advanced`] : [])].join(', ')}`;
-}
-// The exit notice's workflow: each take still generating names the workflow it
-// was submitted with, since the session may have switched after it.
-export function generatingWorkflows(runs, fallback = 'the workflow') {
-    const names = [...new Set((runs || []).map(run => run?.template_name).filter(Boolean))];
-    return names.length ? names.join(' and ') : fallback;
 }
 export { missingNodePacks };
 // " VAELoaderKJ is needed by Passes → Full." for each class the check attributed
@@ -112,14 +105,25 @@ export function setupGuideHelp() {
     link.dataset.setupGuide = 'true';
     return link;
 }
-// The exit notice after a status poll of the session left behind. A null payload
-// means the session ended (ComfyUI restarted, or a later Open took its takes
-// over): nothing is left to show or cancel here.
+// The exit notice after a read of the server's jobs (`JobLine.listing`): what of the
+// project left behind is still to come, whichever page has it now. `ids` are the jobs
+// it counted, so its Cancel stops exactly those. A take that waits for its turn counts,
+// so nothing ends between two of them. A list that can't be read says nothing of jobs,
+// only of an Output View's own runs.
 export function nextExitNotice(previous, payload, { project = '', workflow = 'the workflow' } = {}) {
-    if (!payload) return null;
-    const unfinished = (payload.runs || []).filter(isUnfinishedRun), generating = unfinished.length;
+    if (!payload || (!payload.ok && !payload.output_runs?.length)) return null;
+    const jobs = (payload.jobs || []).filter(job => job.project === project && job.state !== 'failed');
+    const outputs = (payload.output_runs || []).filter(run => run.project === project);
+    const generating = jobs.length + outputs.length;
     if (!generating && !previous) return null;
-    return { generating, project: payload.project || project, workflow: generatingWorkflows(unfinished, payload.template_name || workflow) };
+    const names = [...new Set([...jobs, ...outputs].map(item => item.workflow).filter(Boolean))];
+    const paused = !!payload.paused && !outputs.length && !jobs.some(job => job.state === 'sent');
+    return { generating, paused, project, workflow: names.length ? names.join(' and ') : workflow, ids: jobs.map(job => job.id), outputs: outputs.length };
+}
+export function exitNoticeText({ generating, paused, project, workflow }) {
+    if (!generating) return `The takes have finished in ${project}.`;
+    const takes = `${generating} ${generating === 1 ? 'take is' : 'takes are'}`;
+    return paused ? `${takes} waiting in ${project} with ${workflow}. Jobs are paused.` : `${takes} still generating in ${project} with ${workflow}.`;
 }
 export function mountWorkflows(state, actions) {
     const sidebar = el('aside', `sl-sidebar${state.workflowExpanded ? ' expanded' : ''}`);

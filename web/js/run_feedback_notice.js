@@ -80,7 +80,7 @@ export function receiptLines(record, { timecodeMode = "frames" } = {}) {
     } else if (asked?.render_queue_active === false) {
         lines.push("Render Queue off");
     } else if (window) {
-        lines.push(asked?.render_queue_active ? "Render Queue had no pending job — the live selection ran" : "Live selection");
+        lines.push(asked?.render_queue_active ? "Render Queue had no pending job — the selection ran" : "Live selection");
     } else if (asked?.render_queue_active) {
         lines.push("Render Queue on — the job is picked when the run starts");
     }
@@ -219,6 +219,19 @@ export function outcomeFor(record, appRun = null) {
     }
 }
 
+/**
+ * What the Sonder App's next job waits for while none of the page's runs is in
+ * ComfyUI: ``{ verb, note, progress }``. ``jobs`` is the ``jobs`` of
+ * ``generation_status`` (`JobLine.session_status`). One job runs at a time, of all
+ * projects.
+ */
+export function nextJobLine(jobs) {
+    if (jobs?.running) return { verb: `Waiting for a job in ${jobs.running.project}`, note: "One job runs at a time", progress: null };
+    const saving = jobs?.saving;
+    if (saving && (saving.text || Number(saving.left) > 0)) return waitingLine(saving);
+    return { verb: "Starting the next job", note: "", progress: null };
+}
+
 /** The notification fields for a live run (``tier: progress``). */
 export function noticeFor(record, appRun = null, { timecodeMode = "frames", waiting = 0, workflow = "",
     estimateMs = null } = {}) {
@@ -236,6 +249,9 @@ export function noticeFor(record, appRun = null, { timecodeMode = "frames", wait
 const DETACHED = { tier: "info", message: "Still running in another workflow", kind: "detached", note: "" };
 const READ_RETRIES_MS = [1000, 2000, 4000, 8000];
 const FAILURE_DETAIL_TIMEOUT_MS = 3000;
+export const JOBS_PAUSED = "Jobs are paused";
+// The followed row's key while the page's next job has no run yet.
+const NEXT_JOB = "next-job";
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -275,6 +291,11 @@ export function createRunFeedbackDriver({
     let live = null;              // { handle, key, batch }, the followed run's
     let seen = 0;
     let destroyed = false;
+    // The Sonder App's jobs that still wait (`applyAppRuns`), and since when none of
+    // this page's runs is in ComfyUI while they do.
+    let jobs = null;
+    let nextSince = null;
+    let pauseTold = "";
 
     const mode = () => (timecodeMode() === "timecode" ? "timecode" : "frames");
     // The save estimate is for edits still saving: none while the run waits only for
@@ -284,13 +305,17 @@ export function createRunFeedbackDriver({
 
     // Runs queued together are one batch: what hiding the run card covers. A run
     // joins the live one's batch when this page first sees it, and keeps it when
-    // its live item ends and comes back under a new id (a workflow tab switch).
+    // its live item ends and comes back under a new id (a workflow tab switch). The
+    // App's waiting jobs keep it open between two runs.
     const batchFor = () => {
         if (live?.handle?.alive()) return live.batch;
         // Several new runs in one App status update: none is live yet.
         const open = [...items.values()].find(unfinished);
         return open ? open.batch : `${page}:${++batches}`;
     };
+    // A paused list starts nothing, so nothing comes next.
+    const waitingJobs = () => Math.max(0, num(jobs?.waiting) || 0);
+    const more = () => waitingJobs() > 0 && !jobs.paused;
 
     function keep(record) {
         const pid = String(record?.prompt_id || "");
@@ -363,7 +388,7 @@ export function createRunFeedbackDriver({
                 lines: logLines(item, own ? [stage.note] : []),
             };
         });
-        log.publish(rows, countElsewhere());
+        log.publish(rows, countElsewhere(), { waiting: waitingJobs(), more: more() });
     }
 
     // Runs this page stopped following (a workflow tab switch). A count, not rows: a
@@ -379,7 +404,7 @@ export function createRunFeedbackDriver({
             // No time for an end this page only read about later.
             key: item.key, promptId: promptIdOf(item), kind: outcome.kind, tier: outcome.tier, title: outcome.message, endedAt: item.endUnseen ? null : now(),
             lines: logLines(item, [outcome.note, extra]),
-        });
+        }, { waiting: waitingJobs(), more: more() });
     }
 
     function receiptSummary(item) {
@@ -433,7 +458,7 @@ export function createRunFeedbackDriver({
         item.endedHere = true;
         const outcome = item.forcedOutcome || outcomeFor(recordOf(item), appMode ? item.app : null);
         if (log) logResult(item, outcome, extra);
-        const others = [...items.values()].some((other) => other !== item && unfinished(other));
+        const others = more() || [...items.values()].some((other) => other !== item && unfinished(other));
         if (live && live.key === item.key && !others && live.handle.alive()) {
             // A single run: the one live toast resolves in place to its outcome.
             const lines = receiptLines(recordOf(item), { timecodeMode: mode() });
@@ -506,37 +531,71 @@ export function createRunFeedbackDriver({
         const running = open.filter(isRunning).sort((a, b) => (startedAtOf(a) || 0) - (startedAtOf(b) || 0) || order(a) - order(b));
         const waitingItems = open.filter((item) => !isRunning(item)).sort((a, b) => order(a) - order(b));
         const followed = running[0] || waitingItems[0] || null;
+        if (!followed && more()) { renderNextJob(); return; }
+        nextSince = null;
         if (!followed) {
             if (live?.handle?.alive()) live.handle.dismiss();
             live = null;
-            log?.publish([], countElsewhere());
+            log?.publish([], countElsewhere(), { waiting: waitingJobs() });
             return;
         }
         if (followed.ending) return; // its outcome is on the way: keep the last line
         if (log) logActive([...running, ...waitingItems], followed);
+        const waiting = open.length - 1 + waitingJobs();
         const notice = noticeFor(recordOf(followed), appMode ? followed.app : null, {
-            timecodeMode: mode(), waiting: open.length - 1, workflow: appMode ? followed.app?.template_name || "" : "",
+            timecodeMode: mode(), waiting, workflow: appMode ? followed.app?.template_name || "" : "",
             estimateMs: savingEstimate(recordOf(followed)),
         });
         // The clock counts this run's own time: since it started, or since it was queued.
         const fields = { ...notice, startedAt: (isRunning(followed) ? startedAtOf(followed) : queuedSinceOf(followed)) || null };
         // The followed run's own batch: a run back from another workflow may be hidden.
         const { batch } = followed;
-        const run = { role: "live", kind: "live", batch, waiting: open.length - 1 };
+        showLive(followed.key, fields, { role: "live", kind: "live", batch, waiting });
+    }
+
+    function showLive(key, fields, run) {
+        const { batch } = run;
         if (live?.handle?.alive()) {
             // Handle-only updates: the live item moves on to the next run in place.
-            live.key = followed.key;
+            live.key = key;
             live.batch = batch;
             live.handle.update({ ...fields, run });
             return;
         }
         // Gone from the Core: something dismissed it (the card's ✕ only hides).
         // Stay quiet for that run; the next run to lead opens a new one.
-        if (live && live.key === followed.key) return;
+        if (live && live.key === key) return;
         live = {
             handle: notify({ ...fields, foreground: true, source: `run-live:${page}`, run }),
-            key: followed.key, batch,
+            key, batch,
         };
+    }
+
+    // Between two jobs, or before the first: the first waiting one is what the page
+    // follows, though it has no run yet.
+    function renderNextJob() {
+        const line = nextJobLine(jobs), waiting = waitingJobs() - 1;
+        nextSince = nextSince ?? now();
+        log?.publish([{ key: NEXT_JOB, promptId: "", title: line.verb, progress: null, startedAt: null,
+            lines: [line.note].filter(Boolean) }], countElsewhere(), { waiting, more: true });
+        showLive(NEXT_JOB, {
+            tier: "progress", verb: line.verb, message: line.note || "Sending it to ComfyUI", progress: null,
+            detail: waiting > 0 ? `+${waiting} waiting` : null, startedAt: nextSince,
+        }, { role: "live", kind: "live", batch: batchFor(), waiting });
+    }
+
+    // Sonder paused the jobs over a problem: a failure to look up and to be told of
+    // (`run_system_notice.js`). Its toast, with Resume, is `jobs_notice.js`'s.
+    function tellPause(primed) {
+        const paused = jobs?.paused?.by === "sonder" ? jobs.paused : null;
+        const told = paused ? String(paused.code || "problem") : "";
+        if (told && told !== pauseTold && primed && waitingJobs() && log) {
+            log.ended({
+                key: "jobs-paused", promptId: `jobs-paused:${told}`, kind: "jobs_paused", tier: "error",
+                title: JOBS_PAUSED, endedAt: now(), lines: [String(paused.text || "")].filter(Boolean),
+            }, { waiting: waitingJobs() });
+        }
+        pauseTold = told;
     }
 
     // ── Host pages (canvas and mounted): records are the whole state ──
@@ -651,8 +710,11 @@ export function createRunFeedbackDriver({
 
     // ── Sonder App: the App's runs are the state; records add stage and receipt ──
 
-    function applyAppRuns(runs, { primed = true } = {}) {
+    // ``jobs``: the ``jobs`` of the same status, so a result and what still
+    // waits are one step. A job is counted there or is one of ``runs``, never both.
+    function applyAppRuns(runs, { primed = true, jobs: status = null } = {}) {
         if (destroyed || !appMode) return;
+        jobs = status || null;
         const now_ = now();
         // A run gone from the session's status (an ended session, a run another
         // session took over) is no longer this page's to report: end it quietly.
@@ -679,6 +741,7 @@ export function createRunFeedbackDriver({
         for (const item of items.values()) {
             if (APP_FINAL.has(String(item.app?.state || "")) && !item.ended) end(item);
         }
+        tellPause(primed);
         render();
     }
 

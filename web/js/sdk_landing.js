@@ -12,7 +12,7 @@ import { register, PRIORITY } from './keyboard_ownership.js';
 import { el, button, mountLauncherStyle, date } from './launcher_view.js';
 import { mountHeader, environmentState } from './launcher_header.js';
 import { downloadCuratedWorkflow } from './launcher_export.js';
-import { missingNodes, mountWorkflows, nextExitNotice } from './launcher_workflows.js';
+import { missingNodes, mountWorkflows, exitNoticeText, nextExitNotice } from './launcher_workflows.js';
 import { mountProjects, thumbnailMode } from './launcher_projects.js';
 import { mountOpenBar } from './launcher_open_bar.js';
 import { NODE_PACKS_PATH, fetchNodePackMappings } from './node_pack_mappings.js';
@@ -370,7 +370,6 @@ function statusMenu(anchor) {
     showPopup(anchor, (menu, close) => {
         const address = state.status?.proxy?.upstream || window.location.origin;
         menu.append(el('div', '', address), button('Copy address', () => void run(() => navigator.clipboard.writeText(address))), el('div', 'sl-dim', 'Bookmark this Launcher for next time.'));
-        menu.append(el('div', '', state.status?.proxy?.running ? 'Generation connection: running' : 'Generation connection starts when needed.'));
         // Without an answer the page can't know what is installed.
         const known = !!state.status?.install;
         for (const [label, info] of [['comfy-sdk', state.status?.install?.sdk], ['comfy-api-proxy', state.status?.install?.proxy]]) menu.append(el('div', 'sl-dim', `${label}: ${!known ? 'unknown' : info?.installed ? info.version : 'not installed'}`));
@@ -391,27 +390,35 @@ function settingsMenu(anchor) {
 function exitNotice() {
     const notice = state.exitNotice, node = el('div'); node.dataset.sonderExitNotice = 'true'; if (!notice) return node;
     node.className = 'sl-notice';
-    node.append(el('span', '', notice.generating ? `${notice.generating} ${notice.generating === 1 ? 'take is' : 'takes are'} still generating in ${notice.project} with ${notice.workflow}.` : `The takes have finished in ${notice.project}.`));
+    node.append(el('span', '', exitNoticeText(notice)));
     if (notice.generating) {
         let confirm = false;
         const cancel = button('Cancel', () => {
             if (!confirm) { confirm = true; cancel.textContent = 'Cancel takes? Click again'; return; }
-            void run(async () => { await call(`/sonder-editor/sdk/session/${encodeURIComponent(exitFlag.session_id)}/cancel`, { method: 'POST', headers: { [SDK_SECRET_HEADER]: readSdkSecret(exitFlag.session_id) } }); await pollExitSession(); });
+            void run(async () => { await cancelLeft(notice); await pollExitJobs(); });
         }); node.append(cancel);
     }
     return node;
 }
-async function pollExitSession() {
-    clearTimeout(exitPollTimer); if (!active || !exitFlag || !readSdkSecret(exitFlag.session_id)) return;
+async function cancelLeft(notice) {
+    if (notice.ids.length) await call('/sonder-editor/sdk/jobs/cancel', { method: 'POST', ...json({ ids: notice.ids }) });
+    // An Output View's own run is no job: the session left behind has it.
+    const secret = notice.outputs ? readSdkSecret(exitFlag.session_id) : '';
+    if (secret) await call(`/sonder-editor/sdk/session/${encodeURIComponent(exitFlag.session_id)}/cancel`, { method: 'POST', headers: { [SDK_SECRET_HEADER]: secret } });
+}
+async function pollExitJobs() {
+    clearTimeout(exitPollTimer); if (!active || !exitFlag?.project) return;
+    const noticeOf = payload => nextExitNotice(state.exitNotice, payload, { project: exitFlag.project, workflow: exitFlag.template_name || undefined });
     try {
-        const payload = await call(`/sonder-editor/sdk/session/${encodeURIComponent(exitFlag.session_id)}/status`, { headers: { [SDK_SECRET_HEADER]: readSdkSecret(exitFlag.session_id) } });
+        const payload = await call('/sonder-editor/sdk/jobs');
         if (!active) return;
-        showExitNotice(nextExitNotice(state.exitNotice, payload, { project: exitFlag.project, workflow: chosenTemplate()?.name }));
-        if (state.exitNotice?.generating) exitPollTimer = setTimeout(() => void pollExitSession(), 2000);
+        showExitNotice(noticeOf(payload));
+        if (state.exitNotice?.generating) exitPollTimer = setTimeout(() => void pollExitJobs(), 2000);
     } catch (err) {
         if (!active) return;
-        if (err.payload?.code === 'session_ended') showExitNotice(nextExitNotice(state.exitNotice, null));
-        else exitPollTimer = setTimeout(() => void pollExitSession(), 5000);
+        // An answer without a list: of the jobs nothing is known any more.
+        if (err.payload) showExitNotice(noticeOf(err.payload));
+        exitPollTimer = setTimeout(() => void pollExitJobs(), 5000);
     }
 }
 function showExitNotice(next) {
@@ -468,7 +475,7 @@ function boot() {
     });
     window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload(); });
     window.addEventListener('pagehide', () => { active = false; clearTimeout(exitPollTimer); statusCheck.stop(); clearTimeout(listsSlowTimer); clearTimeout(thumbTimer); clearTimeout(thumbPollTimer); popup?.(); dialog?.(); offKeys(); unsubscribe(); removeStyle(); for (const view of views) view.cleanup(); }, { once: true });
-    document.body.classList.add('ready'); render(); void run(async () => { await refresh(); if (exitFlag) void pollExitSession(); });
+    document.body.classList.add('ready'); render(); void run(async () => { await refresh(); if (exitFlag) void pollExitJobs(); });
     // Edits the Sonder App's Exit could not confirm (Run cutoff Part 1.4): said once; the flag is already taken.
     if (exitFlag?.notice?.title) notifyWarning(String(exitFlag.notice.title), { detail: exitFlag.notice.detail || undefined, source: 'sdk-exit-notice' });
 }

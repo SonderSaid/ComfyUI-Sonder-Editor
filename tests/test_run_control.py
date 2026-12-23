@@ -375,3 +375,85 @@ def test_a_tabs_run_with_edits_pending_is_its_own_submission():
 
     assert run(scenario())["requests"][0]["cutoff"]
     assert sdk_runs.receipt_state(REQUEST)["pressed"] is None
+
+
+# --- The settings check of a Generate (Jobs) ---------------------------------------------
+
+GRAPH = {"1": {"class_type": "SonderEditor", "inputs": {"project": "P"}},
+         "2": {"class_type": "KSampler", "inputs": {"steps": 99, "model": ["1", 0]}},
+         "3": {"class_type": "SonderSaveVideo", "inputs": {"project": ["1", 0], "frames": ["2", 0]}}}
+
+
+@pytest.fixture
+def comfy(monkeypatch):
+    """ComfyUI's validator and server, as far as the check uses them."""
+    found = types.SimpleNamespace(answer=(True, None, ["3"], {}), asked=[], handlers=[], replaced=[])
+
+    async def validate_prompt(prompt_id, prompt, partial_execution_list):
+        found.asked.append((prompt_id, prompt, partial_execution_list))
+        if isinstance(found.answer, Exception):
+            raise found.answer
+        return found.answer
+    found.execution = types.SimpleNamespace(validate_prompt=validate_prompt)
+
+    def apply_replacements(prompt):
+        found.replaced.append(prompt)
+        prompt["2"]["inputs"]["steps"] = 1
+    instance = types.SimpleNamespace(on_prompt_handlers=found.handlers,
+                                     node_replace_manager=types.SimpleNamespace(apply_replacements=apply_replacements))
+    import sys
+    monkeypatch.setitem(sys.modules, "execution", found.execution)
+    monkeypatch.setattr(sys.modules["server"], "PromptServer", types.SimpleNamespace(instance=instance), raising=False)
+    found.check = lambda: asyncio.run(run_control.settings_errors(GRAPH, "1"))
+    return found
+
+
+def _refused(kind, node="2", more=()):
+    reasons = [{"type": name, "message": name, "extra_info": {}} for name in (kind, *more)]
+    return (False, {"type": "prompt_outputs_failed_validation"}, [],
+            {node: {"errors": reasons, "class_type": "KSampler", "dependent_outputs": ["3"]}})
+
+
+@pytest.mark.parametrize("kind", sorted(run_control._SETTING_ERRORS - {"missing_node_type"}))
+def test_a_wrong_value_is_told_before_a_job_is_made(comfy, kind):
+    comfy.answer = _refused(kind, more=["custom_validation_failed"])
+    assert [e["type"] for e in comfy.check()["2"]["errors"]] == [kind]  # only what is certain
+    prompt_id, checked, partial = comfy.asked[0]
+    assert partial is None and prompt_id
+    # On a copy, with ComfyUI's own replacements applied: what is kept stays as it was.
+    assert checked["2"]["inputs"]["steps"] == 1 and GRAPH["2"]["inputs"]["steps"] == 99
+
+
+def test_a_missing_node_has_no_node_errors_of_its_own(comfy):
+    comfy.answer = (False, {"type": "missing_node_type", "message": "x", "extra_info": {"node_id": "2", "class_type": "Gone"}}, [], [])
+    assert comfy.check() == {"2": {"errors": [comfy.answer[1]], "class_type": "Gone"}}
+
+
+@pytest.mark.parametrize("answer", [
+    _refused("custom_validation_failed"), _refused("exception_during_validation"),
+    _refused("exception_during_inner_validation"), _refused("dependency_cycle"),
+    (False, {"type": "prompt_no_outputs"}, [], []), RuntimeError("a pack broke the validator"),
+], ids=["own_check", "crashed", "crashed_inside", "cycle", "no_outputs", "raised"])
+def test_what_may_pass_later_refuses_nothing(comfy, answer):
+    comfy.answer = answer
+    assert comfy.check() == {}
+
+
+def test_an_error_that_leaves_the_save_alone_refuses_nothing(comfy):
+    # ComfyUI runs the outputs that are fine: a broken preview beside a good Save.
+    comfy.answer = (True, None, ["3"], _refused("value_bigger_than_max")[3])
+    assert comfy.check() == {}
+    comfy.answer = (True, None, ["8"], _refused("value_bigger_than_max")[3])  # only the preview is left
+    assert list(comfy.check()) == ["2"]
+
+
+def test_no_check_where_it_would_not_be_comfyuis_own(comfy):
+    comfy.answer = _refused("value_bigger_than_max")
+    comfy.handlers.append(lambda data: data)  # another pack may still repair the prompt
+    assert comfy.check() == {} and comfy.asked == []
+    comfy.handlers.clear()
+
+    async def another(prompt_id, prompt):
+        raise AssertionError("called")
+    comfy.execution.validate_prompt = another
+    assert comfy.check() == {}

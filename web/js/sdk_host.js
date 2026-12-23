@@ -16,6 +16,7 @@
 
 import { createSdkControlsHost } from "./controls_host_remote.js";
 import { commitPanelsForRun } from "./controls_run_wait.js";
+import { createJobsClient } from "./jobs_client.js";
 import { getRunCutoff } from "./run_cutoff.js";
 
 export const SDK_SECRET_KEY_PREFIX = "sonder-sdk-session:";
@@ -26,6 +27,9 @@ export const SDK_VALUES_DEBOUNCE_MS = 400;
 export const SDK_MAX_COUNT = 8;
 
 const UNFINISHED_STATES = new Set(["submitting", "unconfirmed", "queued", "running", "finishing"]);
+
+// The seed save or the job list said no: nothing was added, whatever the status.
+const refusedByTheList = (code) => code === "seeds_not_saved" || /^jobs_/.test(String(code || ""));
 
 export function isUnfinishedRun(run) {
     return UNFINISHED_STATES.has(String(run?.state || ""));
@@ -138,6 +142,7 @@ export class SdkWidgetHost {
         this.onOwnershipLost = null;
         this._fetch = fetchImpl;
         this._apiURL = apiURL;
+        this.jobs = createJobsClient((path, init) => fetchImpl(apiURL(path), init));
         this._setTimeout = setTimeoutImpl;
         this._clearTimeout = clearTimeoutImpl;
         this._debounceMs = debounceMs;
@@ -216,7 +221,7 @@ export class SdkWidgetHost {
         // The server no longer knows this session, so no snapshot will ever
         // finish its runs: publish a terminal one so progress stops.
         if (this.ownerState === "ended" && previous !== "ended") {
-            this._publish({ seq: this.status.seq, template_name: this.status.template_name || "", runs: [], ended: true });
+            this._publish({ seq: this.status.seq, template_name: this.status.template_name || "", runs: [], jobs: null, ended: true });
         }
     }
 
@@ -378,6 +383,8 @@ export class SdkWidgetHost {
             seq,
             template_name: String(snapshot.template_name || ""),
             runs: Array.isArray(snapshot.runs) ? snapshot.runs.map((run) => ({ ...run })) : [],
+            // This session's waiting jobs and what the whole list does (`JobLine.session_status`).
+            jobs: snapshot.jobs || null,
             fetched: !!fetched,
         });
         return true;
@@ -593,9 +600,9 @@ export class SdkWidgetHost {
         } finally {
             this._generateRequests.delete(answered);
         }
-        // Refused with nothing submitted: the sealed submission is let go now
+        // Refused with nothing started: the sealed submission is let go now
         // (the server ignores this while a Generate of its own still holds it).
-        if (sealed.submission && !result.ok && result.status >= 400 && result.status < 500
+        if (sealed.submission && !result.ok && (result.status >= 400 && result.status < 500 || refusedByTheList(result.payload?.code))
             && !(Array.isArray(result.payload?.run_ids) && result.payload.run_ids.length)) {
             getRunCutoff().release(sealed.submission);
         }
@@ -608,6 +615,9 @@ export class SdkWidgetHost {
             // Refused after the server saved the position (it writes it before it waits).
             || result.payload.code === "controls_not_saved"
             || result.payload.code === "edits_not_saved"
+            // A Generate the settings check or the seed save refused.
+            || result.payload.code === "submit_invalid"
+            || result.payload.code === "seeds_not_saved"
             || Array.isArray(result.payload.run_ids);
         // Retried shortly unless another tab owns the session, it has ended, or
         // ComfyUI is unreachable (the next edit, Take over or Exit sends it).
@@ -657,8 +667,11 @@ export class SdkWidgetHost {
             still_generating: this._stillGeneratingWith(), adopted: true });
     }
 
+    // Takes of earlier workflows, the waiting ones among them.
     _stillGeneratingWith() {
-        return this.activeRuns().filter(run => run.template_id && run.template_id !== this.templateId).length;
+        const waiting = Object.entries(this.status.jobs?.workflows || {});
+        return this.activeRuns().filter(run => run.template_id && run.template_id !== this.templateId).length
+            + waiting.reduce((sum, [id, count]) => sum + (id && id !== this.templateId ? Number(count) || 0 : 0), 0);
     }
 
     _replaceControlsHost() {
