@@ -882,7 +882,10 @@ class SdkRunner:
         render_cache_max_bytes: Any = 0,
         expected_template_id: Any = None,
         cutoff: Any = None,
+        scene: Any = None,
     ) -> dict:
+        """``scene`` is the page's ``{id, name}`` of the scene on screen: a label for the
+        jobs' rows, nothing runs by it."""
         epoch = session.cancel_epoch
         wait_epoch = getattr(session, "wait_cancel_epoch", 0)
         # Read once: every later step of this request uses this workflow.
@@ -902,7 +905,7 @@ class SdkRunner:
         try:
             return await self._generate(session, template_id, expected_template_id, count, editor_values,
                                         render_cache_max_bytes, tab_session_id, editor_values_seq, epoch,
-                                        cutoff)
+                                        cutoff, scene)
         finally:
             session.generating -= 1
             self._generating -= 1
@@ -922,7 +925,7 @@ class SdkRunner:
 
     async def _generate(self, session: SdkSession, template_id: str, expected_template_id: Any, count: int,
                         editor_values: Any, render_cache_max_bytes: Any, tab_session_id: str, editor_values_seq: Any,
-                        epoch: int, cutoff: "_Cutoff | None" = None) -> dict:
+                        epoch: int, cutoff: "_Cutoff | None" = None, scene: Any = None) -> dict:
         cutoff = cutoff or _Cutoff.of(None, getattr(session, "wait_cancel_epoch", 0))
         self._check_workflow(session, template_id, expected_template_id)
         if not await asyncio.to_thread(self._sdk_ready):
@@ -959,7 +962,7 @@ class SdkRunner:
                 if errors:
                     raise SdkError("ComfyUI can't run these settings.", "submit_invalid", 409, stale=build["stale"],
                                    problems=_refusal_lines(errors, build["prompt"], build["view"]))
-                return {**await self._add_jobs(session, build, count, epoch, cutoff, room), "stale": build["stale"]}
+                return {**await self._add_jobs(session, build, count, epoch, cutoff, room, scene), "stale": build["stale"]}
         finally:
             self.line.store.release_room(room)
 
@@ -977,7 +980,7 @@ class SdkRunner:
             raise job_error(exc) from exc
 
     async def _add_jobs(self, session: SdkSession, build: dict, count: int, epoch: int, cutoff: _Cutoff,
-                        room: str) -> dict:
+                        room: str, scene: Any = None) -> dict:
         """This Generate's takes, as jobs. All seeds are worked out, and the next one
         saved, before the first job exists: a crash between the two skips seeds and never
         repeats one."""
@@ -1008,7 +1011,7 @@ class SdkRunner:
         editor = build["prompt"][build["editor_key"]]["inputs"]
         generate = {
             "project": session.project, "project_dir": session.project_dir, "aliases": list(session.aliases),
-            "scene": str(editor.get("scene_id") or ""),
+            "scene": str(editor.get("scene_id") or ""), "scene_name": _scene_name(scene, editor.get("scene_id")),
             "selection": [editor.get("selection_start"), editor.get("selection_end")],
             "queue_active": bool(editor.get("render_queue_active")),
             "workflow": build["template_name"], "template_id": build["template_id"],
@@ -1016,7 +1019,8 @@ class SdkRunner:
         }
         try:
             job_ids = await self.line.add(session.session_id, generate, payload, seeds, room=room,
-                                          editor_key=build["editor_key"], stamp=cutoff.stamp(1), wanted=wanted)
+                                          editor_key=build["editor_key"], stamp=cutoff.stamp(1), wanted=wanted,
+                                          waited_as=cutoff.parent.run_id if cutoff.parent is not None else "")
         except job_store.JobStoreError as exc:
             if exc.code == "canceled":
                 self._check_waiting_canceled(session, epoch, cutoff)
@@ -1153,7 +1157,7 @@ class SdkRunner:
                                    cutoff: _Cutoff) -> None:
         """Wait, with no time limit, until the session edits sealed at the click have
         committed (`sdk_runs.cutoff_session_state`). Ends on Cancel (the parent's own,
-        Cancel all, or Exit's Leave anyway), another tab's claim, a workflow switch or
+        Cancel All, or Exit's Leave anyway), another tab's claim, a workflow switch or
         an uninstall; a refused or unknown edit refuses the Generate naming it."""
         parent = cutoff.parent
         loop = asyncio.get_running_loop()
@@ -1621,8 +1625,12 @@ class SdkRunner:
         return {"removed": result["removed"], "saved": result["saved"]}
 
     async def cancel_run(self, session: SdkSession, run_id: Any) -> dict:
-        """Cancel one unfinished run of this session (an Output View's own run),
-        by its run id; a run of another session is unknown here."""
+        """Cancel one unfinished run of this session, by its run id: an Output View's own,
+        or a Generate that waits for edits, also when it has become jobs since the page
+        looked. A run of another session is unknown here."""
+        job_ids = self.line.jobs_of_run(session.session_id, str(run_id or ""))
+        if job_ids:
+            return {"ok": True, **await self.line.cancel(job_ids)}
         run = next((r for r in session.runs if r.run_id == str(run_id or "")), None)
         if run is None:
             raise SdkError("This run is not in this session.", "unknown_run", 404)
@@ -2057,6 +2065,14 @@ def job_error(exc: job_store.JobStoreError) -> SdkError:
     """What the job list refused, for a page."""
     code = "job_running" if exc.code == "running" else f"jobs_{exc.code}"
     return SdkError(str(exc), code, _JOB_ERROR_STATUS.get(exc.code, 503))
+
+
+def _scene_name(scene: Any, scene_id: Any) -> str:
+    """The page's name for the scene this Generate runs, "" when it named another one."""
+    if not isinstance(scene, dict) or not scene_id or scene.get("id") != scene_id:
+        return ""
+    name = scene.get("name")
+    return name.strip()[:200] if isinstance(name, str) else ""
 
 
 def _refusal_lines(node_errors: Any, graph: dict, view: dict | None) -> list[str]:

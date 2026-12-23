@@ -49,7 +49,7 @@ let copied = ''; Object.defineProperty(globalThis, 'navigator', { value: { clipb
 walk(list()).filter(n => n.listeners.contextmenu).at(-1).fire('contextmenu'); assert.equal(copied, 'Take landed on the timeline\nScene 4 · In 0 · Out 49 (49) · Live selection\nLook: Warm');
 ''',
     "cap": r'''
-// The last ten results. Runs that never started are no results: Cancel all keeps the list.
+// The last ten results. Runs that never started are no results: Cancel All keeps the list.
 const d = make();
 for (let i = 0; i < 12; i++) { d.applyRecord(running(`r${i}`, 1)); d.applyRecord(done(`r${i}`, 2)); }
 assert.deepEqual(log.state().results.map(r => r.key), Array.from({ length: 10 }, (_, i) => `r${11 - i}`));

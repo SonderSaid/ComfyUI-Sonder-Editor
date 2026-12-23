@@ -735,6 +735,7 @@ export function buildEditorToolbar(widget) {
             renderCacheMaxBytes: () => renderCacheMaxBytes(widget._settings || getEditorSettings()),
             // Run receipts word frames as the queue panel does.
             timecodeMode: () => (widget._settings || getEditorSettings())?.timelineBehavior?.timecodeMode || "frames",
+            scene: () => (widget.activeScene ? { id: widget.activeScene.scene_id, name: widget.activeScene.name } : null),
         })
         : null;
 

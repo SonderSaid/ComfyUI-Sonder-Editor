@@ -188,7 +188,7 @@ def test_switching_to_a_departed_pair_takes_over_its_unfinished_takes(world):
     assert other.session_id not in world.runner._sessions
     assert run in session.runs and run.session_id == session.session_id
     assert world.runner._runs_by_token["t"] is run
-    assert canceled["canceling"] == ["r"]  # Cancel all covers it
+    assert canceled["canceling"] == ["r"]  # Cancel All covers it
 
 
 def test_a_departed_pair_still_starting_takes_or_just_opened_is_refused(world):

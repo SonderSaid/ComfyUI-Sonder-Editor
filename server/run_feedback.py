@@ -601,6 +601,16 @@ def _receipt(data: dict) -> dict:
     }
 
 
+def receipt_of(prompt_id: Any) -> dict | None:
+    """What a run renders so far, ``{windows, jobs}`` of its receipt: for the Jobs panel."""
+    with _LOCK:
+        data = _DATA.get(str(prompt_id or ""))
+        if data is None:
+            return None
+        receipt = _receipt(data)
+        return {"windows": receipt["windows"], "jobs": receipt["jobs"]}
+
+
 def _compose(prompt_id: str, bound: dict | None, prompt: Any, full: bool,
              broadcast: bool = True) -> tuple[dict | None, list]:
     """The public record and its aliases; ``seq`` taken here. Under the lock.

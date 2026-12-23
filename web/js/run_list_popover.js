@@ -17,11 +17,18 @@ const MIN_HEIGHT = 120;
 const EDGE = 8;
 
 let openList = null; // { opener, close }
+let openJobs = null; // the Sonder App's Jobs panel, where there is one
+
+/** `fn(opener)` shows the jobs behind the "N jobs waiting" line; null when it goes. */
+export function setJobsOpener(fn) { openJobs = fn; }
+
+// One formatter for all rows: making one is what costs, and a full job list has hundreds.
+const TIME = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
 
 /** "14:32", with the date once that is not today. */
 export function endedText(at, now = Date.now()) {
     const ended = new Date(at);
-    const time = ended.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const time = TIME.format(ended);
     return ended.toDateString() === new Date(now).toDateString()
         ? time : `${ended.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
 }
@@ -136,6 +143,14 @@ function mountRunList(opener, { anchor, status, log, takeFocus }) {
         return line;
     };
     const jobs = countLine();
+    jobs.style.cssText += "display:flex; align-items:center; justify-content:space-between; gap:8px;";
+    const jobsLabel = document.createElement("span");
+    const jobsButton = document.createElement("button");
+    jobsButton.type = "button";
+    jobsButton.textContent = "Open Jobs";
+    jobsButton.style.cssText = chromeButtonCss({ variant: "muted", padding: "3px 9px", fontSize: `${TYPE.t10}px` });
+    jobsButton.addEventListener("click", () => { const show = openJobs; close(); show?.(opener); });
+    jobs.append(jobsLabel, jobsButton);
     const elsewhere = countLine();
     el.append(header, list);
 
@@ -151,8 +166,9 @@ function mountRunList(opener, { anchor, status, log, takeFocus }) {
             order.push(row.el);
         };
         for (const [index, entry] of active.entries()) show(entry, index > 0 && !entry.startedAt);
-        setShown(jobs, waiting > 0);
-        setText(jobs, waitingJobsText(waiting));
+        setShown(jobs, waiting > 0, "flex");
+        setText(jobsLabel, waitingJobsText(waiting));
+        setShown(jobsButton, !!openJobs, "inline-block");
         order.push(jobs);
         setShown(elsewhere, away > 0);
         setText(elsewhere, elsewhereText(away));

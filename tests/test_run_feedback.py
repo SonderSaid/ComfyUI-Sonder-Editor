@@ -575,6 +575,17 @@ def test_without_native_progress_the_stages_still_read(clean):
     assert records(clean)[-1]["state"] == "finishing"
 
 
+def test_receipt_of_gives_what_a_run_renders_and_nothing_else(clean):
+    assert run_feedback.receipt_of("p1") is None and run_feedback.receipt_of(None) is None
+    prompt = bind()
+    start("p1", prompt)
+    assert run_feedback.receipt_of("p1") == {"windows": [], "jobs": []}
+    run_feedback.note_window(prompt, "1", {"generation_start": 4, "generation_end": 9, "path": "C:/secret"})
+    told = run_feedback.receipt_of("p1")
+    assert set(told) == {"windows", "jobs"} and "secret" not in str(told)
+    assert [(row["editor"], row["generation_start"]) for row in told["windows"]] == [("1", 4)]
+
+
 def test_modes_are_captured_once_and_a_read_never_takes_the_receipt_flag(clean):
     rows = [{"id": "a", "name": "A", "status": "custom", "choice": "", "matches": []}]
     prompt = bind()

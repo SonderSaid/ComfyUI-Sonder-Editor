@@ -9,7 +9,7 @@
   once, and a blocked store never throws.
 * Generate controls: the button's faces, the progress line, the outcome
   toasts (which coalesce, so carry no take index), the refusal notices, and a
-  fake-DOM pass through click → drain → generate and Cancel all.
+  fake-DOM pass through click → drain → generate; what the Jobs button says.
 * The queue row's error line, the gallery's Open Source Workflow gate, the
   ``generation_status`` dispatch, and the project creation shared with the
   canvas's "+ Create New".
@@ -162,7 +162,7 @@ function harness(responder = () => ({ status: 200, body: { ok: true } })) {
     };
     await h.generate(0);
     out.generate_min = calls[1].body.count;
-    await h.cancelAll();
+    await h.cancelRun("r/1");
     out.cancel = { url: calls[2].url, method: calls[2].method };
 }
 {
@@ -395,18 +395,23 @@ const gone = { ok: false, code: "invalid_sdk_session", status: 409 };
 }
 
 // ── Generate controls: pure parts ─────────────────────────────────────────
-out.faces = {
-    idle: gc.generateButtonState([]),
-    finished: gc.generateButtonState([{ state: "landed" }, { state: "failed" }]),
-    submitting: gc.generateButtonState([], { submitting: true }),
-    active: gc.generateButtonState([{ state: "queued" }, { state: "landed" }]),
-    active_while_sending: gc.generateButtonState([{ state: "submitting" }], { submitting: true }),
-    canceling: gc.generateButtonState([{ state: "running", canceling: true }, { state: "queued", canceling: true }]),
-    partly_canceling: gc.generateButtonState([{ state: "running", canceling: true }, { state: "queued" }]),
-    // Takes that wait for their turn are no runs yet, and Cancel all covers them.
-    waiting: gc.generateButtonState([], { waiting: 2 }),
-    canceling_with_waiting: gc.generateButtonState([{ state: "running", canceling: true }], { waiting: 1 }),
-};
+{
+    const face = (jobs) => { const { label, paused, title } = gc.jobsButtonState(jobs); return [label, paused, title]; };
+    out.jobs_button = {
+        unknown: face(null), empty: face({ total: 0, failed: 0, paused: null }), one: face({ total: 1, waiting: 0 }),
+        // Every project's jobs count, not only this page's.
+        others: face({ total: 5, waiting: 1, failed: 2 }),
+        paused: face({ total: 5, paused: { by: "user" } }), paused_empty: face({ total: 0, paused: { by: "user" } }),
+        closed: face({ ok: false, text: "Another server has the list.", total: 0 }),
+    };
+    // The panel adds what is no job of the list: a View run, and a Generate still
+    // waiting for edits. A run that is a job stands in the list already.
+    out.beside = gc.runsBesideJobs([
+        { run_id: "job", state: "running", app_job_id: "j1" }, { run_id: "view", state: "running", purpose: "branch", template_name: "W" },
+        { run_id: "edits", state: "submitting", template_name: "W" }, { run_id: "over", state: "landed" },
+        { run_id: "stopping", state: "running", purpose: "branch", canceling: true },
+    ], [{ key: "edits", title: "Waiting for 2 edits to save", lines: ["W", "In 0"] }]).map((run) => [run.id, run.view, run.title, run.lines, run.note]);
+}
 out.notices = {
     ok: gc.generateResultNotice({ ok: true, status: 202, payload: { run_ids: [], job_ids: ["a", "b"], error: null } }),
     refused: gc.generateResultNotice({ ok: false, status: 409, payload: { code: "generate_refused", problems: ["“Seed”: bad.", "“Steps”: worse."] } }, 1),
@@ -453,11 +458,9 @@ out.clamp = [gc.clampGenerateCount(0), gc.clampGenerateCount(3.4), gc.clampGener
     const result = await pending;
     out.sync_send = { sync, body: calls[0]?.body?.editor_values?.selection_start, code: result.payload.code,
         saved: !h.hasUnsavedValues(), inFlight: h.generateInFlight };
-    // A signal aborted before the method runs still sends nothing.
-    const aborted = new AbortController(); aborted.abort();
-    const before = calls.length;
-    const canceled = await h.generate(1, { signal: aborted.signal });
-    out.sync_abort = { code: canceled.payload.code, generated: calls.slice(before).some(c => c.url.endsWith("/generate")) };
+    // The scene on screen goes along, only as the name a job's row shows.
+    await h.generate(1, { scene: { id: "s1", name: "Intro" } });
+    out.sent_scene = [calls[0].body.scene ?? null, calls.at(-1).body.scene];
 }
 
 {
@@ -489,11 +492,11 @@ notes.subscribe((list) => {
 });
 function fakeGenerationHost(initial = { seq: -1, runs: [] }) {
     return {
-        listeners: new Set(), status: initial, generated: [], cancels: 0,
+        listeners: new Set(), status: initial, generated: [], canceled: [], projectId: "P",
         subscribe(fn) { this.listeners.add(fn); fn(this.status); return () => this.listeners.delete(fn); },
         emit(status) { this.status = status; for (const fn of [...this.listeners]) fn(status); },
         async generate(count, opts) { this.generated.push([count, {renderCacheMaxBytes: opts.renderCacheMaxBytes}]); return { ok: true, status: 202, payload: { run_ids: ["r"], error: null } }; },
-        async cancelAll() { this.cancels += 1; return { ok: true, status: 200, payload: { canceling: [] } }; },
+        async cancelRun(id) { this.canceled.push(id); return { ok: true, status: 200, payload: {} }; },
     };
 }
 function mount(fake, order, before = null) {
@@ -510,7 +513,7 @@ function mount(fake, order, before = null) {
     const fake = fakeGenerationHost();
     const order = [];
     const controls = mount(fake, order);
-    const [button, countGroup, cancelButton] = controls.element.children;
+    const [button, countGroup, jobsButton] = controls.element.children;
     const [countLabel, steps] = countGroup.children;
     const faces = [];
     faces.push([button.textContent, button.dataset.variant, countLabel.textContent]);
@@ -545,15 +548,11 @@ function mount(fake, order, before = null) {
     }
 
     fake.emit({ seq: 0, runs: [{ run_id: "a", state: "queued", index: 1, count: 2 }, { run_id: "b", state: "submitting", index: 2, count: 2 }] });
-    faces.push([button.textContent, cancelButton.textContent, countGroup.style.display]);
+    faces.push([button.textContent, jobsButton.children[0].textContent, countGroup.style.display]);
     // The shared run notice (run_feedback_notice.js): one live toast per page.
     const progress = live.find((n) => n.source === "run-live:app");
     out.dom_progress = progress && { tier: progress.tier, foreground: progress.foreground, verb: progress.verb, detail: progress.detail };
-    cancelButton.click();
-    await settle();
-    out.dom_cancels = fake.cancels;
     fake.emit({ seq: 1, runs: [{ run_id: "a", state: "running", canceling: true, progress: 0.5 }, { run_id: "b", state: "queued", canceling: true }] });
-    faces.push(cancelButton.textContent);
     fake.emit({ seq: 2, runs: [{ run_id: "a", state: "landed", index: 1, count: 2 }, { run_id: "b", state: "canceled", index: 2, count: 2, note: "Canceled before it started." }] });
     faces.push([button.textContent, countGroup.style.display]);
     out.dom_faces = faces;
@@ -565,22 +564,21 @@ function mount(fake, order, before = null) {
 {
     const fake = fakeGenerationHost({seq:0,runs:[]});
     const controls = mount(fake, []);
-    const [button, countGroup, cancelButton] = controls.element.children;
+    const [button, countGroup, jobsButton] = controls.element.children;
     let release;
     fake.generate = () => new Promise(resolve => release = resolve);
     fake.emit({seq:1,runs:[{run_id:"a",state:"running"}]});
     button.click(); await settle();
-    const sending = {disabled:button.disabled,label:button.textContent,cancel:cancelButton.textContent,count:countGroup.children[0].textContent};
-    cancelButton.click(); await settle();
+    const sending = {disabled:button.disabled,label:button.textContent,jobs:jobsButton.children[0].textContent,count:countGroup.children[0].textContent};
     release({ok:true,payload:{run_ids:["b"]}}); await settle();
     // Sixteen unfinished takes and forty waiting: Generate stays, the list has the limit.
     const sixteen = Array.from({length:16},(_,i)=>({run_id:`cap${i}`,state:"queued"}));
     fake.emit({seq:2,runs:sixteen,jobs:{waiting:40,total:40,paused:null,running:null}});
-    out.side_by_side = {sending,cancels:fake.cancels,disabled:button.disabled};
+    out.side_by_side = {sending,disabled:button.disabled,jobs:jobsButton.children[0].textContent};
     fake.emit({seq:3,runs:[],jobs:{waiting:1,total:1,paused:{by:"user",code:"",text:""},running:null}});
-    out.side_by_side.waitingOnly = [cancelButton.style.display, cancelButton.textContent];
+    out.side_by_side.paused = [jobsButton.children[0].textContent, jobsButton.children[0].style.color !== ""];
     fake.emit({seq:4,runs:[],jobs:null});
-    out.side_by_side.none = cancelButton.style.display;
+    out.side_by_side.none = [jobsButton.children[0].textContent, jobsButton.style.display || "", jobsButton.children[0].style.color || ""];
     controls.destroy();
 }
 {
@@ -658,17 +656,16 @@ function mount(fake, order, before = null) {
     controls.destroy();
 }
 {
-    // The click sends at once; Cancel then reaches the server's own cancel (which
-    // also stops a Generate waiting there for edits).
+    // The click sends at once; the ✕ of a Generate that waits on the server for edits
+    // reaches the server's own cancel of that run while the click is still unanswered.
     let release;
     const { h, calls } = harness(call => call.url.endsWith("/generate")
         ? new Promise(resolve => release = resolve) : { status: 200, body: { ok: true, canceling: [] } });
     h.applyStatus({session_id:"sdk-1",seq:0,runs:[{run_id:"old",state:"running"}]});
     h.setValue("selection_start",43);
     const controls = mount(h, []);
-    const [button, count, cancel] = controls.element.children;
-    button.click(); await settle();
-    cancel.click(); await settle();
+    controls.element.children[0].click(); await settle();
+    await h.cancelRun("edits");
     release({status: 409, body: {code: "canceled_before_submit"}}); await settle();
     out.cancel_before_host = {calls:calls.map(c=>`${c.method} ${c.url.split("/").pop()}`),
         values:calls.find(c=>c.url.endsWith("/generate"))?.body.editor_values.selection_start};
@@ -858,7 +855,7 @@ def test_generate_folds_in_the_pending_save_and_clamps_the_count(results):
     assert gen["cache"] == -1  # unlimited survives (renderCacheMaxBytes returns -1)
     assert gen["value"] == 6
     assert gen["headers"]["X-Sonder-Tab-Session"] == "tab-1"
-    assert results["cancel"] == {"url": "/sonder-editor/sdk/session/sdk-1/cancel", "method": "POST"}
+    assert results["cancel"] == {"url": "/sonder-editor/sdk/session/sdk-1/runs/r%2F1/cancel", "method": "POST"}
     assert results["generate_network"] == "network"
 
 
@@ -882,14 +879,19 @@ def test_session_storage_holds_the_secret_by_id_and_the_exit_flag_once(results):
     assert storage["no_store"] == [False, ""]
 
 
-def test_generate_button_faces(results):
-    assert results["faces"] == {
-        "idle": {"generate": "idle", "cancel": "hidden"}, "finished": {"generate": "idle", "cancel": "hidden"},
-        "submitting": {"generate": "sending", "cancel": "hidden"},
-        "active": {"generate": "idle", "cancel": "active"}, "active_while_sending": {"generate": "sending", "cancel": "active"},
-        "canceling": {"generate": "idle", "cancel": "canceling"}, "partly_canceling": {"generate": "idle", "cancel": "active"},
-        "waiting": {"generate": "idle", "cancel": "active"}, "canceling_with_waiting": {"generate": "idle", "cancel": "active"},
+def test_jobs_button_faces(results):
+    assert results["jobs_button"] == {
+        "unknown": ["Jobs", False, "No jobs running or waiting"], "empty": ["Jobs", False, "No jobs running or waiting"],
+        "one": ["Jobs · 1", False, "1 job running or waiting"], "others": ["Jobs · 5", False, "5 jobs running or waiting, 2 failed"],
+        "paused": ["Jobs · Paused", True, "5 jobs running or waiting, paused"],
+        "paused_empty": ["Jobs · Paused", True, "No jobs running or waiting, paused"],
+        "closed": ["Jobs", False, "Another server has the list."],
     }
+    assert results["beside"] == [
+        ["view", True, "View run", ["W"], ""],
+        ["edits", False, "Generate", ["W", "In 0"], "Waiting for 2 edits to save"],
+        ["stopping", True, "View run", [], "Canceling…"],
+    ]
     assert results["clamp"] == [1, 3, 8, 1]
 
 
@@ -947,10 +949,8 @@ def test_generate_controls_drive_the_host(results):
     assert faces[0] == ["Generate", "primary", "×1"]
     assert faces[1] == "×3"
     assert faces[2] == "×8"
-    assert faces[3] == ["Generate", "Cancel all", ""]  # count remains visible
-    assert faces[4] == "Canceling…"
-    assert faces[5] == ["Generate", ""]
-    assert results["dom_cancels"] == 1
+    assert faces[3] == ["Generate", "Jobs", ""]  # count remains visible
+    assert faces[4] == ["Generate", ""]
     # The shared run notice: one live toast, its outcome and receipts.
     assert results["dom_progress"] == {"tier": "progress", "foreground": True, "verb": "Queued", "detail": "+1 waiting"}
     assert results["dom_progress_after"] == 0
@@ -1114,12 +1114,12 @@ def test_failure_details_survive_newer_snapshots_and_fetch_once(results):
     assert results["failure_detail"] == {"reads": 1, "detail": "The run failed.\nValueError: private detail"}
 
 
-def test_generate_and_cancel_are_independent_and_nothing_waits_for_a_free_place(results):
-    assert results["side_by_side"]["sending"] == {"disabled": True, "label": "Sending…", "cancel": "Cancel all", "count": "×1"}
-    assert results["side_by_side"]["cancels"] == 1
+def test_nothing_waits_for_a_free_place_and_the_jobs_button_never_goes(results):
+    assert results["side_by_side"]["sending"] == {"disabled": True, "label": "Sending…", "jobs": "Jobs", "count": "×1"}
     assert results["side_by_side"]["disabled"] is False
-    assert results["side_by_side"]["waitingOnly"][1] == "Cancel all" and results["side_by_side"]["waitingOnly"][0] != "none"
-    assert results["side_by_side"]["none"] == "none"
+    assert results["side_by_side"]["jobs"] == "Jobs · 40"
+    assert results["side_by_side"]["paused"] == ["Jobs · Paused", True]
+    assert results["side_by_side"]["none"] == ["Jobs", "", ""]
     assert results["trimmed"] == {"live": 1, "verb": "Running", "landed": [49]}
     assert results["canceled_saved"] is True
     assert results["canceled_notice"] == {"tier": "info", "message": "Canceled before it was sent."}
@@ -1133,7 +1133,7 @@ def test_generate_sends_in_the_click_task_and_cancel_reaches_the_server(results)
     # Run cutoff Part 1.4: nothing is awaited before the POST.
     assert results["sync_send"] == {"sync": ["POST generate"], "body": 42, "code": "controls_not_saved",
                                     "saved": True, "inFlight": 0}
-    assert results["sync_abort"] == {"code": "canceled_before_submit", "generated": False}
+    assert results["sent_scene"] == [None, {"id": "s1", "name": "Intro"}]
     assert results["cancel_before_host"] == {"calls": ["POST generate", "POST cancel"], "values": 43}
 
 

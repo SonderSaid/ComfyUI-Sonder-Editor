@@ -88,7 +88,7 @@ _SENTENCES = {
     "closed": "The job list is not open.",
     "not_saved": "Sonder can't save the job list.",
     "full": f"No more than {MAX_WAITING} jobs can wait at once.",
-    "clear_failed": "There are too many failed jobs. Clear some, then try again.",
+    "clear_failed": "There are too many failed jobs. Open Jobs and clear some, then try again.",
     "too_large": "This workflow is too large to keep as a job.",
     "canceled": "Generate was canceled.",
     "gone": "This job is no longer in the list.",
@@ -730,11 +730,13 @@ class JobStore:
             return self.fail([job_id for job_id, job in doc["jobs"].items()
                               if job["generate"] == number and job["state"] == SAVING], code, text)
 
-    def remove(self, job_ids: Iterable[str]) -> dict:
+    def remove(self, job_ids: Iterable[str], *, failed: bool = True) -> dict:
         """Remove jobs that are not running: ``{removed, running, saved}``. ``running``
-        ones are left alone; canceling those is the line's."""
+        ones are left alone; canceling those is the line's. ``failed=False`` leaves
+        failed ones too."""
         with self._changing() as doc:
-            return self._remove_jobs(doc, job_ids)
+            return self._remove_jobs(doc, [job_id for job_id in job_ids
+                                           if failed or doc["jobs"].get(job_id, {}).get("state") != FAILED])
 
     def remove_where(self, unwanted: Callable[[dict, dict], bool]) -> dict:
         """`remove` every job for which ``unwanted(job, its Generate)`` holds. Asked under

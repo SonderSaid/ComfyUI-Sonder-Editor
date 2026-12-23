@@ -283,6 +283,8 @@ The notice gives the reason. Fix it, then click **Generate** or **Resume** again
   drive, or give the project folder its old name back.
 - **"Another ComfyUI server on this port is using the job list."**: a ComfyUI you
   started earlier is still running. Close it.
+- **"There are too many failed jobs."**: click **Jobs**, beside **Generate**, then
+  **Clear Failed**, and click it again to confirm.
 - **"Sonder can't save the job list."**: check that ComfyUI's user folder can be
   written and its drive has free space.
 

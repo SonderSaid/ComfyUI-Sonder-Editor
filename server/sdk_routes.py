@@ -454,6 +454,7 @@ def register_sdk_routes(
             # What the page sealed at the click (Run Marks the Cutoff, Part 1.4): a
             # Generate with pending edits waits for the session's before it builds.
             cutoff=body.get("cutoff"),
+            scene=body.get("scene"),
         )
         return web.json_response(result, status=202)
 

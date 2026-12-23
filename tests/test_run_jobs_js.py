@@ -126,7 +126,12 @@ assert.deepEqual([log.state().active.map(r => r.title), log.state().waiting], [[
 d.applyAppRuns([run('a', 'running')], { jobs: jobs(2) }); assert.equal(log.state().waiting, 2);
 const anchor = new El('button'); document.body.append(anchor); P.toggleRunList(anchor, { log, status });
 const lines = () => walk(document.body).filter(n => n.getAttribute('role') === 'listitem' && visible(n)).map(n => n.textContent);
-assert.ok(lines().includes('2 jobs waiting'), lines().join('|')); d.applyAppRuns([run('a', 'running')], { jobs: jobs(0) }); assert.ok(!lines().some(t => /waiting/.test(t)));
+const open = () => walk(document.body).find(n => n.tagName === 'BUTTON' && n.textContent === 'Open Jobs' && visible(n));
+assert.ok(lines().some(t => t.startsWith('2 jobs waiting')), lines().join('|')); assert.ok(!open(), 'a page without the Jobs panel offers no way to it');
+P.toggleRunList(anchor, { log, status }); let opened = 0; P.setJobsOpener(() => { opened += 1; }); P.toggleRunList(anchor, { log, status });
+open().fire('click'); assert.equal(opened, 1); assert.ok(!lines().length, 'the list gives way to the panel');
+P.toggleRunList(anchor, { log, status }); d.applyAppRuns([run('a', 'running')], { jobs: jobs(0) }); assert.ok(!lines().some(t => /waiting/.test(t))); assert.ok(!open());
+P.setJobsOpener(null);
 """,
 }
 

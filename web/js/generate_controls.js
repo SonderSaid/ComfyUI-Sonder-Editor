@@ -1,4 +1,4 @@
-// Generate ×N and Cancel all for an editor whose host runs the workflow itself
+// Generate ×N and the Jobs button for an editor whose host runs the workflow itself
 // (Sonder App / SDK mode). The canvas modes keep ComfyUI's own Run; this is SDK
 // mode's substitute, drawn with the existing chrome: a toolbar button and toasts.
 // A run's notification and receipt are the shared ones every host shows
@@ -6,11 +6,12 @@
 // server's run records add the stage, count and receipt.
 //
 // Module contract: the host (`generationHost`) owns state and networking —
-// `subscribe(fn)`, `activeRuns()`, `generate(count, opts)`, `cancelAll()`, `jobs`
-// (`jobs_client.js`), and optionally `subscribeRunFeedback(fn)`, `refreshStatus()`,
-// `details`. A Generate's takes are jobs of the server's list, sent to ComfyUI one at a
+// `subscribe(fn)`, `activeRuns()`, `generate(count, opts)`, `cancelRun(id)`, `jobs`
+// (`jobs_client.js`), `projectId`, and optionally `subscribeRunFeedback(fn)`,
+// `refreshStatus()`, `details`. A Generate's takes are jobs of the server's list, sent to ComfyUI one at a
 // time: a status names this page's waiting ones in `jobs`, beside its `runs`.
-// This module owns the DOM and listeners and returns `destroy()`.
+// This module owns the DOM and listeners, the Jobs panel (`jobs_panel.js`) included, and
+// returns `destroy()`.
 
 import {
     notify,
@@ -19,9 +20,12 @@ import {
     notifySuccess,
     notifyWarning,
 } from "./editor_notifications.js";
-import { EDITOR_COLORS as COLORS, FONT, TYPE, setButtonDisabled } from "./editor_theme.js";
+import { keepFocusOnPointer } from "./editor_toast_view.js";
+import { EDITOR_COLORS as COLORS, FONT, THEME, TYPE, setButtonDisabled } from "./editor_theme.js";
 import { createJobsNotice } from "./jobs_notice.js";
+import { mountJobsPanel } from "./jobs_panel.js";
 import { createRunFeedbackDriver } from "./run_feedback_notice.js";
+import { setJobsOpener } from "./run_list_popover.js";
 import { runLog } from "./run_log.js";
 
 export const GENERATE_MAX_COUNT = 8;
@@ -32,13 +36,31 @@ export function clampGenerateCount(value) {
     return Math.max(1, Math.min(GENERATE_MAX_COUNT, Math.round(Number(value) || 1)));
 }
 
-// Pure: which face the button shows for a status snapshot.
-export function generateButtonState(runs, { submitting = false, waiting = 0 } = {}) {
-    const active = (runs || []).filter((run) => UNFINISHED_STATES.has(String(run?.state || "")));
+// Pure: what the Jobs button says, for the ``jobs`` of a status: every project's.
+export function jobsButtonState(jobs) {
+    const total = Number(jobs?.total) || 0, failed = Number(jobs?.failed) || 0, paused = !!jobs?.paused;
+    const count = total ? `${total} job${total === 1 ? "" : "s"} running or waiting` : "No jobs running or waiting";
     return {
-        generate: submitting ? "sending" : "idle",
-        cancel: waiting > 0 ? "active" : !active.length ? "hidden" : active.every(run => run.canceling) ? "canceling" : "active",
+        label: paused ? "Jobs · Paused" : total ? `Jobs · ${total}` : "Jobs",
+        paused,
+        title: jobs && jobs.ok === false && jobs.text ? jobs.text
+            : [count, failed ? `${failed} failed` : "", paused ? "paused" : ""].filter(Boolean).join(", "),
     };
+}
+
+// Pure: the page's own unfinished runs that are no job of the list, for the Jobs panel: a
+// View pane's own run, and a Generate that still waits for edits and has no jobs yet.
+// `entries` are the run log's, which words them.
+export function runsBesideJobs(runs, entries) {
+    return (runs || []).filter((run) => UNFINISHED_STATES.has(String(run?.state || "")) && !run.app_job_id).map((run) => {
+        const view = run.purpose === "branch";
+        const entry = (entries || []).find(({ key }) => key === run.run_id);
+        return {
+            id: run.run_id, view, title: view ? "View run" : "Generate",
+            lines: entry ? entry.lines : [run.template_name].filter(Boolean),
+            note: run.canceling ? "Canceling…" : entry?.title || "", tone: THEME.fg1,
+        };
+    });
 }
 
 // Pure: the notification for a Generate request the server refused, or null when
@@ -108,6 +130,7 @@ function notifyTier(notice, opts = {}) {
  * @param {object} args.buttonOptions      top-chrome BUTTON_OPTIONS
  * @param {Function} [args.renderCacheMaxBytes] current render-cache budget
  * @param {Function} [args.timecodeMode] "frames" | "timecode", for run receipts
+ * @param {Function} [args.scene] () => { id, name } of the scene on screen, for the jobs' rows
  */
 export function createGenerateControls({
     host,
@@ -117,13 +140,14 @@ export function createGenerateControls({
     buttonOptions,
     renderCacheMaxBytes = () => 0,
     timecodeMode = () => "frames",
+    scene = () => null,
 }) {
     let count = 1;
     let submitting = false;
-    let pendingGenerate = null;
     let destroyed = false;
     let latestRuns = [];
-    let waitingJobs = 0;
+    let latestJobs = null;
+    let panel = null;
     let primed = false;
     const jobsNotice = host.jobs ? createJobsNotice({ notify, client: host.jobs }) : null;
     // The App's runs drive the shared notice; a record joins its run by prompt
@@ -155,9 +179,17 @@ export function createGenerateControls({
     const button = makeButton("Generate", "", buttonOptions.primary, "white-space:nowrap;");
     button.type = "button";
     setVariant(button, "primary");
-    const cancelButton = makeButton("Cancel all", "Stop every take that is still waiting or running", buttonOptions.secondary, "white-space:nowrap;");
-    cancelButton.type = "button";
-    setVariant(cancelButton, "secondary");
+    const jobsButton = makeButton("", "", buttonOptions.secondary, "white-space:nowrap;");
+    jobsButton.type = "button";
+    setVariant(jobsButton, "secondary");
+    // Wide enough for its longest text, so the buttons beside it never move.
+    jobsButton.style.minWidth = "96px";
+    jobsButton.style.textAlign = "center";
+    jobsButton.setAttribute("aria-haspopup", "dialog");
+    keepFocusOnPointer(jobsButton);
+    // In an element of its own: the button's hover rewrites the button's colour.
+    const jobsLabel = document.createElement("span");
+    jobsButton.append(jobsLabel);
 
     const countLabel = document.createElement("span");
     countLabel.style.cssText = `
@@ -182,43 +214,64 @@ export function createGenerateControls({
         count = clampGenerateCount(count + (event.deltaY < 0 ? 1 : -1));
         render();
     }, { passive: false });
-    element.append(button, countGroup, cancelButton);
+    element.append(button, countGroup, jobsButton);
 
     function render() {
         if (destroyed) return;
         countLabel.textContent = `×${count}`;
-        const state = generateButtonState(latestRuns, { submitting, waiting: waitingJobs });
-        button.textContent = state.generate === "sending" ? "Sending…" : "Generate";
+        button.textContent = submitting ? "Sending…" : "Generate";
         // A Sonder App workflow switch in flight: the click would land on neither.
-        setButtonDisabled(button, state.generate !== "idle" || !!host.switching);
+        setButtonDisabled(button, submitting || !!host.switching);
         const takes = count === 1 ? "one take" : `${count} takes`;
-        button.title = state.generate === "sending" ? "Adding the takes to the jobs"
+        button.title = submitting ? "Adding the takes to the jobs"
             : `Run this workflow for ${takes} of the current selection`;
-        cancelButton.style.display = state.cancel === "hidden" ? "none" : "";
-        cancelButton.textContent = state.cancel === "canceling" ? "Canceling…" : "Cancel all";
-        cancelButton.title = state.cancel === "canceling" ? "Waiting for ComfyUI to stop the takes"
-            : "Stop every take that is still waiting or running";
+        const jobs = jobsButtonState(latestJobs);
+        jobsLabel.textContent = jobs.label;
+        jobsLabel.style.color = jobs.paused ? THEME.statusPending : "";
+        jobsButton.title = jobs.title;
     }
+
+    // The failure text ComfyUI gave, while this page's session still has the run.
+    function failureOf(jobId) {
+        const run = latestRuns.find((candidate) => candidate.app_job_id === jobId && candidate.state === "failed");
+        return run ? host.details?.get(run.run_id) || "" : "";
+    }
+
+    function openJobs() {
+        if (destroyed || panel) return;
+        panel = mountJobsPanel({
+            client: host.jobs, notify, timecodeMode, project: String(host.projectId || ""),
+            runs: () => runsBesideJobs(latestRuns, runLog().state().active),
+            cancelRun: (id) => host.cancelRun(id),
+            detail: failureOf,
+            onClose: () => {
+                panel = null;
+                jobsButton.setAttribute("aria-expanded", "false");
+            },
+        });
+        jobsButton.setAttribute("aria-expanded", "true");
+        // After a reload the failure texts come only with a read of the page's own.
+        void Promise.resolve(host.refreshStatus?.()).catch(() => {}).then(() => panel?.update(latestJobs?.revision ?? null));
+    }
+    jobsButton.addEventListener("click", openJobs);
+    if (host.jobs) setJobsOpener(openJobs);
 
     const unsubscribe = host.subscribe((status) => {
         if (destroyed) return;
         latestRuns = Array.isArray(status?.runs) ? status.runs : [];
         // The first snapshot (a reload, a reopen) reports finished runs that
         // were already announced, or that ended while nobody was looking.
-        const jobs = status?.jobs || null;
-        waitingJobs = Number(jobs?.waiting) || 0;
+        const jobs = latestJobs = status?.jobs || null;
         feedback.applyAppRuns(latestRuns, { primed, jobs });
         jobsNotice?.apply(jobs);
         if (status && Number(status.seq) >= 0) primed = true;
         render();
+        panel?.update(jobs?.revision ?? null);
     });
 
     button.addEventListener("click", async () => {
-        if (destroyed) return;
-        const state = generateButtonState(latestRuns, { submitting });
-        if (state.generate !== "idle") return;
+        if (destroyed || submitting) return;
         submitting = true;
-        pendingGenerate = new AbortController();
         render();
         const requested = count;
         // The Sonder App's workflow is the one on screen at the click.
@@ -227,7 +280,7 @@ export function createGenerateControls({
         try {
             // Nothing is awaited before generate(): it seals the edits made before
             // this click in this task, and the server waits for them (Run cutoff Part 1.4).
-            const result = await host.generate(requested, { renderCacheMaxBytes: renderCacheMaxBytes(), signal: pendingGenerate.signal, templateId });
+            const result = await host.generate(requested, { renderCacheMaxBytes: renderCacheMaxBytes(), templateId, scene: scene() });
             if (result?.ok && result.payload?.paused) jobsNotice?.added(result.payload.paused);
             notifyTier(generateResultNotice(result));
         } catch (err) {
@@ -235,33 +288,7 @@ export function createGenerateControls({
         } finally {
             release?.();
             submitting = false;
-            pendingGenerate = null;
             render();
-        }
-    });
-
-    cancelButton.addEventListener("click", async () => {
-        if (destroyed) return;
-        // Invalidate a click whose request is not sent yet. HTTP cancellation
-        // owns dispatched requests, a Generate waiting on the server for edits included.
-        pendingGenerate?.abort();
-        // Cancel remains live while a Generate request is still sending.
-        try {
-            const result = await host.cancelAll();
-            const code = String(result?.payload?.code || "");
-            if (!result?.ok && code !== "not_owner" && code !== "session_ended") {
-                notifyError("Couldn't cancel the takes.", {
-                    detail: result?.payload?.error || code || null,
-                    source: "sdk-cancel",
-                });
-            } else if (result?.payload?.saved === false) {
-                notifyWarning("Sonder couldn't save that these jobs were canceled.", {
-                    detail: "They may come back after a restart. They wait for Resume then.",
-                    source: "sdk-cancel",
-                });
-            }
-        } catch (err) {
-            notifyError("Couldn't cancel the takes.", { detail: String(err?.message || err), source: "sdk-cancel" });
         }
     });
 
@@ -271,6 +298,8 @@ export function createGenerateControls({
         element,
         destroy() {
             destroyed = true;
+            if (host.jobs) setJobsOpener(null);
+            panel?.close();
             unsubscribe();
             unsubscribeFeedback();
             feedback.destroy();

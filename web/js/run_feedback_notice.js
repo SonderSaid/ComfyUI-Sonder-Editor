@@ -31,7 +31,7 @@ const num = (value) => (Number.isFinite(Number(value)) && value !== null && valu
 
 // ── Model ────────────────────────────────────────────────────────────────────────
 
-function rangeText(start, end, fps, mode, padding = 0) {
+export function rangeText(start, end, fps, mode, padding = 0) {
     const a = num(start), b = num(end);
     if (a == null || b == null) return "";
     // Timecode needs the run's own fps; without it the frames read exactly.
@@ -41,7 +41,7 @@ function rangeText(start, end, fps, mode, padding = 0) {
     return pad > 0 ? `${text} · +${pad} padding frame${pad === 1 ? "" : "s"}` : text;
 }
 
-function modeLine(row) {
+export function modeLine(row) {
     const name = String(row?.name || "Mode");
     switch (row?.status) {
         case "selected": return `${name}: ${row.choice}`;
@@ -396,7 +396,7 @@ export function createRunFeedbackDriver({
     const countElsewhere = () => [...items.values()].filter((item) => item.detached).length;
 
     function logResult(item, outcome, extra) {
-        // A run that never started left nothing to look up: "Cancel all", or ComfyUI
+        // A run that never started left nothing to look up: "Cancel All", or ComfyUI
         // stopping, would otherwise push every result out.
         if (item.detached || ["removed", "cancelled:unstarted"].includes(outcome.kind)) return;
         if (["unconfirmed", "ended"].includes(outcome.kind) && !startedAtOf(item)) return;

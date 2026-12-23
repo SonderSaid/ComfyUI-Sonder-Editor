@@ -1343,6 +1343,40 @@ def test_a_refused_session_item_refuses_the_generate_and_keeps_the_position(worl
     assert sdk_runs.cutoff_held(sub) == 0 and sub not in sdk_runs._CUTOFF_SUBMISSIONS
 
 
+def test_a_waiting_generate_is_canceled_by_its_run_id_after_it_became_jobs(world, quick_poll):
+    """Cancel All asked while the Generate waited for edits; they were saved before the
+    second click. The run id the page asked about still finds exactly its jobs."""
+    item = import_uuid()
+    page, submission = sealed_page(item)
+
+    async def go():
+        session = await world.open()
+        task = asyncio.create_task(world.runner.generate(
+            session, tab_session_id="tab-1", count=3, editor_values=editor_values(), editor_values_seq=1,
+            cutoff={"submission": submission, "pending": True}))
+        await until(lambda: bool(session.runs))
+        asked = session.runs[0].run_id
+        commit_item(page, item)
+        ids = (await task)["job_ids"]
+        await line_idle(world.line)
+        later = (await world.generate(session, 1))["job_ids"]
+        with pytest.raises(SdkError) as other:
+            await world.runner.cancel_run(types.SimpleNamespace(session_id="another", runs=[]), asked)
+        answer = await world.runner.cancel_run(session, asked)
+        await line_idle(world.line)
+        left = [row["id"] for row in world.line.listing()["jobs"] if not row["canceling"]]
+        await world.line.cancel(later)
+        for run in list(session.runs):
+            world.finish(run, "interrupted")
+        await line_idle(world.line)
+        return ids, later, answer, left, other.value.code
+
+    ids, later, answer, left, other = asyncio.run(go())
+    assert sorted(answer["removed"] + answer["canceling"]) == sorted(ids) and answer["canceling"] == ids[:1]
+    assert left == later and other == "unknown_run"
+    assert world.line._became == {}  # it goes with the jobs
+
+
 def test_a_generate_with_nothing_pending_does_not_wait_or_make_a_parent(world):
     async def go():
         session = await world.open()

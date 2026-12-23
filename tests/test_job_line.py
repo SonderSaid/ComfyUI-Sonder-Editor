@@ -270,7 +270,7 @@ def test_a_full_list_of_failures_runs_again_in_order(world, monkeypatch):
         assert len(rows) == 64 and {row["state"] for row in rows} == {"failed"}
         assert len(session.runs) <= sdk_runner.FINISHED_RUNS_KEPT
         first = [body["prompt"]["5"]["inputs"]["seed"] for body in world.comfy.bodies]
-        await world.line.retry([row["id"] for row in rows])
+        await world.line.retry([row["id"] for row in reversed(rows)])  # as the panel does
         await world.run_all()
         again = [body["prompt"]["5"]["inputs"]["seed"] for body in world.comfy.bodies[64:]]
         return first, again
@@ -801,8 +801,9 @@ def test_a_cancel_by_id_finds_a_job_that_was_just_taken_back(world, monkeypatch)
             await answer.wait()
         world.comfy.on_submit = submit
 
-        def remove(job_ids):
-            result = real(job_ids)
+        def remove(job_ids, *, failed):
+            assert failed is False  # also on the second look: it may have failed by then
+            result = real(job_ids, failed=failed)
             if result["running"]:
                 loop.call_soon_threadsafe(answer.set)
                 deadline = time.monotonic() + 5
@@ -1169,6 +1170,103 @@ def test_the_job_routes_read_pause_move_remove_and_run_again(world, monkeypatch)
             return foreign.status, (await foreign.json())["code"]
 
     assert asyncio.run(go()) == (403, "cross_origin_blocked")
+
+
+def test_a_row_names_its_scene_only_as_the_page_saw_it(world):
+    """The name is a label of the click: for another scene than the one that runs it would
+    be a wrong one, and nothing else of the page's words is kept."""
+    async def go():
+        session = await world.open()
+        await world.line.pause()
+        for number, scene in enumerate([{"id": "scene-a", "name": "  Intro "}, {"id": "scene-b", "name": "Other"}, None,
+                                        "scene-a", {"id": "scene-a", "name": 7}, {"id": "scene-a", "name": "x" * 500}]):
+            await world.generate(session, 1, editor_values=editor_values(), editor_values_seq=number + 1, scene=scene)
+        return [row["scene_name"] for row in world.line.listing()["jobs"]]
+
+    assert asyncio.run(go()) == ["Intro", "", "", "", "", "x" * 200]
+
+
+def test_the_generate_route_hands_the_scene_on(world, monkeypatch):
+    async def go():
+        session = await world.open()
+        async with _app(world, monkeypatch) as http:
+            response = await http.post(
+                f"/sonder-editor/sdk/session/{session.session_id}/generate",
+                headers={"X-Sonder-SDK-Session": session.secret, "X-Sonder-Tab-Session": "tab-1"},
+                json={"count": 1, "editor_values": editor_values(), "editor_values_seq": 1,
+                      "scene": {"id": "scene-a", "name": "Intro"}})
+            assert response.status == 202, await response.text()
+            await line_idle(world.line)
+        return world.line.listing()["jobs"]
+
+    [row] = asyncio.run(go())
+    assert row["scene_name"] == "Intro"
+
+
+def test_a_running_row_says_what_it_renders_and_that_it_is_being_canceled(world, monkeypatch):
+    asked = []
+    told = {"windows": [{"editor": "9", "generation_start": 4}], "jobs": []}
+    monkeypatch.setattr(job_line.run_feedback, "receipt_of", lambda prompt_id: asked.append(prompt_id) or told)
+
+    async def go():
+        session = await world.open()
+        await world.generate(session, 2)
+        run = session.runs[0]
+        before = world.line.listing()["jobs"]
+        run.cancel_requested = True
+        return run, before, world.line.listing()["jobs"]
+
+    run, before, after = asyncio.run(go())
+    assert [row["receipt"] for row in before] == [told, None] and asked == [run.prompt_id, run.prompt_id]
+    assert [row["canceling"] for row in before] == [False, False]
+    assert [row["canceling"] for row in after] == [True, False]
+
+
+def test_cancel_leaves_a_job_that_failed_meanwhile(world):
+    """The user asked to cancel what they saw running: it has ended, and its row holds the
+    only copy of its work."""
+    async def go():
+        session = await world.open()
+        ids = (await world.generate(session, 3))["job_ids"]
+        world.finish(session.runs[0], "error", note="broke")
+        await line_idle(world.line)
+        result = await world.line.cancel(ids)
+        world.finish(session.runs[-1], "interrupted")
+        await line_idle(world.line)
+        return ids, result
+
+    ids, result = asyncio.run(go())
+    assert jobs_of(world) == [("failed", 1)]
+    assert result["removed"] == [ids[2]] and result["canceling"] == [ids[1]]
+
+
+def test_failures_of_one_moment_run_again_in_their_order(world):
+    async def go():
+        session = await world.open()
+        await world.generate(session, 3)
+        await world.run_all("error")
+        return [row["index"] for row in world.line.listing()["jobs"]]
+
+    assert asyncio.run(go()) == [3, 2, 1]  # the panel's Run All Again goes from the last row up
+
+
+def test_the_latest_failure_is_first_and_every_page_hears_how_many_there_are(world):
+    async def go():
+        session = await world.open()
+        revisions = [world.runner.status(session)["jobs"]["revision"]]
+        await world.generate(session, 3)
+        for _ in range(2):
+            world.now[0] += 60
+            world.finish(world.line._current.run, "error", note="broke")
+            await line_idle(world.line)
+            revisions.append(world.runner.status(session)["jobs"]["revision"])
+        return world.line.listing(), world.runner.status(session)["jobs"], revisions
+
+    listing, jobs, revisions = asyncio.run(go())
+    assert [(row["state"], row["index"], row["ended"]) for row in listing["jobs"]] == [
+        ("sent", 3, None), ("failed", 2, 1120.0), ("failed", 1, 1060.0)]
+    assert jobs["failed"] == 2 and jobs["revision"] == listing["revision"]
+    assert revisions == sorted(set(revisions))  # each change of the list is a new one
 
 
 def test_a_list_that_cannot_be_used_says_why_and_takes_no_changes(world, monkeypatch):

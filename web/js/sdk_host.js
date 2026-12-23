@@ -150,7 +150,6 @@ export class SdkWidgetHost {
         this._flushTimer = null;
         this._inflightSaves = new Set();
         this._seq = 0;
-        this._cancelEpoch = 0;
         this._listeners = new Set();
         this._feedbackListeners = new Set();
         this._lastFeedbackRead = null;
@@ -467,8 +466,8 @@ export class SdkWidgetHost {
     // Generate saves the values it is sent before it can refuse a workflow
     // (`generate_refused`) or submit; any earlier refusal saved nothing, so the
     // pending edits are put back for the next save.
-    async generate(count, { renderCacheMaxBytes = 0, signal = null, templateId: clicked = null } = {}) {
-        const cancelEpoch = this._cancelEpoch;
+    // `scene`: { id, name } of the scene on screen, for the jobs' rows.
+    async generate(count, { renderCacheMaxBytes = 0, templateId: clicked = null, scene = null } = {}) {
         // The workflow this click meant: from the click itself when the toolbar
         // captured it (holdWorkflow), otherwise before anything below can await.
         const templateId = clicked ?? this.templateId;
@@ -479,7 +478,7 @@ export class SdkWidgetHost {
         }
         this._setGenerating(1);
         try {
-            return await this._generate(count, { renderCacheMaxBytes, signal, cancelEpoch, templateId, committed });
+            return await this._generate(count, { renderCacheMaxBytes, templateId, committed, scene });
         } finally {
             this._setGenerating(-1);
         }
@@ -487,8 +486,7 @@ export class SdkWidgetHost {
 
     // Run one output node and what it needs (Output Views); the same position,
     // Controls flush and ordering as Generate. Resolves like generate().
-    async runBranch(target, { renderCacheMaxBytes = 0, signal = null, templateId: clicked = null } = {}) {
-        const cancelEpoch = this._cancelEpoch;
+    async runBranch(target, { renderCacheMaxBytes = 0, templateId: clicked = null } = {}) {
         const templateId = clicked ?? this.templateId;
         const committed = this._takeClickCommit();
         if (this._switching) {
@@ -496,7 +494,7 @@ export class SdkWidgetHost {
         }
         this._setGenerating(1);
         try {
-            return await this._generate(1, { renderCacheMaxBytes, signal, cancelEpoch, templateId, committed,
+            return await this._generate(1, { renderCacheMaxBytes, templateId, committed,
                 branchTarget: String(target ?? "") });
         } finally {
             this._setGenerating(-1);
@@ -541,8 +539,7 @@ export class SdkWidgetHost {
 
     // Everything up to the POST runs in the click task (Run cutoff Part 1.4): an
     // edit made before the click is sealed with it, one made after is not.
-    async _generate(count, { renderCacheMaxBytes, signal, cancelEpoch, templateId, committed = true,
-        branchTarget = null }) {
+    async _generate(count, { renderCacheMaxBytes, templateId, committed = true, scene = null, branchTarget = null }) {
         // 1. The click's Controls commit (`_takeClickCommit`). A throw refuses the run (fail closed).
         if (!committed) {
             return { ok: false, status: 409, payload: { code: "controls_not_saved",
@@ -561,17 +558,11 @@ export class SdkWidgetHost {
                 error: String(err?.message || err) || "This Generate's pending edits could not be listed." } };
         }
         const n = Math.max(1, Math.min(SDK_MAX_COUNT, Math.round(Number(count) || 1)));
-        // Cancel pressed before this method ran (the click's signal). Do not submit a new epoch.
-        if (signal?.aborted || cancelEpoch !== this._cancelEpoch) {
-            if (sealed.submission) getRunCutoff().release(sealed.submission);
-            void this.flushValues();
-            return { ok: false, status: 409, payload: { code: "canceled_before_submit" } };
-        }
         // 3. The values on screen now; the body carries every one of them, so a
         // values save still in flight changes nothing this run builds.
         const dirty = this._takeDirty();
         const body = JSON.stringify({
-            ...(branchTarget === null ? { count: n } : { target: branchTarget }),
+            ...(branchTarget === null ? { count: n, scene } : { target: branchTarget }),
             editor_values: { ...this.values },
             editor_values_seq: ++this._seq,
             template_id: templateId,
@@ -775,10 +766,11 @@ export class SdkWidgetHost {
         }
     }
 
-    async cancelAll() {
-        this._cancelEpoch++;
+    /** One unfinished run of this page that is no job: a View pane's own, or a Generate
+     *  that still waits for edits. */
+    async cancelRun(runId) {
         try {
-            const result = await readResponse(await this._fetch(this._sessionPath("cancel"), {
+            const result = await readResponse(await this._fetch(this._sessionPath(`runs/${encodeURIComponent(runId)}/cancel`), {
                 method: "POST",
                 headers: this.headers(),
                 body: "{}",

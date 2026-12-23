@@ -24,6 +24,7 @@ is sent all the same; the line then holds its run until an Open takes it.
 from __future__ import annotations
 
 import asyncio
+import functools
 import contextlib
 import logging
 import os
@@ -80,6 +81,8 @@ class JobLine:
                  capability: Callable[[], dict] | None = None) -> None:
         self.store = store
         self.owners: dict[str, str] = {}  # Generate number -> session id
+        # A Generate that waited for edits, by its run id -> its number and its jobs.
+        self._became: dict[str, tuple[str, list[str]]] = {}
         self._runner = runner
         self._submit = submit
         self._gate = gate
@@ -463,9 +466,10 @@ class JobLine:
     # -- a Generate's jobs ------------------------------------------------------------------
 
     async def add(self, session_id: str, generate: dict, payload: bytes, seeds: list[dict], *, room: str,
-                  editor_key: str, stamp: dict, wanted: Callable[[], bool]) -> list[str]:
+                  editor_key: str, stamp: dict, wanted: Callable[[], bool], waited_as: str = "") -> list[str]:
         """Add a Generate's jobs for a session: their ids. ``wanted`` says whether the
-        Generate still is; a cancel finds the jobs, or they are never added."""
+        Generate still is; a cancel finds the jobs, or they are never added. ``waited_as``
+        is the run id a page knows the Generate by until then (`jobs_of_run`)."""
         added: dict[str, Any] = {}
 
         def work() -> None:
@@ -478,6 +482,8 @@ class JobLine:
             finally:
                 if "ids" in added:
                     self.owners[added["number"]] = session_id
+                    if waited_as:
+                        self._became[waited_as] = (added["number"], added["ids"])
                     self._alive.update(added["ids"])
                     self._tell_failures()  # of a timeline refused before the page was known
         if not wanted():
@@ -497,6 +503,12 @@ class JobLine:
         doc = self.store.view()
         return [job_id for job_id in doc["order"]
                 if self.owners.get(doc["jobs"][job_id]["generate"]) == session_id] if doc is not None else []
+
+    def jobs_of_run(self, session_id: str, run_id: str) -> list[str]:
+        """The jobs a session's Generate became, by the run id it had while it waited for
+        edits: a page may still cancel it by that one."""
+        number, job_ids = self._became.get(run_id, ("", []))
+        return job_ids if number and self.owners.get(number) == session_id else []
 
     async def take_over(self, session_id: str, project_dir: str, live: Callable[[str], bool]) -> bool:
         """An Open takes the project's jobs that no session has, and the line's own run of
@@ -544,6 +556,8 @@ class JobLine:
         self._alive &= set(doc["jobs"])
         for number in [number for number in self.owners if number not in doc["generates"]]:
             del self.owners[number]
+        for run_id in [run_id for run_id, (number, _ids) in self._became.items() if number not in doc["generates"]]:
+            del self._became[run_id]
 
     # -- what a page can do ------------------------------------------------------------------
 
@@ -557,8 +571,11 @@ class JobLine:
         self.kick()
 
     async def cancel(self, job_ids: Iterable[str]) -> dict:
-        """Remove these jobs, and cancel the one that runs: ``{removed, canceling, saved}``."""
-        return await self._cancel(self.store.remove, _clean_ids(job_ids))
+        """Remove these jobs, and cancel the one that runs: ``{removed, canceling, saved}``.
+        One that failed meanwhile stays: nothing of it runs, and it holds the only copy of
+        its work."""
+        keep_failed = functools.partial(self.store.remove, failed=False)
+        return await self._cancel(keep_failed, _clean_ids(job_ids), by_id=keep_failed)
 
     async def cancel_session(self, session_id: str, *, saving_only: bool = False) -> dict:
         """`cancel` every job of a session, or only those whose edits are still saved."""
@@ -566,7 +583,8 @@ class JobLine:
             self.owners.get(job["generate"]) == session_id and job["state"] != FAILED
             and (not saving_only or job["state"] == SAVING)))
 
-    async def _cancel(self, function: Callable[[Any], dict], what: Any) -> dict:
+    async def _cancel(self, function: Callable[[Any], dict], what: Any,
+                      by_id: Callable[[Any], dict] | None = None) -> dict:
         removed, canceling, saved = [], [], True
         for _again in range(10):
             result = await self._io(function, what)
@@ -582,7 +600,7 @@ class JobLine:
                 break
             # Its try was taken back since the list was asked: it waits again, or is gone.
             await asyncio.sleep(0)
-            function, what = self.store.remove, left
+            function, what = by_id or self.store.remove, left
         return {"removed": removed, "canceling": canceling, "saved": saved}
 
     async def remove(self, job_ids: Iterable[str]) -> dict:
@@ -612,7 +630,7 @@ class JobLine:
         if doc is None:
             return {"ok": False, "code": status["code"], "text": status["text"], "waiting": 0, "total": 0,
                     "restarted": 0, "others": 0, "paused": None, "running": None, "saving": None,
-                    "workflows": {}, "notice": None}
+                    "workflows": {}, "notice": None, "failed": 0, "revision": status["revision"]}
         own = self.session_jobs(session_id)
         mine = [job_id for job_id in own if job_id not in carried]
         saving = None
@@ -628,7 +646,11 @@ class JobLine:
                 "restarted": sum(self.store.is_from_before(job_id) for job_id in mine),
                 "others": sum(doc["jobs"][job_id]["state"] != SENT for job_id in theirs),
                 "paused": self._paused(doc), "running": self._running(), "saving": saving,
-                "workflows": workflows, "notice": _notice(status)}
+                "workflows": workflows, "notice": _notice(status),
+                # The whole list's failed ones, and which state of it this is (the panel
+                # reads the list again when that changes).
+                "failed": sum(job["state"] == FAILED for job in doc["jobs"].values()),
+                "revision": status["revision"]}
 
     def _running(self) -> dict | None:
         """The job in ComfyUI. None from its end on, also while that is still saved."""
@@ -652,21 +674,29 @@ class JobLine:
         }
         if summary or doc is None:
             return answer if summary else {**answer, "jobs": []}
-        failed = [job_id for job_id, job in doc["jobs"].items() if job["state"] == FAILED]
-        answer["jobs"] = [self._row(doc, job_id) for job_id in [*doc["order"], *failed]]
+        # The latest failure first; of those that failed at once, the last one.
+        failed = sorted((job_id for job_id, job in doc["jobs"].items() if job["state"] == FAILED),
+                        key=lambda job_id: doc["jobs"][job_id].get("ended") or 0)
+        answer["jobs"] = [self._row(doc, job_id) for job_id in [*doc["order"], *reversed(failed)]]
         return answer
 
     def _row(self, doc: dict, job_id: str) -> dict:
         job = doc["jobs"][job_id]
         generate = doc["generates"][job["generate"]]
+        current = self._current
         return {
             "id": job_id, "state": job["state"], "index": job["index"], "count": job["count"],
             "seeds": dict(job["seeds"]), "reason": dict(job["reason"]) if job["reason"] else None,
             "project": generate["project"], "workflow": str(generate.get("workflow") or ""),
-            "scene": str(generate.get("scene") or ""), "selection": generate.get("selection"),
+            "scene_name": str(generate.get("scene_name") or ""), "selection": generate.get("selection"),
             "modes": generate.get("modes"), "queue_active": bool(generate.get("queue_active")),
-            "added": generate["added"],
+            "added": generate["added"], "ended": job.get("ended"),
+            # What the running one renders, once its Editor has said so.
+            "receipt": (run_feedback.receipt_of(current.prompt_id)
+                        if current is not None and current.job_id == job_id else None),
             "saving": self.store.waiting_for(job["generate"]) if job["state"] == SAVING else None,
+            "canceling": bool(current is not None and current.job_id == job_id
+                              and current.run.cancel_requested and not current.run.final),
             "project_missing": job["state"] == WAITING and generate["project_dir"] in self._missing,
             "can_retry": job["state"] == FAILED and generate["pin"] is not None,
         }

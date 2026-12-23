@@ -288,7 +288,7 @@ d.applyAppRuns(runs, {primed: false});
 d.applyRecord({...rec('p1', 1, 'running', {stage: 'rendering', count: {value: 3, max: 9}, elapsed_ms: 100, receipt: RECEIPT}), host_ids: [], run_ids: ['r1']});
 assert.equal(list.length, 1);
 assert.equal(list[0].verb, 'Rendering frames'); assert.match(list[0].detail, /Wan/); assert.match(list[0].detail, /\+1 waiting/);
-// Cancel all: the live toast follows the App's canceling state, never "waiting".
+// Cancel All: the live toast follows the App's canceling state, never "waiting".
 d.applyAppRuns(runs.map(r => ({...r, canceling: true})));
 assert.equal(list[0].verb, 'Canceling');
 d.applyAppRuns([{...runs[0], state: 'canceled'}, {...runs[1], state: 'canceled'}]);

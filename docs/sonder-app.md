@@ -137,9 +137,22 @@ them, and you can click **Generate** again while others wait.
   [the timeline as it was when you clicked](generating.md#whats-frozen-vs-what-stays-live),
   with the workflow, Controls and seed of that moment.
 - If a job fails, the next one still runs.
-- **Cancel all**, beside **Generate**, cancels the running job and the waiting
-  ones of this page.
 - **Exit** leaves the jobs running. Open the project again to follow them.
+
+Click **Jobs**, beside **Generate**, to see the jobs of all your projects:
+
+- To change the order, drag a waiting job by the dots on its left. **Run Next**
+  puts it first.
+- **✕** removes a waiting job, or cancels the running one.
+- **Pause** starts no more jobs; the running one still finishes. **Resume**
+  goes on.
+- **Cancel All** cancels the running and waiting jobs of every project. Click it
+  again to confirm.
+
+A job that failed stays under **Failed** with the reason. Fix the cause, for
+example a missing model, then click **Run Again**. It runs with the timeline,
+Controls and seed it had. To change those, click **Generate** instead and remove
+the failed job with **✕**.
 
 Waiting jobs survive closing ComfyUI. To go on with them:
 
