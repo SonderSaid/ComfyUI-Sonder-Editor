@@ -427,8 +427,11 @@ class JobLine:
         if self._runner.job_run_is_done(run):
             await self._io(self.store.end, current.job_id)
         else:
-            code, text = current.failure or ("failed", run.note or "The run failed.")
-            await self._io(self.store.fail, [current.job_id], code, text)
+            # Its own error text only for a run that failed by itself. A refusal's reason has
+            # the worded lines already, and never ComfyUI's details.
+            code, text, detail = ((*current.failure, "") if current.failure
+                                  else ("failed", run.note or "The run failed.", run.detail))
+            await self._io(self.store.fail, [current.job_id], code, text, detail)
         sdk_runs.settle_attempt(current.prompt_id)
         self._current = None
         self._runner.job_run_settled(run)
@@ -660,7 +663,9 @@ class JobLine:
         return {"project": generate["project"], "workflow": str(generate.get("workflow") or "")}
 
     def listing(self, *, summary: bool = False) -> dict:
-        """What `GET /sdk/jobs` answers: never a graph, a session or ComfyUI's own text."""
+        """What `GET /sdk/jobs` answers: never a graph or a session. The ``reason`` of a job
+        that failed while it ran holds ComfyUI's own error text as ``detail``, cut to 500
+        characters: the text ComfyUI shows itself, for a page of this server only."""
         status = self.store.status()
         doc = self.store.view()
         states = [job["state"] for job in doc["jobs"].values()] if doc is not None else []

@@ -210,7 +210,8 @@ export function createGenerateControls({
         sayJobs(latestJobs);
     }
 
-    // The failure text ComfyUI gave, while this page's session still has the run.
+    // The failure text ComfyUI gave, while this page's session still has the run: up to 2000
+    // characters. The job itself keeps the first 500, for every other page.
     function failureOf(jobId) {
         const run = latestRuns.find((candidate) => candidate.app_job_id === jobId && candidate.state === "failed");
         return run ? host.details?.get(run.run_id) || "" : "";
@@ -229,7 +230,7 @@ export function createGenerateControls({
             },
         });
         jobsButton.setAttribute("aria-expanded", "true");
-        // After a reload the failure texts come only with a read of the page's own.
+        // After a reload the longer failure texts come only with a read of the page's own.
         void Promise.resolve(host.refreshStatus?.()).catch(() => {}).then(() => panel?.update(latestJobs?.revision ?? null));
     }
     jobsButton.addEventListener("click", openJobs);

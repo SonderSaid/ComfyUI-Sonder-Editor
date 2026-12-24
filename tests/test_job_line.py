@@ -75,7 +75,7 @@ def test_a_job_comfyui_says_no_to_fails_and_the_next_one_goes(world, answer, cod
     session = asyncio.run(go())
     assert jobs_of(world) == [("sent", 2), ("failed", 1)] and paused(world) is None
     [reason] = [job["reason"] for job in world.store.view()["jobs"].values() if job["reason"]]
-    assert reason["code"] == code
+    assert reason["code"] == code and "detail" not in reason
     assert [run.state for run in session.runs] == [FAILED, QUEUED]
     # Neither the list nor the page is told ComfyUI's own details.
     assert "secret" not in json.dumps(world.line.listing()) + json.dumps(world.runner.status(session))
@@ -245,7 +245,7 @@ def test_a_run_that_fails_or_is_interrupted_leaves_its_job_as_failed(world, outc
         session = await world.open()
         await world.generate(session, 2)
         [run] = session.runs
-        world.finish(run, outcome, note="CUDA out of memory")
+        world.finish(run, outcome, note="The run failed in KSampler.", detail="OutOfMemoryError: CUDA out of memory\n" + "x" * 900)
         await line_idle(world.line)
         return session, run
 
@@ -253,7 +253,9 @@ def test_a_run_that_fails_or_is_interrupted_leaves_its_job_as_failed(world, outc
     assert run.state == FAILED and len(world.comfy.bodies) == 2  # the next one runs
     assert jobs_of(world) == [("sent", 2), ("failed", 1)]
     row = next(row for row in world.line.listing()["jobs"] if row["state"] == "failed")
-    assert "CUDA" in row["reason"]["text"] and row["can_retry"] is True
+    assert row["reason"]["text"] == "The run failed in KSampler." and row["can_retry"] is True
+    # ComfyUI's own line stays with the job, for a page that never had the run.
+    assert row["reason"]["detail"].startswith("OutOfMemoryError: CUDA out of memory\nx") and len(row["reason"]["detail"]) == 500
 
 
 def test_a_full_list_of_failures_runs_again_in_order(world, monkeypatch):
@@ -1160,11 +1162,13 @@ def test_the_job_routes_read_pause_move_remove_and_run_again(world, monkeypatch)
             for bad in ({}, {"ids": "x"}, {"ids": [1]}):
                 assert (await post("cancel", bad, 400))["code"] == "invalid_ids"
             await post("nonsense", {}, 404)
-            world.finish(session.runs[0], "error", note="broke")
+            world.finish(session.runs[0], "error", note="broke", detail="ValueError: size")
             await line_idle(world.line)
+            assert [row["reason"] for row in (await read())["jobs"] if row["state"] == "failed"] == [
+                {"code": "failed", "text": "broke", "detail": "ValueError: size"}]
             renamed = (await post("retry", {"ids": [ids[0]]}))["renamed"]
             assert list(renamed) == [ids[0]] and renamed[ids[0]] != ids[0]
-            assert [row["index"] for row in (await read())["jobs"]] == [2, 1]
+            assert [(row["index"], row["reason"]) for row in (await read())["jobs"]] == [(2, None), (1, None)]
             await post("resume")
             await line_idle(world.line)
             assert (await read())["counts"] == {"waiting": 1, "running": 1, "failed": 0, "restarted": 0}

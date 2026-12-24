@@ -269,7 +269,8 @@ def _problem(doc: Any) -> str:
         if not isinstance(seeds, dict) or not all(isinstance(v, str) and _SEED.fullmatch(v) for v in seeds.values()):
             return "seeds"
         if reason is not None and not (isinstance(reason, dict) and isinstance(reason.get("code"), str)
-                                       and isinstance(reason.get("text"), str)):
+                                       and isinstance(reason.get("text"), str)
+                                       and isinstance(reason.get("detail", ""), str)):
             return "reason"
         if not isinstance(job.get("ended", 0), (int, float)):
             return "job"
@@ -285,10 +286,13 @@ def _problem(doc: Any) -> str:
     return ""
 
 
-def _reason(code: str, text: str = "") -> dict:
+def _reason(code: str, text: str = "", detail: str = "") -> dict:
     # Scrubbed: ComfyUI's text can hold what UTF-8 cannot, and one such character would
     # keep the whole list from being saved.
-    return {"code": str(code), "text": json_text.scrub(str(text or sentence(code)))[:500]}
+    reason = {"code": str(code), "text": json_text.scrub(str(text or sentence(code)))[:500]}
+    if detail:
+        reason["detail"] = json_text.scrub(str(detail))[:500]
+    return reason
 
 
 def _read(path: str) -> bytes:
@@ -711,15 +715,17 @@ class JobStore:
                 return self._commit(doc, required=False)
             return self._saved
 
-    def fail(self, job_ids: Iterable[str], code: str, text: str = "") -> bool:
-        """These jobs failed. Returns whether that is saved."""
+    def fail(self, job_ids: Iterable[str], code: str, text: str = "", detail: str = "") -> bool:
+        """These jobs failed. Returns whether that is saved. ``detail`` is ComfyUI's own
+        error text; it can name server paths, and stays on disk until the job is removed or
+        runs again."""
         with self._changing() as doc:
             changed = False
             for job_id in dict.fromkeys(job_ids):
                 job = doc["jobs"].get(job_id)
                 if job is None or job["state"] == FAILED:
                     continue
-                job.update(state=FAILED, reason=_reason(code, text), ended=self._clock())
+                job.update(state=FAILED, reason=_reason(code, text, detail), ended=self._clock())
                 doc["order"].remove(job_id)
                 changed = True
             return self._commit(doc, required=False) if changed else self._saved

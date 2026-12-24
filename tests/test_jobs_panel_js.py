@@ -88,6 +88,16 @@ assert.equal(said({ canceling: true, state: 'sent' }).at(-1), 'Canceling…'); a
 const fail = { state: 'failed', ended: at, reason: { code: 'run_failed', text: 'It broke.' } };
 assert.deepEqual(said(fail).slice(1), ['Flow · Seed 7 · failed T', 'It broke.']);
 assert.equal(said(fail, { detail: 'ValueError: x' }).at(-1), 'It broke.\nValueError: x'); assert.equal(said(fail, { detail: 'It broke.\nx' }).at(-1), 'It broke.\nx');
+// The job's own line on a page that never had the run; the page's own text, which is longer, goes first.
+const kept = { ...fail, reason: { ...fail.reason, detail: 'ValueError: x' } };
+assert.equal(said(kept).at(-1), 'It broke.\nValueError: x'); assert.equal(said(kept, { detail: 'ValueError: x\nand more' }).at(-1), 'It broke.\nValueError: x\nand more');
+assert.equal(said({ ...kept, state: 'waiting' }).at(-1), 'It broke.');
+// A refused job's reason ends with its lines, joined and maybe cut: they show once, each on its own line.
+const refused = (text, detail) => said({ state: 'failed', ended: at, reason: { code: 'refused', text } }, { detail }).at(-1);
+assert.equal(refused("ComfyUI didn't accept this job. A is 3. B is 4.", 'A is 3.\nB is 4.'), "ComfyUI didn't accept this job.\nA is 3.\nB is 4.");
+assert.equal(refused("ComfyUI didn't accept this job. A is 3. B i", 'A is 3.\nB is 4.'), "ComfyUI didn't accept this job.\nA is 3.\nB is 4.");
+assert.equal(refused("ComfyUI didn't accept this job. A is 3.", ''), "ComfyUI didn't accept this job. A is 3.");
+assert.equal(refused('No file x in the folder.', 'x'), 'No file x in the folder.'); assert.equal(refused('No file x here.', 'x\ny'), 'No file x here.\nx\ny');
 // What Cancel All asks, and what the header says.
 const q = (jobs, runs = [], p = 'P') => J.cancelQuestion(jobs, runs, p);
 assert.equal(q([job('1')]), 'Cancel 1 job? Click again.');

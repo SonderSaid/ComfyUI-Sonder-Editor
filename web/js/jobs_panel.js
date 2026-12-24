@@ -49,9 +49,22 @@ function whatRuns(job, timecodeMode) {
     return [job.scene_name, Number(end) > Number(start) ? rangeText(start, end, null, "frames") : ""];
 }
 
+// Why a job failed and ComfyUI's own lines under it, each said once: the reason of a
+// refused job already ends with those lines, in one row and maybe cut.
+function failureText(reason, detail) {
+    const flat = (text) => text.replace(/\s+/g, " ").trim();
+    const said = flat(reason), more = flat(detail);
+    if (!more) return reason;
+    if (more.startsWith(said)) return detail.trim();
+    const at = said.indexOf(flat(detail.trim().split("\n")[0]));
+    if (at > 0 && more.startsWith(said.slice(at))) return `${said.slice(0, at).trim()}\n${detail.trim()}`;
+    return said.includes(more) ? reason : `${reason}\n${detail.trim()}`;
+}
+
 /**
  * A job as its row says it: `{ title, lines, note, tone }`. `project`: the page's own,
- * left out of the title. `detail`: ComfyUI's own text of a failure, while the page has it.
+ * left out of the title. `detail`: ComfyUI's own text of a failure from the page's session,
+ * which has more of it than the job keeps.
  */
 export function jobText(job, { project = "", detail = "", timecodeMode = "frames", now = Date.now() } = {}) {
     const seeds = [...new Set(Object.values(job.seeds || {}))];
@@ -63,12 +76,11 @@ export function jobText(job, { project = "", detail = "", timecodeMode = "frames
             at ? `${failed ? "failed" : "added"} ${endedText(at * 1000, now)}` : ""].filter(Boolean).join(" · "),
         arr(job.modes).map(modeLine).join(" · "),
     ].filter(Boolean);
-    const reason = job.reason?.text || "";
-    let note = reason;
+    let note = job.reason?.text || "";
     if (job.canceling) note = "Canceling…";
     else if (job.state === "saving") note = waitingLine(job.saving).verb;
     else if (job.project_missing) note = "Its project folder can't be read right now, so later jobs go first.";
-    else if (failed && detail) note = detail.startsWith(reason) ? detail : `${reason}\n${detail}`;
+    else if (failed) note = failureText(note, detail || job.reason?.detail || "");
     return {
         title: [job.project !== project ? job.project : "", ...whatRuns(job, timecodeMode)].filter(Boolean).join(" · ") || "Job",
         lines, note, tone: failed ? THEME.statusFailed : THEME.statusPending,
@@ -203,7 +215,8 @@ function order(list, wanted) {
  * @param {Function} [args.runs]        () => the page's own unfinished runs that are no
  *                                      jobs: [{ id, view, title, lines, note }]
  * @param {Function} [args.cancelRun]   (id) => Promise<{ ok, payload }>, for those
- * @param {Function} [args.detail]      (job id) => ComfyUI's own text of its failure, or ""
+ * @param {Function} [args.detail]      (job id) => ComfyUI's own text of its failure from the
+ *                                      page's session, or "": then the job's own is shown
  * @param {Function} [args.timecodeMode] () => "frames" | "timecode"
  * @param {Function} [args.onClose]
  * @returns {{ update: Function, close: Function }}

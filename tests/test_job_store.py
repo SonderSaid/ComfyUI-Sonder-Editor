@@ -676,11 +676,37 @@ def test_text_that_utf8_cannot_hold_never_stops_the_list(make):
                             [{}, {}], room=store.reserve_room(2))
     assert store.graph(number)["prompt"] == prompt  # sent as it was
     store.mark_ready(number, pin_of(store, number))
-    assert store.fail(ids[:1], "node", "No file bad\udc80.mp4") is True
+    assert store.fail(ids[:1], "node", "No file bad\udc80.mp4", "OSError: bad\udc80.mp4") is True
     crash(store)
     found = make().snapshot()
     assert found["generates"][number]["scene"] == "bad \ufffd name"
     assert found["jobs"][ids[0]]["reason"]["text"] == "No file bad\ufffd.mp4"
+    assert found["jobs"][ids[0]]["reason"]["detail"] == "OSError: bad\ufffd.mp4"
+
+
+def test_comfyuis_own_line_stays_with_a_failed_job_until_it_runs_again(make):
+    store = make()
+    _number, ids = add(store, 3)
+    assert store.fail(ids[:1], "failed", "The run failed.", "ValueError: " + "x" * 900) is True
+    assert store.fail(ids[1:2], "failed", "The run failed.") is True
+    crash(store)
+    store = make()
+    first, second = (store.snapshot()["jobs"][job_id]["reason"] for job_id in ids[:2])
+    assert first["detail"] == "ValueError: " + "x" * 488
+    assert second == {"code": "failed", "text": "The run failed."}  # as a list without it was written
+    renamed = store.retry(ids[:1])
+    assert store.snapshot()["jobs"][renamed[ids[0]]]["reason"] is None
+
+
+@pytest.mark.parametrize("detail", [None, 5, ["x"], {}])
+def test_a_detail_that_is_no_text_is_a_damaged_list(detail):
+    doc = {"id": "0" * 12, "path": "/p", "next": 2, "paused": None, "order": [],
+           "generates": {"1": {"project": "P", "project_dir": "/p", "added": 1, "pin": None}},
+           "jobs": {"j-" + "0" * 12: {"generate": "1", "state": "failed", "index": 1, "count": 1, "seeds": {},
+                                      "reason": {"code": "failed", "text": "t", "detail": "d"}}}}
+    assert js._problem(doc) == ""
+    doc["jobs"]["j-" + "0" * 12]["reason"]["detail"] = detail
+    assert js._problem(doc) == "reason"
 
 
 def test_the_list_and_its_workflows_are_flushed_to_the_disk(make, monkeypatch):
