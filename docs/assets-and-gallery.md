@@ -31,6 +31,9 @@ generation in [Generating](generating.md).
     metadata (see below).
 
   The list updates once you pause typing, or at once when you press Enter.
+  In the editor, an `any:`, `field:` or `tracked:` search keeps its results up
+  when a new take lands. The take joins once its details are read, if it
+  matches.
 
 Rows carry badges: a **Scene** marker when the active scene uses the asset,
 a **★ favorite** star, and a **Missing** placeholder when the file is gone

@@ -35,14 +35,14 @@ export function resolveCompareSlots(candidateIds = [], anchorId = "", leftId = "
 /**
  * Where compare goes when `removedId` leaves its candidates (an unfavorite in
  * the Favorites view). Every list is ids as they stood BEFORE the removal:
- * `sideLists.A` / `.B` are each side's filtered list, or null while a
- * metadata search is not ready; `sameTypeIds` are all same-type candidates.
+ * `sideLists.A` / `.B` are each side's filtered list, or null until a
+ * metadata search has its first answer; `sameTypeIds` are all same-type candidates.
  *
  * A vacated slot (the removed id, or any id no longer a candidate) takes the
  * next id after the removed one in its side's list,
  * wrapping, as ↓ would, skipping the removed id and the other slot's id; A
  * resolves first and B is checked against the new A. A side list that is
- * empty, not ready, lacks the removed id or has nothing else to offer falls
+ * empty, null, lacks the removed id or has nothing else to offer falls
  * back to `sameTypeIds`. Fewer than two remaining candidates end compare,
  * naming the survivor (empty when none).
  */

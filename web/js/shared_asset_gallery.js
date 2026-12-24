@@ -927,8 +927,9 @@ export function mountSharedAssetGallery(container, options = {}) {
     }
 
     // Loading or error in place of results, in every view: a folders view would otherwise
-    // show its empty folders, which reads as "nothing matched". With plain words only,
-    // a quieter line above the name matches (`plain`): metadata matches join later.
+    // show its empty folders, which reads as "nothing matched". A failed update shows its
+    // error above the rows it keeps. With plain words only, a quieter line above the name
+    // matches (`plain`): metadata matches join later.
     function renderMetadataSearchStatus(status, { plain = false } = {}) {
         const wrap = style(document.createElement("div"), `display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:${plain ? "4px 10px" : "10px"};border-radius:6px;background:${plain ? "transparent" : THEME.bg2};color:${THEME.fg2};font-size:10px;`);
         const message = document.createElement("span");
@@ -947,8 +948,8 @@ export function mountSharedAssetGallery(container, options = {}) {
 
     // Starts or reuses the projection for a query that needs it; returns its status
     // ("ready" for one that needs none). It is ensured at the strongest demand of every
-    // search showing, not this query's alone. Only a strict query's list waits for
-    // "ready": plain words list name matches at once.
+    // search showing, not this query's alone. Only a strict query's list waits for the
+    // projection's first answer: plain words list name matches at once.
     function prepareMetadataSearch(query) {
         const own = queryDemand(query);
         if (!own) return "ready";
@@ -958,8 +959,36 @@ export function mountSharedAssetGallery(container, options = {}) {
         });
     }
 
+    // The label over a list whose strict search shows its known matches while new files
+    // are read. It lies outside the scroller, so the rows don't move for it, and takes no
+    // clicks. Its host is positioned.
+    function makeSearchUpdateNote() {
+        const note = style(document.createElement("div"), `display:none;position:absolute;left:50%;bottom:8px;transform:translateX(-50%);z-index:4;pointer-events:none;padding:4px 10px;border-radius:6px;border:1px solid ${THEME.line2};background:${THEME.bg2};color:${THEME.fg1};font-size:10px;white-space:nowrap;`);
+        note.textContent = "Also reading new files…";
+        return note;
+    }
+
+    // The rows a search drew, to tell whether a finished read changes them.
+    function searchRowsKey(...lists) {
+        return lists.map((assets) => assets.map((asset) => asset.asset_id).join(" ")).join("|");
+    }
+
+    const NO_ROOT_MATCH = "No root assets match the current filter.";
+
+    // A read that added no row (most landing takes don't match) only takes the label off:
+    // drawing hundreds of rows again would change nothing. Any other change since that
+    // paint drew the list itself.
+    function searchUpdateChangedNothing() {
+        if (!state.searchUpdateRowsKey || searchProjection.status !== "ready") return false;
+        if (searchRowsKey(filteredAssets(), trashedAssets()) !== state.searchUpdateRowsKey) return false;
+        state.searchUpdateRowsKey = "";
+        searchUpdateNote.style.display = "none";
+        if (state.searchUpdateRootLine) state.searchUpdateRootLine.textContent = NO_ROOT_MATCH;
+        return true;
+    }
+
     // The quiet line beside name matches while plain words' metadata loads or failed
-    // (a query with strict terms shows the full status in place of results instead).
+    // (a query with strict terms has the full status, or the label over its known matches).
     function plainSearchStatusLine(query, status) {
         if (queryDemand(query) !== "background" || status === "ready" || status === "idle") return null;
         return renderMetadataSearchStatus(status, { plain: true });
@@ -1002,6 +1031,11 @@ export function mountSharedAssetGallery(container, options = {}) {
         // the set either is a full render() or clears this, or
         // refreshCurrentScene() skips a repaint the screen needs.
         paintedSceneAssetIds: null,
+        // The rows on screen (`searchRowsKey`) while a strict search shows them during an
+        // update, else "".
+        searchUpdateRowsKey: "",
+        // Its "No root matches yet." line in Folders, if it drew one.
+        searchUpdateRootLine: null,
         storageProjectId: "",
         contextMenuEl: null,
         contextMenuCleanup: null,
@@ -1235,11 +1269,12 @@ export function mountSharedAssetGallery(container, options = {}) {
     const content = style(document.createElement("div"), `display:grid;grid-template-columns:minmax(0,1.2fr) minmax(260px,1fr);grid-template-rows:minmax(0,1fr);gap:8px;align-items:stretch;min-height:0;flex:1 1 0;overflow:hidden;`);
     root.appendChild(content);
 
-    const listPane = style(document.createElement("div"), `min-width:0;display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden;`);
+    const listPane = style(document.createElement("div"), `position:relative;min-width:0;display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden;`);
     const bulkToolbarHost = style(document.createElement("div"), `display:none;flex:0 0 auto;`);
     const listScroller = chromeScroller(style(document.createElement("div"), `overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:2px;min-height:0;outline:none;${chromeScrollbarCss()}${options.maxListHeight ? `max-height:${options.maxListHeight}px;` : "flex:1 1 0;"}`));
     listScroller.tabIndex = 0;
-    listPane.append(bulkToolbarHost, listScroller);
+    const searchUpdateNote = makeSearchUpdateNote();
+    listPane.append(bulkToolbarHost, listScroller, searchUpdateNote);
 
     const detailPane = chromeScroller(style(document.createElement("div"), `min-width:0;display:flex;flex-direction:column;gap:8px;padding:8px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid ${CHROME.border};min-height:0;overflow:auto;${chromeScrollbarCss()}`));
     // Inspector contextmenu floor: stop right-clicks inside the inspector from
@@ -2229,9 +2264,10 @@ export function mountSharedAssetGallery(container, options = {}) {
             if (!query.extTerms.every((term) => ext === term)) return false;
         }
         if (queryIsStrict(query)) {
-            // Never a partial answer: until the projection covers every listed asset,
-            // nothing matches and the surface says it is loading.
-            if (searchProjection.status !== "ready") return false;
+            // Until the projection first covers the list, nothing matches and the surface
+            // says it is loading. While only new files are read, the known values answer:
+            // no term is negative, so an asset can be missing, never wrongly there.
+            if (!searchProjection.answers) return false;
             const entries = searchEntriesFor(asset);
             if (query.trackedTerms.length) {
                 const blob = trackedMetadataBlob(entries);
@@ -2680,10 +2716,10 @@ export function mountSharedAssetGallery(container, options = {}) {
     function handleSearchProjectionChange() {
         if (state.destroyed) return;
         // Plain words re-render too: their metadata matches join the name matches.
-        if (queryDemand(parseAssetSearchQuery(state.query))) render();
+        if (queryDemand(parseAssetSearchQuery(state.query)) && !searchUpdateChangedNothing()) render();
         if (comparePickerHasProjectionDemand()) {
             if (typeof state.overlayCompareChoosersRefresh === "function") {
-                try { state.overlayCompareChoosersRefresh(); } catch (err) { console.warn("[gallery] compare choosers refresh failed", err); }
+                try { state.overlayCompareChoosersRefresh({ searchSettled: true }); } catch (err) { console.warn("[gallery] compare choosers refresh failed", err); }
             }
         }
     }
@@ -3802,11 +3838,12 @@ export function mountSharedAssetGallery(container, options = {}) {
             leftId: overlay.compareLeftAssetId, rightId: overlay.compareRightAssetId,
         };
         const stageDrawn = compareStageDrawn();
-        // A side's list is ready only once its metadata search covers every
-        // asset. Read only for a side the removal vacates.
+        // A side's list is there once its metadata search has answered, as the
+        // picker shows it. Read only for a side the removal vacates.
         const sideList = (side) => {
             const query = parseAssetSearchQuery(overlay[compareQueryRef(side)] || "");
-            if (prepareMetadataSearch(query) !== "ready" && queryIsStrict(query)) return null;
+            prepareMetadataSearch(query);
+            if (queryIsStrict(query) && !searchProjection.answers) return null;
             return compareFilteredCandidates(side).map((entry) => entry.asset_id);
         };
         const sideLists = {
@@ -6828,7 +6865,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         const queryRef = side === "B" ? "comparePickerQueryB" : "comparePickerQuery";
         const scrollKey = side === "B" ? "compareChooserScrollB" : "compareChooserScrollA";
         const sideAccent = side === "B" ? "#e8b86d" : "#7fc0ff";
-        const wrap = style(document.createElement("div"), `display:flex;flex-direction:column;gap:8px;min-width:0;height:100%;padding:10px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);overflow:hidden;`);
+        const wrap = style(document.createElement("div"), `position:relative;display:flex;flex-direction:column;gap:8px;min-width:0;height:100%;padding:10px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);overflow:hidden;`);
         const title = style(document.createElement("div"), `color:#d7e5f1;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;`);
         title.textContent = slotLabel;
         const hint = style(document.createElement("div"), `color:#8ea0af;font-size:10px;line-height:1.45;`);
@@ -6971,7 +7008,16 @@ export function mountSharedAssetGallery(container, options = {}) {
             return wrap;
         };
 
-        const renderRows = () => {
+        const updateNote = makeSearchUpdateNote();
+        // The rows drawn while an update loads, else "" (as `state.searchUpdateRowsKey`).
+        let updateRowsKey = "";
+        const renderRows = ({ searchSettled = false } = {}) => {
+            if (searchSettled && updateRowsKey && searchProjection.status === "ready"
+                && searchRowsKey(sortedAssets()) === updateRowsKey) {
+                updateRowsKey = "";
+                updateNote.style.display = "none";
+                return;
+            }
             // Capture the live scroll before clearing (innerHTML="" clamps it to 0). On a full overlay
             // rebuild the list isn't mounted yet, so fall back to the stored position. Restore after layout.
             const desiredScroll = list.isConnected ? list.scrollTop : (state.overlayState[scrollKey] || 0);
@@ -6989,8 +7035,13 @@ export function mountSharedAssetGallery(container, options = {}) {
             for (const item of naturalRows) list.appendChild(renderRow(item));
             const plainStatus = plainSearchStatusLine(chooserQuery, searchStatus);
             if (plainStatus) list.insertBefore(plainStatus, list.firstChild);
-            if (queryIsStrict(chooserQuery) && searchStatus !== "ready") {
-                list.appendChild(renderMetadataSearchStatus(searchStatus));
+            const strictPending = queryIsStrict(chooserQuery) && searchStatus !== "ready";
+            const updating = strictPending && naturalRows.length > 0 && searchStatus !== "error";
+            updateRowsKey = updating ? searchRowsKey(naturalRows.map((item) => item.asset)) : "";
+            updateNote.style.display = updating ? "" : "none";
+            if (strictPending && !updating) {
+                // Above the rows a failed update keeps; alone when nothing matches yet.
+                list.insertBefore(renderMetadataSearchStatus(searchStatus), naturalRows.length ? list.firstChild : null);
             } else if (!naturalRows.length && !plainStatus) {
                 const empty = style(document.createElement("div"), `color:${CHROME.textDim};font-size:11px;padding:8px;`);
                 empty.textContent = "No matching assets.";
@@ -7019,7 +7070,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             requestRefresh();
         });
         renderRows();
-        wrap.append(title, hint, ...(controls.childElementCount ? [controls] : []), list);
+        wrap.append(title, hint, ...(controls.childElementCount ? [controls] : []), list, updateNote);
         return { el: wrap, refresh: renderRows };
     }
 
@@ -7122,9 +7173,9 @@ export function mountSharedAssetGallery(container, options = {}) {
         let refreshCompareChoosers = () => {};
         const chooserA = renderCompareChooser(overlayPolicy().chooserTitle("A"), compareA.asset_id, assignSlot, () => refreshCompareChoosers(), "A");
         const chooserB = renderCompareChooser(overlayPolicy().chooserTitle("B"), compareB.asset_id, assignSlot, () => refreshCompareChoosers(), "B");
-        refreshCompareChoosers = () => {
-            chooserA.refresh();
-            chooserB.refresh();
+        refreshCompareChoosers = (reason) => {
+            chooserA.refresh(reason);
+            chooserB.refresh(reason);
             state.overlayCompareListSignature = compareListSignature();
         };
         state.overlayCompareListSignature = compareListSignature();
@@ -9335,6 +9386,8 @@ export function mountSharedAssetGallery(container, options = {}) {
         // Unknown until the paint completes: a render that throws part-way
         // leaves null, so the next refreshCurrentScene() repaints.
         state.paintedSceneAssetIds = null;
+        state.searchUpdateRowsKey = "";
+        state.searchUpdateRootLine = null;
         const metadataQuery = parseAssetSearchQuery(state.query);
         const metadataSearchStatus = prepareMetadataSearch(metadataQuery);
         ensureProjectPrefs();
@@ -9363,9 +9416,18 @@ export function mountSharedAssetGallery(container, options = {}) {
             renderedAnything = true;
         }
 
-        if (metadataSearch && metadataSearchStatus !== "ready") {
+        // Rows of a strict search that is not ready are the known matches of an update: they
+        // stay, under a label, or below the error of a failed one. With none, the status
+        // stands alone: "No assets match" would not be certain.
+        const strictPending = metadataSearch && metadataSearchStatus !== "ready";
+        const updating = strictPending && assets.length > 0 && metadataSearchStatus !== "error";
+        searchUpdateNote.style.display = updating ? "" : "none";
+        if (strictPending && !updating) {
             renderedAnything = true;
             listScroller.appendChild(renderMetadataSearchStatus(metadataSearchStatus));
+        }
+        if (strictPending && !assets.length) {
+            // Nothing below it but the trash.
         } else if (state.viewMode === "flat") {
             if (assets.length) {
                 renderedAnything = true;
@@ -9386,7 +9448,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             if (!inFolder.length) {
                 const emptyFolder = style(document.createElement("div"), `padding:8px 10px;border-radius:6px;border:1px dashed ${CHROME.borderStrong};color:${CHROME.textDim};font-size:10px;margin-bottom:2px;background:rgba(255,255,255,0.02);`);
                 emptyFolder.textContent = folderName ? "Empty folder. Drop files here to import into it."
-                    : plainStatus ? "No root names match." : "No root assets match the current filter.";
+                    : plainStatus ? "No root names match." : strictPending ? "No root matches yet." : NO_ROOT_MATCH;
+                if (!folderName && updating) state.searchUpdateRootLine = emptyFolder;
                 listScroller.appendChild(emptyFolder);
                 continue;
             }
@@ -9594,6 +9657,8 @@ export function mountSharedAssetGallery(container, options = {}) {
         refreshThumbnailRepairObservation(state.inspectorCollapsed ? null : selected);
         queueResize();
         syncDetailDemand(visibleAssets);
+        // At the end, like the stamp: after a paint that threw, the finished read draws again.
+        state.searchUpdateRowsKey = updating ? searchRowsKey(assets, trashedList) : "";
         state.paintedSceneAssetIds = paintedSceneAssetIds;
     }
 

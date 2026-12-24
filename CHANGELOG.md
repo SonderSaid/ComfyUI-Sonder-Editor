@@ -35,6 +35,7 @@ a fresh `[Unreleased]` block.
 - Clicking a LoRA row in the gallery writes a filter you can read, such as `field:power_loras=H3\H3%20Cinematic.safetensors|strength=1|on`.
 
 ### Fixed
+- A `tracked:` or `field:` search in the editor's gallery or in **Compare** keeps its results up when a new take lands. Before, the list went empty for some seconds each time.
 - **✕** and **Cancel** on a message no longer miss clicks while its progress is counting.
 - The progress pill no longer moves the toolbar's buttons: it is now at the top of the editor.
 - Double-clicking an asset in the gallery opens Inspect in Firefox too.

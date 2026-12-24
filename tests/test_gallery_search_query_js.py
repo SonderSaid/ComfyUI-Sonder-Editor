@@ -316,7 +316,7 @@ def _gallery_harness():
             f"from {json.dumps(QUERY.as_uri())};\n"
             + module + r"""
 const values = new Map(), ensured = [];
-const searchProjection = { status: 'loading', valueFor: (a) => values.get(a.asset_id),
+const searchProjection = { status: 'loading', get answers() { return this.status === 'ready' || !!this.updating; }, valueFor: (a) => values.get(a.asset_id),
   ensure: (args) => { ensured.push(args.priority); return searchProjection.status; } };
 const state = { query: '', overlayState: { open: false, compareMode: false, comparePickerQuery: '', comparePickerQueryB: '' } };
 const data = { assets: [] }; const dataListVersion = 1; const detailProjectId = () => 'p';
@@ -324,14 +324,15 @@ const renderMetadataSearchStatus = (status, opts) => ({ status, plain: !!opts?.p
 """ + inner)
 
 
-def test_any_needs_every_word_in_one_field_and_waits_for_ready():
+def test_any_needs_every_word_in_one_field_and_waits_for_the_first_answer():
     result = _run(_gallery_harness() + f"const TRACKED = {json.dumps(TRACKED)}; const SOURCES = {json.dumps(SOURCES)};\n" + r"""
 const take = { asset_id: 'a', name: 'take_0012.mp4', provenance_revision: 'r1' };
 values.set('a', { tracked: TRACKED, sources: SOURCES });
 const m = (q) => assetMatchesParsedQuery(take, parseAssetSearchQuery(q));
 const loading = m('any: lora cinematic 0.7 on');
+searchProjection.updating = true; const updating = [m('any: lora cinematic 0.7 on'), m('any: nowhere')]; searchProjection.updating = false;
 searchProjection.status = 'ready';
-console.log(JSON.stringify({ loading,
+console.log(JSON.stringify({ loading, updating,
   oneRow: m('any: lora cinematic 0.7 on'), wrongState: m('any: lora cinematic 0.7 off'),
   acrossRows: m('any: cinematic 0.5'), prompt: m('any: korean woman cyberpunk'),
   promptAndScene: m('any: korean alley'), relay: m('any: the woman smoking in the corridor'),
@@ -342,6 +343,8 @@ console.log(JSON.stringify({ loading,
 }));
 """)
     assert result["loading"] is False
+    # While only an update loads, the values already read answer.
+    assert result["updating"] == [True, False]
     assert result["oneRow"] is True and result["wrongState"] is False
     # `cinematic` and `0.5` are in two different LoRA rows: no one field holds both.
     assert result["acrossRows"] is False
@@ -423,8 +426,10 @@ def test_the_gallery_wires_demand_where_the_plan_says():
     assert "if (!projectionDemand()) searchProjection.idle();" in render
     assert "plainSearchStatusLine(metadataQuery, metadataSearchStatus)" in render
     change = _inner(source, "handleSearchProjectionChange")
-    assert "if (queryDemand(parseAssetSearchQuery(state.query))) render();" in change
+    assert "if (queryDemand(parseAssetSearchQuery(state.query)) && !searchUpdateChangedNothing()) render();" in change
     assert "        if (comparePickerHasProjectionDemand()) {" in change
+    # Both pickers learn that the read ended, so either can skip its redraw.
+    assert "chooserA.refresh(reason);" in source and "chooserB.refresh(reason);" in source
     set_data = _inner(source, "setData")
     # The projection is ensured before the additive insert, so values adopted at once are there.
     assert set_data.index("if (!strictList && queryDemand(listQuery)) prepareMetadataSearch(listQuery);") \
@@ -434,8 +439,9 @@ def test_the_gallery_wires_demand_where_the_plan_says():
     assert 'plainStatus ? "No root names match."' in render
     assert "if (plainStatus) list.insertBefore(plainStatus, list.firstChild);" in source
     assert "} else if (!naturalRows.length && !plainStatus) {" in source
-    # A Compare removal waits for the projection only for a strict picker query.
-    assert 'if (prepareMetadataSearch(query) !== "ready" && queryIsStrict(query)) return null;' in source
+    # A Compare removal waits for the projection's answer only for a strict picker query.
+    assert 'prepareMetadataSearch(query);\n            if (queryIsStrict(query) && !searchProjection.answers) return null;' \
+        in source.replace("\r\n", "\n")
     assert source.count('placeholder = "Search · any: lora cinematic"') == 1
     assert source.count("placeholder = `Search ${side} · any: lora cinematic`") == 1
     assert source.count("search.title = SEARCH_HELP;") == 1 and source.count("searchInput.title = SEARCH_HELP;") == 1

@@ -5,7 +5,8 @@ priority, joining and cancellation are the coordinator's own. What these pin: th
 asset is read first and alone, the preload window follows the surface's order, the cache
 keeps displayed details outside its cap, a detail that no longer matches the listed
 revision refreshes the list once and then reports a retryable error, new arrivals preload
-only on an additive refresh, and search never answers from a partial projection.
+only on an additive refresh, and search answers nothing before its first full read, then
+keeps answering from what it holds while an update loads.
 """
 import json
 import shutil
@@ -701,6 +702,49 @@ answer(0); await settle();
 console.log(JSON.stringify({ status: projection.status, message: projection.message }));
 """)
     assert result == {"status": "error", "message": "Metadata search was interrupted."}
+
+
+def test_search_answers_after_its_first_full_read_and_through_every_later_one():
+    result = _run(PROJECTION + """
+const list = listOf(...Array.from({ length: 70 }, (_, i) => `a${i}`)), more = [...list, asset("new")];
+serve(more);
+const projection = makeProjection(), out = {};
+const ensure = (assets, projectId = "p") => { projection.ensure({ projectId, assets, version: "v1" }); return [projection.status, projection.answers]; };
+// A project opens with an empty list: ready, but no answer that a first load could keep.
+out.empty = ensure([]); out.first = ensure(list); await settle(1);
+answer(0); await settle(); out.half = [projection.status, projection.answers];
+await answerAll(); await settle(); out.read = [projection.status, projection.answers];
+out.update = ensure(more); await settle(1);
+out.known = [projection.valueFor(list[3]) !== undefined, projection.valueFor(more[70]) === undefined];
+// A failed update still answers, and through Retry too.
+pending.shift().reject(new Error("offline")); await settle();
+out.failed = [projection.status, projection.answers]; projection.retry(); out.retry = projection.answers;
+out.again = ensure(more); await settle(1); await answerAll(); await settle(); out.done = [projection.status, projection.answers];
+// Another project, and a list that was emptied, start over.
+out.other = ensure(more, "q"); await settle(1); await answerAll(); await settle();
+ensure(more, "q"); ensure([], "q"); out.emptied = ensure(more, "q");
+// A failed first load answers nothing.
+const fresh = makeProjection(); fresh.ensure({ projectId: "z", assets: listOf("only"), version: "v1" }); await settle(1);
+while (pending.length) pending.shift().reject(new Error("offline")); await settle(); out.never = [fresh.status, fresh.answers];
+console.log(JSON.stringify(out));
+""")
+    assert result == {
+        "empty": ["ready", True], "first": ["loading", False], "half": ["loading", False], "read": ["ready", True],
+        "update": ["loading", True], "known": [True, True], "failed": ["error", True], "retry": True,
+        "again": ["loading", True], "done": ["ready", True], "other": ["loading", False],
+        "emptied": ["loading", False], "never": ["error", False]}
+
+
+def test_a_first_take_among_files_without_metadata_is_an_update():
+    result = _run(PROJECTION + """
+const bare = [asset("bare", { has_provenance: false })], take = asset("t");
+serve([take]);
+const projection = makeProjection();
+projection.ensure({ projectId: "p", assets: bare, version: "v1" });
+const status = projection.ensure({ projectId: "p", assets: [...bare, take], version: "v1" });
+console.log(JSON.stringify([status, projection.answers]));
+""")
+    assert result == ["loading", True]
 
 
 def test_search_changes_are_announced_only_for_transitions_not_yet_rendered():

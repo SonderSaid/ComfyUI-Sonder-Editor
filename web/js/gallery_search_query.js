@@ -7,7 +7,8 @@
 //     matches show at once; metadata matches join when the projection is ready. A
 //     plain word that is only a number matches names only: `1` would otherwise list
 //     every take with a LoRA at strength 1 (numbers in metadata are for `any:`).
-//   - `any:` clauses, `tracked:`, `field:`: metadata, never a partial list.
+//   - `any:` clauses, `tracked:`, `field:`: metadata, nothing before the first full
+//     read; later reads (a new take) keep the known matches up.
 //     `any:` starts a clause that runs to the next `any:` or prefixed token; it
 //     matches when one search line holds all its words. Every clause must match.
 //   - `kind:`, `ext:`: no metadata.
@@ -154,12 +155,12 @@ export function parseGallerySearch(rawQuery) {
     return result;
 }
 
-// Terms that answer only once the projection covers every listed asset.
+// Terms that answer only once the projection has covered the project's list.
 export function queryIsStrict(query) {
     return !!(query?.trackedTerms?.length || query?.fieldTerms?.length || query?.anyClauses?.length);
 }
 
-// What a query asks of the search projection: `search` (never partial), `background`
+// What a query asks of the search projection: `search` (a strict term), `background`
 // (plain words: names now, metadata when ready), or null.
 export function queryDemand(query) {
     if (queryIsStrict(query)) return "search";

@@ -488,7 +488,9 @@ const searchPriority = (priority) => (priority === "background" ? "background" :
 // `sources`) needs every asset's search value at the revision
 // the gallery lists, so it is built into its own projection rather than read from the
 // detail cache: eviction there must never change a search result. Search reports
-// "loading" until every listed asset is accounted for; it never matches a partial set.
+// "loading" until every listed asset is accounted for. Before its first answer it matches
+// nothing; while only an update loads, it answers (`answers`) from the values it holds, so
+// an asset not read yet can be missing, and none can match wrongly.
 export function createSearchProjection({
     ownerId,
     requestDetails,
@@ -509,6 +511,10 @@ export function createSearchProjection({
     let targetKey = "";
     let status = "idle";
     let message = "";
+    // Whether this project's list was ever answered in full, and whether the current target
+    // lists any asset: a project that opens is an empty list first, which answers nothing.
+    let answered = false;
+    let listed = false;
     // The target must be (re)built on the next ensure even though its key is unchanged:
     // initially, after Retry, after a restart's list refresh settles, and after idle().
     let stale = true;
@@ -547,6 +553,8 @@ export function createSearchProjection({
         targetKey = "";
         status = "idle";
         message = "";
+        answered = false;
+        listed = false;
         stale = true;
         restartedKey = null;
         restartPending = false;
@@ -644,7 +652,7 @@ export function createSearchProjection({
                 return;
             }
             // Ready means every listed asset was adopted at its listed revision; anything
-            // less (a withdrawn batch) is a partial projection and never answers a search.
+            // less (a withdrawn batch) is a partial projection and never becomes ready.
             if (!complete()) {
                 fail("Metadata search was interrupted.");
                 return;
@@ -667,6 +675,9 @@ export function createSearchProjection({
             const normalized = String(nextProjectId || "");
             if (normalized !== projectId) resetFor(normalized);
             if (!projectId) return status;
+            // An emptied list keeps nothing, so what comes after it is a first load.
+            answered = assets.length > 0 && (answered || (listed && status === "ready"));
+            listed = assets.length > 0;
             const next = new Map();
             for (const asset of assets) {
                 if (assetNeedsDetail(asset)) next.set(asset.asset_id, asset.provenance_revision);
@@ -717,6 +728,11 @@ export function createSearchProjection({
 
         get status() {
             return status;
+        },
+
+        // Whether strict terms may match: everything is read, or only an update is missing.
+        get answers() {
+            return status === "ready" || answered;
         },
 
         get message() {

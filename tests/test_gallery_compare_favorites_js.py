@@ -41,7 +41,8 @@ def _overlay_source() -> str:
 # anchor, and otherwise writes the resolved slots back and stamps the signature
 # of the view it drew, so a sequence of rebuilds runs on states the real overlay
 # can reach. A side's search matches names containing it; `tracked:` stays
-# "not ready" until `metadataReady` is set.
+# "not ready" until `metadataReady` is set; `metadataAnswered` is an update that loads.
+# `metadataIds` narrows what it matches.
 _OVERLAY_HARNESS = """
         const { inspectOverlayPolicy, isComparableOverlayItem, planCompareRemoval, resolveCompareSlots, resolveInspectOverlayScope } = await import('__SCOPE_URL__');
         Object.assign(state, { scopeMode: 'all', overlaySession: 1 });
@@ -57,9 +58,11 @@ _OVERLAY_HARNESS = """
         const sortAssetsByMode = (assets) => assets;
         const parseAssetSearchQuery = (query) => String(query || '');
         const queryHasMetadataTerms = (query) => query.startsWith('tracked:');
-        let metadataReady = false;
+        let metadataReady = false, metadataAnswered = false, metadataIds = null;
+        const searchProjection = { get answers() { return metadataReady || metadataAnswered; } };
         const prepareMetadataSearch = (query) => !queryHasMetadataTerms(query) || metadataReady ? 'ready' : 'loading';
-        const assetMatchesParsedQuery = (entry, query) => !query || queryHasMetadataTerms(query)
+        const assetMatchesParsedQuery = (entry, query) => !query
+            || (queryHasMetadataTerms(query) && (!metadataIds || metadataIds.includes(entry.asset_id)))
             || entry.name.includes(query);
         const comparePickerHasProjectionDemand = () => false;
         const queryIsStrict = queryHasMetadataTerms, plainSearchStatusLine = () => null;
@@ -417,8 +420,15 @@ def test_a_side_filtered_by_search_walks_its_own_list_and_waits_for_metadata():
         // A metadata search still loading: every same-type candidate stands in.
         data.assets = fav(video, 'v1', 'take2', 'v3', 'take4');
         openCompare('v1', 'v1', 'take2', { comparePickerQueryB: 'tracked:seed' });
+        metadataIds = ['take2', 'take4'];
         handleToggleFavorite(shown('take2'));
         assert.equal(state.overlayState.compareRightAssetId, 'v3');
+        // While only an update loads, the picker shows its known matches: the next one steps in.
+        data.assets = fav(video, 'v1', 'take2', 'v3', 'take4');
+        metadataAnswered = true;
+        openCompare('v1', 'v1', 'take2', { comparePickerQueryB: 'tracked:seed' });
+        handleToggleFavorite(shown('take2'));
+        assert.equal(state.overlayState.compareRightAssetId, 'take4');
     """)
 
 

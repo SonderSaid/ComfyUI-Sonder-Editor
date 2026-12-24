@@ -315,7 +315,7 @@ console.log(JSON.stringify({ same: a === b, different: a !== c, names: a.nameTer
 
 def test_the_gallery_wires_the_pause_where_the_plan_says():
     source = _source()
-    rows = re.search(r"        const renderRows = \(\) => \{.*?^        \};\n", source, re.M | re.S)[0]
+    rows = re.search(r"        const renderRows = \(\{ searchSettled = false \} = \{\}\) => \{.*?^        \};\n", source, re.M | re.S)[0]
     assert "search.value = compareSearchBoxText(side);" in rows
     destroy = _function(source, "destroy")
     assert "searchSettle.cancel();" in destroy
