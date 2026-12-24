@@ -123,7 +123,7 @@ const getTemplateById=()=>({id:'free'}),PROJECT_TEMPLATE_KEY='channel_template',
 const DEFAULT_EDITOR_SETTINGS={projectDefaults:{width:1280,height:720}};
 const normalizeReferenceFraming=()=>({fitMode:'cover',cropPosition:'center'});
 const h={projectDir:'test',_referenceFramingAckSeq:0,_syncSettingsPanelControls(){},_timelineLayerCache:{valid:true},_playbackWarmState:null,
- _projectDirName:()=> 'test',_currentSceneAssetIdsForGallery:()=>[],
+ _projectDirName:()=> 'test',_currentSceneAssetIdsForGallery:()=>[],_getGuideAtFrame:()=>null,
  _clearPlaybackWarmOverlay(reason,opts){assert.equal(opts.render,false);},
  _renderTimeline(){this._timelineLayerCache.valid=false;},
  _ownReadApplied(){},_ownReadEnded(){},
@@ -135,4 +135,31 @@ h._timelineLayerCache.valid=true;
 globalThis.fetch=async()=>({ok:true,json:async()=>({fps:30,metadata:{reference_frame_threshold:40}})});
 await project.call(h);
 assert.equal(h._referenceFrameThreshold,40);assert.equal(h.fps,30);assert.equal(h._timelineLayerCache.valid,false);
+""")
+
+
+def test_a_guide_whose_image_arrives_with_the_list_is_painted_once():
+    source=(ROOT/'web/js/editor_widget.js').read_text(encoding='utf-8')
+    a=source.index('    _applyAssetPayload(data, {'); b=source.index('\n    async _fetchAssets(',a)
+    c=source.index('    _getGuideAsset(guide) {'); d=source.index('\n    _inspectAssetInGallery(',c)
+    e=source.index('    _getGuideAtFrame(frame) {'); f=source.index('\n    }',e)+6
+    run('const w=({'+source[a:b]+','+source[c:d]+','+source[e:f]+'});'+r"""
+const {strict:assert}=await import('node:assert');
+const getProjectAssetMutationEpoch=()=>1,sessionDiagRecord=()=>{};
+const image={asset_id:'g',asset_type:'image',path:'media/g.png'},other={asset_id:'o',asset_type:'image',path:'media/o.png'};
+const paints=({before=[],after=[image],guide={asset_id:'g',frame_index:10},playhead=20,isPlaying=false,hidden=false})=>{
+ let n=0,last='';
+ const h={...w,projectDir:'test',playhead,isPlaying,totalFrames:48,assets:{video:[],image:before,audio:[],artifact:[]},
+  activeScene:{guide_frames:guide?[guide]:[]},_isGuideTrackHidden:()=>hidden,_projectDirName:()=>'test',_currentSceneAssetIdsForGallery:()=>[],
+  _clearPlaybackWarmOverlay(){},_renderTimeline(){last='timeline';},_ownReadApplied(){},_renderViewportFrame(){n+=1;assert.equal(this._getGuideAsset(guide),image);last='viewport';}};
+ assert.equal(h._applyAssetPayload({assets:after}),true);
+ return n;
+};
+assert.equal(paints({}),1);
+assert.equal(paints({before:[image]}),0,'the image was there already');
+assert.equal(paints({after:[other]}),0,'it is still missing');
+assert.equal(paints({isPlaying:true}),0,'playback paints its own frames');
+assert.equal(paints({playhead:5}),0,'the guide comes later');
+assert.equal(paints({hidden:true}),0);
+assert.equal(paints({guide:null}),0);
 """)

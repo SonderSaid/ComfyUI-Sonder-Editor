@@ -146,6 +146,12 @@ menuAnswer = false;
 fire({{}});
 out.mouse = [calls.slice(), prevented, body.tabIndex];
 out.listeners = (body.listeners.contextmenu || []).length;
+// Zoom and pan cancel a press on an image or a video: the pane takes the focus all the
+// same. Not from a control, another button, or a press the browser handles itself.
+const press = extra => {{ document.activeElement = null; body.dispatch('mousedown', {{ button: 0, defaultPrevented: true, ...extra }}); return document.activeElement === body; }};
+const on = control => ({{ closest: selector => (control && selector.split(', ').includes(control) ? {{}} : null) }});
+out.press = [press({{ target: on('') }}), press({{ target: on('button') }}), press({{ target: on('input') }}),
+    press({{ target: on(''), button: 2 }}), press({{ target: on(''), defaultPrevented: false }})];
 // Shift+F10 on the focused pane, through keyboard ownership.
 menuAnswer = true;
 body.focus();
@@ -171,6 +177,7 @@ out.docAfterDestroy = (docListeners.contextmenu || []).length;
     assert calls == [[0, 10, 20, True, False], [0, 10, 20, True, False]]  # the Shift press never reached the host
     assert prevented == 1 and tab_index == 0
     assert out["listeners"] == 1
+    assert out["press"] == [True, False, False, False, False]
     assert out["keyboard"][0] == [0, 200, 150, True, True] and out["keyboard"][1]
     assert out["menuKey"] == [True, [True, False]]
     assert out["docAfterDestroy"] == 0

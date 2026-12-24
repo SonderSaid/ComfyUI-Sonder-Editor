@@ -50,6 +50,8 @@ const items = (root = panel()) => walk(root).filter(n => n.getAttribute('role') 
 const seedOf = row => (row.textContent.match(/Seed (\w+) · /) || [])[1];
 const seeds = () => items().map(seedOf);
 const button = (text, root = panel()) => walk(root).find(n => n.tagName === 'BUTTON' && n.textContent === text && visible(n));
+// Hidden in place: it keeps its room, but cannot be seen or pressed.
+const seen = text => { const b = button(text); return !!b && b.style.visibility !== 'hidden'; };
 const rowOf = id => items().find(r => seedOf(r) === id);
 const act = (id, label) => byLabel(rowOf(id), label) || button(label, rowOf(id));
 const handle = id => walk(panel()).find(n => n.getAttribute('data-job-handle') === id);
@@ -107,7 +109,7 @@ assert.deepEqual(heads(), ['Running · 2', 'Waiting · 3', 'Failed · 2']);
 assert.deepEqual(items().map(r => seedOf(r) || r.textContent.slice(0, 8)), ['r', 'View run', 'a', 'b', 'Generate', 'x', 'y']);
 assert.ok(!act('a', 'Run Next') && act('b', 'Run Next'), 'the first is next already');
 assert.ok(!act('x', 'Run Again') && act('y', 'Run Again'), 'without its timeline a job cannot run again');
-assert.ok(!button('Run All Again'), 'one is no "all"'); assert.ok(!handle('r'), 'only waiting jobs move'); assert.ok(act('r', 'Cancel this job'));
+assert.ok(!seen('Run All Again'), 'one is no "all"'); assert.ok(!handle('r'), 'only waiting jobs move'); assert.ok(act('r', 'Cancel this job'));
 // Between two jobs the section stays; with nothing left the panel says so.
 s.rows = [job('b')]; own.length = 0; p.update(); await settle(); assert.deepEqual(heads(), ['Running · 0', 'Waiting · 1']); assert.ok(visible(byText(panel(), 'Nothing is running.')));
 s.rows = []; p.update(); await settle(); assert.deepEqual(heads(), []); assert.ok(visible(byText(panel(), 'No jobs. Generate adds them here.'))); assert.equal(button('Cancel All').disabled, true);
@@ -206,6 +208,24 @@ s.rows.push(job('f9', 'failed')); p.update(); await settle(); act('f9', 'Run Aga
 // Clear Failed asks too: each one holds the only copy of its work.
 s.rows.push(job('f4', 'failed')); p.update(); await settle(); const clear = button('Clear Failed'); clear.fire('click'); assert.equal(clear.textContent, 'Remove 2 failed jobs? Click again.'); s.rows.push(job('f5', 'failed')); p.update(); await settle();
 advance(400); clear.fire('click'); await settle(); assert.deepEqual(s.calls.at(-1), ['remove', ['f2', 'f4']]); assert.ok(seeds().includes('f5')); p.close();
+""",
+    "nothing_slides": r"""
+// The button that asks stands left of its neighbours, so its question moves none of them.
+const s = server([job('a'), job('f1', 'failed')]); const p = open(s); await settle();
+const after = b => { const all = b.parentNode.children; return all.slice(all.indexOf(b) + 1).map(n => n.textContent); };
+const all = button('Cancel All'), clear = button('Clear Failed'), again = button('Run All Again'), pause = button('Pause');
+assert.deepEqual(after(all), ['Pause', 'Close']); assert.deepEqual(after(clear), ['Run All Again']);
+// They keep their size; the one that asks may wrap instead of pushing them out.
+for (const b of [pause, button('Close'), again]) assert.equal(b.style.flex, '0 0 auto');
+assert.equal(all.style.flex, '0 1 auto'); assert.ok(pause.style.minWidth);
+// Run All Again starts work without asking: it holds its place while there is nothing for it
+// to do, so a second failure cannot put it under a pointer that rests on Clear Failed.
+assert.equal(again.style.visibility, 'hidden'); assert.notEqual(again.style.display, 'none'); assert.ok(again.getClientRects().length);
+const before = moves; clear.fire('click'); all.fire('click'); s.rows.push(job('f2', 'failed', { index: 2 })); p.update(); await settle();
+assert.ok(seen('Run All Again')); assert.ok(/Click again/.test(clear.textContent)); assert.ok(/Click again/.test(all.textContent));
+assert.deepEqual([after(all), after(clear)], [['Pause', 'Close'], ['Run All Again']]); assert.equal(again.parentNode, clear.parentNode); assert.ok(moves - before < 12, 'only the new row was put in');
+// It hides while it has the focus: the keys stay in the panel.
+again.focus(); s.rows = s.rows.filter(r => r.id !== 'f2'); p.update(); await settle(); assert.ok(!seen('Run All Again')); assert.equal(document.activeElement, panel()); p.close();
 """,
     "pause": r"""
 const s = server([job('a')]); const p = open(s); await settle(); const go = s.hold('pause'), b = button('Pause');

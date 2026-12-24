@@ -248,22 +248,28 @@ export function mountJobsPanel({ client, notify, project = "", runs: ownRuns = (
     const pauseButton = headerButton("Pause", "", "secondary");
     const cancelButton = headerButton("Cancel All", "Cancel every job in this list, running and waiting", "danger");
     const closeButton = headerButton("Close", "Close (Esc)", "subtle");
-    // In the header, so the rows stay where they are when it comes and goes.
-    const state = div(`flex:1 1 auto; min-width:0; padding:0 ${SPACE.s2}px; font-size:${TYPE.t11}px; color:${THEME.statusPending}; overflow-wrap:anywhere;`);
+    // In the header, so the rows stay where they are when it comes and goes; where there
+    // is little room it scrolls, or a question beside it would make the header a tower.
+    const state = div(`flex:1 1 0; min-width:0; max-height:45px; overflow-y:auto; padding:0 ${SPACE.s2}px; font-size:${TYPE.t11}px; color:${THEME.statusPending}; overflow-wrap:anywhere; ${chromeScrollbarCss()}`);
+    state.className = CHROME_SCROLLBAR_CLASS;
     state.setAttribute("role", "status");
     const body = div(`flex:1 1 auto; min-height:120px; overflow-y:auto; padding-bottom:${SPACE.s2}px; ${chromeScrollbarCss()}`);
     body.className = CHROME_SCROLLBAR_CLASS;
     const empty = div(`padding:${SPACE.s5}px; text-align:center; font-size:${TYPE.t11}px; color:${THEME.fg2};`);
     const spoken = div(VISUALLY_HIDDEN_CSS);
     spoken.setAttribute("aria-live", "polite");
-    header.append(heading, state, pauseButton, cancelButton, closeButton);
-    for (const button of [pauseButton, cancelButton, closeButton]) button.style.flex = "0 0 auto";
+    // A button that asks stands left of its neighbours: its question grows into the free
+    // space and moves nothing under the pointer. Where there is none, it wraps.
+    header.append(heading, state, cancelButton, pauseButton, closeButton);
+    for (const button of [pauseButton, closeButton]) button.style.flex = "0 0 auto";
+    cancelButton.style.flex = "0 1 auto";
+    pauseButton.style.minWidth = "6.5em"; // also fits Resume
     panel.append(header, body, spoken);
 
     function section(name, ...actions) {
         const el = document.createElement("div");
         const head = div(`display:flex; align-items:center; gap:${SPACE.s1}px; min-height:24px; padding:${SPACE.s3}px ${SPACE.s4}px ${SPACE.s1}px;`);
-        const label = div(`flex:1 1 auto; font-size:${TYPE.t11}px; font-weight:${TYPE.fwBold}; color:${THEME.fg1};`);
+        const label = div(`flex:1 0 auto; font-size:${TYPE.t11}px; font-weight:${TYPE.fwBold}; color:${THEME.fg1};`);
         head.append(label, ...actions);
         const list = document.createElement("div");
         list.setAttribute("role", "list");
@@ -275,11 +281,12 @@ export function mountJobsPanel({ client, notify, project = "", runs: ownRuns = (
     const retryAll = smallButton("Run All Again", "Put every failed job that still has its timeline at the end of the line",
         // The latest failure is on top; they run again in the order they failed.
         () => void retry(failedJobs().filter((job) => job.can_retry).map((job) => job.id).reverse()));
+    retryAll.style.flex = "0 0 auto";
     const clearFailed = smallButton("Clear Failed", "Remove every failed job from this list", () => {});
     // Stays while jobs wait: between two of them the rows below do not jump.
     const idle = div(`padding:7px ${SPACE.s4}px; min-height:29px; border-top:1px solid ${THEME.line1}; font-size:${TYPE.t11}px; color:${THEME.fg2};`);
     idle.textContent = "Nothing is running.";
-    const running = section("Running"), waiting = section("Waiting"), failed = section("Failed", retryAll, clearFailed);
+    const running = section("Running"), waiting = section("Waiting"), failed = section("Failed", clearFailed, retryAll);
     running.el.append(idle);
     body.append(empty);
 
@@ -364,7 +371,9 @@ export function mountJobsPanel({ client, notify, project = "", runs: ownRuns = (
         const runs = running.rows.size > 0;
         setShown(idle, !runs);
         setShown(running.el, runs || waiting.rows.size > 0);
-        setShown(retryAll, failedJobs().filter((job) => job.can_retry).length > 1, "inline-block");
+        // Hidden, it keeps its place: it starts work without asking, so it must not come up
+        // under a pointer resting on Clear Failed.
+        retryAll.style.visibility = failedJobs().filter((job) => job.can_retry).length > 1 ? "" : "hidden";
 
         const paused = !!shown?.paused, none = !jobs().length && !own.length;
         sayState();
@@ -381,15 +390,17 @@ export function mountJobsPanel({ client, notify, project = "", runs: ownRuns = (
     }
 
     function sayState() {
-        setText(state, slow ? "ComfyUI hasn't answered yet. Waiting…"
-            : unreachable ? "Couldn't read the jobs. Trying again…" : stateText(shown));
+        const words = slow ? "ComfyUI hasn't answered yet. Waiting…"
+            : unreachable ? "Couldn't read the jobs. Trying again…" : stateText(shown);
+        setText(state, words);
+        state.style.minWidth = words ? "min(80px, 94vw - 320px)" : "0";
     }
 
     // The keys stay in the panel when what had the focus moved, hid or went. A button that
     // was just hidden still has it here, and loses it with the next frame.
     function keepFocus(focused) {
         if (!focused) return;
-        const usable = panel.contains(focused) && !focused.disabled && focused.getClientRects().length;
+        const usable = panel.contains(focused) && !focused.disabled && focused.getClientRects().length && focused.style.visibility !== "hidden";
         const keep = usable ? focused : panel;
         if (document.activeElement !== keep) keep.focus({ preventScroll: true });
     }

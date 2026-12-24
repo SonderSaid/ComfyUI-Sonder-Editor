@@ -23,8 +23,8 @@ generation in [Generating](generating.md).
   the takes' details. Token filters:
   - `any:` followed by words finds assets where one field holds every word,
     prompts and scene names included: `any: lora cinematic 1 on` finds takes
-    with a LoRA row that reads *cinematic*, *1* and *on*. Each `any:` starts
-    another clause that must match too:
+    with a LoRA row that reads *cinematic*, *1* and *on*, and any prompt with
+    the same words. Each `any:` starts another clause that must match too:
     `any: lora cinematic any: woman in the corridor`.
   - `kind:` for an artifact's kind, `ext:` for a file extension (`ext:mov`).
   - `field:<name>=<value>` and `tracked:<text>` for tracked generation

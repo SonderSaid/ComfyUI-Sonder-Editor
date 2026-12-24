@@ -17,7 +17,7 @@ a fresh `[Unreleased]` block.
 - A View pane shows text from nodes such as **Preview as Text** and **Save Text**, with **Wrap** and **Copy**. Right-click it to add the text to the gallery as a `.txt` file.
 - Inspect reads text files in the gallery (`.txt`, `.md`, `.json`, `.csv`, `.log`) and a text pane's output; the inspector shows a text file's opening lines.
 - Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
-- The gallery search takes `any:` followed by words, which finds assets where one field holds them all, prompts included: `any: lora cinematic 1 on`. Each `any:` starts another clause that must match too.
+- The gallery search takes `any:` followed by words, which finds assets where one field holds them all: `any: lora cinematic 1 on` finds takes with that LoRA on at strength 1, and prompts that hold the same words. Each `any:` starts another clause that must match too.
 - Plain words in the gallery search also find LoRA, model and sampler names.
 - A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; **Show Card** in the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title to move it.
 - A **Runs** list shows what is running, what waits and the last 10 results. Open it from the pill, from **☰** on the run card, or from the **Runs** chip on the canvas.
@@ -37,6 +37,9 @@ a fresh `[Unreleased]` block.
 ### Fixed
 - **✕** and **Cancel** on a message no longer miss clicks while its progress is counting.
 - The progress pill no longer moves the toolbar's buttons: it is now at the top of the editor.
+- Double-clicking an asset in the gallery opens Inspect in Firefox too.
+- **Compare** in Inspect starts from the asset you moved to, not from the one you opened first.
+- The **Composite** shows a guide as soon as you add it at a frame with no clip. Before, it stayed on *Loading preview...* until you moved the playhead.
 
 ## [0.10.2] - 2026-12-17
 

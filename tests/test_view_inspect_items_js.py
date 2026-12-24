@@ -528,7 +528,7 @@ def _fn(name: str) -> str:
 
 
 _FUNCTIONS = ("isExternalOverlay", "overlayPolicy", "overlayItem", "clearOverlayRuntime", "overlayScope", "overlayAssets",
-              "currentOverlayAsset", "sameTypeOverlayAssets", "clearExternalSession", "closeInspectOverlay", "openInspectOverlay",
+              "currentOverlayAsset", "sameTypeOverlayAssets", "clearExternalSession", "overlayHoldsFocus", "closeInspectOverlay", "openInspectOverlay",
               "startInspectOverlay", "inspectExternal", "closeExternalInspect", "handleExternalEvent", "setExternalMediaUrl",
               "loadExternalMedia", "overlayMediaState", "swapExternalMedia", "swapExternalVideo", "stillFrameOf", "handleOverlayFavoriteKey",
               "syncOverlayWithAssets", "overlayWatchedAssets", "compareFilteredCandidates", "videoBlocked", "overlayWaveform")
@@ -547,6 +547,7 @@ const isTrashed = () => false, shownAsset = id => data.assets.find(a => a.asset_
 const activeNavigableAssets = () => data.assets, sortAssets = a => a, sortAssetsByMode = () => { throw new Error('sorted panes'); };
 const clearOverlayMediaCache = () => {}, syncDetailDemand = () => {}, resetOverlayTransform = () => {}, renderDetail = () => {}, selectedAsset = () => null;
 const resetCompareSearchDrafts = () => {}, applyTypedSearch = () => {};
+const listScroller = document.body.appendChild(new El('div'));
 const galleryVideoSource = () => { throw new Error('proxy read'); };
 const mediaFailedToDecode = el => !!el.broken;
 const holdVideoOverUnderlay = (layer, still) => { log.push(`hold:${!!still}`); return () => {}; };
@@ -793,9 +794,22 @@ const formatDuration = () => '', formatResolution = () => '', formatBytes = () =
 const renderTrackedMetadataSection = a => (calls.push(`tracked:${a.asset_id}`), null);
 const renderGenerationSection = a => (calls.push(`generation:${a.asset_id}`), document.createElement('div'));
 const displaySignature = list => list.map(a => a.asset_id).join();
-const syncDetailDemand = () => {}, clearOverlayMediaCache = () => {}, renderDetail = () => {}, selectedAsset = () => null, resetOverlayTransform = () => {};
+const syncDetailDemand = () => {}, clearOverlayMediaCache = () => {}, resetOverlayTransform = () => {};
+let renderDetail = () => {};
+let selected = null;
+const selectedAsset = () => selected;
+const listScroller = document.body.appendChild(new El('div'));
+// The gallery list, for a row's clicks.
+const SCROLLED_ROW_MAX_MS = 1000;
+let lastRowClick = { assetId: '', at: 0 };
+const applySelectionState = ids => (calls.push(`select:${ids}`), data.assets.find(a => a.asset_id === ids[0]) || null);
+const clearUsageView = () => {}, scrollAssetIntoView = () => {}, render = () => { calls.push('list'); };
+const toggleAssetSelection = id => { calls.push(`toggle:${id}`); }, selectAssetRange = id => { calls.push(`range:${id}`); };
+// As in a browser: what leaves the page loses the focus.
+const takeOut = El.prototype.removeChild;
+El.prototype.removeChild = function (n) { const had = n.contains(document.activeElement); takeOut.call(this, n); if (had) document.activeElement = document.body; };
 const resetCompareSearchDrafts = () => {}, applyTypedSearch = () => {};
-const ensureCompareDefaults = () => {}, invalidateOverlayMetadata = () => state.overlayMetadataRefresh?.(), handleCompareStarClick = () => {};
+const invalidateOverlayMetadata = () => state.overlayMetadataRefresh?.(), handleCompareStarClick = () => {};
 const shouldCaptureOverlayShortcut = () => true, showInspectOverlayShortcutHelp = () => {}, persistInspectorSetting = () => {};
 const parseAssetSearchQuery = () => ({}), prepareMetadataSearch = () => 'ready', assetMatchesParsedQuery = () => true, sortAssetsByMode = a => a;
 const compareQueryRef = () => 'comparePickerQuery', overlayPlaceJustReplaced = () => false;
@@ -803,7 +817,14 @@ const shownAsset = id => data.assets.find(a => a.asset_id === id);
 const handleToggleFavorite = a => { calls.push(`favorite:${a.asset_id}`); };
 const galleryVideoSource = () => { calls.push('proxy'); return { variant: 'original', rev: 0 }; };
 const currentProjectDir = () => 'P';
-const renderSingleOverlay = (a, host) => { carried.push(['single', a.asset_id, state.overlayState.carriedMediaState]); };
+const renderSingleOverlay = (a, host) => {
+    const o = state.overlayState;
+    carried.push(['single', a.asset_id, o.carriedMediaState]);
+    if (!['artifact', 'text'].includes(a.asset_type)) return;
+    const box = host.appendChild(document.createElement('div'));
+    o.textBox = box;
+    o.cleanupFns.push(() => { if (o.textBox === box) o.textBox = null; });
+};
 const renderCompareOverlay = (a, host) => { carried.push(['compare', state.overlayState.compareLeftAssetId, state.overlayState.compareRightAssetId, state.overlayState.carriedMediaState]); };
 let lastHooks = null;
 const handleAssetDelete = async (a, hooks) => { calls.push(`trash:${a.asset_id}`); lastHooks = hooks; return true; };
@@ -811,7 +832,7 @@ const options = { onDeleteAsset: () => {}, onUpdateAsset: () => {}, onInspectOpe
 const activeNavigableAssets = () => data.assets, sortAssets = a => a;
 const successorAssetIdAfterRemoval = () => '', notifySuccess = () => null;
 const data = { assets: [{ asset_id: 'x', asset_type: 'video', name: 'X', path: 'x.mp4' }, { asset_id: 'y', asset_type: 'video', name: 'Y', path: 'y.mp4' }] };
-const state = { destroyed: false, inspectorCollapsed: true, overlaySession: 0, overlayMetadataRefresh: null,
+const state = { destroyed: false, inspectorCollapsed: true, overlaySession: 0, overlayMetadataRefresh: null, selectedAssetIds: new Set(),
     overlayState: { open: false, assetId: '', origin: 'gallery', external: null, externalOff: null, onExternalClosed: null, externalMedia: [],
         externalRefresh: null, externalTextRefreshers: [], initialMediaState: null, cleanupFns: [], mediaSignature: '', overlayEl: null, compareCycleSide: 'B' } };
 const items = kinds => kinds.map((kind, i) => ({ id: `pane:${i}`, kind, title: `V${i} · Pane ${i + 1}`, place: `Pane ${i + 1}`, startTime: i ? 0 : 1.5, fps: 24,
@@ -825,7 +846,8 @@ Object.defineProperty(El.prototype, 'innerHTML', { set(v) { if (v !== '') throw 
 _RENDER_FUNCTIONS = ("isExternalOverlay", "overlayPolicy", "overlayItem", "compareModeActive", "compareStageShown", "compareStageDrawn",
                      "compareStageSignature", "resolvedCompareSlots", "compareSideAsset", "overlayFavoriteTarget", "handleOverlayFavoriteKey",
                      "overlayWatchedAssets", "overlayMediaState", "clearOverlayRuntime", "overlayScope", "overlayAssets", "currentOverlayAsset",
-                     "sameTypeOverlayAssets", "clearExternalSession", "closeInspectOverlay", "openInspectOverlay", "startInspectOverlay",
+                     "sameTypeOverlayAssets", "clearExternalSession", "overlayHoldsFocus", "focusTextStage", "closeInspectOverlay",
+                     "openInspectOverlay", "startInspectOverlay", "ensureCompareDefaults", "applySelection", "selectAsset", "handleAssetActivation", "bindRowActivation",
                      "inspectExternal", "handleExternalEvent", "refreshCompareInPlace", "compareFilteredCandidates", "cycleCompareSlot",
                      "cycleOverlayAsset", "showOverlayItem", "dropAutoplayIntent", "makeCompareSideChip", "externalDetailsSection", "renderOverlayMetadataPanel",
                      "handleOverlayAssetDelete", "planFavoriteRemovalInOverlay", "planFavoriteRemoval", "renderInspectOverlay")
@@ -1066,3 +1088,137 @@ def test_external_media_never_reaches_a_project_route():
     assert "asset.has_thumbnail" in _fn("renderCompareChooser")  # external adapters say false
     detail = _fn("syncDetailDemand")
     assert "overlay.open && overlayPolicy().detailDemand ? currentOverlayAsset() : null" in detail
+
+
+# ── Text focus, the double-click and Compare's side A (feature break fixes, Phase 1) ──
+
+TEXTS = """
+const note = { asset_id: 'n', asset_type: 'artifact', name: 'n.txt', path: 'n.txt' }, note2 = { ...note, asset_id: 'm' };
+data.assets.push(note, note2);
+const o = state.overlayState;
+const inBox = () => !!o.textBox && document.activeElement === o.textBox;
+const at = () => (inBox() ? 'text' : document.activeElement === listScroller ? 'list' : document.activeElement === document.body ? 'page'
+    : document.activeElement === o.overlayEl ? 'overlay' : document.activeElement?.name || 'other');
+const row = asset => { const el = document.createElement('div'); bindRowActivation(el, asset, data.assets); return el; };
+let clock = 5000;
+const click = (el, detail, extra = {}) => el.dispatch('click', { detail, timeStamp: (clock += 100), ...extra });
+const backdropPress = () => { let kept = false; o.overlayEl.dispatch('mousedown', { target: o.overlayEl, preventDefault() { kept = true; } }); return kept; };
+document.activeElement = document.body;
+"""
+
+
+def test_a_text_in_inspect_takes_the_keys_and_gives_them_back():
+    out = run_render(TEXTS + """
+// A double-click: the list's own focus comes a frame later, after Inspect opened.
+const r = row(note); click(r, 1); click(r, 2);
+out.opened = [o.open, at()]; flushRaf(); out.afterFrame = at();
+// S and Metadata rebuild the overlay; a step to another text, to a video and back.
+renderInspectOverlay(); out.rebuilt = at();
+showOverlayItem('m'); out.next = at(); showOverlayItem('x'); out.video = at(); showOverlayItem('n'); out.back = at();
+// A rebuild nobody asked for leaves the focus of something else alone; a new item does not.
+const dialog = document.body.appendChild(new El('button')); dialog.name = 'dialog'; dialog.focus();
+renderInspectOverlay(); out.elsewhere = at(); showOverlayItem('m'); out.stepped = at();
+closeInspectOverlay(); out.closed = at();
+// From the right-click menu the focus was on the page: the list has it afterwards.
+document.activeElement = document.body; openInspectOverlay(note); out.menu = at(); out.press = [backdropPress(), at()];
+// From another place it goes back there, unless that is gone.
+const from = document.body.appendChild(new El('button')); from.name = 'from'; from.focus();
+openInspectOverlay(note); out.fromElsewhere = at(); closeInspectOverlay(); out.returned = at();
+openInspectOverlay(note); from.remove(); closeInspectOverlay(); out.gone = at();
+// The inspector's Open in Inspect: closing redraws the inspector, and that button is gone.
+state.inspectorCollapsed = false; let button; renderDetail = () => { button?.remove(); button = document.body.appendChild(new El('button')); button.name = 'button'; };
+renderDetail(); button.focus(); openInspectOverlay(note); out.inspector = [at()]; closeInspectOverlay(); out.inspector.push(at());
+// The same behind an image, which leaves the focus on the button.
+button.focus(); openInspectOverlay(data.assets[0]); out.inspector.push(at()); closeInspectOverlay(); out.inspector.push(at());
+state.inspectorCollapsed = true; renderDetail = () => {};
+// A Reference's media did not come from the list.
+document.activeElement = document.body; openInspectOverlay(data.assets[0], { origin: 'direct' }); out.direct = o.open; closeInspectOverlay(); out.reference = at();
+""")
+    assert out["opened"] == [True, "text"] and out["afterFrame"] == "text"
+    assert [out[k] for k in ("rebuilt", "next", "video", "back")] == ["text", "text", "page", "text"]
+    assert out["elsewhere"] == "dialog" and out["stepped"] == "text"
+    assert out["closed"] == "list"
+    assert out["menu"] == "text" and out["press"] == [True, "list"]
+    assert out["fromElsewhere"] == "text" and out["returned"] == "from" and out["gone"] == "list"
+    assert out["inspector"] == ["text", "list", "button", "list"]
+    assert out["direct"] is True and out["reference"] == "page"
+
+
+def test_other_inspects_keep_their_focus_as_it_was():
+    out = run_render(TEXTS + """
+// Media: the list keeps the focus behind the overlay, also through a press outside.
+const r = row(data.assets[0]); click(r, 1); flushRaf(); click(r, 2); flushRaf(); out.media = [o.open, at(), backdropPress(), at()];
+// From the menu nothing had it.
+document.activeElement = document.body; openInspectOverlay(data.assets[0]); out.mediaMenu = [at(), backdropPress(), at()];
+// The editor has the focus somewhere by the time Inspect closes: it stays there.
+openInspectOverlay(data.assets[0]); const field = document.body.appendChild(new El('input')); field.name = 'field'; field.focus();
+closeInspectOverlay(); out.field = at();
+// A View pane's text has it, not the overlay; its close goes to the pane's button.
+const pane = document.body.appendChild(new El('button')); pane.name = 'pane'; pane.focus();
+inspectExternal(session(items(['text'])), { onClosed: () => pane.focus() }); out.paneText = at(); closeInspectOverlay(); out.paneBack = at();
+inspectExternal(session(items(['image'])), { onClosed: () => pane.focus() }); out.paneImage = at(); closeInspectOverlay();
+// Teardown moves nothing.
+document.activeElement = document.body; openInspectOverlay(note); state.destroyed = true; closeInspectOverlay(); out.destroyed = at();
+""")
+    assert out["media"] == [True, "list", True, "list"] and out["mediaMenu"] == ["page", True, "list"]
+    assert out["field"] == "field"
+    assert out["paneText"] == "text" and out["paneBack"] == "pane"
+    assert out["paneImage"] == "overlay"
+    assert out["destroyed"] == "page"
+
+
+def test_a_double_click_opens_the_asset_of_its_first_click_once():
+    out = run_render(TEXTS + """
+const [x, y] = data.assets;
+const opens = clicks => { closeInspectOverlay(); clock += 5000; const before = state.overlaySession;
+    // Each click redraws the list: every click lands on a new row.
+    for (const [asset, detail, extra] of clicks) click(row(asset), detail, extra);
+    return [state.overlaySession - before, o.open ? o.assetId : '']; };
+out.double = opens([[x, 1], [x, 2]]);
+out.triple = opens([[x, 1], [x, 2], [x, 3]]);
+out.slow = opens([[x, 1], [x, 1]]);
+// A system may allow a slower double-click; the browser's count decides on one row.
+out.allowed = opens([[x, 1], [x, 2, { timeStamp: clock + 7000 }]]);
+// The first click scrolled the list, and the second fell on the next row: the first
+// row is the one meant, and the other is not selected.
+calls.length = 0; out.other = [...opens([[x, 1], [y, 2]]), calls.filter(c => c.startsWith('select'))];
+out.shifted = opens([[y, 1], [x, 1], [y, 2]]);
+// The first click was no row's (a menu, a folder's header): this is a row's own first.
+calls.length = 0; out.stale = [...opens([[x, 1], [y, 2, { timeStamp: clock + 9000 }]]), calls.filter(c => c.startsWith('select'))];
+calls.length = 0; opens([[x, 1, { ctrlKey: true }], [y, 1, { shiftKey: true }]]); out.modifiers = [calls.slice(), o.open];
+state.manageMode = true; calls.length = 0; opens([[x, 1]]); out.manage = [calls.slice(), o.open];
+""")
+    assert out["double"] == [1, "x"] and out["triple"] == [1, "x"]
+    assert out["slow"] == [0, ""] and out["allowed"] == [1, "x"]
+    assert out["other"] == [1, "x", ["select:x"]] and out["shifted"] == [1, "x"]
+    assert out["stale"] == [0, "", ["select:x", "select:y"]]
+    assert out["modifiers"] == [["toggle:x", "range:y"], False]
+    assert out["manage"] == [["toggle:x"], False]
+    # Every row goes through it: no builder keeps a pair of its own.
+    assert GALLERY.count("bindRowActivation(row, asset, visibleAssets);") == 4
+    assert GALLERY.count("handleAssetActivation(") == 2
+    assert 'row.addEventListener("dblclick"' not in GALLERY
+
+
+def test_compare_starts_from_the_asset_shown():
+    out = run_render("""
+data.assets.push({ ...data.assets[0], asset_id: 'z', name: 'Z' }, { ...data.assets[0], asset_id: 'w', name: 'W' });
+const [x, y, z] = data.assets, o = state.overlayState;
+const pair = () => [o.compareMode, o.compareLeftAssetId, o.compareRightAssetId];
+openInspectOverlay(x); press('ArrowDown'); press('ArrowDown'); press('c'); out.stepped = [o.assetId, ...pair()];
+// Off and on without a step keeps both sides, also a side the author chose.
+o.compareLeftAssetId = 'w'; press('c'); press('c'); out.kept = pair();
+// Side B on the asset stepped to: B gives way.
+press('c'); o.assetId = 'z'; o.compareRightAssetId = 'y'; press('ArrowUp'); press('c'); out.sameAsB = pair(); closeInspectOverlay();
+// Trash moves on; refused, it comes back.
+selected = y; openInspectOverlay(x); await handleOverlayAssetDelete(x); lastHooks.onPainted(); out.trashed = [o.assetId, o.compareLeftAssetId];
+lastHooks.onUnpainted(); press('c'); out.refused = [o.assetId, ...pair()]; closeInspectOverlay();
+// Refused only after Compare was opened: its sides stay.
+openInspectOverlay(x); await handleOverlayAssetDelete(x); lastHooks.onPainted(); press('c'); const chosen = pair(); lastHooks.onUnpainted(); out.untouched = [chosen, pair()];
+""")
+    assert out["stepped"] == ["z", True, "z", "x"]
+    assert out["kept"] == [True, "w", "x"]
+    assert out["sameAsB"] == [True, "y", "x"]
+    assert out["trashed"] == ["y", "y"]
+    assert out["refused"] == ["x", True, "x", "y"]
+    assert out["untouched"][0] == out["untouched"][1] == [True, "y", "x"]

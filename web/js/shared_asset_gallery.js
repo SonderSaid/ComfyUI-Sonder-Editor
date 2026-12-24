@@ -50,6 +50,7 @@ import {
 } from "./inspect_overlay_scope.js";
 import { createOutputTextCache, decodeTextBytes, fetchTextFile, isTextArtifact, textCutNote } from "./output_text.js";
 import { mountOutputText, selectPaneText } from "./output_pane_text.js";
+import { keepFocusOnPointer } from "./editor_toast_view.js";
 import { mountMediaScrubBar } from "./media_scrub_bar.js";
 import { attachZoomPan as attachZoomPanCore } from "./media_zoom_pan.js";
 import { openContextMenu } from "./editor_context_menu.js";
@@ -1058,6 +1059,10 @@ export function mountSharedAssetGallery(container, options = {}) {
             textWrap: initialSettings?.inspector?.textWrap !== false,
             applyTextWrap: null,
             textBox: null,
+            // The text item whose box last took the focus ("session:item").
+            textFocusKey: "",
+            // What had the focus when Inspect opened; it gets it back on close.
+            returnFocus: null,
             // Where the text stage was scrolled, for a rebuild of the same item.
             textScroll: null,
             zoomLevel: 1,
@@ -3052,6 +3057,8 @@ export function mountSharedAssetGallery(container, options = {}) {
 
         if (focusList) {
             requestAnimationFrame(() => {
+                // A text Inspect opened since (the second click, the menu) has the keys.
+                if (state.overlayState.textBox?.isConnected) return;
                 listScroller.focus({ preventScroll: true });
             });
         }
@@ -3137,6 +3144,26 @@ export function mountSharedAssetGallery(container, options = {}) {
             return toggleAssetSelection(assetId, options);
         }
         return selectAsset(assetId, options);
+    }
+
+    // A row's click activates it, and the second click of a double-click opens
+    // Inspect. Firefox sends no `dblclick` when the first click redrew the row, so the
+    // click count decides. The first click can scroll the list under a pointer that
+    // stays: the asset it was on is the one meant, not the row that is there now. That
+    // counts only soon after it: a first click on something else is not remembered here.
+    const SCROLLED_ROW_MAX_MS = 1000;
+    let lastRowClick = { assetId: "", at: 0 };
+    function bindRowActivation(row, asset, visibleAssets) {
+        row.addEventListener("click", (event) => {
+            const first = event.detail === 2
+                && (lastRowClick.assetId === asset.asset_id || event.timeStamp - lastRowClick.at < SCROLLED_ROW_MAX_MS)
+                ? lastRowClick.assetId : "";
+            lastRowClick = { assetId: asset.asset_id, at: event.timeStamp };
+            if (!first || first === asset.asset_id) {
+                handleAssetActivation(asset.asset_id, event, visibleAssets, { focusList: true, scrollIntoView: true });
+            }
+            if (first) openInspectOverlay(shownAsset(first));
+        });
     }
 
     function clearSelection(options = {}) {
@@ -5789,8 +5816,30 @@ export function mountSharedAssetGallery(container, options = {}) {
         };
     }
 
+    // Whether the focus is Inspect's to move: in the overlay, or nowhere (a rebuild
+    // drops the element that had it).
+    function overlayHoldsFocus() {
+        const focused = document.activeElement;
+        return !focused || focused === document.body || !!state.overlayState.overlayEl?.contains(focused);
+    }
+
+    // The text on the stage takes the keys (Home, End, Page Up and Page Down scroll
+    // it): when it comes on stage, and again after a rebuild that dropped the focus.
+    function focusTextStage() {
+        const overlay = state.overlayState;
+        if (!overlay.textBox?.isConnected) return;
+        const key = `${state.overlaySession}:${overlay.assetId}`;
+        if (overlay.textFocusKey === key && !overlayHoldsFocus()) return;
+        overlay.textFocusKey = key;
+        overlay.textBox.focus({ preventScroll: true });
+    }
+
     function closeInspectOverlay() {
         if (!state.overlayState.open) return;
+        const fromGallery = state.overlayState.origin === "gallery";
+        const returnFocus = state.overlayState.returnFocus;
+        state.overlayState.returnFocus = null;
+        state.overlayState.textFocusKey = "";
         clearOverlayRuntime();
         // Its media may sound; the editor gives a pane its sound back.
         try { options.onInspectOpenChange?.(false); } catch (error) { console.warn("[Sonder] Inspect close hook failed:", error); }
@@ -5834,6 +5883,12 @@ export function mountSharedAssetGallery(container, options = {}) {
         clearExternalSession();
         if (!state.destroyed && !state.inspectorCollapsed) {
             renderDetail(selectedAsset());
+        }
+        // Nothing has the keys now, neither a pane nor a field: they go back to where they
+        // were, or to the list Inspect opened from. After the inspector redrew, which
+        // drops its own Open in Inspect.
+        if (!state.destroyed && overlayHoldsFocus()) {
+            (returnFocus?.isConnected ? returnFocus : fromGallery ? listScroller : null)?.focus?.({ preventScroll: true });
         }
         syncDetailDemand();
     }
@@ -6245,6 +6300,8 @@ export function mountSharedAssetGallery(container, options = {}) {
     // signature drops any autoplay intent all the same.)
     function showOverlayItem(assetId) {
         state.overlayState.assetId = assetId;
+        // Compare starts from the item shown.
+        state.overlayState.compareLeftAssetId = assetId;
         state.overlayState.compareMode = false;
         state.overlayState.showWaveform = false;
         resetOverlayTransform();
@@ -6308,6 +6365,7 @@ export function mountSharedAssetGallery(container, options = {}) {
 
     function startInspectOverlay(assetId, origin) {
         if (!state.overlayState.open) {
+            state.overlayState.returnFocus = overlayHoldsFocus() ? null : document.activeElement;
             try { options.onInspectOpenChange?.(true); } catch (error) { console.warn("[Sonder] Inspect open hook failed:", error); }
         }
         state.overlayState.open = true;
@@ -6356,7 +6414,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             overlayEl.setAttribute("role", "dialog");
             overlayEl.setAttribute("aria-label", `Inspect ${anchor.title}`);
             overlayEl.style.outline = "none";
-            overlayEl.focus?.({ preventScroll: true });
+            // A text already has it.
+            if (!overlayEl.contains(document.activeElement)) overlayEl.focus?.({ preventScroll: true });
         }
         return true;
     }
@@ -6514,10 +6573,15 @@ export function mountSharedAssetGallery(container, options = {}) {
             text.copyAll();
         };
         const applyWrap = () => { text.setWrap(overlay.textWrap !== false); syncWrap(); };
+        // The text keeps the keys through a press on either.
+        keepFocusOnPointer(wrapBtn);
+        keepFocusOnPointer(copyBtn);
         wrapBtn.addEventListener("click", toggleWrap);
         copyBtn.addEventListener("click", copyAll);
         overlay.applyTextWrap = applyWrap;
         overlay.textBox = text.box();
+        // It has the keys all along, so a frame around it would say nothing.
+        overlay.textBox.style.outline = "none";
         overlay.cleanupFns.push(() => {
             wrapBtn.removeEventListener("click", toggleWrap);
             copyBtn.removeEventListener("click", copyAll);
@@ -7500,8 +7564,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             overlayEl = style(document.createElement("div"), `position:fixed;inset:0;z-index:99999;background:rgba(7,10,14,0.86);display:flex;align-items:stretch;justify-content:center;padding:20px;box-sizing:border-box;`);
             overlayEl.addEventListener("mousedown", (event) => {
                 if (event.target === overlayEl) {
-                    // Or the press would take the focus the close gives back to a pane.
-                    if (isExternalOverlay()) event.preventDefault();
+                    // Or the press would take the focus the close gives back.
+                    event.preventDefault();
                     closeInspectOverlay();
                 }
             });
@@ -7791,6 +7855,7 @@ export function mountSharedAssetGallery(container, options = {}) {
                     || ((carriedMediaState && overlay.mediaSignature === signature) ? carriedMediaState : null);
             overlay.mediaSignature = signature;
             renderSingleOverlay(asset, mediaWrap, carriedImage);
+            focusTextStage();
         }
         // Once a compare render has settled which item each side shows.
         counter.textContent = counterText();
@@ -8474,6 +8539,8 @@ export function mountSharedAssetGallery(container, options = {}) {
             const overlay = state.overlayState;
             if (!advancedTo || !overlay.open || state.overlaySession !== session || overlay.assetId !== advancedTo) return;
             overlay.assetId = asset.asset_id;
+            // Compare may have been opened meanwhile: its sides are the user's.
+            if (!overlay.compareMode) overlay.compareLeftAssetId = asset.asset_id;
             resetOverlayTransform();
             renderInspectOverlay();
         };
@@ -8482,6 +8549,7 @@ export function mountSharedAssetGallery(container, options = {}) {
             const nextAsset = selectedAsset();
             if (nextAsset && !isTrashed(nextAsset)) {
                 state.overlayState.assetId = nextAsset.asset_id;
+                state.overlayState.compareLeftAssetId = nextAsset.asset_id;
                 state.overlayState.compareMode = false;
                 state.overlayState.showWaveform = false;
                 resetOverlayTransform();
@@ -9123,12 +9191,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         row.dataset.rowFocused = isFocused ? "true" : "false";
         row.draggable = state.manageMode ? !!options.onBulkMoveAssets : true;
         row.title = assetRowDragHint(asset, { manageMode: state.manageMode, dropTarget: options.dropTarget });
-        row.addEventListener("click", (event) => {
-            handleAssetActivation(asset.asset_id, event, visibleAssets, { focusList: true, scrollIntoView: true });
-        });
-        row.addEventListener("dblclick", () => {
-            openInspectOverlay(asset);
-        });
+        bindRowActivation(row, asset, visibleAssets);
         row.addEventListener("contextmenu", (event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -9224,12 +9287,7 @@ export function mountSharedAssetGallery(container, options = {}) {
         row.dataset.assetRow = asset.asset_id;
         row.dataset.rowFocused = isFocused ? "true" : "false";
         row.title = "Trashed asset. Restore to bring it back to its previous folder.";
-        row.addEventListener("click", (event) => {
-            handleAssetActivation(asset.asset_id, event, visibleAssets, { focusList: true, scrollIntoView: true });
-        });
-        row.addEventListener("dblclick", () => {
-            openInspectOverlay(asset);
-        });
+        bindRowActivation(row, asset, visibleAssets);
         row.addEventListener("contextmenu", (event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -9352,12 +9410,7 @@ export function mountSharedAssetGallery(container, options = {}) {
                 row.dataset.rowFocused = isFocused ? "true" : "false";
                 row.draggable = state.manageMode ? !!options.onBulkMoveAssets : true;
                 row.title = assetRowDragHint(asset, { manageMode: state.manageMode, dropTarget: options.dropTarget });
-                row.addEventListener("click", (event) => {
-                    handleAssetActivation(asset.asset_id, event, visibleAssets, { focusList: true, scrollIntoView: true });
-                });
-                row.addEventListener("dblclick", () => {
-                    openInspectOverlay(asset);
-                });
+                bindRowActivation(row, asset, visibleAssets);
                 row.addEventListener("contextmenu", (event) => {
                     event.preventDefault();
                     event.stopPropagation();
@@ -9473,12 +9526,7 @@ export function mountSharedAssetGallery(container, options = {}) {
                     row.dataset.assetRow = asset.asset_id;
                     row.dataset.rowFocused = isFocused ? "true" : "false";
                     row.title = "Trashed asset. Restore to bring it back to its previous folder.";
-                    row.addEventListener("click", (event) => {
-                        handleAssetActivation(asset.asset_id, event, visibleAssets, { focusList: true, scrollIntoView: true });
-                    });
-                    row.addEventListener("dblclick", () => {
-                        openInspectOverlay(asset);
-                    });
+                    bindRowActivation(row, asset, visibleAssets);
                     row.addEventListener("contextmenu", (event) => {
                         event.preventDefault();
                         event.stopPropagation();

@@ -194,6 +194,7 @@ def _text_section():
 STAGE = FAKE_DOM + r"""
 const { createOutputTextCache, decodeTextBytes, fetchTextFile, isTextArtifact, textCutNote } = await import(TEXT_URL);
 const { mountOutputText, selectPaneText } = await import(PANE_URL);
+const { keepFocusOnPointer } = await import(TOAST_URL);
 const out = {};
 const settle = async () => { for (let i = 0; i < 8; i++) await new Promise(r => setTimeout(r, 0)); };
 const style = (el, css) => { el.style.cssText = css; return el; };
@@ -230,7 +231,7 @@ const button = (el, label) => el.find(e => e.tagName === 'BUTTON' && e.textConte
 
 def run_stage(body):
     script = (STAGE.replace("TEXT_URL", url("output_text.js")).replace("PANE_URL", url("output_pane_text.js"))
-              + _text_section() + body + "\nconsole.log('RESULT=' + JSON.stringify(out));")
+              .replace("TOAST_URL", url("editor_toast_view.js")) + _text_section() + body + "\nconsole.log('RESULT=' + JSON.stringify(out));")
     return node_run(script)
 
 
@@ -291,7 +292,7 @@ const written = [];
 globalThis.ClipboardItem = class {{ constructor(items) {{ this.items = items; }} }};
 globalThis.isSecureContext = true;
 Object.defineProperty(globalThis, 'navigator', {{ configurable: true,
-    value: {{ clipboard: {{ write: async items => {{ for (const i of items) written.push((await (await i.items['text/plain']).text()).length); }} }} }} }});
+    value: {{ clipboard: {{ write: async items => {{ for (const i of items) {{ const blob = await i.items['text/plain']; if (blob.type !== 'text/plain') throw new TypeError(blob.type); written.push((await blob.text()).length); }} }} }} }} }});
 const el = host();
 renderTextStage({{ asset_id: 'a', asset_type: 'artifact', path: 'a.txt', size_bytes: {MIB + 5} }}, el);
 const copy = button(el, 'Copy');
@@ -300,6 +301,9 @@ out.early = notes.slice();
 await settle();
 const box = boxIn(el), wrap = button(el, 'Wrap');
 out.wrap = [box.style.whiteSpace, wrap.dataset.variant, wrap.getAttribute('aria-pressed')];
+// A press on either keeps the keys in the text.
+let kept = 0; for (const b of [wrap, copy]) b.dispatch('mousedown', {{ preventDefault() {{ kept++; }} }});
+out.pressKeeps = kept;
 wrap.click();
 out.unwrapped = [box.style.whiteSpace, wrap.dataset.variant, state.overlayState.textWrap, settings];
 // The setting changed elsewhere (another tab): the stage takes it in place.
@@ -320,6 +324,7 @@ out.cleaned = [state.overlayState.applyTextWrap, state.overlayState.textBox, el.
     assert out["unwrapped"] == ["pre", "subtle", False, [["textWrap", False]]]
     assert out["applied"] == ["pre-wrap", "active"]
     assert out["textBox"] is True
+    assert out["pressKeeps"] == 2
     assert out["written"] == [MIB + 5]
     assert out["lastFetch"] == ["view://a.txt", None]
     assert out["cleaned"] == [None, None, None]

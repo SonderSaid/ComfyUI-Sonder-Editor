@@ -118,7 +118,8 @@ console.log(JSON.stringify({ onlyAtEnd, unchanged, both, other: renders }));
 _EXTRA_FUNCTIONS = ("applyEndOfMediaSetting", "showOverlayItem", "dropAutoplayIntent", "endOfMediaChoice", "playNextAfterEnded",
                     "attachEndOfMedia", "restoreOverlayMediaPlayback", "renderSingleOverlay")
 
-_STUB = "const renderSingleOverlay = (a, host) => { carried.push(['single', a.asset_id, state.overlayState.carriedMediaState]); };\n"
+# The shared harness stands in for the single view; here the real one runs.
+_STUB = RENDER[RENDER.index("const renderSingleOverlay = "):RENDER.index("const renderCompareOverlay = ")]
 
 # Media elements that record play() and fire their events when told to; the
 # single view's other helpers as no-ops. `blk` is a video that needs a proxy.

@@ -3474,6 +3474,10 @@ export class EditorWidget {
             });
             return false;
         }
+        // The guide at the playhead can be placed before this list has its image
+        // (Add Frame to Guides): the Composite drew without it.
+        const guideHere = this._getGuideAtFrame(this.playhead);
+        const guideLacksAsset = !!guideHere && !this._getGuideAsset(guideHere);
         this.assets = { video: [], image: [], audio: [], artifact: [] };
         this._pathToAsset = {};
         // Output Views' normalized lookups are rebuilt from this list on demand.
@@ -3501,6 +3505,8 @@ export class EditorWidget {
         this._clearPlaybackWarmOverlay("assets-refresh", { render: false });
         // Asset-backed labels/missing-media pixels change even without warm state.
         this._renderTimeline();
+        // Playback paints its own frames.
+        if (guideLacksAsset && !this.isPlaying && this._getGuideAsset(guideHere)) this._renderViewportFrame();
         sessionDiagRecord("asset_refresh_apply", {
             request_id: requestId,
             mutation_epoch: epoch,

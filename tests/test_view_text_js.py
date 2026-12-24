@@ -162,9 +162,11 @@ const out = {};
 const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setTimeout(r, 0)); };
 const written = [];
 globalThis.ClipboardItem = class { constructor(items) { this.items = items; } };
+// As Firefox: a blob whose type is not exactly the item's is refused.
+const plain = async item => { const blob = await item.items['text/plain']; if (blob.type !== 'text/plain') throw new TypeError(`type ${blob.type}`); return blob; };
 globalThis.isSecureContext = true;
 Object.defineProperty(globalThis, 'navigator', { configurable: true,
-    value: { clipboard: { write: async items => { for (const i of items) written.push(await (await i.items['text/plain']).text()); } } } });
+    value: { clipboard: { write: async items => { for (const i of items) written.push(await (await plain(i)).text()); } } } });
 """
 
 
@@ -371,3 +373,30 @@ def test_text_modules_never_parse_markup_and_the_limit_matches_the_server():
     client = (JS / "output_text.js").read_text(encoding="utf-8")
     assert re.search(r"^TEXT_ENTRY_MAX_BYTES = 1024 \* 1024$", server, re.M)
     assert re.search(r"^export const TEXT_SHOW_MAX_BYTES = 1024 \* 1024;$", client, re.M)
+
+
+def test_a_copy_whose_read_and_write_both_fail_is_one_notice_and_no_unhandled_rejection():
+    out = node_run(TEXT_PANE.replace("PANE_URL", url("output_pane_text.js")) + f"""
+const T = await import({url("output_text.js")});
+const unhandled = [], notes = [];
+process.on('unhandledRejection', error => unhandled.push(String(error)));
+console.warn = () => {{}};
+// The item takes a promise inside the click, before the text is read.
+let taken = null;
+T.copyTextToClipboard(new Promise(() => {{}}), {{ ClipboardItem: class {{ constructor(items) {{ taken = items['text/plain'] instanceof Promise; }} }},
+    navigator: {{ clipboard: {{ write: async () => {{}} }} }} }});
+out.taken = taken;
+// Save File and Open the whole text keep the charset.
+out.saved = T.textBlob('x').type;
+// This write never looks at the item, so nobody else handles its promise.
+navigator.clipboard.write = async () => {{ throw new Error('no clipboard'); }};
+P.copyText({{ shown: {{ text: 'a', truncated: true }}, wholeBlob: async () => {{ throw new Error('no read'); }} }}, (...args) => notes.push(args));
+await settle(); await settle();
+out.notes = notes;
+out.unhandled = unhandled;
+console.log('RESULT=' + JSON.stringify(out));
+""")
+    assert out["taken"] is True
+    assert out["saved"] == "text/plain;charset=utf-8"
+    assert out["notes"] == [["The text could not be copied.", "no read"]]
+    assert out["unhandled"] == []

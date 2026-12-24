@@ -197,6 +197,13 @@ export function mountViewPanes({ root, header, coordinator, cache, audio, source
                 if (event.shiftKey) return; // the browser's own menu
                 if (openPaneMenu(index, { x: event.clientX, y: event.clientY })) event.preventDefault();
             });
+            // Zoom and pan cancel the press on an image or a video, and with it the
+            // focus it would have given the pane.
+            body.addEventListener("mousedown", event => {
+                if (event.button !== 0 || !event.defaultPrevented) return;
+                if (event.target?.closest?.("button, a, input, select, textarea")) return;
+                body.focus({ preventScroll: true, focusVisible: false });
+            });
         }
         const sourceButton = button("", "Choose what this pane shows");
         sourceButton.dataset.sonderPaneSource = String(index);

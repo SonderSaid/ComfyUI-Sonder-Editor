@@ -176,6 +176,9 @@ export function textBlob(text) {
  * never an awaited blob. Resolves when the write settles.
  */
 export function copyTextToClipboard(blobPromise, env = globalThis) {
-    const item = new env.ClipboardItem({ "text/plain": blobPromise });
+    // Firefox refuses a blob whose type is not exactly the item's: a charset is enough.
+    const plain = blobPromise.then((blob) => new Blob([blob], { type: "text/plain" }));
+    plain.catch(() => {}); // the write reports it
+    const item = new env.ClipboardItem({ "text/plain": plain });
     return env.navigator.clipboard.write([item]);
 }
