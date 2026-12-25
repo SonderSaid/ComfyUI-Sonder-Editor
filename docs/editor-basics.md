@@ -116,10 +116,13 @@ To follow a run while you use another program:
 
 - **⧉** on the card moves it into a small window that stays on top. Close that
   window to bring the card back.
-- **Settings ▸ Notifications ▸ Notify Me When a Run Finishes** sends a browser
-  notification when your runs finish, or when one fails, while you are not
-  looking at them. The browser asks for your permission the first time. Keep
-  the workflow you ran open: runs left in another workflow tab send none.
+- **Settings ▸ Notifications ▸ Notify Me When a Run Finishes** sends one
+  browser notification when all your runs have ended, or at once when one fails.
+  You get none while the canvas or the editor is in view, so minimize the browser
+  or switch to another tab. Close the small window from **⧉** too: while it is
+  open, it shows the end instead. The browser asks for your permission the first
+  time. Keep the workflow you ran open: runs left in another workflow tab send
+  none.
 - With **Mount in Tab** and in a Sonder App, the browser tab's title shows the
   progress.
 

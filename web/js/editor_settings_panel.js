@@ -1586,7 +1586,7 @@ function showSettingsPanel() {
         "systemNotifications",
         "Notify Me When a Run Finishes",
         canNotify()
-            ? "Sends a browser notification when runs finish or one fails while you are not looking at them. Runs left in another workflow send none."
+            ? "Sends one browser notification when all your runs have ended, or at once when one fails. Sends none while the canvas or the editor is in view. If the run card is popped out, that window shows the end instead. Runs left in another workflow send none."
             : "Not available here. Browsers allow notifications only on localhost and https addresses.",
         () => this._settings.notifications.systemNotifications && notifyAllowed(),
         async (on) => {
