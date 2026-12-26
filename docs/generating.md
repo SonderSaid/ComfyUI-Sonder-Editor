@@ -537,8 +537,10 @@ nothing.
   own size, as dropping an image asset on the Guides track does.
 - On the **Composite** pane the first line of the menu names the clip it acts
   on: the top clip at the playhead that is not muted and whose lane is
-  shown. Save and Copy take that clip's original frame at full size. A file
-  the editor plays through a proxy offers only **Add Frame to Guides**.
+  shown. Save and Copy take that clip's original frame at full size. For a
+  clip that plays through a [proxy](assets-and-gallery.md#proxies), this can
+  take a moment: wait for *Reading the original frame…* to go before you
+  paste.
 - **Save Frame as PNG…** downloads the frame. Firefox saves it or asks where,
   as its download settings say.
 - **Copy Frame** puts the frame on the clipboard, to paste into another

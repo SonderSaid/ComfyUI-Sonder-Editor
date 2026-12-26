@@ -186,6 +186,46 @@ status.showCard(); press(); move(500, 400); status.setSurface('editor'); assert.
 // A result held by a finger, which has no hover, does not expire until it is let go.
 d.applyRecord(done('a', 2)); press(); advance(20000); assert.ok(visible(card)); header.fire('pointerup', { pointerId: 1 }); advance(6000); assert.equal(visible(card), false);
 ''',
+    "chip_drag": r'''
+const pointer = { pointerId: 1, button: 0 }, at = (el = chip) => { const r = el.getBoundingClientRect(); return [r.left, r.top]; };
+const place = () => S.getEditorSettings().notifications.runCard.position.canvas;
+let held = null; chip.setPointerCapture = id => { held = id; }; chip.releasePointerCapture = () => { held = null; };
+// The browser hands the press to what is under it; the rest reaches the window first.
+const press = (x, y, target = chipMain) => chip.fire('pointerdown', { ...pointer, clientX: x, clientY: y, target });
+const move = (x, y, extra = {}) => window.fire('pointermove', { ...pointer, clientX: x, clientY: y, ...extra });
+const drop = (kind = 'pointerup') => window.fire(kind, pointer);
+const heard = () => ['pointermove', 'pointerup', 'pointercancel'].map(k => (window.listeners[k] || []).length).join();
+const swallowed = (detail) => { let stopped = false; chip.fire('click', { detail, stopImmediatePropagation: () => { stopped = true; } }); return stopped; };
+const d = driver({ log: L.runLog() }), list = () => document.body.children.find(n => n.getAttribute('data-sonder-run-list'));
+d.applyRecord(running('a', 1, 17)); byLabel(card, 'Hide').fire('click');
+chip.offsetWidth = 90; chip.offsetHeight = 26; observed(chip); assert.deepEqual(at(), [942, 858]); writes = 0;
+// Under four pixels it is a click: nothing held, nothing saved, nothing swallowed.
+press(960, 870); assert.equal(held, null, 'captured at the press, the click would miss the button'); move(962, 872); drop();
+assert.deepEqual([at(), writes, swallowed(1), heard()], [[942, 858], 0, false, '0,0,0']);
+// The first move can already be outside of it. One write, and the click it ends with does nothing.
+press(960, 870); move(560, 370); assert.equal(held, 1); assert.deepEqual(at(), [542, 358]); assert.equal(chip.style.cursor, 'grabbing');
+move(60, 32); assert.equal(writes, 0); drop(); assert.equal(writes, 1); assert.deepEqual(place(), { corner: 'tl', dx: 42, dy: 20 });
+assert.deepEqual([held, chip.style.transform, chip.style.cursor, heard()], [null, '', '', '0,0,0']);
+assert.equal(swallowed(0), false, 'Enter works right after a drag'); assert.equal(swallowed(1), true); assert.equal(swallowed(1), false, 'once');
+// A drag whose click never came does not eat the click on a button after it.
+press(60, 32); move(80, 40); drop(); press(100, 40, byLabel(chip, 'Runs')); assert.equal(swallowed(1), false);
+move(400, 400); drop(); assert.equal(writes, 2, 'a press on ☰ or ✕ is no drag'); assert.equal(byLabel(chip, 'Remove until the next run').parentNode, chip);
+press(100, 40, byLabel(chip, 'Remove until the next run')); move(400, 400); drop(); assert.equal(writes, 2);
+// A touch captured the button by itself and loses that to the chip: the drag goes on.
+press(70, 40); move(170, 140); chip.fire('lostpointercapture', { pointerId: 1, target: chipMain }); move(270, 240); assert.deepEqual(at(), [262, 228]);
+chip.fire('lostpointercapture', { pointerId: 1 }); assert.deepEqual(at(), [62, 28], 'its own loss puts it back'); assert.equal(writes, 2);
+drop(); drop('pointercancel'); assert.equal(writes, 2);
+// The card and the chip share the place, and the card keeps its own drag.
+status.showCard(); card.offsetWidth = 300; card.offsetHeight = 100; observed(); assert.deepEqual(at(card), [62, 28]);
+// The chip's clock goes on while it is held, and the list opened beside it closes.
+byLabel(card, 'Hide').fire('click'); byLabel(chip, 'Runs').fire('click', { detail: 1 }); assert.ok(list()); press(70, 40); assert.ok(list(), 'a press alone moves nothing'); move(170, 140); advance(1000); assert.match(chipMain.textContent, /^17\/49 · 1s$/); assert.deepEqual(at(), [162, 128]); assert.equal(list(), undefined);
+// The run ends under the pointer: Runs, still held.
+d.applyRecord(done('a', 2)); assert.equal(chipMain.textContent, 'Runs'); chip.offsetWidth = 60; observed(chip); move(180, 150); assert.deepEqual(at(), [172, 138]); drop(); assert.equal(writes, 3);
+// The next run brings the card: the chip leaves mid-drag and saves nothing.
+press(180, 150); move(300, 300); const before = writes; d.applyRecord(running('b', 1)); assert.equal(visible(chip), false); move(500, 500); drop(); assert.deepEqual([writes, heard()], [before, '0,0,0']);
+// Gone with the page, mid-press.
+byLabel(card, 'Hide').fire('click'); press(180, 150); assert.equal(heard(), '1,1,1'); unmount(); assert.equal(heard(), '0,0,0');
+''',
     "settings_panel": r'''
 // Run Status and its reset in the real Settings panel, over the real store.
 document.addEventListener = document.removeEventListener = () => {};

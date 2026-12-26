@@ -54,6 +54,10 @@ d.applyRecord(rec('b', 2, 'removed')); d.applyRecord({ ...done('a', 3), ...recei
 advance(6000); assert.equal(at.card, null); assert.ok(visible(card)); assert.ok(byText(card, 'Take landed on the timeline')); assert.match(card.textContent, /Ended [\s\S]*Scene 4 · In 0/); assert.equal(win.intervals, 0);
 assert.ok(visible(chip), 'the canvas keeps its way to the list');
 d.applyRecord(running('c', 1)); assert.ok(byText(card, 'Rendering frames')); assert.equal(chipText(), 'Runs', 'also while one goes'); assert.equal(win.intervals, 1);
+// The chip left in the page drags; the card in its window stays put, and comes back to the shared place.
+chip.offsetWidth = 60; chip.offsetHeight = 26; observed(chip); chip.fire('pointerdown', { pointerId: 1, button: 0, clientX: 980, clientY: 870, target: chip.children[0] });
+window.fire('pointermove', { pointerId: 1, clientX: 60, clientY: 40 }); window.fire('pointerup', { pointerId: 1 }); assert.equal(card.style.transform, '');
+const { corner } = S.getEditorSettings().notifications.runCard.position.canvas; assert.equal(corner, 'tl'); S.updateEditorSettings({ notifications: { runCard: { position: { canvas: null } } } });
 // Closing it brings the card back where it was.
 card.style.right = 'auto'; win.close(); assert.equal(win.intervals, 0); assert.deepEqual(document.body.children, [card, chip]);
 assert.deepEqual([card.style.position, card.style.right, card.style.bottom, card.style.width], ['fixed', '16px', '16px', '300px']);

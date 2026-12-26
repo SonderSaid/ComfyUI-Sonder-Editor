@@ -6,8 +6,8 @@
 // card, full or on one line, and on the canvas a chip while the card is hidden, or
 // while nothing runs and there are results to look up (the editor views have the
 // pill in their top bar). Dragged by its header, it keeps one place for the canvas
-// and one for the editor views (`run_card_geometry.js`); the chip follows a card that
-// was moved. Popped out, the same card stands in a window of its own
+// and one for the editor views (`run_card_geometry.js`); the chip drags too, and
+// shares the canvas's place with the card. Popped out, the same card stands in a window of its own
 // (`run_popout.js`), also between runs. It owns its DOM and listeners and returns
 // cleanup; whether it shows, and for which batch, is the router's.
 
@@ -28,7 +28,7 @@ export const RUN_CARD_WIDTH = 300;
 // Where the chip stands until the card is moved: left of ComfyUI's canvas toolbar
 // (252 px wide in the corner, the minimap above it), which it would cover for good.
 const CHIP_PLACE = Object.freeze({ corner: "br", dx: 268, dy: TOAST_MARGIN });
-// Pointer travel before a press on the header is a drag.
+// Pointer travel before a press on the header or the chip is a drag.
 const DRAG_THRESHOLD = 4;
 // The card's own window at least: room for the lines a run gains.
 const POPOUT_MIN_HEIGHT = 130;
@@ -110,7 +110,7 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
 
     const chip = document.createElement("div");
     chip.setAttribute("data-sonder-run-chip", "1");
-    chip.style.cssText = `${statusPillCss({ state: "progress", padding: "0 4px 0 0" })}${fixed} display:none; gap:0; max-width:${RUN_CARD_WIDTH}px;`;
+    chip.style.cssText = `${statusPillCss({ state: "progress", padding: "0 4px 0 0" })}${fixed} display:none; gap:0; max-width:${RUN_CARD_WIDTH}px; user-select:none; touch-action:none;`;
     const chipMain = document.createElement("button");
     chipMain.type = "button";
     chipMain.style.cssText = `appearance:none; display:inline-flex; align-items:center; gap:6px; min-width:0; background:transparent; border:none; color:inherit; font:inherit; font-variant-numeric:tabular-nums; padding:4px 4px 4px 9px; cursor:pointer;`;
@@ -142,7 +142,8 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     let failureSize = null;   // { id, compact }: a failure the user resized
     let surface = "canvas";
     let places = { canvas: null, editor: null };
-    let drag = null;          // a press on the header; `rect` once it has moved
+    let drag = null;          // a press on the header or the chip (`el`); `rect` once it has moved
+    let dropClick = false;    // the click that ends a drag of the chip is still to come
     let settingsWaiting = false;
     let clockTimer = null;
     let clockView = window;   // whose clock it is: a hidden page's own one stalls
@@ -177,7 +178,7 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     // still expire. Not in the card's own window, which keeps the last run: Chrome
     // reports the pointer that opened it as over the card there, and never as gone.
     function holdCountdown() {
-        const id = (hovered || drag) && shown && !pop ? shown.id : null;
+        const id = (hovered || drag?.el === card) && shown && !pop ? shown.id : null;
         if (pausedId && pausedId !== id) resume(pausedId);
         pausedId = id;
         if (id) pause(id);
@@ -252,13 +253,13 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         setShown(card, !!n);
         if (chipItem) {
             setText(chipLabel, chipText(chipItem));
-            const hint = `${notificationText(chipItem)}\n\nClick to show the run card`;
+            const hint = `${notificationText(chipItem)}\n\nClick to show the run card · drag to move`;
             if (chipMain.title !== hint) chipMain.title = hint;
             chipMain.removeAttribute("aria-haspopup");
             chipMain.removeAttribute("aria-expanded");
         } else if (idle) {
             setText(chipLabel, "Runs");
-            chipMain.title = `Last run: ${idle.title}\nClick for the list of runs`;
+            chipMain.title = `Last run: ${idle.title}\nClick for the list of runs · drag to move`;
             markRunsButton(chipMain);
         }
         const colour = tierAccent(chipItem ? "progress" : idle?.tier);
@@ -302,10 +303,10 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     function place() {
         if (observer && !shown && !chipItem && !idle) { status.setClearance(null); return; }
         const view = viewport();
-        if (drag) Object.assign(drag, { view, size: { width: card.offsetWidth, height: card.offsetHeight } });
+        if (drag) Object.assign(drag, { view, size: { width: drag.el.offsetWidth, height: drag.el.offsetHeight } });
         let room = null;
         for (const [el, up] of [[card, !!shown && !pop], [chip, !!(chipItem || idle)]]) {
-            if (el === card && drag?.rect) {
+            if (el === drag?.el && drag.rect) {
                 moveTo(drag.rect);
                 continue;
             }
@@ -327,22 +328,30 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     window.addEventListener("resize", place);
 
     // ── Drag ──
-    // A moving card is only translated, from sizes read before it moved: a changed
+    // One for the card, held by its header, and the chip, held anywhere but on ☰ and ✕.
+    // What moves is only translated, from sizes read before it moved: a changed
     // `left` or a size read makes the editor's whole page lay out again (about 9 ms).
     function moveTo(to) {
         drag.rect = insideViewport({ left: to.left, top: to.top, ...drag.size }, drag.view);
-        card.style.transform = `translate(${drag.rect.left - drag.left}px, ${drag.rect.top - drag.top}px)`;
+        drag.el.style.transform = `translate(${drag.rect.left - drag.left}px, ${drag.rect.top - drag.top}px)`;
     }
     const onButton = (event) => [listButton, popButton, sizeButton, closeButton].includes(event.target);
     const savePlace = (next) => updateEditorSettings({ notifications: { runCard: { position: { [surface]: next } } } });
 
+    function press(event, el, grip) {
+        const { left, top, width, height } = el.getBoundingClientRect();
+        drag = { el, grip, pointerId: event.pointerId, x: event.clientX, y: event.clientY, left, top, size: { width, height }, view: viewport(), rect: null };
+    }
+    const capture = () => { try { drag.grip.setPointerCapture?.(drag.pointerId); } catch (_) { /* the pointer is gone */ } };
+
     function endDrag(drop) {
         if (!drag) return;
-        const { rect, pointerId, left, top } = drag;
+        const { el, grip, rect, pointerId, left, top } = drag;
         drag = null;
-        card.style.transform = "";
-        header.style.cursor = "grab";
-        try { header.releasePointerCapture?.(pointerId); } catch (_) { /* already released */ }
+        hearChipDrag(false);
+        el.style.transform = "";
+        grip.style.cursor = el === card ? "grab" : "";
+        try { grip.releasePointerCapture?.(pointerId); } catch (_) { /* already released */ }
         const waiting = settingsWaiting;
         settingsWaiting = false;
         // The one write, which places the card through its subscription. A drop where
@@ -358,12 +367,11 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         // The same pointer pressing again: its release was never heard.
         if (event.pointerId === drag?.pointerId) endDrag(false);
         if (drag || pop || !shown || event.button !== 0 || onButton(event)) return;
-        const { left, top, width, height } = card.getBoundingClientRect();
-        drag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, left, top, size: { width, height }, view: viewport(), rect: null };
-        try { header.setPointerCapture?.(event.pointerId); } catch (_) { /* the pointer is gone */ }
+        press(event, card, header);
+        capture();
         holdCountdown();
     });
-    header.addEventListener("pointermove", (event) => {
+    function onMove(event) {
         if (event.pointerId !== drag?.pointerId) return;
         // Released where this page could not hear it, as over a browser dialog.
         if (event.buttons === 0) { endDrag(false); return; }
@@ -371,18 +379,51 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         if (!drag.rect) {
             if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
             // Held by its top left, so a line added meanwhile does not move it.
-            anchor(card, { left: drag.left, top: drag.top, ...drag.size }, "tl", drag.view);
-            header.style.cursor = "grabbing";
+            anchor(drag.el, { left: drag.left, top: drag.top, ...drag.size }, "tl", drag.view);
+            drag.grip.style.cursor = "grabbing";
+            if (drag.el === chip) {
+                closeRunList(); // it stands beside where the chip was
+                dropClick = true;
+                capture();
+            }
         }
         moveTo({ left: drag.left + dx, top: drag.top + dy });
-    });
+    }
     const onEnd = (drop) => (event) => { if (event.pointerId === drag?.pointerId) endDrag(drop); };
-    header.addEventListener("pointerup", onEnd(true));
-    header.addEventListener("pointercancel", onEnd(false));
-    header.addEventListener("lostpointercapture", onEnd(false));
+    const [onDrop, onCancel] = [onEnd(true), onEnd(false)];
+    header.addEventListener("pointermove", onMove);
+    header.addEventListener("pointerup", onDrop);
+    header.addEventListener("pointercancel", onCancel);
+    header.addEventListener("lostpointercapture", onCancel);
     header.addEventListener("dblclick", (event) => {
         if (!onButton(event) && !pop && places[surface]) savePlace(null);
     });
+
+    // The chip is a button: captured at the press, its click would go to the capturing
+    // element. So it is captured once it moves, and until then, as it is small enough for
+    // a quick pointer to leave before the first move, the window hears the pointer.
+    function hearChipDrag(on) {
+        const set = on ? "addEventListener" : "removeEventListener";
+        window[set]("pointermove", onMove, true);
+        window[set]("pointerup", onDrop, true);
+        window[set]("pointercancel", onCancel, true);
+    }
+    chip.addEventListener("pointerdown", (event) => {
+        dropClick = false;
+        if (event.pointerId === drag?.pointerId) endDrag(false);
+        if (drag || event.button !== 0 || [chipList, chipClose].includes(event.target)) return;
+        press(event, chip, chip);
+        hearChipDrag(true);
+    });
+    // A touch or a pen captures the pressed button by itself; it loses that to the chip's
+    // own capture, and the loss bubbles here.
+    chip.addEventListener("lostpointercapture", (event) => { if (event.target === chip) onCancel(event); });
+    // A drag ends with a click on the chip or its button; one from the keyboard has no `detail`.
+    chip.addEventListener("click", (event) => {
+        if (!dropClick || !event.detail) return;
+        dropClick = false;
+        event.stopImmediatePropagation();
+    }, true);
 
     // ── The card's own window ──
     // The card itself moves over, so there is one of it. The window closes itself (its
@@ -454,8 +495,9 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
     applySettings();
     const unsubscribeSettings = subscribeEditorSettings(applySettings);
     const unsubscribe = status.subscribe((placed) => {
-        // The card left, or the editor opened or closed around it: the drag is off.
-        if (drag && (!placed.card || placed.surface !== surface)) endDrag(false);
+        // What is dragged left, or the editor opened or closed around it: the drag is off.
+        const held = drag?.el === card ? placed.card : placed.chip || placed.idle;
+        if (drag && (!held || placed.surface !== surface)) endDrag(false);
         const moved = placed.surface !== surface;
         surface = placed.surface;
         shown = placed.card;
@@ -473,6 +515,7 @@ export function mountRunCard(target = document.body, { status = runStatus(), log
         unsubscribe();
         unsubscribeSettings();
         window.removeEventListener("resize", place);
+        hearChipDrag(false);
         drag = null;
         popIn();
         closeRunList();

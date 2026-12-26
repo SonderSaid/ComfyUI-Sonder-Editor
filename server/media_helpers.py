@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import io
 import json
 import logging
 import math
@@ -1432,7 +1433,21 @@ def resize_frame_to_long_edge(frame_rgb: np.ndarray, target_long_edge: int) -> n
     return cv2.resize(frame_rgb, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
 
 
+def _turned_sideways(stream: dict) -> bool:
+    """Whether a stream's rotation swaps its sides, as in a portrait phone clip.
+
+    ffprobe reports the coded size, while ffmpeg turns the picture upright before it
+    leaves the decoder, by the display matrix alone (never by a bare `rotate` tag)."""
+    for entry in stream.get("side_data_list") or []:
+        try:
+            return abs(abs(float(entry["rotation"])) % 180 - 90) < 1
+        except (KeyError, TypeError, ValueError):
+            continue
+    return False
+
+
 def probe_video_size(path: str) -> tuple[int, int]:
+    """The size of the frames ffmpeg decodes from `path`: upright, rotation applied."""
     ffprobe = get_ffprobe_path()
     try:
         result = subprocess.run(
@@ -1443,7 +1458,7 @@ def probe_video_size(path: str) -> tuple[int, int]:
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height",
+                "stream=width,height:stream_side_data=rotation",
                 "-of",
                 "json",
                 str(path),
@@ -1460,7 +1475,7 @@ def probe_video_size(path: str) -> tuple[int, int]:
             width = int(stream.get("width") or 0)
             height = int(stream.get("height") or 0)
             if width > 0 and height > 0:
-                return width, height
+                return (height, width) if _turned_sideways(stream) else (width, height)
         logger.debug("ffprobe size probe failed for %s: %s", path, (result.stderr or "").strip()[:240])
     except Exception as exc:
         logger.debug("ffprobe size probe unavailable for %s: %s", path, exc)
@@ -1593,6 +1608,53 @@ def decode_video_frame(
     except Exception as exc:
         logger.warning("ffmpeg frame decode failed for %s frame %s: %s", path, frame_index, exc)
         return None
+
+
+class FrameReadError(RuntimeError):
+    """A frame that could not be read; the message is written for the user."""
+
+
+def read_original_frame(path: str, frame_index: int, *, color_interpretation) -> tuple[np.ndarray, str]:
+    """Native frame `frame_index` of a video as RGB, and what read it.
+
+    ffmpeg, which counts frames from the start of the file. OpenCV steps in only when
+    ffmpeg cannot run or decode this file: it jumps to a frame without a time limit and
+    may land beside it, so it answers neither for a read that took too long nor for a
+    frame past the end."""
+    try:
+        frame_rgb = next(decode_video_range(
+            path, frame_index, frame_index + 1, color_interpretation=color_interpretation), None)
+    except subprocess.TimeoutExpired as exc:
+        raise FrameReadError(f"Reading frame {frame_index} took too long") from exc
+    except Exception as exc:
+        logger.warning("ffmpeg frame decode failed for %s frame %s: %s", path, frame_index, exc)
+    else:
+        if frame_rgb is None:
+            raise FrameReadError(f"The video has no frame {frame_index}")
+        return frame_rgb, "ffmpeg"
+
+    cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG)
+    try:
+        if not cap.isOpened():
+            raise FrameReadError("Could not open video file")
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+        ret, frame_bgr = cap.read()
+    finally:
+        cap.release()
+    if not ret:
+        raise FrameReadError(f"Could not read frame {frame_index}")
+    frame_rgb = apply_rgb_color_correction(
+        cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB), color_correction_for_interpretation(color_interpretation))
+    return frame_rgb, "opencv_fallback"
+
+
+def encode_png(frame_rgb: np.ndarray) -> bytes:
+    """A frame as PNG bytes, to send. Level 1 is as fast as none and far smaller."""
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.fromarray(np.asarray(frame_rgb, dtype=np.uint8), mode="RGB").save(buffer, "PNG", compress_level=1)
+    return buffer.getvalue()
 
 
 def write_png(path: str, frame_rgb: np.ndarray, *, compression: int = 0, metadata: dict[str, str] | None = None) -> None:

@@ -243,8 +243,8 @@ You don't add proxies yourself. Your browser can't play some video formats,
 such as ProRes and Lossless FFV1 (RGB), so when such a video arrives (an
 import, a take, a Save Bridge file, an export), Sonder makes a **proxy**: a
 playable copy, unless **Build Proxies** is set to **Only when I ask**. The viewport, the gallery, Inspect, Compare and **Crop, Trim &
-Preview** show the proxy; render, export, **Add Frame to Guides** and the graph
-always use the original file.
+Preview** show the proxy; render, export, the graph, and adding, saving or
+copying a frame from the **Composite** pane always use the original file.
 
 Until a proxy is ready, the viewport shows a notice where the clip would be,
 and the gallery's inspector shows a badge next to the video's name:

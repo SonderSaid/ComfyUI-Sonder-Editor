@@ -285,7 +285,7 @@ def test_extract_frame_accepts_registered_asset_id(tmp_path, monkeypatch):
     from server import project_manager
     project_manager.save_project(project, expected_absent=True, notify=False)
     monkeypatch.setattr(route_module, "_load_project_from_request", lambda _request: project)
-    monkeypatch.setattr(route_module, "decode_video_frame", lambda *_args, **_kwargs: np.zeros((2, 2, 3), dtype=np.uint8))
+    monkeypatch.setattr(route_module, "read_original_frame", lambda *_args, **_kwargs: (np.zeros((2, 2, 3), dtype=np.uint8), "ffmpeg"))
     monkeypatch.setattr(route_module, "ensure_thumbnail", lambda *_args, **_kwargs: True)
 
     handler = _route_handler(route_module, "POST", "/sonder-editor/project/{project_id}/assets/extract_frame")

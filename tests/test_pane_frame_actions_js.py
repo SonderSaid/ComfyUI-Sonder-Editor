@@ -1,14 +1,15 @@
 """Frame actions on viewport panes, in the browser (feature break Plan A, Phase 2).
 
 - `view_pane_menu.js`: the frame rows for an image, a video, a sampling preview and
-  the timeline pane (its top clip), with the lock, a frame not ready, a proxied
-  original and a page where Copy cannot work; the Save Frame file name and the
+  the timeline pane (its top clip), with the lock, a frame not ready and a page where Copy cannot work; the Save Frame file name and the
   frame number;
 - `pane_frame_capture.js`: the capture at the right-click, the guide cap, Copy's
   clipboard check and its synchronous write;
 - the wiring (source checks): the capture taken when the menu opens and dropped
   after, the scene and playhead frozen then, the three Add to Guides callers sharing
-  one tail, Copy written inside the pick.
+  one tail, Copy written inside the pick;
+- the timeline pane's Save and Copy, run: the browser's capture, or the original's
+  frame from the server, one read at a time.
 """
 
 import json
@@ -100,7 +101,7 @@ def test_audio_offers_no_frame_actions_and_sampling_only_save_and_copy():
 
 def test_the_timeline_pane_acts_on_its_top_clip():
     model = {"source": {"kind": "composite"}}
-    rows = _rows(model, "{ timeline: { clip: { name: 'hero.mp4' }, proxy: false } }")
+    rows = _rows(model, "{ timeline: { clip: { name: 'hero.mp4' } } }")
     assert rows == [["clip-name", "Top clip: hero.mp4", True, ""],
                     ["frame-guide", "Add Frame to Guides", False, ""],
                     ["frame-save", "Save Frame as PNG…", False, ""],
@@ -108,10 +109,6 @@ def test_the_timeline_pane_acts_on_its_top_clip():
     none = _rows(model, "{ timeline: { clip: null } }")
     assert none[0][1] == "No clip at the playhead"
     assert all(row[2] and row[3] == "No clip at the playhead" for row in none[1:])
-    proxy = _rows(model, "{ timeline: { clip: { name: 'big.mov' }, proxy: true } }")
-    reason = "This file is played through a proxy; use Add Frame to Guides"
-    assert proxy[1] == ["frame-guide", "Add Frame to Guides", False, ""]
-    assert proxy[2][2] and proxy[2][3] == reason and proxy[3][3] == reason
     locked = _rows(model, "{ timeline: { clip: { name: 'a.mp4' } }, guidesLocked: true }")
     assert locked[1] == ["frame-guide", "Add Frame to Guides (locked)", True, "The Guides track is locked"]
 
@@ -248,6 +245,161 @@ def test_the_pick_and_the_three_add_to_guides_callers():
     assert "this._postViewOutputAdds(" in image and "pressed.sceneId" in image
     assert 'this._withMutationGesture("viewFrameToGuides"' in widget
     assert 'this._withMutationGesture("viewImageToGuides"' in widget
+
+
+FRAME_OUT = ("_paneFrameOut", "_timelineFramePng", "_clipSourceFrames", "_claimFrameRead", "_readOriginalFrame",
+             "_endFrameReadNotice")
+
+
+def _frame_out(body):
+    """Save and Copy over the widget's own methods. `sent` lists the server's requests,
+    each answered by `answer(i, value)`; `out` what was saved, copied or warned."""
+    widget = _source("web/js/editor_widget.js")
+    after = "".join(re.findall(r"^const ORIGINAL_FRAME_(?:NOTICE_AFTER|TIMEOUT)_MS = \d+;$", widget, re.M))
+    view_url = re.search(r"^export (function buildProjectAssetViewURL\(.*?^\})", widget, re.M | re.S)[1]
+    return node_run(f"""
+const {{ frameFileName, frameAt }} = await import({url("view_pane_menu.js")});
+{after}
+const out = [], sent = [], notices = [], timers = [];
+globalThis.setTimeout = (fn, ms) => {{ timers.push([fn, ms]); return timers.length; }};
+globalThis.clearTimeout = (id) => {{ if (id) timers[id - 1] = null; }};
+const slow = (ms = 1000) => timers.forEach((t, i) => {{ if (t?.[1] === ms) {{ timers[i] = null; t[0](); }} }});
+const tick = async () => {{ for (let i = 0; i < 30; i++) await null; }};
+console.warn = () => {{}};
+const api = {{ apiURL: (path) => path }};
+{view_url}
+globalThis.fetch = (url, {{ signal }} = {{}}) => new Promise((ok, no) => {{
+    sent.push({{ url, ok, no }});
+    signal?.addEventListener('abort', () => no(signal.reason));
+}});
+const answer = (i, value) => sent[i].ok(typeof value === 'string' ? {{ ok: true, blob: async () => value }}
+    : {{ ok: false, status: 500, json: async () => value }});
+const notifyProgress = (n) => {{ notices.push(n.message); return {{ dismiss: () => notices.push('gone') }}; }};
+const notifyWarning = (text, {{ detail }}) => out.push(['warned', text, detail]);
+const downloadBlob = (blob) => out.push(['saved', blob]);
+let clipboard = (png) => png.then((blob) => {{ out.push(['copied', blob]); }});
+const copyPngToClipboard = (png) => clipboard(png);
+let capturePane = async () => 'pane'; const capturePng = () => capturePane();
+class Widget {{
+{chr(10).join(_method(widget, name) for name in FRAME_OUT)}
+}}
+const w = Object.assign(new Widget(), {{ projectDir: '/p/One', _effectiveFps: 24, activeScene: {{ name: 'S' }},
+    _projectDirName() {{ return this.projectDir.split('/').pop(); }},
+    _ensureViewportSurface: () => ({{ captureSourceFrame: (...args) => capture(...args) }}) }});
+let captured = [], capture = async (...args) => {{ captured.push(args); return null; }};
+const model = {{ source: {{ kind: 'composite' }} }};
+const clip = {{ source_path: 'media/hero.mov', timeline_start_frame: 10, source_in_frame: 5 }};
+const asset = {{ asset_id: 'a 1', asset_type: 'video', fps: 48, frame_count: 100 }};
+const pressed = (extra = {{}}) => ({{ clip, asset, clipName: 'hero.mov', playhead: 20, dirName: 'One', proxy: true, ...extra }});
+const {{ default: assert }} = await import('node:assert/strict');
+{body}
+console.log('RESULT=true');
+""")
+
+
+def test_a_proxied_clips_frame_comes_from_the_server():
+    """The original's native frame: scene frame 15 at 24 is frame 31 of a 48 fps file."""
+    _frame_out("""
+w._paneFrameOut('save', model, null, pressed()); await tick();
+assert.deepEqual(captured, [], 'the browser cannot read it');
+assert.equal(sent[0].url, '/sonder-editor/project/One/assets/a%201/frame?index=31');
+answer(0, 'png'); await tick(); assert.deepEqual(out, [['saved', 'png']]);
+w._paneFrameOut('copy', model, null, pressed({ playhead: 900 })); await tick();
+assert.match(sent[1].url, /index=99$/, 'never past the last frame');
+answer(1, { error: 'The video has no frame 99' }); await tick();
+assert.deepEqual(out[1], ['warned', 'The frame could not be copied.', 'The video has no frame 99']);
+""")
+
+
+def test_a_playable_clip_asks_the_server_only_when_the_capture_fails():
+    _frame_out("""
+capture = async (...args) => { captured.push(args); return { blob: 'browser' }; };
+w._paneFrameOut('copy', model, null, pressed({ proxy: false })); await tick();
+assert.deepEqual([captured, sent.length, out], [[['media/hero.mov', 15, 0]], 0, [['copied', 'browser']]]);
+capture = async () => null; w._paneFrameOut('save', model, null, pressed({ proxy: false })); await tick(); assert.equal(sent.length, 1);
+answer(0, 'one'); await tick();
+// The scene, its rate and the project change while the capture runs: nothing of the request does.
+capture = async () => { w._effectiveFps = 60; w.projectDir = '/p/Two'; throw new Error('no'); };
+w._paneFrameOut('save', model, null, pressed({ proxy: false })); await tick();
+assert.equal(sent[1].url, '/sonder-editor/project/One/assets/a%201/frame?index=31');
+answer(1, 'two'); await tick(); assert.deepEqual(out.slice(1), [['saved', 'one'], ['saved', 'two']]);
+// A clip the gallery does not know: said, not asked.
+w._paneFrameOut('save', model, null, pressed({ asset: null, proxy: false })); await tick();
+assert.equal(sent.length, 2); assert.deepEqual(out[3], ['warned', 'The frame could not be saved.', "The clip's file is not in the gallery"]);
+// An image clip's file is the pressed project's too.
+w._paneFrameOut('save', model, null, pressed({ asset: { asset_type: 'image' } })); await tick(); assert.match(sent[2].url, /sonder-projects%2FOne%2Fmedia/);
+""")
+
+
+def test_a_newer_copy_replaces_an_older_one_and_saves_all_finish():
+    _frame_out("""
+w._paneFrameOut('copy', model, null, pressed()); w._paneFrameOut('save', model, null, pressed({ playhead: 21 }));
+w._paneFrameOut('copy', model, null, pressed({ playhead: 22 })); await tick();
+// The first copy is off, in silence; the save goes on, then the second copy.
+assert.deepEqual(out, []); const at = (i) => Number(sent[i].url.split('=')[1]);
+assert.deepEqual(sent.map((_, i) => at(i)).slice(-1), [33], 'one read at a time');
+answer(sent.length - 1, 'save'); await tick(); assert.equal(at(sent.length - 1), 35); answer(sent.length - 1, 'copy'); await tick();
+assert.deepEqual(out, [['saved', 'save'], ['copied', 'copy']]);
+// A View pane's copy replaces a waiting one as well.
+w._paneFrameOut('copy', model, null, pressed()); await tick();
+w._paneFrameOut('copy', { source: { kind: 'view' }, entry: { kind: 'image' } }, { ready: true }, {}); await tick();
+assert.deepEqual(out.slice(2), [['copied', 'pane']]);
+// The editor closes: a read under way neither saves nor warns.
+w._paneFrameOut('save', model, null, pressed()); await tick(); w._destroyed = true; w._frameSaves.abort(); await tick();
+assert.equal(out.length, 3); assert.equal(w._frameReadsWaiting, 0);
+""")
+    destroy = _method(_source("web/js/editor_widget.js"), "destroy")
+    assert "this._frameCopy?.abort();" in destroy and "this._frameSaves?.abort();" in destroy
+
+
+def test_a_picture_made_too_late_is_dropped():
+    """Past the read: a View pane's or an image's PNG takes time to encode as well."""
+    _frame_out("""
+let made; const view = { source: { kind: 'view' }, entry: { kind: 'image' } };
+capturePane = () => new Promise(ok => { made = ok; });
+w._paneFrameOut('copy', view, { ready: true }, {}); const first = made;
+w._paneFrameOut('copy', view, { ready: true }, {}); made('B'); await tick(); first('A'); await tick();
+assert.deepEqual(out, [['copied', 'B']], 'the newer copy stays, and nothing is said');
+w._paneFrameOut('save', view, { ready: true }, {}); w._frameSaves.abort(); made('late'); await tick(); assert.equal(out.length, 1);
+""")
+
+
+def test_a_refused_clipboard_ends_its_read():
+    _frame_out("""
+const unheard = []; process.on('unhandledRejection', (e) => unheard.push(e));
+clipboard = async () => { throw Object.assign(new Error('no'), { name: 'NotAllowedError' }); };
+w._paneFrameOut('copy', model, null, pressed()); await tick(); slow();
+assert.equal(out.length, 1); assert.match(out[0][1], /did not allow copying/);
+assert.equal(w._frameReadsWaiting, 0); assert.deepEqual(notices, []);
+clipboard = () => { throw new Error('sync'); }; w._paneFrameOut('copy', model, null, pressed()); await tick();
+await new Promise(r => setImmediate(r)); assert.equal(out.length, 2); assert.deepEqual(unheard, []);
+""")
+
+
+def test_a_read_that_hangs_does_not_hold_up_the_next():
+    _frame_out("""
+w._paneFrameOut('save', model, null, pressed()); w._paneFrameOut('save', model, null, pressed()); await tick(); assert.equal(sent.length, 1);
+slow(90000); await tick(); assert.deepEqual(out, [['warned', 'The frame could not be saved.', 'Reading the frame took too long']]);
+assert.equal(sent.length, 2); answer(1, 'next'); await tick(); assert.deepEqual(out[1], ['saved', 'next']);
+""")
+
+
+def test_reading_says_so_only_when_it_takes_long():
+    _frame_out("""
+w._paneFrameOut('save', model, null, pressed()); await tick(); assert.equal(timers.filter(t => t?.[1] === 1000).length, 1);
+answer(0, 'quick'); await tick(); slow(); assert.deepEqual(notices, []);
+w._paneFrameOut('save', model, null, pressed()); w._paneFrameOut('save', model, null, pressed()); await tick(); slow();
+assert.deepEqual(notices, ['Reading the original frame…'], 'one for both');
+answer(1, 'a'); await tick(); assert.equal(notices.length, 1, 'the second still reads'); answer(2, {}); await tick();
+assert.deepEqual(notices, ['Reading the original frame…', 'gone']);
+assert.deepEqual(out[2], ['warned', 'The frame could not be saved.', 'The server could not read the frame (500)']);
+""")
+
+
+def test_a_guide_and_a_saved_frame_count_the_same():
+    guide = _method(_source("web/js/editor_widget.js"), "_addClipFrameToGuidesWithinGesture")
+    assert "this._clipSourceFrames(clip, sourceAsset, pressedPlayhead)" in guide
+    assert "rateRatio" not in guide
 
 
 def test_the_frame_name_parts_match_save_bridges_sanitizer():

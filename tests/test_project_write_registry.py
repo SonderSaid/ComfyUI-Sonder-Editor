@@ -827,8 +827,8 @@ def _setup(tmp_path, monkeypatch):
                         raising=False)
     # Add Frame to Guides' decode: a small frame instead of ffmpeg on a fake video.
     import numpy as np
-    monkeypatch.setattr(routes, "decode_video_frame",
-                        lambda *a, **k: np.zeros((6, 8, 3), dtype=np.uint8))
+    monkeypatch.setattr(routes, "read_original_frame",
+                        lambda *a, **k: (np.zeros((6, 8, 3), dtype=np.uint8), "ffmpeg"))
     monkeypatch.setattr(routes, "resolve_source_color_interpretation", lambda *a, **k: None)
     return routes, project_dir, Path(project_dir).name
 

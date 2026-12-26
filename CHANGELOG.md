@@ -19,7 +19,7 @@ a fresh `[Unreleased]` block.
 - Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
 - The gallery search takes `any:` followed by words, which finds assets where one field holds them all: `any: lora cinematic 1 on` finds takes with that LoRA on at strength 1, and prompts that hold the same words. Each `any:` starts another clause that must match too.
 - Plain words in the gallery search also find LoRA, model and sampler names.
-- A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; **Show Card** in the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title to move it.
+- A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; **Show Card** in the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title, or the chip, to move it.
 - A **Runs** list shows what is running, what waits and the last 10 results. Open it from the pill, from **☰** on the run card, or from the **Runs** chip on the canvas.
 - **Run Status**, in Settings under **Notifications**, chooses where runs show: **Card**, **Pill Only** or **Off**.
 - **⧉** on the run card moves it into a small window that stays on top of other programs. It needs a browser that supports it, such as Chrome, Edge or a recent Firefox.
@@ -41,6 +41,7 @@ a fresh `[Unreleased]` block.
 - Double-clicking an asset in the gallery opens Inspect in Firefox too.
 - **Compare** in Inspect starts from the asset you moved to, not from the one you opened first.
 - The **Composite** shows a guide as soon as you add it at a frame with no clip. Before, it stayed on *Loading preview...* until you moved the playhead.
+- Guides, Drivers and References from a portrait phone video are no longer scrambled. Before, that happened on installations with `ffprobe`.
 
 ## [0.10.2] - 2026-12-17
 

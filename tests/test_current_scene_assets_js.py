@@ -520,7 +520,8 @@ def test_timeline_fps_frontend_semantics_are_wired_at_all_boundaries():
     guide_start = widget_source.index("async _addClipFrameToGuides(")
     guide_end = widget_source.index("async _deleteSelectedItems(", guide_start)
     guide_source = widget_source[guide_start:guide_end]
-    assert "Math.floor((sourceFrame + 0.5) * rateRatio)" in guide_source
+    assert "this._clipSourceFrames(clip, sourceAsset, pressedPlayhead)" in guide_source
+    assert "Math.floor((sourceFrame + 0.5) * rateRatio)" in widget_source
     assert "frame_index: backendSourceFrame" in guide_source
 
     prebuffer_start = viewport_source.index("async function loadPrebufferEntry")

@@ -23,10 +23,10 @@ from .media_helpers import (
     DEFAULT_CROP_POSITION,
     DEFAULT_FIT_MODE,
     FIT_MODES,
+    FrameReadError,
     MediaProbeError,
-    apply_rgb_color_correction,
-    color_correction_for_interpretation,
     decode_video_frame,
+    encode_png,
     extract_embedded_workflow_metadata,
     get_ffmpeg_path,
     get_ffprobe_path,
@@ -36,6 +36,7 @@ from .media_helpers import (
     probe_media_has_audio,
     probe_media_metadata,
     probe_video_color_metadata,
+    read_original_frame,
     resize_frame_to_long_edge,
     resolve_reference_framing,
     write_png,
@@ -15672,29 +15673,10 @@ if routes is not None:
         if not media_dir:
             return _json_error("Invalid project media directory", 400)
 
-        # Prefer ffmpeg for frame extraction to preserve video decode fidelity. Fall back
-        # to OpenCV if ffmpeg is unavailable or fails.
         def decode_frame(staged_path: str) -> dict:
             interpretation = resolve_source_color_interpretation(source_asset, abs_path)
-            frame_rgb = decode_video_frame(abs_path, frame_index, color_interpretation=interpretation)
-            extraction_mode = "ffmpeg"
-            if frame_rgb is None:
-                import cv2
-                cap = cv2.VideoCapture(abs_path, cv2.CAP_FFMPEG)
-                try:
-                    if not cap.isOpened():
-                        raise RuntimeError("Could not open video file")
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                    ret, frame_bgr = cap.read()
-                finally:
-                    cap.release()
-                if not ret:
-                    raise RuntimeError(f"Could not read frame {frame_index}")
-                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                frame_rgb = apply_rgb_color_correction(
-                    frame_rgb, color_correction_for_interpretation(interpretation)
-                )
-                extraction_mode = "opencv_fallback"
+            frame_rgb, extraction_mode = read_original_frame(
+                abs_path, frame_index, color_interpretation=interpretation)
             if target_long_edge > 0:
                 frame_rgb = resize_frame_to_long_edge(frame_rgb, target_long_edge)
             h, w = frame_rgb.shape[:2]
@@ -16186,6 +16168,46 @@ if routes is not None:
         project = result[0]
         return web.json_response(
             await run_project_io(_asset_payload, project, project.get_asset(asset_id)))
+
+    # Each read is a whole ffmpeg decode, which a page that has gone does not stop.
+    frame_reads = asyncio.Semaphore(2)
+
+    @routes.get("/sonder-editor/project/{project_id}/assets/{asset_id}/frame")
+    async def api_get_original_frame(request: web.Request) -> web.Response:
+        """Native frame `?index=` of a video's original as a PNG at full size.
+
+        For Save Frame and Copy Frame when the browser cannot read the original.
+        Writes nothing, the load's repair included."""
+        index = request.query.get("index", "")
+        if not re.fullmatch(r"[0-9]{1,9}", index):
+            return _json_error("index must be a frame number", 400)
+        try:
+            project = await run_project_io(_load_project_from_request, request, repair_missing_frames=False)
+            source_path, abs_path = _extract_frame_source(project, {"asset_id": request.match_info["asset_id"]})
+        except ValueError as e:
+            return _json_error(str(e), 400)
+        except FileNotFoundError as e:
+            return _json_error(str(e), 404)
+        asset = project.get_asset(request.match_info["asset_id"].strip())
+
+        def read() -> bytes:
+            frame_rgb, _mode = read_original_frame(
+                abs_path, int(index), color_interpretation=resolve_source_color_interpretation(asset, abs_path))
+            return encode_png(frame_rgb)
+
+        try:
+            async with frame_reads:
+                # aiohttp runs a handler on after its page has gone or given up (a newer
+                # copy): one still waiting here must not keep the next from its turn.
+                if request.transport is None or request.transport.is_closing():
+                    return web.Response(status=499)
+                body = await asyncio.to_thread(read)
+        except FrameReadError as e:
+            return _json_error(str(e), 500)
+        except Exception as e:
+            logger.warning("Failed to read frame %s of %s: %s", index, source_path, e)
+            return _json_error("The frame could not be read", 500)
+        return web.Response(body=body, content_type="image/png", headers={"Cache-Control": "no-store"})
 
     @routes.get("/sonder-editor/project/{project_id}/assets/{asset_id}/workflow")
     async def api_get_asset_workflow(request: web.Request) -> web.Response:

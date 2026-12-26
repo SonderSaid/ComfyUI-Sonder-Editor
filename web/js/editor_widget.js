@@ -926,6 +926,10 @@ const SCENE_RECEIPT_QUERY_DELAYS_MS = Object.freeze([0, 250, 500, 1000, 2000]);
 const SCENE_RECEIPT_SHORT_LIMIT_MS = 15000;
 const SCENE_RECEIPT_LONG_LIMIT_MS = 120000;
 const SCENE_RECEIPT_PROGRESS_AFTER_MS = 2000;
+const ORIGINAL_FRAME_NOTICE_AFTER_MS = 1000;
+// Past the server's own limit (30 s a decode, two at a time): a read that hangs, as on a
+// half-open socket, must not hold up every later one.
+const ORIGINAL_FRAME_TIMEOUT_MS = 90000;
 const SCENE_RECEIPT_HEADER = "X-Sonder-Receipt";
 // One receipt query that has not answered by then counts as a failed query, so a
 // hung request (a half-open socket) cannot hold the queue past the short limit.
@@ -6097,7 +6101,7 @@ export class EditorWidget {
             clipboard: clipboardUnavailable(),
             guidesLocked: this._isGuideTrackLocked(),
             timeline: model.source?.kind === "composite" && this.activeScene
-                ? { clip: pressed.clip ? { name: pressed.clipName } : null, proxy: !!pressed.proxy } : null,
+                ? { clip: pressed.clip ? { name: pressed.clipName } : null } : null,
         });
         if (!items.length) return false;
         // The capture lives while the menu is open. `onClose` runs just before a
@@ -6119,7 +6123,7 @@ export class EditorWidget {
 
     /** The timeline pane's frame target at `playhead`: the top visible render clip
      *  (`_getClipsAtFrame` is bottom-up), its name, and whether its original plays
-     *  through a proxy (Save and Copy then read nothing the browser can decode). */
+     *  through a proxy (Save and Copy then get its frame from the server). */
     _timelinePaneTarget(playhead) {
         const clip = this._getClipsAtFrame(playhead).filter((item) => this._isRenderClip(item)).at(-1) || null;
         if (!clip) return { clip: null };
@@ -6351,13 +6355,13 @@ export class EditorWidget {
         const timeline = model?.source?.kind === "composite";
         let png;
         let name;
+        if (timeline ? !pressed?.clip : !capture?.ready) return;
+        const signal = this._claimFrameRead(mode);
         if (timeline) {
-            if (!pressed?.clip) return;
-            png = this._timelineFramePng(pressed);
+            png = this._timelineFramePng(pressed, signal);
             name = frameFileName(String(pressed.clipName || "").replace(/\.[^.]*$/, ""), this._projectDirName(),
                 this.activeScene?.name, pressed.playhead);
         } else {
-            if (!capture?.ready) return;
             png = capturePng(capture);
             // An image has no frame; a video without a frame rate is named by its time.
             const frame = model?.entry?.kind === "video" ? frameAt(capture.mediaTime, model.entry.fps) : 0;
@@ -6365,11 +6369,18 @@ export class EditorWidget {
                 frame, new Date(), capture.mediaTime);
         }
         // A PNG that could not be made fails the clipboard write too, which Chromium
-        // reports as NotAllowedError: the PNG's own failure is the cause to report.
+        // reports as NotAllowedError: the PNG's own failure is the cause to report. One
+        // made too late, for a copy already replaced or a closed editor, is dropped.
         let pngFailure = null;
-        png = png.catch((error) => { pngFailure = error; throw error; });
+        png = png.then((blob) => { signal.throwIfAborted(); return blob; })
+            .catch((error) => { pngFailure = error; throw error; });
+        png.catch(() => {}); // told below, or by nobody once the clipboard refused
         const fail = (error) => {
+            // A newer copy took this one's place, or the editor closed.
+            if (pngFailure?.name === "AbortError") return;
             console.warn(`[Sonder] Frame ${mode} failed:`, pngFailure || error);
+            // The clipboard refused at once: nobody waits for this frame any more.
+            if (mode === "copy" && this._frameCopy?.signal === signal) this._frameCopy.abort();
             if (this._destroyed) return;
             const text = mode !== "copy" ? `The ${noun} could not be saved.`
                 : !pngFailure && error?.name === "NotAllowedError"
@@ -6389,13 +6400,15 @@ export class EditorWidget {
     }
 
     /** The timeline pane's top clip at the frozen playhead, as a PNG at the source's
-     *  own size: a video through `captureSourceFrame` (the original, never proxy
-     *  pixels), an image from its file. */
-    async _timelineFramePng({ clip, asset, playhead }) {
+     *  own size: a video through `captureSourceFrame` or, when this browser cannot
+     *  read the original, from the server (never proxy pixels), an image from its
+     *  file. All it reads is taken before the first wait: the scene and the project
+     *  can change meanwhile. */
+    async _timelineFramePng({ clip, asset, playhead, dirName, proxy }, signal) {
         if (asset?.asset_type === "image") {
-            const url = buildProjectAssetViewURL(this.projectDir, clip.source_path);
+            const url = buildProjectAssetViewURL(dirName, clip.source_path);
             if (!url) throw new Error("The image's file is not known");
-            const response = await fetch(url);
+            const response = await fetch(url, { signal });
             if (!response.ok) throw new Error(`The image could not be read (${response.status})`);
             const bitmap = await createImageBitmap(await response.blob());
             try {
@@ -6406,10 +6419,86 @@ export class EditorWidget {
                 bitmap.close?.();
             }
         }
+        const { sourceFrame, nativeFrame } = this._clipSourceFrames(clip, asset, playhead);
+        const assetId = asset?.asset_id || "";
+        if (!proxy) {
+            let snapshot = null;
+            try {
+                snapshot = await this._ensureViewportSurface()?.captureSourceFrame?.(clip.source_path, sourceFrame, 0);
+            } catch (error) {
+                console.warn("[Sonder] Frame capture failed, asking the server:", error);
+            }
+            if (snapshot?.blob) return snapshot.blob;
+        }
+        if (!assetId) throw new Error("The clip's file is not in the gallery");
+        return this._readOriginalFrame(dirName, assetId, nativeFrame, signal);
+    }
+
+    /** The clip's frame at `playhead`: `sourceFrame` at the scene's rate, as the page
+     *  seeks, and `nativeFrame` in the file, as the server counts. */
+    _clipSourceFrames(clip, asset, playhead) {
         const sourceFrame = Math.max(0, playhead - clip.timeline_start_frame + (clip.source_in_frame || 0));
-        const snapshot = await this._ensureViewportSurface()?.captureSourceFrame?.(clip.source_path, sourceFrame, 0);
-        if (!snapshot?.blob) throw new Error("The clip's frame could not be decoded");
-        return snapshot.blob;
+        const sourceFps = Number(asset?.fps);
+        const rateRatio = Number.isFinite(sourceFps) && sourceFps > 0
+            ? sourceFps / Math.max(0.001, Number(this._effectiveFps) || 24)
+            : 1.0;
+        let nativeFrame = Math.floor((sourceFrame + 0.5) * rateRatio);
+        const nativeFrameCount = Math.max(0, parseInt(asset?.frame_count, 10) || 0);
+        if (nativeFrameCount > 0) nativeFrame = Math.min(nativeFrameCount - 1, Math.max(0, nativeFrame));
+        return { sourceFrame, nativeFrame };
+    }
+
+    /** The signal a Save or Copy of a frame runs under. A newer copy aborts an older
+     *  one still being read, as the clipboard holds one frame; saves all finish. The
+     *  editor's destroy aborts both. */
+    _claimFrameRead(mode) {
+        if (mode !== "copy") return (this._frameSaves ||= new AbortController()).signal;
+        this._frameCopy?.abort();
+        this._frameCopy = new AbortController();
+        return this._frameCopy.signal;
+    }
+
+    /** A video's native frame as a PNG, read from the original by the server
+     *  (`GET assets/{id}/frame`). One at a time; the notice shows only when they take
+     *  long, so nobody pastes what the clipboard held before. */
+    _readOriginalFrame(dirName, assetId, index, signal) {
+        const read = async () => {
+            signal.throwIfAborted();
+            const limit = new AbortController();
+            const stop = () => limit.abort(signal.reason);
+            signal.addEventListener("abort", stop);
+            const timer = setTimeout(() => limit.abort(new Error("Reading the frame took too long")), ORIGINAL_FRAME_TIMEOUT_MS);
+            try {
+                const response = await fetch(api.apiURL(
+                    `/sonder-editor/project/${encodeURIComponent(dirName)}/assets/${encodeURIComponent(assetId)}/frame?index=${index}`), { signal: limit.signal });
+                if (!response.ok) {
+                    const answer = await response.json().catch(() => null);
+                    throw new Error(answer?.error || `The server could not read the frame (${response.status})`);
+                }
+                return await response.blob();
+            } finally {
+                clearTimeout(timer);
+                signal.removeEventListener("abort", stop);
+            }
+        };
+        this._frameReadsWaiting = (this._frameReadsWaiting || 0) + 1;
+        this._frameReadTimer ||= setTimeout(() => {
+            this._frameReadNotice = notifyProgress({ verb: "Reading", progress: null,
+                message: "Reading the original frame…", source: "original-frame" });
+        }, ORIGINAL_FRAME_NOTICE_AFTER_MS);
+        const run = (this._frameReadQueue || Promise.resolve()).then(read);
+        this._frameReadQueue = run.catch(() => {});
+        return run.finally(() => {
+            this._frameReadsWaiting -= 1;
+            if (!this._frameReadsWaiting) this._endFrameReadNotice();
+        });
+    }
+
+    _endFrameReadNotice() {
+        clearTimeout(this._frameReadTimer);
+        this._frameReadTimer = null;
+        this._frameReadNotice?.dismiss();
+        this._frameReadNotice = null;
     }
 
     /** Add Frame to Guides on a View pane's video: the PNG of the captured frame
@@ -25280,17 +25369,8 @@ export class EditorWidget {
         const pressedSceneId = pressed ? String(pressed.sceneId || "") : String(this.activeSceneId || "");
         const pressedPlayhead = pressed ? pressed.playhead : this.playhead;
         this._reserveRunCutoff(diagnostics, "timeline edit");
-        const sourceFrame = Math.max(0, pressedPlayhead - clip.timeline_start_frame + (clip.source_in_frame || 0));
         const sourceAsset = this._getAssetForSourcePath(clip.source_path);
-        const sourceFps = Number(sourceAsset?.fps);
-        const rateRatio = Number.isFinite(sourceFps) && sourceFps > 0
-            ? sourceFps / Math.max(0.001, Number(this._effectiveFps) || 24)
-            : 1.0;
-        let backendSourceFrame = Math.floor((sourceFrame + 0.5) * rateRatio);
-        const nativeFrameCount = Math.max(0, parseInt(sourceAsset?.frame_count, 10) || 0);
-        if (nativeFrameCount > 0) {
-            backendSourceFrame = Math.min(nativeFrameCount - 1, Math.max(0, backendSourceFrame));
-        }
+        const { sourceFrame, nativeFrame: backendSourceFrame } = this._clipSourceFrames(clip, sourceAsset, pressedPlayhead);
         const targetLongEdge = this._resolveGuideSnapshotTargetLongEdge(clip);
 
         // Guides come from the original, never proxy pixels. An original this browser
@@ -36117,6 +36197,8 @@ export class EditorWidget {
         this._proxyMaintenanceDialog = null;
         clearTimeout(this._proxyOverviewTimer);
         TimelineCanvas._releaseTimelineLayerCache(this);
+        this._frameCopy?.abort();
+        this._frameSaves?.abort();
         clearTimeout(this._projectLoadRetry?.timer);
         clearTimeout(this._sceneLoadRetry?.timer);
         // Undecided own writes settle as not adopted at once, so a write that

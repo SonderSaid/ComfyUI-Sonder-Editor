@@ -96,14 +96,12 @@ export function addableEntry(entry) {
     return (!!fileOf(entry) || inlineText(entry)) && ADDABLE_KINDS.has(entry.kind);
 }
 
-const PROXY_REASON = "This file is played through a proxy; use Add Frame to Guides";
-
 const guideLabel = (label, locked) => (locked ? `${label} (locked)` : label);
 
 /** The frame rows: `kinds` names which; `capture` is the pane's frame at the
  *  right-click (`{ready, reason}`), `clipboard` why Copy is unavailable or "". */
 function frameRows({ guide = null, save = true, copy = true, capture, clipboard = "", locked = false,
-    guideBlocked = "", copyLabel = "Copy Frame", saveBlocked = "" }) {
+    guideBlocked = "", copyLabel = "Copy Frame" }) {
     const rows = [];
     const notReady = capture?.ready ? "" : (capture?.reason || "Nothing is shown yet");
     if (guide) {
@@ -113,18 +111,17 @@ function frameRows({ guide = null, save = true, copy = true, capture, clipboard 
         rows.push({ id: guide.id, label: guideLabel(guide.label, locked), disabled: !!reason, reason });
     }
     if (save) {
-        const reason = saveBlocked || notReady;
-        rows.push({ id: "frame-save", label: "Save Frame as PNG…", disabled: !!reason, reason });
+        rows.push({ id: "frame-save", label: "Save Frame as PNG…", disabled: !!notReady, reason: notReady });
     }
     if (copy) {
-        const reason = clipboard || saveBlocked || notReady;
+        const reason = clipboard || notReady;
         rows.push({ id: "frame-copy", label: copyLabel, disabled: !!reason, reason });
     }
     return rows;
 }
 
 /** The timeline pane's rows: its top clip at the playhead (`facts.timeline`:
- *  `{clip: {name} | null, proxy}`), with the clip's name first. */
+ *  `{clip: {name} | null}`), with the clip's name first. */
 function timelineRows(facts) {
     const timeline = facts.timeline;
     if (!timeline) return [];
@@ -134,7 +131,7 @@ function timelineRows(facts) {
     const ready = { ready: !none, reason: none };
     rows.push(...frameRows({
         guide: { id: "frame-guide", label: "Add Frame to Guides" }, capture: ready, clipboard: facts.clipboard || "",
-        locked: !!facts.guidesLocked, saveBlocked: clip && timeline.proxy ? PROXY_REASON : "",
+        locked: !!facts.guidesLocked,
     }));
     return rows;
 }

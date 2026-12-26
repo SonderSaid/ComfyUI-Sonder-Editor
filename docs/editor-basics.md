@@ -103,7 +103,8 @@ While a run is going, a card at the bottom right shows what it is doing.
 - To bring the card back, click the progress pill in the header bar, then
   **Show Card**. On the ComfyUI canvas, click the small chip.
 - To move the card, drag it by its title. Double-click the title to put it
-  back. The canvas and the editor each keep their own place.
+  back. On the canvas you can also drag the small chip; the card opens where
+  you leave it. The canvas and the editor each keep their own place.
 
 To look up a result, open the **Runs** list with **☰** on the card, or with the
 pill. It shows what is running, what waits, and the last 10 results with their
