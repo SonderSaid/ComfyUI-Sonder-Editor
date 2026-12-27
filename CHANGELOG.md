@@ -12,36 +12,41 @@ a fresh `[Unreleased]` block.
 ## [Unreleased]
 
 ### Added
-- Right-click a View pane for **Add to Gallery**: a preview that was never saved is copied into the project, in a **Previews** folder for the scene. **Save File…** downloads it.
-- Right-click a viewport pane to add its frame to Guides, save it as a PNG or copy it; on the **Composite** pane these act on the top clip at the playhead.
-- A View pane shows text from nodes such as **Preview as Text** and **Save Text**, with **Wrap** and **Copy**. Right-click it to add the text to the gallery as a `.txt` file.
-- Inspect reads text files in the gallery (`.txt`, `.md`, `.json`, `.csv`, `.log`) and a text pane's output; the inspector shows a text file's opening lines.
-- Inspect has an **At end** choice for video and audio: **Stop**, **Loop**, or **Next**, which plays the next video or audio when one ends.
-- The gallery search takes `any:` followed by words, which finds assets where one field holds them all: `any: lora cinematic 1 on` finds takes with that LoRA on at strength 1, and prompts that hold the same words. Each `any:` starts another clause that must match too.
-- Plain words in the gallery search also find LoRA, model and sampler names.
-- A run shows in its own card at the bottom right, apart from other messages. **▾** collapses it and **✕** hides it while the run goes on; **Show Card** in the pill at the top of the editor, or the small chip on the canvas, brings it back. Drag its title, or the chip, to move it.
-- A **Runs** list shows what is running, what waits and the last 10 results. Open it from the pill, from **☰** on the run card, or from the **Runs** chip on the canvas.
-- **Run Status**, in Settings under **Notifications**, chooses where runs show: **Card**, **Pill Only** or **Off**.
-- **⧉** on the run card moves it into a small window that stays on top of other programs. It needs a browser that supports it, such as Chrome, Edge or a recent Firefox.
-- **Notify Me When a Run Finishes**, in Settings under **Notifications**, sends a browser notification when your runs finish or one fails while you are not looking at them. It is off by default.
-- With **Mount in Tab** and in a Sonder App, the browser tab's title shows the run's progress.
-- Takes you generate in the Sonder App are **jobs** that wait their turn and survive closing ComfyUI: start it again and click **Resume** in the Launcher or the project. Before, a restart lost every unfinished take, and no more than 16 could wait.
-- The **Jobs** button, beside **Generate** in the Sonder App and at the top of its Launcher, lists the jobs of all projects: drag them into another order, pause, remove or cancel them, and run a failed one again.
+- Run status:
+  - A run shows in its own card, which you can collapse, hide or drag to another place.
+  - A **Runs** list shows what is running, what waits and the last 10 results.
+  - **⧉** on the card moves it into a small window that stays on top of other programs, in Chrome, Edge or a recent Firefox.
+  - **Run Status**, in **Settings ▸ Notifications**, chooses where runs show: **Card**, **Pill Only** or **Off**.
+  - **Notify Me When a Run Finishes**, in the same place, sends a browser notification. It is off by default.
+  - With **Mount in Tab** and in the Sonder App, the browser tab's title shows the run's progress.
+- Sonder App:
+  - Takes you generate are **jobs** that survive closing ComfyUI: start it again and click **Resume**. Before, a restart lost every unfinished take.
+  - **Jobs**, in the app and its Launcher, lists the jobs of all your projects. Reorder, pause or cancel them there, or run a failed one again.
+- Viewport panes:
+  - Right-click a View pane to add its output to the gallery, even a preview that was never saved, or to download it.
+  - Right-click a pane to add its frame to Guides, save it as a PNG or copy it.
+  - A View pane shows text from nodes such as **Preview as Text** and **Save Text**.
+- Assets:
+  - `any:` in the gallery search looks in every field, prompts included: `any: lora cinematic 1 on` finds takes with that LoRA on at strength 1, and prompts with the same words.
+  - Plain words in the gallery search also find LoRA, model and sampler names.
+  - Inspect opens text files (`.txt`, `.md`, `.json`, `.csv`, `.log`).
+  - **At end** in Inspect stops, loops, or plays the next video or audio.
 
 ### Changed
-- The gallery search, and each side's search in **Compare**, now filters once you pause typing, or at once when you press Enter, instead of on every keystroke, which made typing lag in a large project.
-- The Sonder App's **Generate** now sends takes straight to ComfyUI, one at a time, instead of through the Comfy SDK, and needs ComfyUI 0.42.0 or newer.
-- The Sonder App's **Cancel all** is now **Cancel All** in the **Jobs** panel, and covers every project's jobs.
-- Clicking a LoRA row in the gallery writes a filter you can read, such as `field:power_loras=H3\H3%20Cinematic.safetensors|strength=1|on`.
+- The Sonder App's **Generate** needs ComfyUI 0.42.0 or newer, and sends takes straight to ComfyUI instead of through the Comfy SDK.
+- The Sonder App's **Cancel All** is now in the **Jobs** panel and cancels the jobs of every project.
+- Clicking a LoRA row in the gallery writes a filter you can read.
 
 ### Fixed
-- A `tracked:` or `field:` search in the editor's gallery or in **Compare** keeps its results up when a new take lands. Before, the list went empty for some seconds each time.
-- **✕** and **Cancel** on a message no longer miss clicks while its progress is counting.
-- The progress pill no longer moves the toolbar's buttons: it is now at the top of the editor.
-- Double-clicking an asset in the gallery opens Inspect in Firefox too.
-- **Compare** in Inspect starts from the asset you moved to, not from the one you opened first.
-- The **Composite** shows a guide as soon as you add it at a frame with no clip. Before, it stayed on *Loading preview...* until you moved the playhead.
+- Assets:
+  - Typing in a search box, in the gallery or in **Compare**, no longer lags in a large project.
+  - A `tracked:` or `field:` search keeps its results up when a new take lands. Before, the list went empty for some seconds.
+  - Double-clicking an asset opens Inspect in Firefox too.
+  - **Compare** starts from the asset you moved to in Inspect, not from the one you opened first.
 - Guides, Drivers and References from a portrait phone video are no longer scrambled. Before, that happened on installations with `ffprobe`.
+- The **Composite** shows a guide as soon as you add it at a frame with no clip.
+- The progress pill no longer moves the toolbar's buttons.
+- **✕** and **Cancel** on a progress message no longer miss clicks.
 
 ## [0.10.2] - 2026-12-17
 
