@@ -1523,6 +1523,7 @@ export function createViewportSurface(options = {}) {
         audioFreezeLogged: false,
         audioReleaseLogged: false,
         renderToken: 0,
+        pausedFrameWatch: null,
         compositePassSeq: 0,
         lastVideoScratchDraw: false,
         slowVideoDrawReported: false,
@@ -2414,10 +2415,20 @@ export function createViewportSurface(options = {}) {
         const hadEntries = state.playbackWarmEntries.size > 0;
         state.playbackWarmContentToken += 1;
         if (reason !== "media-cache-clear") {
+            const switchingScene = reason === "scene-switch";
+            if (switchingScene) invalidateAsyncPreviewRenders();
+            const watch = state.pausedFrameWatch;
+            let revoked = false;
             sourceCache.reconcile(reason, {
-                force: reason === "scene-switch",
-                releaseHolders: (mediaEl) => removeMediaSource(mediaEl),
+                force: switchingScene,
+                releaseHolders: (mediaEl) => {
+                    if (watch?.videos.has(mediaEl)) revoked = true;
+                    removeMediaSource(mediaEl);
+                },
             });
+            // A lone revoked layer may never send another readiness event.
+            // Finish reconciliation before acquiring the replacement source.
+            if (revoked && pausedFrameCurrent(watch)) renderFrame();
         }
         state.playbackWarmEntries.clear();
         state.prebufferMissTelemetryKeys.clear();
@@ -2588,7 +2599,9 @@ export function createViewportSurface(options = {}) {
     }
 
     function invalidateAsyncPreviewRenders() {
-        state.renderToken += 1;
+        state.pausedFrameWatch?.controller.abort();
+        state.pausedFrameWatch = null;
+        return ++state.renderToken;
     }
 
     function resetPlaybackCompositeState() {
@@ -7151,7 +7164,17 @@ export function createViewportSurface(options = {}) {
         return false;
     }
 
-    async function resolveRenderableLayer(layer, frame) {
+    function pausedFrameCurrent(watch) {
+        return !state.destroyed && !state.isPlaying && watch.renderToken === state.renderToken
+            && watch.sceneId === getScene()?.scene_id && !watch.controller.signal.aborted;
+    }
+
+    function finishPausedFrame(watch) {
+        watch.controller.abort();
+        if (state.pausedFrameWatch === watch) state.pausedFrameWatch = null;
+    }
+
+    async function resolveRenderableLayer(layer, frame, watch) {
         if (!layer?.asset) return null;
         if (layer.asset.asset_type === "image") {
             const src = buildViewUrl(layer.asset.path || layer.clip?.source_path || "");
@@ -7161,29 +7184,82 @@ export function createViewportSurface(options = {}) {
         }
         const video = getOrCreateVideo(layer);
         if (!video) return null;
+        watch.videos.add(video);
+        const { signal } = watch.controller;
         const element = await ensureMediaElementSource(video, layer.clip.source_path);
-        if (!element) return null;
-        await waitForMediaReady(element, 2);
+        if (!element || !pausedFrameCurrent(watch)) return null;
+        await waitForMediaReady(element, 2, 800, { signal });
+        // A newer frame or Play may now own this same cached element.
+        if (!pausedFrameCurrent(watch)) return null;
         if (isVideoElement(element) && mediaFailedToDecode(element)) {
             noteMediaDecodeFailure(element);
             return null;
         }
-        const sought = await seekMedia(element, clipSourceTime(layer, frame), {
+        const targetTime = clipSourceTime(layer, frame);
+        const src = element.src;
+        // Stay inside the requested frame even when one frame is under 20 ms.
+        const tolerance = Math.min(0.02, 0.45 / fps());
+        const sought = await seekMedia(element, targetTime, {
+            signal,
+            tolerance,
             requireTarget: true,
             waitForFrame: true,
         });
-        return sought ? { type: "video", element: sought, opacity: layer.opacity, clip: layer.clip } : null;
+        return sought ? {
+            type: "video", element: sought, opacity: layer.opacity, clip: layer.clip,
+            targetTime, tolerance, src,
+        } : null;
+    }
+
+    function pausedLayerReady({ element, targetTime, tolerance }) {
+        return !element.seeking && element.readyState >= 2
+            && isMediaAtTarget(element, clampMediaTargetTime(element, targetTime), tolerance);
+    }
+
+    function watchPausedLayers(composite, pending, watch) {
+        const { signal } = watch.controller;
+        const onReady = (event) => {
+            if (!pausedFrameCurrent(watch)) {
+                finishPausedFrame(watch);
+                return;
+            }
+            const layer = pending.get(event.target);
+            if (!layer) return;
+            // A lost video may have hidden layers omitted during coverage pruning.
+            if (composite.renderableLayers.some(item => item?.type === "video"
+                && (!item.element.src || item.element.src !== item.src
+                    || item.element.error || mediaFailedToDecode(item.element)))) {
+                finishPausedFrame(watch);
+                renderFrame();
+                return;
+            }
+            if (!pausedLayerReady(layer)) return;
+            pending.delete(layer.element);
+            if (!pending.size) finishPausedFrame(watch);
+            // Resolving the whole frame again would restart other outstanding seeks.
+            paintLiveComposite(composite);
+        };
+        for (const element of pending.keys()) {
+            for (const name of ["seeked", "loadeddata", "canplay"]) {
+                element.addEventListener(name, onReady, { signal });
+            }
+        }
     }
 
     async function renderLiveComposite(snapshot, renderToken) {
+        const watch = {
+            sceneId: getScene()?.scene_id, renderToken,
+            controller: new AbortController(), videos: new Set(),
+        };
+        state.pausedFrameWatch = watch;
         const guideImage = await loadGuideLayer(snapshot);
-        if (state.destroyed || state.isPlaying || renderToken !== state.renderToken) return;
+        if (!pausedFrameCurrent(watch)) return finishPausedFrame(watch);
         // Image dimensions cannot prove opacity: PNG/WebP may reveal lower layers.
         const required = [...requiredClipLayersAfterCoverage(snapshot, { videoCoverageOnly: true })].reverse();
         let renderableLayers = await Promise.all(
-            required.map((layer) => resolveRenderableLayer(layer, snapshot.frame))
+            required.map((layer) => resolveRenderableLayer(layer, snapshot.frame, watch))
         );
-        if (state.destroyed || state.isPlaying || renderToken !== state.renderToken) return;
+        if (!pausedFrameCurrent(watch)) return finishPausedFrame(watch);
         // Metadata is only a fetch-avoidance hint. Resolved dimensions and opacity
         // must actually cover the canvas before omitted lower layers stay omitted.
         const resolvedCoverage = renderableLayers.some((renderable) => renderable?.type === "video" && renderable.element
@@ -7191,9 +7267,23 @@ export function createViewportSurface(options = {}) {
         if (required.length < snapshot.playableClipLayers.length && !resolvedCoverage) {
             const resolvedByKey = new Map(required.map((layer, index) => [layer.key, renderableLayers[index]]));
             renderableLayers = await Promise.all(snapshot.playableClipLayers.map((layer) =>
-                resolvedByKey.has(layer.key) ? resolvedByKey.get(layer.key) : resolveRenderableLayer(layer, snapshot.frame)));
+                resolvedByKey.has(layer.key) ? resolvedByKey.get(layer.key) : resolveRenderableLayer(layer, snapshot.frame, watch)));
         }
-        if (state.destroyed || state.isPlaying || renderToken !== state.renderToken) return;
+        if (!pausedFrameCurrent(watch)) return finishPausedFrame(watch);
+        const composite = { snapshot, guideImage, renderableLayers };
+        const pending = new Map();
+        for (const layer of renderableLayers) {
+            if (layer?.type === "video" && !pausedLayerReady(layer)) pending.set(layer.element, layer);
+        }
+        paintLiveComposite(composite);
+        if (pending.size && pausedFrameCurrent(watch)) {
+            watchPausedLayers(composite, pending, watch);
+        } else {
+            finishPausedFrame(watch);
+        }
+    }
+
+    function paintLiveComposite({ snapshot, guideImage, renderableLayers }) {
         drawBlack();
         let drewAny = false;
         if (guideImage) {
@@ -7950,7 +8040,7 @@ export function createViewportSurface(options = {}) {
         if (width <= 0 || height <= 0) return;
         const frame = currentFrame();
         const snapshot = buildFrameSnapshot(frame);
-        const renderToken = ++state.renderToken;
+        const renderToken = invalidateAsyncPreviewRenders();
         reportBlockedLayers(snapshot);
 
         if (!snapshot.playableClipLayers.length && !snapshot.missingClipLayers.length && !snapshot.guide) {
@@ -7992,6 +8082,8 @@ export function createViewportSurface(options = {}) {
             return;
         }
         renderLiveComposite(snapshot, renderToken).catch((error) => {
+            const watch = state.pausedFrameWatch;
+            if (watch?.renderToken === renderToken) finishPausedFrame(watch);
             console.warn("[Sonder] Live viewport render failed:", error);
         });
     }
@@ -8690,6 +8782,7 @@ export function createViewportSurface(options = {}) {
 
     function clearMediaCache() {
         videoScratchCache.clear();
+        invalidateAsyncPreviewRenders();
         clearActivePlaybackMedia();
         clearPrebufferCache();
         resetPlaybackCompositeState();

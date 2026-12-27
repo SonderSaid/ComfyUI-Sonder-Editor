@@ -15,6 +15,8 @@ a fresh `[Unreleased]` block.
 - Sonder Selector keeps your options when you refresh node definitions.
 - A Selector dropdown on a subgraph follows edits to the list inside.
 - Save Video in Take mode keeps only **Video File** after a refresh.
+- After a scrub, the paused viewport updates as soon as a late video frame arrives.
+- Stepping one frame at a time works at high frame rates.
 
 ## [0.11.0] - 2026-12-26
 
