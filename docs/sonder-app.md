@@ -137,8 +137,8 @@ them, and you can click **Generate** again while others wait.
   [the timeline as it was when you clicked](generating.md#whats-frozen-vs-what-stays-live),
   with the workflow, Controls and seed of that moment.
 - If a job fails, the next one still runs.
-- **Exit** leaves the jobs running. The Launcher says how many are left; open the
-  project again to see each one's progress.
+- **Exit** leaves the jobs running. Open the project again to see each one's
+  progress.
 
 Click **Jobs**, beside **Generate** or at the top right of the Launcher, to see
 the jobs of all your projects:

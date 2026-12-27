@@ -19,21 +19,16 @@ generation in [Generating](generating.md).
 - **View** — *Folders* (collapsible groups, `Root` included) or *Flat*.
 - **Sort** — Newest, Oldest, Name, Type, Duration, Resolution.
 - **Search** — plain words match display names, plus LoRA, model and sampler
-  names. Name matches show at once; the others join while the gallery reads
-  the takes' details. Token filters:
-  - `any:` followed by words finds assets where one field holds every word,
-    prompts and scene names included: `any: lora cinematic 1 on` finds takes
-    with a LoRA row that reads *cinematic*, *1* and *on*, and any prompt with
-    the same words. Each `any:` starts another clause that must match too:
+  names. To search more, use a filter:
+  - `any:` followed by words looks in every field, prompts and scene names
+    included, and finds assets where one field holds all the words.
+    `any: lora cinematic 1 on` finds takes with a *cinematic* LoRA at strength
+    1, switched on, and any prompt with the same words. To require something
+    else as well, add another `any:`:
     `any: lora cinematic any: woman in the corridor`.
   - `kind:` for an artifact's kind, `ext:` for a file extension (`ext:mov`).
   - `field:<name>=<value>` and `tracked:<text>` for tracked generation
     metadata (see below).
-
-  The list updates once you pause typing, or at once when you press Enter.
-  In the editor, an `any:`, `field:` or `tracked:` search keeps its results up
-  when a new take lands. The take joins once its details are read, if it
-  matches.
 
 Rows carry badges: a **Scene** marker when the active scene uses the asset,
 a **★ favorite** star, and a **Missing** placeholder when the file is gone
@@ -81,18 +76,16 @@ raw generation dump:
 
 - **Field rows are clickable filters** — clicking toggles a
   `field:<name>=<value>` search token ("show me everything generated with this
-  seed/model/LoRA"). A LoRA row's filter matches the same LoRA at the same
-  strength, on or off: `field:power_loras=H3\H3%20Cinematic.safetensors|strength=1|on`.
+  seed/model/LoRA"). Clicking a LoRA row finds takes with that LoRA at the
+  same strength, and switched on or off as it is there.
   Free-form tracked search uses `tracked:<text>`.
 - **Pins** lift fields you care about to a *Pinned Fields* card at the top
   (right-click a field or section header). Pins re-apply to any asset
   exposing the same labels.
 - A **Raw** collapsible keeps the untouched generation dump.
 
-Outputs you add from a View pane with
-[Add to Gallery](generating.md#keeping-an-output) go to the **Previews**
-folder, in a folder named after the scene. When ComfyUI still keeps the run
-and it had **Controls**, their values show in the tracked metadata section.
+The **Previews** folder holds the outputs you
+[add from a View pane](generating.md#keeping-an-output).
 
 **Artifacts** (latents, JSON, checkpoints…) appear in the gallery and can be
 searched, but can't go on the timeline. Text files (`.txt`, `.md`, `.json`,
@@ -191,25 +184,20 @@ Double-click a gallery asset for fullscreen inspection. **Inspect** on a
 - **Video** — **right-drag anywhere on the video scrubs** from the current
   playhead.
 - **Audio** — click or drag on the waveform to seek.
-- **Text** — read-only. **Wrap** wraps long lines and **Copy** copies the
-  whole text. Click in the text to select part of it: **Ctrl+A** / **Cmd+A**
-  selects it all and **Ctrl+C** / **Cmd+C** copies the selection; **Page Up**,
-  **Page Down**, **Home** and **End** scroll it. A file over
-  1 MB shows its first 1 MB; **Open the whole file** opens all of it in a new
-  browser tab.
+- **Text** — read-only. **Copy** copies the whole text. To select or scroll it
+  with the keyboard, click in the text first. A file over 1 MB shows its first
+  1 MB; **Open the whole file** opens all of it in a new browser tab.
 - **At end** — next to the play button, for video and audio: **Stop**,
-  **Loop**, or **Next**. **Next** plays the next video or audio when one
-  ends, skipping images, and goes back to the first after the last. Opened
-  from View panes, it moves to the next pane.
+  **Loop**, or **Next**, which plays the next video or audio.
 
 The keys are listed under [Inspect overlay](#inspect-overlay).
 
 ## Compare mode
 
-**Compare** puts two same-type images, videos or audio side by side, for take review. To open
-it, click **Assets** at the upper left, double-click a result to inspect it,
-then click **Compare** in the inspection overlay (or press **C** there). To
-make the winner the take that plays, see [Takes](#takes).
+**Compare** puts two images, videos or audio files side by side, for take
+review. To open it, click **Assets** at the upper left, double-click a result
+to inspect it, then click **Compare** in the inspection overlay (or press
+**C** there). To make the winner the take that plays, see [Takes](#takes).
 
 - **Layouts** — **Divider**, one shared stage split by a divider (pan and zoom
   move both), or **Side by Side**, where a toggle switches between **Linked

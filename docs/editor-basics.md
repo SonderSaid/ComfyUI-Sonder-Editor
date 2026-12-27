@@ -100,7 +100,7 @@ While a run is going, a card at the bottom right shows what it is doing.
 
 - **▾** collapses the card to one line; **▴** opens it again.
 - **✕** hides the card until every waiting run has finished. The runs go on.
-- To bring the card back, click the progress pill in the header bar, then
+- To bring the card back, click the progress pill at the top of the editor, then
   **Show Card**. On the ComfyUI canvas, click the small chip.
 - To move the card, drag it by its title. Double-click the title to put it
   back. On the canvas you can also drag the small chip; the card opens where
@@ -110,31 +110,32 @@ To look up a result, open the **Runs** list with **☰** on the card, or with th
 pill. It shows what is running, what waits, and the last 10 results with their
 scene, range and time. Reloading the page clears it.
 
-After your first run, **Runs** stays in the header bar and, as a small chip, on
-the canvas. **✕** on the chip removes it until the next run.
+After your first run, **Runs** stays at the top of the editor and, as a small
+chip, on the canvas. **✕** on the chip removes it until the next run.
 
 To follow a run while you use another program:
 
-- **⧉** on the card moves it into a small window that stays on top. Close that
-  window to bring the card back.
-- **Settings ▸ Notifications ▸ Notify Me When a Run Finishes** sends one
-  browser notification when all your runs have ended, or at once when one fails.
-  You get none while the canvas or the editor is in view, so minimize the browser
-  or switch to another tab. Close the small window from **⧉** too: while it is
-  open, it shows the end instead. The browser asks for your permission the first
-  time. Keep the workflow you ran open: runs left in another workflow tab send
-  none.
-- With **Mount in Tab** and in a Sonder App, the browser tab's title shows the
+- **⧉** on the open card moves it into a small window that stays on top. Close
+  that window to bring the card back.
+- **Settings ▸ Notifications ▸ Notify Me When a Run Finishes** sends a browser
+  notification when all your runs have ended, or at once when one fails. Allow
+  it when the browser asks. To get one:
+  - minimize the browser or switch to another tab: none comes while the canvas
+    or the editor is in view;
+  - close the small window from **⧉**, which shows the result itself;
+  - in ComfyUI, stay on the workflow you ran: runs left in another workflow tab
+    send none.
+- With **Mount in Tab** and in the Sonder App, the browser tab's title shows the
   progress.
 
-If **⧉** is missing, open the collapsed card with **▴**. If it is still missing,
-your browser does not support it, or you opened ComfyUI through a plain `http://`
-network address. Notifications don't work through such an address either.
+**⧉** needs a browser that supports it, such as Chrome, Edge or a recent
+Firefox. Both **⧉** and notifications need ComfyUI open on `localhost`,
+`127.0.0.1` or an `https` address.
 
 To see less, open **Settings ▸ Notifications ▸ Run Status**:
 
-- **Pill Only** shows no card. The editor keeps the progress pill, the canvas
-  shows nothing of a run but its result, as a message.
+- **Pill Only** shows no card. The editor keeps the progress pill; the canvas
+  shows only a message with the result.
 - **Off** shows only runs that fail, and has no **Runs** list.
 
 ## The timeline
@@ -212,11 +213,11 @@ sound of a linked clip, see [Linked groups](#linked-groups).
 
 A reference image keyed to one frame on the Guides track, used for generation
 conditioning and as the viewport animatic. A guide "holds" until the next
-guide (or scene end). Create one by dropping an image on the Guides track,
-using **Add Frame to Guides** on a clip (captures the clip's frame at the
-playhead) or on a viewport pane (the frame the pane shows), or from Guide
-Management. Guides have a strength (0–1) and can be
-muted, replaced in place, or re-keyed.
+guide (or scene end). To create one, drop an image on the Guides track, use
+Guide Management, or use **Add Frame to Guides** on a clip (the clip's frame at
+the playhead) or on a [viewport pane](generating.md#frames-from-a-pane) (the
+frame it shows). Guides have a strength (0–1) and can be muted, replaced in
+place, or re-keyed.
 
 ### Driver clips
 

@@ -382,8 +382,8 @@ edits affect a queued job and which don't.
 
 A run uses the project as it was when you pressed **Run** (or **Generate**).
 You can keep editing while it waits or renders; those edits go into the next
-run. Takes that land before it starts are included. Media files are not copied:
-if you replace or delete one, a waiting run finds it replaced or gone.
+run. Takes that land before it starts are included. Don't replace or delete a
+media file that a waiting run uses: it isn't copied, and the run needs it.
 
 The same goes for the Render Queue: with **Queue Active** on, a waiting run
 doesn't see jobs you add or change after pressing **Run**. Press it again to
@@ -481,12 +481,8 @@ The text beside the source button says what is happening:
 ### Text outputs
 
 A View on a node that shows text, such as **Preview as Text** or **Save Text**,
-shows the text in its pane. To copy part of it, select it and press **Ctrl+C**
-(**Cmd+C** on a Mac). The pane's bar has:
-
-- **Wrap**: on, long lines wrap to the pane's width. Click it to show each
-  line whole and scroll sideways.
-- **Copy**: copies the whole text.
+shows the text in its pane. **Copy** in the pane's bar copies all of it. Turn
+**Wrap** off there to keep long lines whole and scroll sideways.
 
 When a node shows text next to an image, a video or audio, the pane shows
 those instead.
@@ -494,31 +490,20 @@ those instead.
 ### Keeping an output
 
 Right-click a View pane that shows an image, a video, audio or text to open its
-menu. To open it from the keyboard, click the pane, then press **Shift+F10**
-or the Menu key. **Shift** + right-click opens the browser's own menu instead.
+menu.
 
 - **Add to Gallery** copies the output into the project, so a preview that
   was never saved stays after ComfyUI restarts. It goes to the gallery folder
-  **Previews**, inside a folder named after the scene.
-- The copy is named after the node's title, the project, the scene and the
-  run's time, then its number in the pane, for example
-  `Hero_Preview_My_Project_Opening_20261219-210625_0001.png`.
-- When the pane shows several images, **Add this image to Gallery** adds the
-  one you see and **Add all 3 to Gallery** adds every one.
-- An output that is already in the gallery reads **In Gallery · Reveal**.
-  Click it to select the asset.
-- A pane showing a file that **Sonder Save Video** or **Save Bridge** saved
-  offers no copy. It reads **In Gallery · Reveal** or
-  **Saved by Save Bridge · Reveal** instead.
-- On a text pane, **Add to Gallery** saves the text as a `.txt` file and
-  **Copy Text** copies it.
+  **Previews**, inside a folder named after the scene. Text is saved as a
+  `.txt` file.
+- **In Gallery · Reveal** shows instead when the output is already in the
+  project, such as a take from **Sonder Save Video**. Click it to select the
+  asset.
 - **Save File…** downloads the output.
 
 ### Frames from a pane
 
-The same menu works with the frame a pane shows. The frame is taken when you
-right-click, so a video that keeps playing while the menu is open changes
-nothing.
+The same menu works with the frame the pane showed when you right-clicked.
 
 | Pane | Menu |
 |---|---|
@@ -527,25 +512,19 @@ nothing.
 | A sampling preview | **Save Frame as PNG…**, **Copy Frame** |
 | **Composite** | The same three as a video, for the top clip at the playhead |
 
-- **Add Frame to Guides** places a guide at the playhead, in the scene you
-  right-clicked in. When **Settings ▸ Guides ▸ Snapshot Max Long Edge** is
-  set, the frame is scaled down to it. A View pane's frame becomes an image
-  in **Previews**, in the scene's folder; the **Composite** pane's goes into
-  the gallery.
-- **Add to Guides** on a PNG, JPEG, WebP or GIF image adds the image to the
-  gallery first, as **Add to Gallery** does, then places it as a guide at its
-  own size, as dropping an image asset on the Guides track does.
-- On the **Composite** pane the first line of the menu names the clip it acts
-  on: the top clip at the playhead that is not muted and whose lane is
-  shown. Save and Copy take that clip's original frame at full size. For a
-  clip that plays through a [proxy](assets-and-gallery.md#proxies), this can
+- **Add Frame to Guides** places the frame as a guide at the playhead and adds
+  it to the gallery. **Settings ▸ Guides ▸ Snapshot Max Long Edge** limits its
+  size.
+- **Add to Guides** does the same with an image file, at its own size. It works
+  for PNG, JPEG, WebP and GIF.
+- On the **Composite** pane, the first line of the menu names the clip it acts
+  on. Muted clips and hidden lanes are skipped. **Save Frame as PNG…** and
+  **Copy Frame** take the frame from the clip's original file at full size. For
+  a clip that plays through a [proxy](assets-and-gallery.md#proxies), this can
   take a moment: wait for *Reading the original frame…* to go before you
   paste.
-- **Save Frame as PNG…** downloads the frame. Firefox saves it or asks where,
-  as its download settings say.
-- **Copy Frame** puts the frame on the clipboard, to paste into another
-  app. It needs the editor open on `localhost` or an `https` address; on
-  another address it is greyed out.
+- **Copy Frame** and **Copy Image** need ComfyUI open on `localhost`,
+  `127.0.0.1` or an `https` address.
 
 ### Following the timeline
 
