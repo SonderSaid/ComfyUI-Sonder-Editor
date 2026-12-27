@@ -1075,13 +1075,14 @@ def test_a_job_sends_the_workflow_of_its_click_after_the_workflow_was_replaced(w
         session = await world.open()
         await world.generate(session, 2, editor_values=editor_values(), editor_values_seq=1)
         changed = template_prompt()
-        changed["5"]["inputs"]["seed"], changed["9"] = 77, {"class_type": "Extra", "inputs": {}}
+        # A seed no click can draw: the binding's range ends at 100.
+        changed["5"]["inputs"]["seed"], changed["9"] = 777, {"class_type": "Extra", "inputs": {}}
         sdk_templates.replace_template(world.template_id, json.dumps(changed).encode(), validate=lambda p: {"ok": True})
         await world.run_all()
 
     asyncio.run(go())
     one, two = [json.loads(json.dumps(graph)) for graph in world.comfy.submitted]
-    assert "9" not in two and two["5"]["inputs"]["seed"] != 77
+    assert "9" not in two and two["5"]["inputs"]["seed"] != 777
     for graph in (one, two):
         graph["1"]["_meta"].pop("sonder_run")
         graph["5"]["inputs"].pop("seed")

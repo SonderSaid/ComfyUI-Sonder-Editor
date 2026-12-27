@@ -1483,6 +1483,8 @@ def probe_video_size(path: str) -> tuple[int, int]:
     cap = cv2.VideoCapture(str(path))
     try:
         if cap.isOpened():
+            # OpenCV 5 turns a rotated picture by itself, 4.11 only when asked.
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
             if width > 0 and height > 0:
@@ -1637,6 +1639,7 @@ def read_original_frame(path: str, frame_index: int, *, color_interpretation) ->
     try:
         if not cap.isOpened():
             raise FrameReadError("Could not open video file")
+        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)  # upright, as in `probe_video_size`
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
         ret, frame_bgr = cap.read()
     finally:

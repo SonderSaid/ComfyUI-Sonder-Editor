@@ -218,6 +218,15 @@ def test_which_rotations_swap_the_sides(stream, turned):
     assert media_helpers._turned_sideways(stream) is turned
 
 
+def test_opencv_gives_a_portrait_phone_clip_upright_too(clips, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise RuntimeError("ffmpeg cannot decode this")
+
+    monkeypatch.setattr(media_helpers, "decode_video_range", refuse)
+    frame, mode = media_helpers.read_original_frame(str(clips / "turned90.mp4"), 2, color_interpretation=None)
+    assert (frame.shape, mode) == ((64, 32, 3), "opencv_fallback")
+
+
 def test_a_half_turn_keeps_its_sides(clips, monkeypatch):
     _ffprobe_says(monkeypatch, {"width": 64, "height": 32, "side_data_list": [{"rotation": 180}]})
     path = str(clips / "turned180.mp4")
