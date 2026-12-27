@@ -11,6 +11,8 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-27
+
 ### Fixed
 - **Sonder Selector** keeps your options when you refresh node definitions. Before, they went back to `Option 1` and `Option 2`.
 - A **Sonder Selector** dropdown shown on a subgraph follows changes to the list inside.
