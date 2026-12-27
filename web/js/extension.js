@@ -1,6 +1,7 @@
 const { app } = window.comfyAPI.app;
 const { api } = window.comfyAPI.api;
 
+import { graphsOf, nodesOf } from "./control_bindings.js";
 import { EditorNodeController } from "./editor_node_controller.js";
 import {
     CUSTOM_AUDIO_CODEC_OPTIONS,
@@ -497,6 +498,12 @@ function resizeSaveVideoNode(node) {
     app.graph.setDirtyCanvas?.(true, true);
 }
 
+function syncSaveVideoOutputKinds(node) {
+    const values = widgetValue(node, "mode") === "Take"
+        ? [CUSTOM_OUTPUT_KIND_VIDEO] : CUSTOM_OUTPUT_KIND_OPTIONS;
+    return setComboValues(findWidget(node, "custom_output_kind"), values);
+}
+
 function installSaveVideoPresetUi(node) {
     if (!node?.widgets) return;
     applySaveVideoDefaults(node);
@@ -545,8 +552,7 @@ function installSaveVideoPresetUi(node) {
 
         const isCustom = presetWidget?.value === CUSTOM_SAVE_PRESET;
         const isTake = modeWidget?.value === "Take";
-        const outputKindValues = isTake ? [CUSTOM_OUTPUT_KIND_VIDEO] : CUSTOM_OUTPUT_KIND_OPTIONS;
-        changed = setComboValues(outputKindWidget, outputKindValues) || changed;
+        changed = syncSaveVideoOutputKinds(node) || changed;
 
         const outputKind = outputKindWidget?.value || CUSTOM_OUTPUT_KIND_VIDEO;
         const codec = widgetValue(node, "custom_video_codec", "libx264");
@@ -1223,6 +1229,15 @@ window.addEventListener("pagehide", () => workflowTabIds().rewriteMap());
 
 app.registerExtension({
     name: "sonder.editor",
+
+    refreshComboInNodes() {
+        // Full preset sync can shrink a manually enlarged node.
+        for (const graph of graphsOf(app.rootGraph || app.graph)) {
+            for (const node of nodesOf(graph)) {
+                if (node.type === "SonderSaveVideo") syncSaveVideoOutputKinds(node);
+            }
+        }
+    },
 
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
 

@@ -11,6 +11,11 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+### Fixed
+- Sonder Selector keeps your options when you refresh node definitions.
+- A Selector dropdown on a subgraph follows edits to the list inside.
+- Save Video in Take mode keeps only **Video File** after a refresh.
+
 ## [0.11.0] - 2026-12-26
 
 ### Added

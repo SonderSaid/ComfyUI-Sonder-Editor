@@ -550,7 +550,7 @@ const asParent = reason => (reason ? { ...reason, by: "parent" } : null);
 // Consumers of a promoted input, through nested hosts: a promoted input may
 // feed several inner widgets, each its own API target. An inactive consumer is
 // still resolved (its setting stays a Control) and carries `inactive`.
-function promotedTargets(host, name, prefix, depth = 0, parent = null) {
+function promotedTargets(host, name, prefix, depth = 0, parent = null, firstOnly = false) {
     const graph = host?.subgraph, found = [];
     const slot = (graph?.inputs || []).find(input => input?.name === name);
     if (!slot || depth > MAX_NESTING) return found;
@@ -564,18 +564,28 @@ function promotedTargets(host, name, prefix, depth = 0, parent = null) {
         const widgetName = input.widget?.name ?? input.name;
         const inactive = offReason(inner, parent);
         if (isHost(inner)) {
-            found.push(...promotedTargets(inner, input.name, path, depth + 1, asParent(inactive)));
+            const targets = promotedTargets(inner, input.name, path, depth + 1, asParent(inactive), firstOnly);
+            if (firstOnly) return targets;
+            for (const target of targets) found.push(target);
         } else if (rowFieldGroup(inner, widgetName) || rowGroupOf(inner, widgetName)) {
             // A promoted row field has no stable identity (a removed row renames
             // later ones); a row group is a Control only on its own node.
             found.push({ path, input: widgetName, status: "unsupported", ...(inactive ? { inactive, node: inner } : {}) });
         } else {
             const widget = findControlWidget(inner, widgetName);
+            if (firstOnly && !widget) continue;
             found.push({ path, input: widgetName, status: widget ? "ok" : "no_widget", node: inner, widget,
                 ...(inactive ? { inactive } : {}) });
         }
+        if (firstOnly) break;
     }
     return found;
+}
+
+// A promoted dropdown follows the frontend's first widget source. Walking
+// all consumers (needed for Controls) can expand a shared graph exponentially.
+export function firstPromotedTarget(host, name) {
+    return promotedTargets(host, name, String(host.id), 0, null, true)[0];
 }
 
 // A binding's participation from its targets: all run, none run, or some.
