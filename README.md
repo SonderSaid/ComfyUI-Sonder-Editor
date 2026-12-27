@@ -1,6 +1,6 @@
 # ComfyUI-Sonder-Editor
 
-**Version 0.10.2** — see the [CHANGELOG](CHANGELOG.md) for release notes.
+**Version 0.11.0** — see the [CHANGELOG](CHANGELOG.md) for release notes.
 
 Sonder Editor is a timeline-based video editing studio for ComfyUI, built for
 iterative long-form video.
@@ -258,7 +258,7 @@ adapters, grouped under the `Sonder`, `Sonder/IO`, `Sonder/Logic`, and
 
 ## Requirements
 
-- **ComfyUI** — 0.10.2 was validated on ComfyUI **0.49.0** with frontend
+- **ComfyUI** — 0.11.0 was validated on ComfyUI **0.49.0** with frontend
   **1.61.21**. The V3 nodes listed under Nodes load only on builds that provide
   `comfy_api`. A View pane's **Run** and the Sonder App's **Generate** need
   ComfyUI 0.42.0 or newer.

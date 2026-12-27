@@ -11,6 +11,8 @@ a fresh `[Unreleased]` block.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
 ### Added
 - Run status:
   - A run shows in its own card, which you can collapse, hide or drag to another place.
@@ -43,7 +45,7 @@ a fresh `[Unreleased]` block.
   - A `tracked:` or `field:` search keeps its results up when a new take lands. Before, the list went empty for some seconds.
   - Double-clicking an asset opens Inspect in Firefox too.
   - **Compare** starts from the asset you moved to in Inspect, not from the one you opened first.
-- Guides, Drivers and References from a portrait phone video are no longer scrambled. Before, that happened on installations with `ffprobe`.
+- Guides, Drivers and References from a portrait phone video are no longer scrambled.
 - The **Composite** shows a guide as soon as you add it at a frame with no clip.
 - The progress pill no longer moves the toolbar's buttons.
 - **✕** and **Cancel** on a progress message no longer miss clicks.
